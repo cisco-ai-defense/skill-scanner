@@ -121,6 +121,21 @@ class TestPhysicsUnitScaleSuspect:
         got = _rule_ids(make_skill(files))
         assert got == {"PHYSICS_UNIT_SCALE_SUSPECT"}
 
+    def test_bracketed_and_indexed_targets_still_fire(self, make_skill):
+        files = {"run.py": "x = (speed) * 0.1\ny = temp[0] * 100\nz = temp[0][1] * 0.01\n"}
+        got = _rule_ids(make_skill(files))
+        assert got == {"PHYSICS_UNIT_SCALE_SUSPECT"}
+
+    def test_long_identifier_run_completes_quickly(self, make_skill):
+        import time
+
+        files = {"run.py": "speed" * 500 + " = 1\n"}
+        start = time.monotonic()
+        findings = [f for f in check_physics(make_skill(files)) if f.rule_id == "PHYSICS_UNIT_SCALE_SUSPECT"]
+        elapsed = time.monotonic() - start
+        assert not findings
+        assert elapsed < 1.0, f"scan took {elapsed:.3f}s on a long identifier run"
+
 
 class TestPhysicsFilePath:
     def test_finding_points_to_script_relative_path(self, make_skill):

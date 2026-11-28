@@ -233,10 +233,20 @@ def check_nan_unguarded_pipeline(skill: "Skill") -> list[Finding]:
 # when the wrong factor is applied the channel is systematically wrong by an
 # order of magnitude while remaining "valid" by every other check.
 
-_SCALE_FACTOR_RE = re.compile(
-    r"([\w.]*(?:speed|velocity|accel|temperature|temp|pressure|altitude|force|voltage|"
-    r"current|freq|rotation|angle|angular|heading|thrust|torque)[\w.]*)\s*(\*|/)\s*"
-    r"(0\.1|0\.01|0\.001|0\.0001|100|1000|10000)(?![\d.])"
+# Identifier tokens are scanned once per line at token boundaries; the
+# physical keyword is then tested as a substring of each token, and the
+# scaling operator is anchored to the token end.  Keeping the keyword
+# alternation out of the quantified regions bounds the scan to linear time
+# regardless of line length (a crafted long identifier run cannot stall the
+# scanner).
+_IDENTIFIER_TOKEN_RE = re.compile(r"[A-Za-z_][\w.]*")
+_PHYS_KEYWORD_RE = re.compile(
+    r"(speed|velocity|accel|temperature|temp|pressure|altitude|force|voltage|"
+    r"current|freq|rotation|angle|angular|heading|thrust|torque)",
+    re.I,
+)
+_FACTOR_TAIL_RE = re.compile(
+    r"[\s\)\]\[]*(?:\d+[\s\)\]\[]*){0,3}(\*|/)\s*(0\.1|0\.01|0\.001|0\.0001|100|1000|10000)(?![\d.])"
 )
 _UNIT_DOC_RE = re.compile(
     r"(unit|scale|resolution|lsb|raw|count|deg|rad|knots|mph|km/h|m/s|kmh|mm/s|cm/s|"
@@ -258,33 +268,40 @@ def check_unit_scale_suspect(skill: "Skill") -> list[Finding]:
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            match = _SCALE_FACTOR_RE.search(line)
-            if not match:
-                continue
             if _UNIT_DOC_RE.search(line):
                 continue
-            findings.append(
-                Finding(
-                    id=generate_finding_id("PHYSICS_UNIT_SCALE_SUSPECT", f"{skill_file.relative_path}:{lineno}"),
-                    rule_id="PHYSICS_UNIT_SCALE_SUSPECT",
-                    category=ThreatCategory.PHYSICS_VIOLATION,
-                    severity=Severity.LOW,
-                    title="Magic scaling factor applied to a physical quantity without unit documentation",
-                    description=(
-                        f"Line {lineno}: '{match.group(1)}' is scaled by {match.group(3)} with no unit annotation. "
-                        "Hardcoded sensor scaling factors are correct only for a specific sensor revision and "
-                        "silently corrupt the channel by orders of magnitude when wrong."
-                    ),
-                    file_path=str(skill_file.relative_path),
-                    line_number=lineno,
-                    snippet=line.rstrip()[:200],
-                    remediation=(
-                        "Document the conversion on the same line (e.g. 'raw counts -> m/s, LSB = 0.1') "
-                        "or name the factor after its unit."
-                    ),
-                    analyzer="static",
+            matched = False
+            for token in _IDENTIFIER_TOKEN_RE.finditer(line):
+                if not _PHYS_KEYWORD_RE.search(token.group(0)):
+                    continue
+                factor_match = _FACTOR_TAIL_RE.match(line, token.end())
+                if not factor_match:
+                    continue
+                matched = True
+                findings.append(
+                    Finding(
+                        id=generate_finding_id("PHYSICS_UNIT_SCALE_SUSPECT", f"{skill_file.relative_path}:{lineno}:{token.start()}"),
+                        rule_id="PHYSICS_UNIT_SCALE_SUSPECT",
+                        category=ThreatCategory.PHYSICS_VIOLATION,
+                        severity=Severity.LOW,
+                        title="Magic scaling factor applied to a physical quantity without unit documentation",
+                        description=(
+                            f"Line {lineno}: '{token.group(0)}' is scaled by {factor_match.group(2)} with no unit "
+                            "annotation. Hardcoded sensor scaling factors are correct only for a specific sensor "
+                            "revision and silently corrupt the channel by orders of magnitude when wrong."
+                        ),
+                        file_path=str(skill_file.relative_path),
+                        line_number=lineno,
+                        snippet=line.rstrip()[:200],
+                        remediation=(
+                            "Document the conversion on the same line (e.g. 'raw counts -> m/s, LSB = 0.1') "
+                            "or name the factor after its unit."
+                        ),
+                        analyzer="static",
+                    )
                 )
-            )
+            if matched:
+                continue
 
     return findings
 
