@@ -245,9 +245,23 @@ _PHYS_KEYWORD_RE = re.compile(
     r"current|freq|rotation|angle|angular|heading|thrust|torque)",
     re.I,
 )
-_FACTOR_TAIL_RE = re.compile(
-    r"[\s\)\]\[]*(?:\d+[\s\)\]\[]*){0,3}(\*|/)\s*(0\.1|0\.01|0\.001|0\.0001|100|1000|10000)(?![\d.])"
+# Characters allowed between an identifier token and its scaling operator
+# (whitespace, bracket pairs, numeric index entries).  The scan past the
+# token end is a plain character loop, not a quantified regex, so no input
+# can trigger backtracking between the skipped groups.
+_SCALE_SKIP_CHARS = frozenset(" \t)\t[]0123456789")
+_FACTOR_WORD_RE = re.compile(
+    r"\s*(\*|/)\s*(0\.1|0\.01|0\.001|0\.0001|100|1000|10000)(?![\d.])"
 )
+
+
+def _anchor_scaling_operator(line: str, pos: int) -> re.Match | None:
+    """Anchor the scaling operator after skipped separator characters."""
+    i = pos
+    n = len(line)
+    while i < n and line[i] in _SCALE_SKIP_CHARS:
+        i += 1
+    return _FACTOR_WORD_RE.match(line, i)
 _UNIT_DOC_RE = re.compile(
     r"(unit|scale|resolution|lsb|raw|count|deg|rad|knots|mph|km/h|m/s|kmh|mm/s|cm/s|"
     r"hz|celsius|fahrenheit|kelvin|pascal|bar|newton|milli|micro|centi|kilo|"
@@ -274,7 +288,7 @@ def check_unit_scale_suspect(skill: "Skill") -> list[Finding]:
             for token in _IDENTIFIER_TOKEN_RE.finditer(line):
                 if not _PHYS_KEYWORD_RE.search(token.group(0)):
                     continue
-                factor_match = _FACTOR_TAIL_RE.match(line, token.end())
+                factor_match = _anchor_scaling_operator(line, token.end())
                 if not factor_match:
                     continue
                 matched = True

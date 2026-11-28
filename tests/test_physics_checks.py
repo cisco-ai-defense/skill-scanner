@@ -136,6 +136,16 @@ class TestPhysicsUnitScaleSuspect:
         assert not findings
         assert elapsed < 1.0, f"scan took {elapsed:.3f}s on a long identifier run"
 
+    def test_long_digit_index_run_completes_quickly(self, make_skill):
+        import time
+
+        files = {"run.py": "speed[" + "9" * 2500 + "]\n"}
+        start = time.monotonic()
+        findings = [f for f in check_physics(make_skill(files)) if f.rule_id == "PHYSICS_UNIT_SCALE_SUSPECT"]
+        elapsed = time.monotonic() - start
+        assert not findings
+        assert elapsed < 1.0, f"scan took {elapsed:.3f}s on a long digit index run"
+
 
 class TestPhysicsFilePath:
     def test_finding_points_to_script_relative_path(self, make_skill):
