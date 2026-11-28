@@ -190,6 +190,30 @@ _IMPLEMENTATIONS = {
             ThreatCategory.UNAUTHORIZED_TOOL_USE,
             Severity.LOW,
         ),
+        _implementation(
+            "PHYSICS_INVALID_CONSTANT",
+            "static",
+            ThreatCategory.PHYSICS_VIOLATION,
+            Severity.MEDIUM,
+        ),
+        _implementation(
+            "PHYSICS_NAN_UNGUARDED_PIPELINE",
+            "static",
+            ThreatCategory.PHYSICS_VIOLATION,
+            Severity.LOW,
+        ),
+        _implementation(
+            "PHYSICS_UNIT_SCALE_SUSPECT",
+            "static",
+            ThreatCategory.PHYSICS_VIOLATION,
+            Severity.LOW,
+        ),
+        _implementation(
+            "PHYSICS_QUATERNION_UNNORMALIZED",
+            "static",
+            ThreatCategory.PHYSICS_VIOLATION,
+            Severity.LOW,
+        ),
         *(
             _implementation(
                 meta_detected_rule_id(category),

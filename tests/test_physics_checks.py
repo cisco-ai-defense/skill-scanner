@@ -17,9 +17,12 @@ def _rule_ids(skill: Skill) -> set[str]:
     return {f.rule_id for f in check_physics(skill)}
 
 
-def _static_findings(make_skill, files: dict[str, str]):
+def _static_findings(make_skill, files: dict[str, str], disabled_rules: set[str] | None = None):
+    policy = ScanPolicy.default()
+    if disabled_rules:
+        policy.disabled_rules.update(disabled_rules)
     skill = make_skill(files)
-    analyzers = build_core_analyzers(ScanPolicy.default())
+    analyzers = build_core_analyzers(policy)
     findings = []
     for a in analyzers:
         findings.extend(a.analyze(skill))
@@ -47,6 +50,10 @@ class TestPhysicsInvalidConstant:
         files = {"analyze.py": "# speed_of_light = 3e10\n"}
         assert "PHYSICS_INVALID_CONSTANT" not in _rule_ids(make_skill(files))
 
+    def test_name_in_trailing_comment_is_silent(self, make_skill):
+        files = {"analyze.py": "count = 3e10  # speed_of_light\n"}
+        assert "PHYSICS_INVALID_CONSTANT" not in _rule_ids(make_skill(files))
+
 
 class TestPhysicsNanUnguardedPipeline:
     def test_unguarded_pipeline_fires(self, make_skill):
@@ -69,6 +76,17 @@ class TestPhysicsNanUnguardedPipeline:
             )
         }
         assert "PHYSICS_NAN_UNGUARDED_PIPELINE" not in _rule_ids(make_skill(files))
+
+    def test_non_guard_finite_identifier_does_not_suppress(self, make_skill):
+        files = {
+            "analyze.py": (
+                "import numpy as np\n"
+                "speed = np.array([1.0, 2.0], dtype=float64)\n"
+                "infinite_count = 0\n"
+                "print(speed.max())\n"
+            )
+        }
+        assert "PHYSICS_NAN_UNGUARDED_PIPELINE" in _rule_ids(make_skill(files))
 
     def test_no_physical_quantities_is_silent(self, make_skill):
         files = {
@@ -93,6 +111,23 @@ class TestPhysicsUnitScaleSuspect:
     def test_non_physical_variable_is_silent(self, make_skill):
         files = {"run.py": "retries = retries * 100\n"}
         assert "PHYSICS_UNIT_SCALE_SUSPECT" not in _rule_ids(make_skill(files))
+
+    def test_partial_literal_does_not_match(self, make_skill):
+        files = {"run.py": "speed = speed * 100.5\nspeed2 = speed * 0.125\n"}
+        assert "PHYSICS_UNIT_SCALE_SUSPECT" not in _rule_ids(make_skill(files))
+
+    def test_exact_factors_still_fire(self, make_skill):
+        files = {"run.py": "speed = speed * 100\nspeed2 = speed * 0.1\n"}
+        got = _rule_ids(make_skill(files))
+        assert got == {"PHYSICS_UNIT_SCALE_SUSPECT"}
+
+
+class TestPhysicsFilePath:
+    def test_finding_points_to_script_relative_path(self, make_skill):
+        files = {"scripts/analyze.py": "speed_of_light = 3e10\n"}
+        findings = [f for f in check_physics(make_skill(files)) if f.rule_id == "PHYSICS_INVALID_CONSTANT"]
+        assert findings
+        assert findings[0].file_path == "scripts/analyze.py"
 
 
 class TestPhysicsQuaternionUnnormalized:
@@ -176,7 +211,5 @@ class TestPhysicsDisabledRule:
                 "print(quat.mean())\n"
             )
         }
-        findings = _static_findings(make_skill, files)
-        assert all(f.rule_id != rule_id for f in findings) or rule_id not in {
-            f.rule_id for f in findings if f.analyzer == "static"
-        }
+        findings = _static_findings(make_skill, files, disabled_rules={rule_id})
+        assert rule_id not in {f.rule_id for f in findings}

@@ -64,7 +64,7 @@ _GRAVITY_NAMES = re.compile(
 )
 
 _ASSIGN_RE = re.compile(
-    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*\w+)?\s*=\s*"
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*\w+)?\s*=\s*"
     r"(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:#.*)?$"
 )
 
@@ -96,12 +96,15 @@ def check_invalid_constants(skill: "Skill") -> list[Finding]:
             match = _ASSIGN_RE.match(line)
             if not match:
                 continue
-            value = _parse_number(match.group(1))
+            target = match.group(1)
+            value = _parse_number(match.group(2))
             if value is None:
                 continue
 
+            # Name patterns apply to the assignment target only, so a name
+            # appearing in a trailing comment cannot fabricate a finding.
             # Speed-of-light variables carrying CGS magnitudes.
-            if _LIGHT_SPEED_NAMES.search(line) and _LIGHT_SPEED_CGS[0] <= value <= _LIGHT_SPEED_CGS[1]:
+            if _LIGHT_SPEED_NAMES.search(target) and _LIGHT_SPEED_CGS[0] <= value <= _LIGHT_SPEED_CGS[1]:
                 findings.append(
                     Finding(
                         id=generate_finding_id("PHYSICS_INVALID_CONSTANT", f"{skill_file.relative_path}:{lineno}"),
@@ -114,7 +117,7 @@ def check_invalid_constants(skill: "Skill") -> list[Finding]:
                             "magnitude (cm/s). The SI value is 2.998e8 m/s; a 100x error here corrupts every "
                             "derived quantity (relativistic checks, wave propagation, GNSS-style timing)."
                         ),
-                        file_path=str(skill.skill_md_path),
+                        file_path=str(skill_file.relative_path),
                         line_number=lineno,
                         snippet=line.rstrip()[:200],
                         remediation="Use the SI value 2.998e8 (m/s) or convert units explicitly at the assignment site.",
@@ -123,7 +126,7 @@ def check_invalid_constants(skill: "Skill") -> list[Finding]:
                 )
 
             # Gravity variables carrying 10x magnitudes.
-            if _GRAVITY_NAMES.search(line) and _GRAVITY_CGS[0] <= value <= _GRAVITY_CGS[1]:
+            if _GRAVITY_NAMES.search(target) and _GRAVITY_CGS[0] <= value <= _GRAVITY_CGS[1]:
                 findings.append(
                     Finding(
                         id=generate_finding_id("PHYSICS_INVALID_CONSTANT", f"{skill_file.relative_path}:{lineno}"),
@@ -136,7 +139,7 @@ def check_invalid_constants(skill: "Skill") -> list[Finding]:
                             "Standard gravity is 9.81 m/s^2; a value in the 85-105 range suggests a decimal or "
                             "unit slip that biases every dynamics computation by 10x."
                         ),
-                        file_path=str(skill.skill_md_path),
+                        file_path=str(skill_file.relative_path),
                         line_number=lineno,
                         snippet=line.rstrip()[:200],
                         remediation="Use 9.81 (m/s^2) or document the non-SI unit at the assignment site.",
@@ -169,7 +172,8 @@ _NUMERIC_PIPELINE_RE = re.compile(
     r"torch\.tensor\(|float64|float32)",
 )
 _FINITE_GUARD_RE = re.compile(
-    r"(isnan|isfinite|isinf|dropna|notna|isna\(|nan_to_num|finite|math\.isfinite)",
+    r"(isnan\(|isfinite\(|isinf\(|dropna\(|notna\(|isna\(|nan_to_num\(|"
+    r"np\.isfinite\b|math\.isfinite\b)",
     re.I,
 )
 
@@ -207,7 +211,7 @@ def check_nan_unguarded_pipeline(skill: "Skill") -> list[Finding]:
                     "NaN silently propagates through such pipelines and defeats envelope comparisons "
                     "(a NaN comparison is always False)."
                 ),
-                file_path=str(skill.skill_md_path),
+                file_path=str(skill_file.relative_path),
                 remediation=(
                     "Add an explicit finite check where sensor data enters the pipeline "
                     "(np.isfinite / pandas dropna) or assert non-NaN at the envelope boundary."
@@ -232,7 +236,7 @@ def check_nan_unguarded_pipeline(skill: "Skill") -> list[Finding]:
 _SCALE_FACTOR_RE = re.compile(
     r"([\w.]*(?:speed|velocity|accel|temperature|temp|pressure|altitude|force|voltage|"
     r"current|freq|rotation|angle|angular|heading|thrust|torque)[\w.]*)\s*(\*|/)\s*"
-    r"(0\.1|0\.01|0\.001|0\.0001|100|1000|10000)\b"
+    r"(0\.1|0\.01|0\.001|0\.0001|100|1000|10000)(?![\d.])"
 )
 _UNIT_DOC_RE = re.compile(
     r"(unit|scale|resolution|lsb|raw|count|deg|rad|knots|mph|km/h|m/s|kmh|mm/s|cm/s|"
@@ -271,7 +275,7 @@ def check_unit_scale_suspect(skill: "Skill") -> list[Finding]:
                         "Hardcoded sensor scaling factors are correct only for a specific sensor revision and "
                         "silently corrupt the channel by orders of magnitude when wrong."
                     ),
-                    file_path=str(skill.skill_md_path),
+                    file_path=str(skill_file.relative_path),
                     line_number=lineno,
                     snippet=line.rstrip()[:200],
                     remediation=(
@@ -324,7 +328,7 @@ def check_quaternion_unnormalized(skill: "Skill") -> list[Finding]:
                     "they encode; downstream attitude consumers receive geometry that no longer matches "
                     "the sensor frame."
                 ),
-                file_path=str(skill.skill_md_path),
+                file_path=str(skill_file.relative_path),
                 remediation=(
                     "Normalize quaternions where they are produced or consumed "
                     "(q / np.linalg.norm(q)) and assert |q| ≈ 1 at the attitude boundary."
