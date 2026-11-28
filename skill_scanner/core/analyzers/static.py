@@ -77,6 +77,7 @@ from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
+from ...data.packs.core.python.physics_checks import check_physics
 from ...threats.threats import ThreatMapping
 from ...utils.markdown import extract_markdown_links
 from .base import BaseAnalyzer
@@ -1906,6 +1907,7 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(self._check_dynamic_sensitive_file_access(skill))
         if manifest_complete:
             findings.extend(self._check_consistency(skill))
+        findings.extend(check_physics(skill))
         trusted_domains = self.policy.llm_analysis.trusted_reference_domains
         findings.extend(check_registry_redirect(skill, trusted_domains))
         findings.extend(check_undeclared_network_destination(skill, trusted_domains))

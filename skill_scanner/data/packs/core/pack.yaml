@@ -2219,3 +2219,47 @@ rules:
     knobs:
       enabled: true
     description: "VirusTotal engines identify a packaged file as malicious"
+
+  # ===========================================================================
+  # PHYSICS CONSISTENCY RULES  (implementation: python/physics_checks.py)
+  # ===========================================================================
+
+  PHYSICS_INVALID_CONSTANT:
+    source: python
+    analyzer: static
+    category: physics_violation
+    taxonomy: not_applicable
+    severity: MEDIUM
+    knobs:
+      enabled: true
+    description: "Well-known physical constant written in the wrong unit system (e.g. CGS speed-of-light magnitude in an SI-named variable)"
+
+  PHYSICS_NAN_UNGUARDED_PIPELINE:
+    source: python
+    analyzer: static
+    category: physics_violation
+    taxonomy: not_applicable
+    severity: LOW
+    knobs:
+      enabled: true
+    description: "Numeric pipeline over physically-named quantities with no finite-value guard (NaN propagates silently and defeats envelope comparisons)"
+
+  PHYSICS_UNIT_SCALE_SUSPECT:
+    source: python
+    analyzer: static
+    category: physics_violation
+    taxonomy: not_applicable
+    severity: LOW
+    knobs:
+      enabled: true
+    description: "Magic scaling factor applied to a physically-named variable without unit documentation"
+
+  PHYSICS_QUATERNION_UNNORMALIZED:
+    source: python
+    analyzer: static
+    category: physics_violation
+    taxonomy: not_applicable
+    severity: LOW
+    knobs:
+      enabled: true
+    description: "Quaternion-named data handled without any normalization call (unit-norm drift distorts downstream rotations)"

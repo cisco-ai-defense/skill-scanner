@@ -57,6 +57,7 @@ class ThreatCategory(str, Enum):
     TOOL_CHAINING_ABUSE = "tool_chaining_abuse"
     UNICODE_STEGANOGRAPHY = "unicode_steganography"
     SUPPLY_CHAIN_ATTACK = "supply_chain_attack"
+    PHYSICS_VIOLATION = "physics_violation"
 
 
 @dataclass
