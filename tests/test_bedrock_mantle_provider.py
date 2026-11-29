@@ -25,9 +25,11 @@ adapter and gets its own client.
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -199,6 +201,26 @@ class TestResponseHandling:
 
 
 class TestDispatch:
+    @pytest.mark.asyncio
+    async def test_mantle_retries_http_503(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        handler = _handler(max_retries=1, rate_limit_delay=0)
+        content = '{"overall_assessment":"safe","findings":[]}'
+        unavailable = HTTPError(
+            handler._bedrock_mantle_endpoint(), 503, "Service Unavailable", {}, BytesIO(b"unavailable")
+        )
+        success = BytesIO(json.dumps(_payload(content)).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=[unavailable, success]) as post:
+            result = await handler.make_request([{"role": "user", "content": "hi"}], context="ctx")
+
+        assert [call.args[0].get_method() for call in post.call_args_list] == ["POST", "POST"]
+        assert result == content
+
     @pytest.mark.asyncio
     async def test_mantle_config_uses_the_signed_client(self) -> None:
         handler = _handler()
