@@ -965,14 +965,15 @@ class TestScanEndpointLLMUsage:
     def test_batch_meta_failure_is_logged(self, client, safe_skill_dir, caplog):
         """Per-skill meta-analysis failures in /scan-batch must be logged, not silently dropped."""
         failing_meta = MagicMock()
-        failing_meta.analyze_with_findings = AsyncMock(side_effect=RuntimeError("meta boom"))
+        failing_meta.analyze_with_findings = AsyncMock(side_effect=RuntimeError("meta boom\nforged line " + "x" * 2000))
 
         result = MagicMock()
-        result.findings = [MagicMock()]
-        result.skill_name = "demo-skill"
+        result.findings = ["original-finding"]
+        result.skill_name = "demo-skill\nforged name"
         result.skill_directory = str(safe_skill_dir)
         report = MagicMock()
         report.scan_results = [result]
+        report.to_dict.side_effect = lambda: {"findings": list(result.findings)}
         scanner = MagicMock()
         scanner.scan_directory.return_value = report
 
@@ -993,9 +994,17 @@ class TestScanEndpointLLMUsage:
             )
             assert response.status_code == 200
             time.sleep(1)
+            status = client.get(f"/scan-batch/{response.json()['scan_id']}").json()
 
-        messages = [r.getMessage() for r in caplog.records]
-        assert any("Meta-analysis failed" in m and "demo-skill" in m and "meta boom" in m for m in messages)
+        # The batch still completes and keeps the unfiltered findings.
+        assert status["status"] == "completed"
+        assert status["result"] == {"findings": ["original-finding"]}
+
+        [message] = [r.getMessage() for r in caplog.records if "Meta-analysis failed" in r.getMessage()]
+        assert "demo-skill" in message and "RuntimeError" in message and "meta boom" in message
+        # Neither the manifest-controlled name nor the exception text can forge or flood log lines.
+        assert "\n" not in message
+        assert len(message) < 800
 
     def test_virustotal_without_key_returns_400(self, client, safe_skill_dir):
         """Test that VirusTotal without API key returns 400."""

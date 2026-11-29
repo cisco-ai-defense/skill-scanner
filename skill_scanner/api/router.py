@@ -1040,14 +1040,14 @@ def _run_batch_scan(
                                 if merge_meta_analyzer_usage is not None:
                                     merge_meta_analyzer_usage(result, meta_analyzer)
                             except Exception as meta_error:
-                                logger.warning("Meta-analysis failed for %s: %s", result.skill_name, meta_error)
+                                logger.warning("Meta-analysis failed for %.200r: %.500r", result.skill_name, meta_error)
 
             try:
                 asyncio.run(_run_batch_meta(scanner, report, policy))
             except ReasoningConfigurationError:
                 raise
             except Exception as meta_error:
-                logger.warning("Batch meta-analysis failed: %s", meta_error)
+                logger.warning("Batch meta-analysis failed: %.500r", meta_error)
 
         # Keep batch summary counters consistent with potentially mutated
         # per-skill findings (e.g., after meta-analysis filtering).
