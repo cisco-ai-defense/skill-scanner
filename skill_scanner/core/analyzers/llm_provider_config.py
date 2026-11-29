@@ -177,11 +177,9 @@ class ProviderConfig:
         self.api_version = api_version
         self.provider = self._normalize_provider(provider or os.getenv("SKILL_SCANNER_LLM_PROVIDER"))
         self.llm_user = resolve_llm_user(llm_user)
-        # Whether the region was chosen by the operator (argument or AWS_REGION).
-        # If not, AWS_DEFAULT_REGION / the boto3 session region is honoured
-        # before falling back to the us-east-1 default.
-        self._aws_region_explicit = bool(aws_region or os.getenv("AWS_REGION"))
-        self.aws_region = aws_region or os.getenv("AWS_REGION", "us-east-1")
+        env_region = os.getenv("AWS_REGION")
+        self._aws_region: str | None = aws_region or (env_region if env_region is not None else "us-east-1")
+        self._aws_region_explicit = bool(aws_region or env_region)
         self.aws_profile = aws_profile or os.getenv("AWS_PROFILE")
         self.aws_session_token = aws_session_token or os.getenv("AWS_SESSION_TOKEN")
 
@@ -289,6 +287,16 @@ class ProviderConfig:
         self.api_key = self._resolve_api_key(api_key)
 
         # Note: Google SDK client is created per-request, not configured globally
+
+    @property
+    def aws_region(self) -> str | None:
+        """Configured AWS region, with direct assignments treated as explicit."""
+        return self._aws_region
+
+    @aws_region.setter
+    def aws_region(self, region: str | None) -> None:
+        self._aws_region = region
+        self._aws_region_explicit = True
 
     def _resolve_bedrock_region(self) -> str | None:
         """Region to send to LiteLLM: explicit > AWS_DEFAULT_REGION > boto3 session > default."""

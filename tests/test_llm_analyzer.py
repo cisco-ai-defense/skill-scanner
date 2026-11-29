@@ -1225,6 +1225,30 @@ class TestLLMRequestMaking:
         config = ProviderConfig(model="bedrock/anthropic.claude-v2", api_key="k")
         assert config.get_request_params()["aws_region_name"] == "us-east-1"
 
+    def test_bedrock_region_from_boto3_profile(self, monkeypatch, tmp_path):
+        from skill_scanner.core.analyzers.llm_provider_config import ProviderConfig
+
+        config_file = tmp_path / "config"
+        config_file.write_text("[profile test-bedrock]\nregion = ap-southeast-2\n")
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+        monkeypatch.delenv("AWS_REGION", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+        config = ProviderConfig(model="bedrock/anthropic.claude-v2", api_key="k", aws_profile="test-bedrock")
+
+        assert config.get_request_params()["aws_region_name"] == "ap-southeast-2"
+
+    def test_bedrock_region_assignment_overrides_environment(self, monkeypatch):
+        from skill_scanner.core.analyzers.llm_provider_config import ProviderConfig
+
+        monkeypatch.delenv("AWS_REGION", raising=False)
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+        config = ProviderConfig(model="bedrock/anthropic.claude-v2", api_key="k")
+        config.aws_region = "us-east-1"
+
+        assert config.get_request_params()["aws_region_name"] == "us-east-1"
+
     def test_bedrock_region_sent_when_explicit(self, monkeypatch):
         from skill_scanner.core.analyzers.llm_provider_config import ProviderConfig
 
