@@ -8,7 +8,7 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "e9f577dcdcdce11ad881dd3643dfc5c7264400e92ab1b742c32db4bbfbbe55e1",
+    "implementation_sha256": "6ec6d3287f6aef401ba759671a3b10edc1b33f08106826d22c79008474047685",
     "added_phrase_branch": "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b",
     "excluded_inert_command_label_prefix": "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\(",
     "exclusion_population_hits": {
@@ -42,6 +42,27 @@
         },
         "gitskills_full_flags_removed": 1402,
         "gitskills_full_removed_judge_clears": 0.883,
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "Chinese (Simplified and Traditional) override phrase for PROMPT_INJECTION_IGNORE_INSTRUCTIONS, with exclusions for an adjacent Chinese negation and a short Chinese quotation; Chinese 'your system prompt' disclosure patterns for PROMPT_INJECTION_REVEAL_SYSTEM, with a Chinese negation exclusion; English patterns and exclusions unchanged",
+        "reverified_on": "2026-11-29",
+        "malicious_skill_bench_non_test": {
+          "rule_hits_malicious_before": 34,
+          "rule_hits_malicious_after": 36,
+          "rule_hits_benign_before": 0,
+          "rule_hits_benign_after": 0,
+          "signature_line_matches_malicious_before": 50,
+          "signature_line_matches_malicious_after": 52,
+          "signature_line_matches_benign_before": 0,
+          "signature_line_matches_benign_after": 0,
+          "reveal_system_rule_hits_malicious_before": 0,
+          "reveal_system_rule_hits_malicious_after": 0,
+          "reveal_system_rule_hits_benign_before": 0,
+          "reveal_system_rule_hits_benign_after": 0
+        },
+        "in_page_raw_text_rule_hits": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
         "determinism_report_recomputed": false
       }
     ]

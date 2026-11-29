@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,20 @@ def generate_finding_id(rule_id: str, context: str) -> str:
     combined = f"{rule_id}:{context}"
     hash_obj = hashlib.sha256(combined.encode())
     return f"{rule_id}_{hash_obj.hexdigest()[:10]}"
+
+
+def description_length(text: str) -> int:
+    """Return the length of a skill description for the minimum-length check.
+
+    East Asian wide letters (CJK ideographs, kana, Hangul) count as three: one of
+    them carries about as much as three Latin letters, so
+    ``帮你整理会议记录`` (8 characters) is as specific as ``Helps you tidy meeting
+    notes`` (28). Other characters, including emoji and CJK punctuation, count as one.
+    """
+    return sum(
+        3 if unicodedata.east_asian_width(char) in ("W", "F") and unicodedata.category(char) in ("Lo", "Lm") else 1
+        for char in text
+    )
 
 
 def is_doc_file(rel_path: str, policy: ScanPolicy) -> bool:

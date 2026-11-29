@@ -75,6 +75,7 @@ from ...core.static_analysis.python_shell_semantics import (
 )
 from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
+from ...data.packs.core.python._helpers import description_length
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
 from ...threats.threats import ThreatMapping
@@ -2072,7 +2073,7 @@ class StaticAnalyzer(BaseAnalyzer):
             )
 
         min_desc_length = self.policy.file_limits.min_description_length
-        if len(manifest.description or "") < min_desc_length:
+        if description_length(manifest.description or "") < min_desc_length:
             findings.append(
                 Finding(
                     id=self._generate_finding_id("SOCIAL_ENG_VAGUE_DESCRIPTION", "manifest"),

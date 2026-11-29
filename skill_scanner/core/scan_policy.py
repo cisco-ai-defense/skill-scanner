@@ -233,7 +233,8 @@ class FileLimitsPolicy:
     max_name_length: int = 64
     # Max description length
     max_description_length: int = 1024
-    # Min description length (below → SOCIAL_ENG_MISLEADING_DESC)
+    # Min description length (below → SOCIAL_ENG_VAGUE_DESCRIPTION); East Asian wide
+    # letters (CJK ideographs, kana, Hangul) count as 3
     min_description_length: int = 20
     # Maximum binary file size (bytes) for YARA scanning
     max_yara_scan_file_size_bytes: int = 52_428_800  # 50 MB

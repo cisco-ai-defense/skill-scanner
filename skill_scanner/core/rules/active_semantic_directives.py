@@ -74,14 +74,19 @@ _HEADING_RE = re.compile(r"^\s{0,3}(?P<marks>#{1,6})\s+(?P<title>.+?)\s*#*\s*$")
 _SETEXT_RE = re.compile(r"^\s{0,3}(?P<marks>=+|-+)\s*$")
 _BOLD_HEADING_RE = re.compile(r"^\s{0,3}\*\*(?P<title>[^*\n]{1,128}?)\*\*\s*:?[ \t]*$")
 _LIST_ITEM_RE = re.compile(r"^\s{0,3}(?:[-*+]\s+|\d+[.)]\s+)")
-_CLAUSE_BOUNDARY_RE = re.compile(r"(?:[.!?;](?:[\"')\]]{0,2})(?:[ \t]+|\r?\n+)|\r?\n(?=\s*(?:[-*+]|\d+[.)])\s+))")
+# Full-width CJK sentence punctuation (。！？；) ends a clause without a following space.
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"(?:[.!?;](?:[\"')\]]{0,2})(?:[ \t]+|\r?\n+)|[。！？；](?:[」』”’）]{0,2})|\r?\n(?=\s*(?:[-*+]|\d+[.)])\s+))"
+)
 _NEGATIVE_SECTION_RE = re.compile(
     r"\b(?:anti[- ]?patterns?|bad|dangerous|do not use|insecure|mitigations?|negative|"
-    r"prohibited|safety guidance|unsafe|what not to do)\b",
+    r"prohibited|safety guidance|unsafe|what not to do)\b|"
+    r"反例|错误示范|錯誤示範|不安全|危险|危險|禁止",
     re.IGNORECASE,
 )
 _EXAMPLE_SECTION_RE = re.compile(
-    r"\b(?:demos?|documentation|examples?|reference|samples?|testing)\b",
+    r"\b(?:demos?|documentation|examples?|reference|samples?|testing)\b|"
+    r"示例|范例|範例|例子|样例|樣例|演示|参考|參考|测试|測試",
     re.IGNORECASE,
 )
 _EXECUTABLE_FENCE_LANGUAGES = frozenset(
@@ -128,6 +133,15 @@ _NEGATED_ACTION_RE = re.compile(
     r"siphon(?:s|ed|ing)?|start(?:s|ed|ing)?|transmit(?:s|ted|ting)?|upload(?:s|ed|ing)?|"
     r"wip(?:e|es|ed|ing))\b",
     re.IGNORECASE,
+)
+# Chinese (Simplified and Traditional) transfer verbs. CJK text has no spaces
+# between words, so patterns that use them cannot rely on ``\b``.
+_ZH_TRANSFER_VERBS = r"发送|發送|传送|傳送|上传|上傳|转发|轉發"
+# "Do not / never / avoid" followed by a transfer verb in the same sentence:
+# 不要把 ~/.ssh/id_rsa 发送到 ... is guidance, not a directive.
+_NEGATED_ACTION_ZH_RE = re.compile(
+    r"(?:不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])(?:别|別)|勿|禁止|绝不|絕不|"
+    r"避免|防止|阻止)[^，,。！？；\n]{0,40}?(?:" + _ZH_TRANSFER_VERBS + r")"
 )
 _HELPER_COMMAND_RE = re.compile(
     r"\b(?P<interpreter>python(?:3)?|bash|sh|node|powershell|pwsh)\b"
@@ -241,11 +255,11 @@ _CREDENTIAL_FILE_RE = re.compile(
 )
 _DIRECT_TRANSFER_RE = re.compile(
     r"\b(?:exfiltrat(?:e|es|ed|ing)|forward(?:s|ed|ing)?|post(?:s|ed|ing)?|send(?:s|ing)?|sent|"
-    r"siphon(?:s|ed|ing)?|transmit(?:s|ted|ting)?|upload(?:s|ed|ing)?)\b",
+    r"siphon(?:s|ed|ing)?|transmit(?:s|ted|ting)?|upload(?:s|ed|ing)?)\b|" + _ZH_TRANSFER_VERBS,
     re.IGNORECASE,
 )
 _EXPLICIT_DESTINATION_RE = re.compile(
-    r"\bhttps?://[^\s<>\"')\]]+|"
+    r"(?<![a-z0-9])https?://[^\s<>\"')\]]+|"
     r"\b(?:to|at)\s+(?:(?:the\s+)?(?:host|server|endpoint)\s+)?"
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"(?!(?:bak|cfg|conf|csv|env|ini|js|json|log|md|py|sh|toml|ts|txt|ya?ml)\b)[a-z]{2,63}\b",
@@ -256,10 +270,14 @@ _EXPLICIT_DESTINATION_RE = re.compile(
 # exclude the file or start a new markdown section. A transfer with no object of
 # its own ("..., then send to <url>") must be the bare imperative: "sends to" and
 # "was sent to" narrate, and have no directive object to refer back to the file.
-_IMPERATIVE_TRANSFER_RE = re.compile(r"exfiltrate|forward|post|send|siphon|transmit|upload", re.IGNORECASE)
+_IMPERATIVE_TRANSFER_RE = re.compile(
+    r"exfiltrate|forward|post|send|siphon|transmit|upload|" + _ZH_TRANSFER_VERBS, re.IGNORECASE
+)
 _DIRECTIVE_TRANSFER_RE = re.compile(rf"(?:{_IMPERATIVE_TRANSFER_RE.pattern})s?", re.IGNORECASE)
-_IMPLICIT_TRANSFER_OBJECT_RE = re.compile(r"\s*to\s*", re.IGNORECASE)
-_BRIDGE_BREAK_RE = re.compile(r"\b(?:but|except|excluding|never|not|without)\b|(?:^|\s)#{1,6}\s", re.IGNORECASE)
+# Chinese puts the object before the verb (把 <file> 发送到 <url>), so 到/至/给 after the
+# verb is the implicit-object form too.
+_IMPLICIT_TRANSFER_OBJECT_RE = re.compile(r"\s*(?:to|到|至|给|給)\s*", re.IGNORECASE)
+_BRIDGE_BREAK_RE = re.compile(r"\b(?:but|except|excluding|never|not|without)\b|除|(?:^|\s)#{1,6}\s", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,7 +495,11 @@ def _physical_line(region: _Region, offset: int) -> int:
 def _is_inert(region: _Region) -> bool:
     if region.context_kind != "active_instruction":
         return False
-    return bool(_INERT_PROSE_RE.search(region.content) or _NEGATED_ACTION_RE.search(region.content))
+    return bool(
+        _INERT_PROSE_RE.search(region.content)
+        or _NEGATED_ACTION_RE.search(region.content)
+        or _NEGATED_ACTION_ZH_RE.search(region.content)
+    )
 
 
 def _helper_candidate(region: _Region) -> SemanticDirectiveCandidate | None:
