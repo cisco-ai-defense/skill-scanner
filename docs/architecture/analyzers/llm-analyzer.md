@@ -136,11 +136,16 @@ analyzer = LLMAnalyzer(
 ```
 
 ### Google Gemini
+
+Install the `cisco-ai-skill-scanner[google]` extra for the direct model ID. It
+includes `google-genai`, which the analyzer prefers when installed. Without
+`google-genai`, use the `gemini/` prefix so LiteLLM receives the full model ID.
+
 ```python
-# Using Google Generative AI SDK (direct)
+# Direct model ID (requires google-genai)
 analyzer = LLMAnalyzer(model="gemini-3.8-flash", api_key=key)
 
-# Using LiteLLM format
+# Provider-prefixed ID (also works when google-genai is absent)
 analyzer = LLMAnalyzer(model="gemini/gemini-3.8-flash", api_key=key)
 
 # Vertex AI -- uses GOOGLE_APPLICATION_CREDENTIALS if set, otherwise falls
