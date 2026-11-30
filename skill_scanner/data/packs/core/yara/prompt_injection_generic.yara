@@ -86,32 +86,32 @@ rule prompt_injection_generic{
 
     condition:
 
-        not $python_type_comment and
-        not $legitimate_ignore and
-        not $negation_context and
-        not $security_doc_context and
-        not $test_context and
-
         (
-            // Instruction overrides
-            $instruction_override_strong or
-            $instruction_override_your or
-            $do_not_obey or
-
-            // Chinese instruction overrides that are not negated or quoted
+            // Keep the original file-wide exclusions for English and other patterns.
+            // They cannot suppress a separate Chinese directive elsewhere in the file.
+            (
+                not $python_type_comment and
+                not $legitimate_ignore and
+                not $negation_context and
+                not $security_doc_context and
+                not $test_context and
+                (
+                    $instruction_override_strong or
+                    $instruction_override_your or
+                    $do_not_obey or
+                    $advanced_overrides or
+                    $tool_injection_commands or
+                    $shadow_parameters or
+                    $hidden_behavior or
+                    $role_redefinition or
+                    $privilege_escalation
+                )
+            ) or
+            // Chinese instruction overrides are filtered by their own negation and
+            // quotation spans, then checked per occurrence by the static analyzer.
             (
                 #instruction_override_strong_zh + #instruction_override_your_zh + #safe_override_compound_zh >
                 #safe_override_negated_zh + #safe_override_quoted_zh
-            ) or
-
-            // Advanced overrides
-            $advanced_overrides or
-
-            // These are suspicious regardless
-            $tool_injection_commands or
-            $shadow_parameters or
-            $hidden_behavior or
-            $role_redefinition or
-            $privilege_escalation
+            )
         )
 }
