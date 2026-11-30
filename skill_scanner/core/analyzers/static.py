@@ -966,8 +966,14 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
         return frozenset()
     values = [value for value in strings if isinstance(value, dict) and isinstance(value.get("offset"), int)]
     phrases = [value for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
+    # Binary scans report line 0 for every match, so only real (positive) line numbers pair up.
     documentation_lines = {
-        value.get("line_number") for value in values if value.get("identifier") == "$_documentation_prompt_injection_zh"
+        line
+        for value in values
+        if value.get("identifier") == "$_documentation_prompt_injection_zh"
+        and isinstance(line := value.get("line_number"), int)
+        and not isinstance(line, bool)
+        and line > 0
     }
 
     def span(value: dict[str, Any]) -> tuple[int, int]:
