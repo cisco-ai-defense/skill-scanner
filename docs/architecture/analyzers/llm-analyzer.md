@@ -137,12 +137,11 @@ analyzer = LLMAnalyzer(
 
 ### Google Gemini
 
-Install the `cisco-ai-skill-scanner[google]` extra for the direct model ID. It
-includes `google-genai`, which the analyzer prefers when installed. Without
-`google-genai`, use the `gemini/` prefix so LiteLLM receives the full model ID.
+Install the `cisco-ai-skill-scanner[google]` extra to use the direct Google SDK.
+Without `google-genai`, the analyzer routes either model ID through LiteLLM.
 
 ```python
-# Direct model ID (requires google-genai)
+# Direct model ID (uses google-genai when installed)
 analyzer = LLMAnalyzer(model="gemini-3.8-flash", api_key=key)
 
 # Provider-prefixed ID (also works when google-genai is absent)

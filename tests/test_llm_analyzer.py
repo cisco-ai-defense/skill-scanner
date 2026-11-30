@@ -83,7 +83,7 @@ class TestLLMAnalyzerInitialization:
         ):
             analyzer = LLMAnalyzer(model="gemini-1.5-pro", api_key="test-key")
 
-        assert analyzer.model == "gemini/1.5-pro"
+        assert analyzer.model == "gemini/gemini-1.5-pro"
         assert analyzer.is_gemini
         assert not analyzer.provider_config.use_google_sdk
 

@@ -62,3 +62,16 @@ def test_prefixed_gemini_example_routes_without_google_sdk(monkeypatch):
 
     assert not config.use_google_sdk
     assert litellm.get_llm_provider(config.model)[1] == "gemini"
+
+
+def test_direct_gemini_example_keeps_full_model_id_without_google_sdk(monkeypatch):
+    """LiteLLM fallback must retain the gemini- model prefix."""
+    from skill_scanner.core.analyzers import llm_provider_config
+
+    models = [model for model in _models_in_section("Google Gemini") if model.startswith("gemini-")]
+    assert len(models) == 1
+    monkeypatch.setattr(llm_provider_config, "GOOGLE_GENAI_AVAILABLE", False)
+    config = llm_provider_config.ProviderConfig(model=models[0], api_key="test-key")
+
+    assert not config.use_google_sdk
+    assert config.model == f"gemini/{models[0]}"
