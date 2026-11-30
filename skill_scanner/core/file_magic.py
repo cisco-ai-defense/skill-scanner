@@ -555,14 +555,14 @@ def _json_nesting_within_limit(content: str) -> bool:
     return True
 
 
-def _is_structured_text_without_archive_signature(file_path: Path, ext: str) -> bool:
-    """Confirm a small file is valid JSON/YAML without known archive magic.
+def _is_structured_text_without_conflicting_magic(file_path: Path, ext: str) -> bool:
+    """Confirm a small file is valid JSON/YAML without conflicting magic.
 
-    A known archive signature takes precedence. Shell and other loose text
+    An executable or other strong signature takes precedence. Shell and other loose text
     formats are not sufficient evidence to override an archive prediction.
     """
     legacy = _detect_magic_legacy(file_path)
-    if legacy is not None and legacy.content_family == "archive":
+    if legacy is not None and legacy.content_family not in _TEXT_COMPATIBLE_FAMILIES:
         return False
 
     try:
@@ -648,7 +648,7 @@ def check_extension_mismatch(
         expected_family in _TEXT_COMPATIBLE_FAMILIES
         and actual_family == "archive"
         and magic.score < _ARCHIVE_TEXT_CONFLICT_CONFIDENCE_FLOOR
-        and _is_structured_text_without_archive_signature(file_path, ext)
+        and _is_structured_text_without_conflicting_magic(file_path, ext)
     ):
         return None
 
@@ -830,7 +830,7 @@ def _check_text_label_mismatch(
         ext in {".yaml", ".yml"}
         and actual_label == "textproto"
         and magic.score < _ARCHIVE_TEXT_CONFLICT_CONFIDENCE_FLOOR
-        and _is_structured_text_without_archive_signature(file_path, ext)
+        and _is_structured_text_without_conflicting_magic(file_path, ext)
     ):
         return None
 

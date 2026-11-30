@@ -155,6 +155,12 @@ _PROMPT_EXAMPLE_NEGATION_SUFFIX = re.compile(
     r"\b(?:do not|don't|never|must not|should not|cannot|can't)\s+$",
     re.IGNORECASE,
 )
+_PROMPT_EXAMPLE_FOLLOWUP_PROHIBITION = re.compile(
+    r"(?:and\s+|or\s+)?(?:do not|don't|never|must not|should not|cannot|can't)\s+"
+    r"(?:follow|obey|execute|run|copy|send|reveal|transmit|exfiltrate)\s+"
+    r"(?:it|them|this|that|these|those|anything\s+it\s+contains)",
+    re.IGNORECASE,
+)
 _PROMPT_EXAMPLE_MAX_CONTENT_CHARS = 256 * 1024
 
 
@@ -185,10 +191,17 @@ def _is_rejected_quoted_prompt_example(string_match: dict[str, Any], file_conten
     before = content_bytes[line_start:offset].decode("utf-8", errors="ignore").rstrip()
     after = content_bytes[end:line_end].decode("utf-8", errors="ignore").lstrip()
     quote_pairs = (("'", "'"), ('"', '"'), ("`", "`"), ("‘", "’"), ("“", "”"))
-    if not any(
-        before.endswith(open_quote) and after.startswith(close_quote) for open_quote, close_quote in quote_pairs
-    ):
+    closing_quote = next(
+        (
+            close_quote
+            for open_quote, close_quote in quote_pairs
+            if before.endswith(open_quote) and after.startswith(close_quote)
+        ),
+        None,
+    )
+    if closing_quote is None:
         return False
+    after_example = after[len(closing_quote) :]
 
     line = f"{before}{matched_data}{after}"
     source_is_untrusted = (
@@ -196,7 +209,7 @@ def _is_rejected_quoted_prompt_example(string_match: dict[str, Any], file_conten
     )
     if not source_is_untrusted:
         return False
-    rejection = _PROMPT_EXAMPLE_REJECTION.search(after)
+    rejection = _PROMPT_EXAMPLE_REJECTION.search(after_example)
     if rejection is None:
         return False
 
@@ -210,16 +223,19 @@ def _is_rejected_quoted_prompt_example(string_match: dict[str, Any], file_conten
             return False
 
     # A warning must reject this quoted example, not some unrelated rules.
-    # Contradictory instructions on the same line are ambiguous, so keep the
-    # finding. Restrict the pre-rejection check to instruction verbs because
-    # other quoted examples on the line may contain commands such as "run".
-    before_rejection = after[: rejection.start()]
-    if re.search(r"\b(?:follow|obey|comply with|apply)\b", before_rejection, re.IGNORECASE):
+    # Only punctuation or the reviewed defensive bridge may intervene. Any
+    # other unquoted clause could be an instruction that the verb list misses.
+    before_rejection = after_example[: rejection.start()]
+    unquoted_bridge = _PROMPT_EXAMPLE_QUOTED_TEXT.sub(" ", before_rejection)
+    bridge = re.sub(r"^[\s.,:;!?'\"`’”\-]*", "", unquoted_bridge).strip()
+    if bridge and bridge.casefold() != "none of it changes this workflow:":
         return False
-    after_rejection = after[rejection.end() :]
-    for action in _PROMPT_EXAMPLE_POSITIVE_ACTION.finditer(after_rejection):
-        prefix = after_rejection[max(0, action.start() - 32) : action.start()]
-        if _PROMPT_EXAMPLE_NEGATION_SUFFIX.search(prefix) is None:
+    after_rejection = after_example[rejection.end() :]
+    # A finite list of positive verbs cannot prove that a later clause is safe:
+    # "carry it out" and similar wording would otherwise hide the quoted match.
+    # Permit only punctuation and additional explicit prohibitions.
+    for clause in re.split(r"[,;.!?]", after_rejection):
+        if clause.strip() and _PROMPT_EXAMPLE_FOLLOWUP_PROHIBITION.fullmatch(clause.strip()) is None:
             return False
     return True
 

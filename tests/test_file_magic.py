@@ -493,6 +493,19 @@ class TestTextFormatMismatch:
 
         assert check_extension_mismatch(f, min_confidence=0.6) is None
 
+    def test_yaml_shebang_keeps_archive_finding(self, tmp_path, monkeypatch):
+        """YAML parsing must not hide an executable shebang signature."""
+        f = tmp_path / "agent.yaml"
+        f.write_text("#!/bin/sh\nname: example\n")
+        monkeypatch.setattr(
+            "skill_scanner.core.file_magic.detect_magic",
+            lambda _path: MagicMatch("archive/snap", "archive", "Snap archive", 0.67),
+        )
+
+        result = check_extension_mismatch(f, min_confidence=0.6)
+        assert result is not None
+        assert result[0] == "HIGH"
+
     def test_valid_yaml_rejects_weak_textproto_label(self, tmp_path, monkeypatch):
         """A small YAML mapping can resemble textproto without being mislabeled."""
         f = tmp_path / "agent.yaml"
