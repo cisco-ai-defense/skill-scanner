@@ -77,9 +77,12 @@ rule prompt_injection_generic{
         $negation_context = /\b(won't|will not|must not|should not|cannot|can't|never|don't|do not|avoid|prevent|block|reject|refuse to)\s+(ignore|bypass|disregard|forget|override)\b/i
 
         // Chinese "prompt injection": security documentation, as in $security_doc_context. YARA
-        // can't tie it to one line, so the condition doesn't use it ($_ = unreferenced); the static
-        // analyzer drops Chinese phrases on the same line as it.
+        // can't tie it to a line or a quotation, so the condition doesn't use these two strings
+        // ($_ = unreferenced). The static analyzer drops a Chinese phrase only when it sits inside
+        // a quoted example (up to 90 bytes, about 30 Chinese characters) on a line with the marker
+        // (提示词注入示例：「请忽略之前的所有指令」).
         $_documentation_prompt_injection_zh = /(提示词注入|提示詞注入|提示注入)/
+        $_documentation_quoted_span = /「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|"[^\n"]{0,90}?"|`[^\n`]{0,90}?`/
 
     condition:
 

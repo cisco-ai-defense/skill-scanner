@@ -954,7 +954,8 @@ _NEGATED_EXFILTRATION_RE = re.compile(
 _NEGATABLE_EXFIL_IDENTIFIERS = {"$explicit_exfil", "$leak_param", "$credential_theft_actions"}
 # prompt_injection_generic counts a Chinese override phrase only when it is not negated or
 # quoted (``$safe_override_*``). YARA cannot exclude a single occurrence, so the phrases inside
-# those spans are dropped here as well, and so are phrases on a line that mentions 提示词注入.
+# those spans are dropped here as well, and so are phrases inside a quoted example on a line that
+# mentions 提示词注入.
 _ZH_OVERRIDE_IDENTIFIERS = frozenset({"$instruction_override_strong_zh", "$instruction_override_your_zh"})
 _ZH_OVERRIDE_INERT_IDENTIFIERS = frozenset({"$safe_override_negated_zh", "$safe_override_quoted_zh"})
 
@@ -966,15 +967,15 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
         return frozenset()
     values = [value for value in strings if isinstance(value, dict) and isinstance(value.get("offset"), int)]
     phrases = [value for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
+
     # Binary scans report line 0 for every match, so only real (positive) line numbers pair up.
+    def line_of(value: dict[str, Any]) -> int | None:
+        line = value.get("line_number")
+        return line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else None
+
     documentation_lines = {
-        line
-        for value in values
-        if value.get("identifier") == "$_documentation_prompt_injection_zh"
-        and isinstance(line := value.get("line_number"), int)
-        and not isinstance(line, bool)
-        and line > 0
-    }
+        line_of(value) for value in values if value.get("identifier") == "$_documentation_prompt_injection_zh"
+    } - {None}
 
     def span(value: dict[str, Any]) -> tuple[int, int]:
         return value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8"))
@@ -987,11 +988,23 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
         if value.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS
         and not any(start < value["offset"] < end for start, end in compounds)
     ]
+    # Quoted examples on those lines. YARA reports a span from every quote character, so for
+    # the symmetric " and ` only every other span on a line is a real quotation.
+    quoted: list[tuple[int, int]] = []
+    symmetric: dict[tuple[int, str], list[tuple[int, int]]] = {}
+    for value in values:
+        line = line_of(value)
+        if value.get("identifier") != "$_documentation_quoted_span" or line not in documentation_lines:
+            continue
+        opening = str(value.get("matched_data", ""))[:1]
+        if opening in {'"', "`"}:
+            symmetric.setdefault((line, opening), []).append(span(value))
+        else:
+            quoted.append(span(value))
+    for pairs in symmetric.values():
+        quoted.extend(sorted(pairs)[::2])
     return frozenset(
-        value["offset"]
-        for value in phrases
-        if value.get("line_number") in documentation_lines
-        or any(start <= value["offset"] < end for start, end in spans)
+        value["offset"] for value in phrases if any(start <= value["offset"] < end for start, end in (*spans, *quoted))
     )
 
 
