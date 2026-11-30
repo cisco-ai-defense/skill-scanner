@@ -894,6 +894,9 @@ class MetaAnalyzer(BaseAnalyzer):
             getattr(self.provider_config, "use_bedrock_mantle", False) is True
             or (self.model and self.model.lower().startswith("bedrock-mantle/"))
         )
+        # A model/region that rejects the Meta schema will reject it again for
+        # every batch, so remember the fallback for this analyzer instance.
+        self._bedrock_meta_schema_supported = True
         self.is_ollama = bool(self.model and self.model.lower().startswith("ollama/"))
         if self.is_ollama:
             self.base_url = resolve_ollama_base_url(self.base_url)
@@ -2036,7 +2039,11 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             # LiteLLM translates this to Ollama's ``think=false`` option.
             api_params["reasoning_effort"] = "none"
             api_params["response_format"] = _ollama_meta_response_format()
-        elif str(self.model).lower().startswith("bedrock/") and not self.is_bedrock_mantle:
+        elif (
+            str(self.model).lower().startswith("bedrock/")
+            and not self.is_bedrock_mantle
+            and self._bedrock_meta_schema_supported
+        ):
             # Without a schema Bedrock models often return malformed ``missed_threats``
             # entries, which the contract check rejects and (non-Ollama) never repairs.
             api_params["response_format"] = _bedrock_meta_response_format()
@@ -2105,7 +2112,8 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         # Retry logic with exponential backoff
         last_exception = None
         completion = acompletion or _get_litellm_acompletion(local_only=bool(self.is_ollama))
-        for attempt in range(self.max_retries):
+        attempt = 0
+        while attempt < self.max_retries:
             try:
                 response = await completion(**api_params, drop_params=True)
                 _add_token_usage(self._llm_usage, _extract_token_usage(response))
@@ -2143,8 +2151,12 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 ):
                     # This model/region rejects structured output: degrade to the
                     # previous unconstrained request instead of failing the batch.
-                    logger.warning("Meta-analysis structured output rejected, retrying without it: %s", e)
+                    logger.warning(
+                        "Meta-analysis structured output rejected (%s), retrying without it",
+                        type(e).__name__,
+                    )
                     api_params.pop("response_format", None)
+                    self._bedrock_meta_schema_supported = False
                     continue
 
                 is_retryable = any(
@@ -2164,8 +2176,13 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
 
                 if attempt < self.max_retries - 1 and is_retryable:
                     delay = (2**attempt) * 1.0
-                    logger.warning("Meta-analysis LLM request failed (attempt %d): %s", attempt + 1, e)
+                    logger.warning(
+                        "Meta-analysis LLM request failed (attempt %d): %s",
+                        attempt + 1,
+                        type(e).__name__,
+                    )
                     await asyncio.sleep(delay)
+                    attempt += 1
                 else:
                     if last_exception is not None:
                         raise last_exception

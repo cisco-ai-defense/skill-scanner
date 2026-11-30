@@ -963,16 +963,39 @@ class TestBedrockStructuredOutput:
     async def test_bedrock_schema_rejection_falls_back_to_unconstrained(self):
         from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
 
-        analyzer = MetaAnalyzer(model="bedrock/us.anthropic.claude-haiku-5-5", aws_region="us-east-1")
+        analyzer = MetaAnalyzer(model="bedrock/us.anthropic.claude-haiku-5-5", aws_region="us-east-1", max_retries=1)
         rejected = RuntimeError("BedrockException: output_config.format.schema is not supported")
         with patch(
             "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
         ) as mock_acompletion:
-            mock_acompletion.side_effect = [rejected, self._response()]
+            mock_acompletion.side_effect = [rejected, self._response(), self._response()]
+            content = await analyzer._make_llm_request("system prompt", "user prompt")
+            second_content = await analyzer._make_llm_request("system prompt", "next batch")
+
+        assert "validated_findings" in content
+        assert "validated_findings" in second_content
+        assert mock_acompletion.call_count == 3
+        assert "response_format" in mock_acompletion.call_args_list[0].kwargs
+        assert "response_format" not in mock_acompletion.call_args_list[1].kwargs
+        assert "response_format" not in mock_acompletion.call_args_list[2].kwargs
+
+    @pytest.mark.asyncio
+    async def test_schema_fallback_does_not_spend_transient_retry_budget(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="bedrock/us.anthropic.claude-haiku-5-5", aws_region="us-east-1", max_retries=2)
+        rejected = RuntimeError("BedrockException: output_config.format.schema is not supported")
+        transient = RuntimeError("connection timeout")
+        with (
+            patch("skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock) as completion,
+            patch("skill_scanner.core.analyzers.meta_analyzer.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            completion.side_effect = [rejected, transient, self._response()]
             content = await analyzer._make_llm_request("system prompt", "user prompt")
 
         assert "validated_findings" in content
-        assert "response_format" not in mock_acompletion.call_args_list[1].kwargs
+        assert completion.call_count == 3
+        sleep.assert_awaited_once_with(1.0)
 
 
 class TestMergeMetaAnalyzerUsage:
