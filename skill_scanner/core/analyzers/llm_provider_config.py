@@ -238,7 +238,11 @@ class ProviderConfig:
             # cannot sign a body it builds itself.
             self.use_bedrock_mantle = True
             self.model = self._normalize_bedrock_mantle_model_name(model)
-            if not self.base_url:
+            self._mantle_base_url_derived = not bool(self.base_url)
+            # Freeze one resolved region for both the endpoint and SigV4 signing.
+            self._aws_region = self._resolve_bedrock_region() or "us-east-1"
+            self._aws_region_explicit = True
+            if self._mantle_base_url_derived:
                 self.base_url = default_bedrock_mantle_base_url(self.aws_region)
         elif self.is_openai_compatible:
             if not LITELLM_AVAILABLE:
@@ -297,6 +301,8 @@ class ProviderConfig:
     def aws_region(self, region: str | None) -> None:
         self._aws_region = region
         self._aws_region_explicit = True
+        if self.is_bedrock_mantle and self._mantle_base_url_derived:
+            self.base_url = default_bedrock_mantle_base_url(region)
 
     def _resolve_bedrock_region(self) -> str | None:
         """Region to send to LiteLLM: explicit > AWS_DEFAULT_REGION > boto3 session > default."""
@@ -311,8 +317,15 @@ class ProviderConfig:
             session_region = boto3.Session(profile_name=self.aws_profile).region_name
             if session_region:
                 return str(session_region)
-        except Exception:
+        except ImportError:
+            # Boto3 is optional for LiteLLM Bedrock users.
             pass
+        except Exception as exc:
+            logger.warning(
+                "Could not resolve AWS region from the configured profile (%s); using %s",
+                type(exc).__name__,
+                self.aws_region,
+            )
         return self.aws_region
 
     def _normalize_provider(self, provider: str | None) -> str | None:

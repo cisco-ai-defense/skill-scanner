@@ -1226,6 +1226,7 @@ class TestLLMRequestMaking:
         assert config.get_request_params()["aws_region_name"] == "us-east-1"
 
     def test_bedrock_region_from_boto3_profile(self, monkeypatch, tmp_path):
+        pytest.importorskip("boto3")
         from skill_scanner.core.analyzers.llm_provider_config import ProviderConfig
 
         config_file = tmp_path / "config"
