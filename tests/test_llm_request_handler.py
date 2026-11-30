@@ -320,6 +320,57 @@ class TestTransientErrorRetry:
         assert mocked.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_retries_litellm_status_without_status_in_message(self, handler: LLMRequestHandler, caplog):
+        from litellm.exceptions import ServiceUnavailableError
+
+        error = ServiceUnavailableError(
+            message="AzureException ServiceUnavailableError - upstream failed api_key=PRIVATE_LOG_TOKEN",
+            llm_provider="azure",
+            model="deployment",
+        )
+        assert "503" not in str(error)
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[error, ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+        assert "PRIVATE_LOG_TOKEN" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_retries_empty_timeout_by_exception_type(self, handler: LLMRequestHandler):
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[TimeoutError(), ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_permanent_status_is_not_retried_despite_message(self, handler: LLMRequestHandler):
+        error = RuntimeError("Service Unavailable")
+        error.status_code = 401
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=error),
+        ) as mocked:
+            with pytest.raises(RuntimeError):
+                await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert mocked.await_count == 1
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("message", ["invalid api key", "invalid model: max_output_tokens=503"])
     async def test_non_transient_error_is_not_retried(self, handler: LLMRequestHandler, message: str):
         with patch(

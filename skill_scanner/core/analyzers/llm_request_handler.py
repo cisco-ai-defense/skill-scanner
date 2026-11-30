@@ -359,6 +359,18 @@ def _is_retryable_error_message(error_msg: str) -> bool:
     )
 
 
+def _is_retryable_error(error: Exception) -> bool:
+    """Prefer provider status and exception type over message wording."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status in {408, 429, 500, 502, 503, 504}
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    return _is_retryable_error_message(str(error).lower())
+
+
 class LLMRequestHandler:
     """Handles LLM API requests with retry logic and structured outputs."""
 
@@ -740,10 +752,8 @@ class LLMRequestHandler:
                         e = fallback_error
 
                 last_exception = e
-                error_msg = str(e).lower()
-
                 # Check for retryable errors (rate limit, overloaded, 503, timeout)
-                if _is_retryable_error_message(error_msg):
+                if _is_retryable_error(e):
                     if attempt < self.max_retries:
                         delay = (2**attempt) * self.rate_limit_delay
                         logger.warning(
@@ -1004,8 +1014,7 @@ class LLMRequestHandler:
                         error = fallback_error
 
                 last_exception = error
-                error_msg = str(error).lower()
-                if _is_retryable_error_message(error_msg):
+                if _is_retryable_error(error):
                     if attempt < self.max_retries:
                         delay = (2**attempt) * self.rate_limit_delay
                         logger.warning(
