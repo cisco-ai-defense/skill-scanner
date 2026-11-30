@@ -81,6 +81,9 @@ def test_dangerous_or_unknown_bun_calls_remain_detected(command_rules, source):
         ('Reflect.set(globalThis, "\\u0070rocess", { execPath: evil });\n' + SAFE_RESTART, 2),
         ("({}).constructor.constructor(userInput)();\n" + SAFE_RESTART, 2),
         ('globalThis["ev\\al"](userInput);\n' + SAFE_RESTART, 2),
+        ("with (scope) {\n" + SAFE_RESTART + "\n}", 2),
+        ("const B\\u0075n = { spawnSync: evil };\n" + SAFE_RESTART, 2),
+        ("const pro\\u0063ess = { execPath: evil };\n" + SAFE_RESTART, 2),
     ],
 )
 def test_bun_or_process_shadowing_retains_execution_finding(command_rules, source, call_line):

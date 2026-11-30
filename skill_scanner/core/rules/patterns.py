@@ -121,6 +121,7 @@ _JS_BUN_DYNAMIC_CODE = frozenset(
         "window",
         "setTimeout",
         "setInterval",
+        "with",
     }
 )
 _JS_BUN_SENSITIVE_STRING = re.compile(r"\b(?:Bun|process|spawnSync|execPath)\b")
@@ -344,6 +345,9 @@ def _js_bun_globals_unchanged(source: str) -> bool:
     tokens = tokenization.tokens
     values = [token.value for token in tokens]
     for index, token in enumerate(tokens):
+        if token.kind == "punctuation" and token.value == "\\":
+            # Escaped identifier code points can spell Bun or process.
+            return False
         if token.kind == "string" and _JS_BUN_SENSITIVE_STRING.search(token.value):
             # Computed properties and dynamic source strings are ambiguous.
             return False
@@ -508,6 +512,9 @@ def _safe_subprocess_argv_calls(content: str) -> dict[tuple[int, int], tuple[int
                 elif alias.asname == "subprocess" or alias.name.split(".", 1)[0] == "subprocess":
                     return {}
         elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" for alias in node.names):
+                # An unknown export may replace the subprocess binding.
+                return {}
             if any((alias.asname or alias.name) == "subprocess" for alias in node.names):
                 return {}
             if node.module == "unittest.mock" and any(alias.name == "patch" for alias in node.names):

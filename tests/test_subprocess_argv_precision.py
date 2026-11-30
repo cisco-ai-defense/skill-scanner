@@ -77,6 +77,11 @@ def test_shadowed_subprocess_keeps_finding(command_rule):
     assert command_rule.scan_content(source, "scripts/main.py")
 
 
+def test_wildcard_import_may_shadow_subprocess(command_rule):
+    source = 'import subprocess\nfrom helper import *\nsubprocess.run(["gh", "api", f"repos/{repo}"])\n'
+    assert command_rule.scan_content(source, "scripts/main.py")
+
+
 @pytest.mark.parametrize(
     "rebind",
     [
