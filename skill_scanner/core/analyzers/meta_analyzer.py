@@ -37,7 +37,6 @@ Requirements:
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
 import logging
@@ -220,16 +219,59 @@ def _stable_request_error_code(error: Exception, *, repair: bool) -> str:
     return f"{prefix}_RUNTIME_FAILED"
 
 
-def _bedrock_meta_response_format() -> dict[str, Any]:
-    """Return the Meta response schema trimmed to what Bedrock constrained decoding accepts.
+_BEDROCK_META_OMIT_KEYWORDS = frozenset(
+    {
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minimum",
+        "maximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        # Meta's allOf branches use if/then/contains, which Bedrock does not support.
+        "allOf",
+    }
+)
+_BEDROCK_META_ALLOWED_KEYWORDS = frozenset(
+    {"type", "additionalProperties", "required", "properties", "enum", "items", "anyOf", "pattern"}
+)
 
-    Bedrock's ``output_config.format`` rejects ``minItems``/``maxItems``/``uniqueItems``,
-    the same keywords the primary analyzer already strips for it.
+
+def _bedrock_meta_schema_subset(schema: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the Bedrock-supported Meta schema subset, checking every nested schema."""
+
+    unexpected = schema.keys() - _BEDROCK_META_ALLOWED_KEYWORDS - _BEDROCK_META_OMIT_KEYWORDS
+    if unexpected:
+        raise ValueError(f"Unsupported Bedrock Meta schema keywords: {sorted(unexpected)}")
+
+    result: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _BEDROCK_META_OMIT_KEYWORDS:
+            continue
+        if key == "properties":
+            result[key] = {name: _bedrock_meta_schema_subset(child) for name, child in value.items()}
+        elif key == "items":
+            result[key] = _bedrock_meta_schema_subset(value)
+        elif key == "anyOf":
+            result[key] = [_bedrock_meta_schema_subset(child) for child in value]
+        else:
+            result[key] = value
+
+    if result.get("type") == "object" and result.get("additionalProperties") is not False:
+        raise ValueError("Bedrock Meta object schemas must set additionalProperties to false")
+    return result
+
+
+def _bedrock_meta_response_format() -> dict[str, Any]:
+    """Return a Bedrock-compatible copy of Meta's strict response schema.
+
+    The downstream Meta contract still enforces the bounds and conditional
+    relationships omitted from Bedrock's constrained-decoding subset.
     """
 
-    fmt = copy.deepcopy(_ollama_meta_response_format())
-    schema = fmt["json_schema"]["schema"]
-    fmt["json_schema"]["schema"] = LLMRequestHandler._sanitize_schema_for_constrained_decoding(schema)
+    fmt = _ollama_meta_response_format()
+    fmt["json_schema"]["schema"] = _bedrock_meta_schema_subset(fmt["json_schema"]["schema"])
     return fmt
 
 

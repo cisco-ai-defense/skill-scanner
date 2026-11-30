@@ -931,7 +931,7 @@ class TestBedrockStructuredOutput:
 
     @pytest.mark.asyncio
     async def test_bedrock_request_sends_sanitized_schema(self):
-        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer, _ollama_meta_response_format
 
         analyzer = MetaAnalyzer(model="bedrock/us.anthropic.claude-haiku-5-5", aws_region="us-east-1")
         with patch(
@@ -942,9 +942,57 @@ class TestBedrockStructuredOutput:
 
         fmt = mock_acompletion.call_args.kwargs["response_format"]
         assert fmt["type"] == "json_schema"
-        dumped = json.dumps(fmt)
-        for keyword in ("minItems", "maxItems", "uniqueItems"):
-            assert keyword not in dumped
+        schema = fmt["json_schema"]["schema"]
+        assert set(schema["properties"]) == {
+            "overall_risk_assessment",
+            "correlations",
+            "recommendations",
+            "false_positives",
+            "validated_findings",
+            "missed_threats",
+            "priority_order",
+        }
+
+        unsupported = {
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "minimum",
+            "maximum",
+            "multipleOf",
+            "minLength",
+            "maxLength",
+            "allOf",
+            "if",
+            "then",
+            "contains",
+            "minContains",
+        }
+
+        def check_subset(value):
+            if isinstance(value, dict):
+                assert not unsupported.intersection(value)
+                if value.get("type") == "object":
+                    assert value.get("additionalProperties") is False
+                for child in value.values():
+                    check_subset(child)
+            elif isinstance(value, list):
+                for child in value:
+                    check_subset(child)
+
+        check_subset(schema)
+        assert "allOf" in _ollama_meta_response_format()["json_schema"]["schema"]
+
+    def test_bedrock_schema_rejects_unknown_nested_keyword(self):
+        from skill_scanner.core.analyzers.meta_analyzer import (
+            _bedrock_meta_schema_subset,
+            _ollama_meta_response_format,
+        )
+
+        schema = _ollama_meta_response_format()["json_schema"]["schema"]
+        schema["properties"]["overall_risk_assessment"]["properties"]["summary"]["exclusiveMaximum"] = 1
+        with pytest.raises(ValueError, match="exclusiveMaximum"):
+            _bedrock_meta_schema_subset(schema)
 
     @pytest.mark.asyncio
     async def test_non_bedrock_request_has_no_response_format(self):
