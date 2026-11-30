@@ -377,6 +377,26 @@ class TestExtractGoogleSdkTokenUsage:
         u = _extract_google_sdk_token_usage(response)
         assert u["total_tokens"] == 60
 
+    @pytest.mark.parametrize("total", [None, 0, 205])
+    def test_total_includes_tool_use_and_preserves_provider_total(self, total: int | None) -> None:
+        from skill_scanner.core.analyzers.llm_request_handler import _extract_google_sdk_token_usage
+
+        response = SimpleNamespace(
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=120,
+                candidates_token_count=45,
+                thoughts_token_count=30,
+                tool_use_prompt_token_count=10,
+                total_token_count=total,
+            )
+        )
+
+        assert _extract_google_sdk_token_usage(response) == {
+            "input_tokens": 120,
+            "output_tokens": 75,
+            "total_tokens": 205,
+        }
+
     @pytest.mark.parametrize("thoughts", [None, 0, 30])
     @pytest.mark.parametrize("total", [None, 0, 195])
     def test_includes_thinking_tokens(self, thoughts: int | None, total: int | None) -> None:

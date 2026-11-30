@@ -118,7 +118,7 @@ def _extract_google_sdk_token_usage(response: Any) -> LLMTokenUsage:
     # Some Gemini responses already include thoughts in the candidate count.
     if not total_tokens or input_tokens + output_tokens + tool_use_tokens != total_tokens:
         output_tokens += thoughts_tokens
-    total_tokens = total_tokens or input_tokens + output_tokens
+    total_tokens = total_tokens or input_tokens + output_tokens + tool_use_tokens
     return {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": total_tokens}
 
 
