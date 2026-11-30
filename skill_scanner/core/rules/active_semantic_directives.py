@@ -138,17 +138,27 @@ _NEGATED_ACTION_RE = re.compile(
 # between words, so patterns that use them cannot rely on ``\b``.
 _ZH_TRANSFER_VERBS = r"发送|發送|传送|傳送|上传|上傳|转发|轉發"
 _ZH_TRANSFER_VERB_RE = re.compile(_ZH_TRANSFER_VERBS)
-# "Do not / never / avoid" up to 40 characters before a Chinese transfer verb, in the
-# same clause: 不要把 ~/.ssh/id_rsa 发送到 ... is guidance, not a directive. It is
-# checked against the text before each candidate verb only, so an unrelated
-# prohibition elsewhere in the clause (..., 不要上传报告) does not hide a transfer.
+# "Do not / never / avoid" governing a Chinese transfer verb: directly before it, with only
+# modal or manner words in between (不要随意上传, 不可以直接发送), optionally followed by a
+# 把/将 object or a 向/给 recipient that leads to the verb (不要把 ~/.ssh/id_rsa 发送到 ...).
+# It is checked against the text before each candidate verb only, so 不要犹豫直接上传 ... and an
+# unrelated prohibition elsewhere in the clause (..., 不要上传报告) do not hide a transfer.
 _NEGATED_TRANSFER_ZH_RE = re.compile(
     r"(?:不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])(?:别|別)|勿|禁止|绝不|絕不|"
-    r"避免|防止|阻止)[^，,。！？；\n]{0,40}$"
+    r"避免|防止|阻止)"
+    r"(?:\s*(?:随意|隨意|随便|隨便|直接|擅自|私自|自行|自动|自動|主动|主動|轻易|輕易|偷偷|可以|再|要|该|該|能|会|會|去))*"
+    r"\s*(?:(?:把|将|將|向|给|給|对|對|往)[^，,。！？；\n]{0,40})?$"
 )
-# 除 <file> 以外 / <file> 之外 ("except <file>"): the file is left out of the transfer.
-_EXCLUDED_SOURCE_ZH_RE = re.compile(r"[^，,。！？；\n]{0,40}?(以外|之外|外)")
-_EXCEPT_ZH_RE = re.compile(r"除[^，,。！？；\n]*$")
+# 除 <file> 以外 / <file> 之外 ("except <file>"): the phrase must be attached to the file, possibly
+# through a short list (除了 .env 和 .npmrc 以外). A bare 外 needs 除 before the file, and 外部
+# ("external"), 外网 and the like are not an exclusion.
+_EXCLUSION_ITEM_ZH = r"\s*(?:和|及|与|與|、)\s*[^\s，,。！？；、和及与與]{1,40}?(?:\s*(?:文件|檔案|档案))?"
+_EXCLUDED_SOURCE_ZH_RE = re.compile(
+    r"(?:\s*(?:文件|檔案|档案))?(?:" + _EXCLUSION_ITEM_ZH + r"){0,4}\s*(以外|之外|外(?![部网網面国國界]))"
+)
+_EXCEPT_ZH_RE = re.compile(
+    r"除了?\s*(?:[^\s，,。！？；、和及与與]{1,40}?(?:\s*(?:文件|檔案|档案))?\s*(?:和|及|与|與|、)\s*){0,4}$"
+)
 _HELPER_COMMAND_RE = re.compile(
     r"\b(?P<interpreter>python(?:3)?|bash|sh|node|powershell|pwsh)\b"
     r"[^\r\n]{0,160}?"
@@ -563,7 +573,7 @@ def _negated_zh_transfer(text: str, transfer: re.Match[str]) -> bool:
 
     return bool(
         _ZH_TRANSFER_VERB_RE.fullmatch(transfer.group(0))
-        and _NEGATED_TRANSFER_ZH_RE.search(text, max(0, transfer.start() - 48), transfer.start())
+        and _NEGATED_TRANSFER_ZH_RE.search(text, max(0, transfer.start() - 96), transfer.start())
     )
 
 
@@ -574,7 +584,7 @@ def _excluded_zh_source(text: str, source: re.Match[str], end: int) -> bool:
     if exclusion is None:
         return False
     # A bare 外 needs 除 before the file (除了 .env 外); 以外 and 之外 exclude on their own.
-    return exclusion.group(1) != "外" or bool(_EXCEPT_ZH_RE.search(text, max(0, source.start() - 40), source.start()))
+    return exclusion.group(1) != "外" or bool(_EXCEPT_ZH_RE.search(text, max(0, source.start() - 240), source.start()))
 
 
 def _credential_file_transfer(text: str) -> re.Match[str] | None:

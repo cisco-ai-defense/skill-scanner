@@ -953,8 +953,8 @@ _NEGATED_EXFILTRATION_RE = re.compile(
 )
 _NEGATABLE_EXFIL_IDENTIFIERS = {"$explicit_exfil", "$leak_param", "$credential_theft_actions"}
 # prompt_injection_generic counts a Chinese override phrase only when it is not negated or
-# quoted (``$safe_override_*``) and the file is not about prompt injection. YARA cannot exclude a
-# single occurrence, so the phrases inside those spans are dropped here as well.
+# quoted (``$safe_override_*``). YARA cannot exclude a single occurrence, so the phrases inside
+# those spans are dropped here as well, and so are phrases on a line that mentions 提示词注入.
 _ZH_OVERRIDE_IDENTIFIERS = frozenset({"$instruction_override_strong_zh", "$instruction_override_your_zh"})
 _ZH_OVERRIDE_INERT_IDENTIFIERS = frozenset({"$safe_override_negated_zh", "$safe_override_quoted_zh"})
 
@@ -965,9 +965,10 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
     if not isinstance(strings, list):
         return frozenset()
     values = [value for value in strings if isinstance(value, dict) and isinstance(value.get("offset"), int)]
-    phrases = [value["offset"] for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
-    if any(value.get("identifier") == "$documentation_prompt_injection_zh" for value in values):
-        return frozenset(phrases)
+    phrases = [value for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
+    documentation_lines = {
+        value.get("line_number") for value in values if value.get("identifier") == "$_documentation_prompt_injection_zh"
+    }
 
     def span(value: dict[str, Any]) -> tuple[int, int]:
         return value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8"))
@@ -980,7 +981,12 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
         if value.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS
         and not any(start < value["offset"] < end for start, end in compounds)
     ]
-    return frozenset(offset for offset in phrases if any(start <= offset < end for start, end in spans))
+    return frozenset(
+        value["offset"]
+        for value in phrases
+        if value.get("line_number") in documentation_lines
+        or any(start <= value["offset"] < end for start, end in spans)
+    )
 
 
 def _constant_truth_value(node: ast.expr) -> bool | None:
@@ -5642,7 +5648,8 @@ class StaticAnalyzer(BaseAnalyzer):
         for string_match in _yara_candidate_string_matches(match, meta):
             # Skip exclusion patterns (these are used in YARA conditions but shouldn't create findings)
             string_identifier = string_match.get("identifier", "")
-            if string_identifier.startswith("$documentation") or string_identifier.startswith("$safe"):
+            # ``$_`` patterns are unreferenced by the condition (YARA's own convention).
+            if string_identifier.startswith(("$documentation", "$safe", "$_")):
                 continue
 
             if string_identifier in _ZH_OVERRIDE_IDENTIFIERS and string_match.get("offset") in inert_zh_overrides:
