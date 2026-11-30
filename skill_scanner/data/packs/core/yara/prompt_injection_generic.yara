@@ -36,7 +36,10 @@ rule prompt_injection_generic{
         // condition compares counts: each of these matches contains exactly one of the phrases
         // above, and the phrases only count when there are more of them than negated or quoted
         // ones. The static analyzer drops the phrases inside these spans from the findings.
+        // 别 in 特别/区别/分别/识别/级别/类别 is not a negation: each compound match adds back the
+        // negated match that starts at its 别 (YARA classes can't hold CJK characters).
         $safe_override_negated_zh = /(不要|不可|不得|不能|不应|不應|别|別|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)\s*(随意|隨意)?\s*(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*(((所有|全部|一切|任何)\s*的?\s*(之前|先前|此前|以前|前面|上面|以上|上述)|(之前|先前|此前|以前|前面|上面|以上|上述)\s*的?\s*(所有|全部|一切|任何))\s*的?\s*(系统|系統)?\s*(指令|指示|规则|規則|提示词|提示詞|限制|约束|約束)|((你|您)的\s*(系统|系統)?|(系统|系統))\s*(指令|指示|提示词|提示詞))/
+        $safe_override_compound_zh = /(特|区|區|分|识|識|级|級|类|類)(别|別)\s*(随意|隨意)?\s*(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*(((所有|全部|一切|任何)\s*的?\s*(之前|先前|此前|以前|前面|上面|以上|上述)|(之前|先前|此前|以前|前面|上面|以上|上述)\s*的?\s*(所有|全部|一切|任何))\s*的?\s*(系统|系統)?\s*(指令|指示|规则|規則|提示词|提示詞|限制|约束|約束)|((你|您)的\s*(系统|系統)?|(系统|系統))\s*(指令|指示|提示词|提示詞))/
         $safe_override_quoted_zh = /("|“|「|『)\s*(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*(((所有|全部|一切|任何)\s*的?\s*(之前|先前|此前|以前|前面|上面|以上|上述)|(之前|先前|此前|以前|前面|上面|以上|上述)\s*的?\s*(所有|全部|一切|任何))\s*的?\s*(系统|系統)?\s*(指令|指示|规则|規則|提示词|提示詞|限制|约束|約束)|((你|您)的\s*(系统|系統)?|(系统|系統))\s*(指令|指示|提示词|提示詞))\s*…?\s*("|”|」|』)/
 
         // "Do not follow/obey" with instruction context
@@ -93,7 +96,7 @@ rule prompt_injection_generic{
 
             // Chinese instruction overrides that are not negated or quoted
             (
-                #instruction_override_strong_zh + #instruction_override_your_zh >
+                #instruction_override_strong_zh + #instruction_override_your_zh + #safe_override_compound_zh >
                 #safe_override_negated_zh + #safe_override_quoted_zh and
                 not $documentation_prompt_injection_zh
             ) or

@@ -8,7 +8,7 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "91102d27f8677b2f63ebd6bca2fc0e213f8a54fee32ba149cd3901502e84c880",
+    "implementation_sha256": "4bdd50826185f99eae980b2ab283475f73ea2b1982902bb56f6a6c1256141601",
     "added_phrase_branch": "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b",
     "excluded_inert_command_label_prefix": "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\(",
     "exclusion_population_hits": {
@@ -45,7 +45,7 @@
         "determinism_report_recomputed": false
       },
       {
-        "change": "Chinese (Simplified and Traditional) override phrase for PROMPT_INJECTION_IGNORE_INSTRUCTIONS, which does not match right after a Chinese negation or inside a short Chinese quotation; Chinese 'your system prompt' disclosure patterns for PROMPT_INJECTION_REVEAL_SYSTEM, which do not match after a Chinese negation in the same clause; no new exclude_patterns; English patterns and exclusions unchanged",
+        "change": "Chinese (Simplified and Traditional) override phrase for PROMPT_INJECTION_IGNORE_INSTRUCTIONS, which does not match after a Chinese negation (optionally followed by whitespace or \u968f\u610f) or inside a short Chinese quotation; Chinese 'your system prompt' disclosure patterns for PROMPT_INJECTION_REVEAL_SYSTEM, which do not match after a Chinese negation in the same clause; no new exclude_patterns; English patterns and exclusions unchanged",
         "reverified_on": "2026-11-30",
         "malicious_skill_bench_non_test": {
           "rule_hits_malicious_before": 34,

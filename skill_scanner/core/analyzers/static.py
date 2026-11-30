@@ -968,10 +968,17 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
     phrases = [value["offset"] for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
     if any(value.get("identifier") == "$documentation_prompt_injection_zh" for value in values):
         return frozenset(phrases)
+
+    def span(value: dict[str, Any]) -> tuple[int, int]:
+        return value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8"))
+
+    # A negated match that starts at the 别 of 特别 (or 区别, 分别, ...) is not a negation.
+    compounds = [span(value) for value in values if value.get("identifier") == "$safe_override_compound_zh"]
     spans = [
-        (value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8")))
+        span(value)
         for value in values
         if value.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS
+        and not any(start < value["offset"] < end for start, end in compounds)
     ]
     return frozenset(offset for offset in phrases if any(start <= offset < end for start, end in spans))
 

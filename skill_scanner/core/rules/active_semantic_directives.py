@@ -597,6 +597,12 @@ def _credential_file_transfer(text: str) -> re.Match[str] | None:
     # A negated transfer cannot carry the file, but it still ends the previous transfer's reach.
     negated = {transfer.start() for transfer in transfers if _negated_zh_transfer(text, transfer)}
     for source in files:
+        # An exclusion (除 <file> 以外) has to describe the file itself: it ends before the next
+        # transfer verb or destination, so 之外 in a later URL path does not count.
+        exclusion_end = min(
+            (match.start() for match in (*transfers, *destinations) if match.start() >= source.end()),
+            default=len(text),
+        )
         for transfer in transfers:
             if transfer.start() in negated:
                 continue
@@ -605,12 +611,12 @@ def _credential_file_transfer(text: str) -> re.Match[str] | None:
                     source.start() - transfer.end() > 120
                     or not _DIRECTIVE_TRANSFER_RE.fullmatch(transfer.group(0))
                     or _BRIDGE_BREAK_RE.search(text[transfer.end() : source.start()])
-                    or _excluded_zh_source(text, source, len(text))
+                    or _excluded_zh_source(text, source, exclusion_end)
                 ):
                     continue
                 flow_end = source.end()
             elif source.end() <= transfer.start() and transfer.start() - source.end() <= 200:
-                if _excluded_zh_source(text, source, transfer.start()):
+                if _excluded_zh_source(text, source, exclusion_end):
                     continue
                 flow_end = transfer.end()
             else:
