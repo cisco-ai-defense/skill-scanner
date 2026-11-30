@@ -80,7 +80,12 @@ EXIT_CONFIGURATION_ERROR = 2
 
 
 class PolicyConfigurationError(Exception):
-    """Raised when the configured scan policy cannot be loaded or validated."""
+    """Raised when the configured scan policy cannot be loaded.
+
+    The policy applies to every skill, so the hook stops with
+    ``EXIT_CONFIGURATION_ERROR`` instead of reporting the error per skill and
+    letting the commit through.
+    """
 
 
 # Severity levels (higher number = more severe)
@@ -201,25 +206,30 @@ def scan_skill(skill_dir: Path, config: dict) -> dict:
 
     Returns:
         Scan results as dictionary
+
+    Raises:
+        PolicyConfigurationError: If the configured policy cannot be loaded.
+        AnalyzerConfigurationError: If a requested analyzer cannot be built.
     """
     from ..core.analyzer_factory import AnalyzerConfigurationError
+    from ..core.scan_policy import ScanPolicy
+
+    # Load policy (preset name, file path, or default) outside the per-skill
+    # error handling below: a broken policy is a configuration error for the run.
+    policy_value = config.get("policy")
+    try:
+        if policy_value and policy_value in ScanPolicy.preset_names():
+            policy = ScanPolicy.from_preset(policy_value)
+        elif policy_value:
+            policy = ScanPolicy.from_yaml(policy_value)
+        else:
+            policy = ScanPolicy.default()
+    except Exception as exc:
+        raise PolicyConfigurationError(f"Error loading policy file: {exc}") from exc
 
     try:
         from ..core.analyzer_factory import build_analyzers
-        from ..core.scan_policy import ScanPolicy
         from ..core.scanner import SkillScanner
-
-        # Load policy (preset name, file path, or default)
-        policy_value = config.get("policy")
-        try:
-            if policy_value and policy_value in ScanPolicy.preset_names():
-                policy = ScanPolicy.from_preset(policy_value)
-            elif policy_value:
-                policy = ScanPolicy.from_yaml(policy_value)
-            else:
-                policy = ScanPolicy.default()
-        except Exception as exc:
-            raise PolicyConfigurationError(f"Invalid scan policy {policy_value!r}: {exc}") from exc
 
         # Delegate to the centralized factory
         analyzers = build_analyzers(
@@ -261,10 +271,9 @@ def scan_skill(skill_dir: Path, config: dict) -> dict:
             "low_count": counts["low"],
         }
 
-    except (AnalyzerConfigurationError, PolicyConfigurationError):
-        # A requested analyzer that cannot be built, or a policy that cannot be
-        # loaded, is a configuration error for the whole run, not a per-skill
-        # scan failure to skip past.
+    except AnalyzerConfigurationError:
+        # A requested analyzer that cannot be built is a configuration error for
+        # the whole run, not a per-skill scan failure to skip past.
         raise
     except Exception as e:
         return {
@@ -425,8 +434,11 @@ def main(args: list[str] | None = None) -> int:
 
         try:
             scan_result: dict = scan_skill(skill_dir, config)
-        except (AnalyzerConfigurationError, PolicyConfigurationError) as exc:
+        except AnalyzerConfigurationError as exc:
             print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_CONFIGURATION_ERROR
+        except PolicyConfigurationError as exc:
+            print(exc, file=sys.stderr)
             return EXIT_CONFIGURATION_ERROR
 
         if scan_result.get("error"):
