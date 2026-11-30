@@ -312,7 +312,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                     findings.extend(code_findings)
 
         except Exception as e:
-            logger.error("AI Defense API analysis failed for %s: %s", skill.name, e)
+            logger.error("AI Defense API analysis failed for %s: %s", skill.name, type(e).__name__)
             # Return partial findings - don't fail completely
 
         return findings
@@ -363,7 +363,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             # Call AI Defense API - chat inspection endpoint
             response = await self._make_api_request(endpoint="/inspect/chat", payload=payload)
 
-            if response:
+            if response is None:
+                findings.append(self._analysis_failed_finding(file_path, content_type))
+            else:
                 # Process AI Defense response format:
                 # {
                 #   "classifications": ["SECURITY_VIOLATION"],
@@ -455,7 +457,8 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
 
         except Exception as e:
-            logger.error("AI Defense prompt analysis failed for %s: %s", file_path, e)
+            logger.error("AI Defense prompt analysis failed for %s: %s", file_path, type(e).__name__)
+            findings.append(self._analysis_failed_finding(file_path, content_type))
 
         return findings
 
@@ -506,7 +509,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             # Call AI Defense API - chat inspection endpoint for code
             response = await self._make_api_request(endpoint="/inspect/chat", payload=payload)
 
-            if response:
+            if response is None:
+                findings.append(self._analysis_failed_finding(file_path, "code"))
+            else:
                 # Process AI Defense response (same format as prompt inspection)
                 is_safe = response.get("is_safe", True)
                 classifications = response.get("classifications", [])
@@ -586,9 +591,25 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                     )
 
         except Exception as e:
-            logger.error("AI Defense code analysis failed for %s: %s", file_path, e)
+            logger.error("AI Defense code analysis failed for %s: %s", file_path, type(e).__name__)
+            findings.append(self._analysis_failed_finding(file_path, "code"))
 
         return findings
+
+    def _analysis_failed_finding(self, file_path: str, content_type: str) -> Finding:
+        """Keep an uninspected file from being reported as safe."""
+        return Finding(
+            id=self._generate_id("AIDEFENSE_ANALYSIS_FAILED", file_path),
+            rule_id="AIDEFENSE_ANALYSIS_FAILED",
+            category=ThreatCategory.POLICY_VIOLATION,
+            severity=Severity.HIGH,
+            title="AI Defense analysis incomplete",
+            description=f"AI Defense could not inspect {file_path}; its safety is unknown",
+            file_path=file_path,
+            remediation="Retry the scan when the AI Defense API is available before trusting the result",
+            analyzer="aidefense",
+            metadata={"content_type": content_type, "analysis_status": "failed"},
+        )
 
     async def _make_api_request(
         self,
@@ -647,7 +668,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         pass
 
                     # Generic 400 error
-                    logger.error("AI Defense API error: %s - %s", response.status_code, response.text)
+                    logger.error("AI Defense API error: %s", response.status_code)
                     return None
                 elif response.status_code == 429:
                     # Rate limited - wait and retry
@@ -666,14 +687,14 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                     if attempt < self.max_retries - 1:
                         await asyncio.sleep((2**attempt) * 1.0)
                         continue
-                    logger.error("AI Defense API error: %s - %s", response.status_code, response.text)
+                    logger.error("AI Defense API error: %s", response.status_code)
                     return None
                 elif response.status_code == 401:
                     raise ValueError("Invalid AI Defense API key")
                 elif response.status_code == 403:
                     raise ValueError("AI Defense API access denied - check permissions")
                 else:
-                    logger.error("AI Defense API error: %s - %s", response.status_code, response.text)
+                    logger.error("AI Defense API error: %s", response.status_code)
                     return None
 
             except httpx.TimeoutException:
@@ -691,7 +712,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             logger.error(
                 "AI Defense API request failed after %d attempts: %s",
                 self.max_retries,
-                last_exception,
+                type(last_exception).__name__,
             )
 
         return None
@@ -734,7 +755,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             )
 
         except Exception as e:
-            logger.warning("Failed to convert AI Defense violation: %s", e)
+            logger.warning("Failed to convert AI Defense violation: %s", type(e).__name__)
             return None
 
     def _map_violation_severity(self, severity_str: str) -> Severity:
@@ -841,7 +862,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             )
 
         except Exception as e:
-            logger.warning("Failed to convert AI Defense vulnerability: %s", e)
+            logger.warning("Failed to convert AI Defense vulnerability: %s", type(e).__name__)
             return None
 
     def _map_threat_type_to_category(self, threat_type: str) -> ThreatCategory:

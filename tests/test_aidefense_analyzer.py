@@ -43,6 +43,7 @@ except ImportError:
 
 from skill_scanner.core.models import (
     Finding,
+    ScanResult,
     Severity,
     Skill,
     SkillFile,
@@ -350,6 +351,73 @@ class TestAPIRequestHandling:
 
         assert result == {"classifications": [], "is_safe": True}
         assert mock_post.call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [502, 503, 504])
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    @patch("httpx.AsyncClient.post")
+    async def test_exhausted_gateway_errors_mark_prompt_uninspected(self, mock_post, mock_sleep, status):
+        analyzer = AIDefenseAnalyzer(api_key="test-key", max_retries=2)
+        mock_response = MagicMock(status_code=status, text="private upstream detail")
+        mock_post.return_value = mock_response
+
+        findings = await analyzer._analyze_prompt_content(
+            "Inspect this instruction", "test-skill", "SKILL.md", "skill_instructions"
+        )
+
+        assert mock_post.call_count == 2
+        assert len(findings) == 1
+        assert findings[0].rule_id == "AIDEFENSE_ANALYSIS_FAILED"
+        assert findings[0].severity == Severity.HIGH
+        assert "private upstream detail" not in findings[0].description
+        assert not ScanResult(skill_name="test-skill", skill_directory=".", findings=findings).is_safe
+
+    @pytest.mark.asyncio
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    @patch("httpx.AsyncClient.post")
+    async def test_exhausted_gateway_error_marks_code_uninspected(self, mock_post, mock_sleep):
+        analyzer = AIDefenseAnalyzer(api_key="test-key", max_retries=2)
+        mock_post.return_value = MagicMock(status_code=503, text="upstream unavailable")
+
+        findings = await analyzer._analyze_code_content("print('hello')", "test-skill", "script.py", "python")
+
+        assert mock_post.call_count == 2
+        assert len(findings) == 1
+        assert findings[0].rule_id == "AIDEFENSE_ANALYSIS_FAILED"
+        assert findings[0].severity == Severity.HIGH
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [400, 500, 503])
+    @patch("httpx.AsyncClient.post")
+    async def test_failed_api_response_does_not_log_body(self, mock_post, status, caplog):
+        analyzer = AIDefenseAnalyzer(api_key="test-key", max_retries=1)
+        mock_response = MagicMock(status_code=status, text="secret-response-token")
+        mock_response.json.return_value = {"message": "bad request: secret-response-token"}
+        mock_post.return_value = mock_response
+
+        findings = await analyzer._analyze_prompt_content(
+            "Inspect this instruction", "test-skill", "SKILL.md", "skill_instructions"
+        )
+
+        assert findings[0].rule_id == "AIDEFENSE_ANALYSIS_FAILED"
+        assert "secret-response-token" not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error_kind", ["request", "unexpected"])
+    @patch("httpx.AsyncClient.post")
+    async def test_failed_api_request_does_not_log_exception_message(self, mock_post, error_kind, caplog):
+        import httpx
+
+        analyzer = AIDefenseAnalyzer(api_key="test-key", max_retries=1)
+        error_type = httpx.RequestError if error_kind == "request" else ValueError
+        mock_post.side_effect = error_type("secret-exception-token")
+
+        findings = await analyzer._analyze_prompt_content(
+            "Inspect this instruction", "test-skill", "SKILL.md", "skill_instructions"
+        )
+
+        assert findings[0].rule_id == "AIDEFENSE_ANALYSIS_FAILED"
+        assert "secret-exception-token" not in caplog.text
 
     @pytest.mark.asyncio
     @patch("httpx.AsyncClient.post")
