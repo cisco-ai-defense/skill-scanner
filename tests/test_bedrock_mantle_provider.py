@@ -222,6 +222,37 @@ class TestDispatch:
         assert result == content
 
     @pytest.mark.asyncio
+    async def test_mantle_retries_transient_error_after_json_fallback(self) -> None:
+        handler = _handler(max_retries=1, rate_limit_delay=0)
+        schema_error = RuntimeError("Missing required parameter: 'response_format.json_schema'")
+        unavailable = HTTPError(handler._bedrock_mantle_endpoint(), 502, "Bad Gateway", {}, BytesIO(b""))
+
+        with patch.object(handler, "_post_bedrock_mantle", side_effect=[schema_error, unavailable, _payload()]) as post:
+            result = await handler._make_bedrock_mantle_request([{"role": "user", "content": "hi"}], context="ctx")
+
+        assert result == '{"overall_assessment":"safe","findings":[]}'
+        assert post.call_count == 3
+        assert [json.loads(call.args[0])["response_format"]["type"] for call in post.call_args_list] == [
+            "json_schema",
+            "json_object",
+            "json_object",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_mantle_exhausted_retry_does_not_log_provider_error_text(self, caplog) -> None:
+        handler = _handler(max_retries=0)
+        error = HTTPError(
+            handler._bedrock_mantle_endpoint(), 502, "Bad Gateway: api_key=PRIVATE_LOG_TOKEN", {}, BytesIO(b"")
+        )
+
+        with patch.object(handler, "_post_bedrock_mantle", side_effect=error):
+            with pytest.raises(HTTPError):
+                await handler._make_bedrock_mantle_request([{"role": "user", "content": "hi"}], context="ctx")
+
+        assert "PRIVATE_LOG_TOKEN" not in caplog.text
+        assert "HTTPError" in caplog.text
+
+    @pytest.mark.asyncio
     async def test_mantle_config_uses_the_signed_client(self) -> None:
         handler = _handler()
         with patch.object(handler, "_post_bedrock_mantle", return_value=_payload()) as post:

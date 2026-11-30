@@ -337,20 +337,26 @@ _RETRYABLE_ERROR_KEYWORDS = (
     "rate limit",
     "quota",
     "too many requests",
-    "429",
     "throttling",
     "overloaded",
-    "503",
+    "bad gateway",
     "service unavailable",
+    "gateway timeout",
     "temporarily unavailable",
     "timeout",
     "timed out",
+)
+_RETRYABLE_HTTP_STATUS = re.compile(
+    r"\b(?:http(?:\s+error)?|status[_\s-]*code|status)\s*[:=]?\s*(?:429|502|503|504)\b"
+    r"|\b(?:429\s+too many requests|502\s+bad gateway|503\s+service unavailable|504\s+gateway timeout)\b"
 )
 
 
 def _is_retryable_error_message(error_msg: str) -> bool:
     """Return True for rate-limit and transient provider errors worth retrying."""
-    return any(keyword in error_msg for keyword in _RETRYABLE_ERROR_KEYWORDS)
+    return bool(_RETRYABLE_HTTP_STATUS.search(error_msg)) or any(
+        keyword in error_msg for keyword in _RETRYABLE_ERROR_KEYWORDS
+    )
 
 
 class LLMRequestHandler:
@@ -719,12 +725,19 @@ class LLMRequestHandler:
                     retry_params = dict(request_params)
                     retry_params["response_format"] = {"type": "json_object"}
                     retry_params["messages"] = self._with_schema_instruction(messages)
-                    response = await completion(**retry_params, drop_params=True)
-                    self._last_usage = _extract_token_usage(response)
-                    choice = response.choices[0]
-                    self._raise_if_truncated(choice, context=context)
-                    fallback_content: str = choice.message.content or ""
-                    return fallback_content
+                    try:
+                        response = await completion(**retry_params, drop_params=True)
+                        self._last_usage = _extract_token_usage(response)
+                        choice = response.choices[0]
+                        self._raise_if_truncated(choice, context=context)
+                        fallback_content: str = choice.message.content or ""
+                        return fallback_content
+                    except LLMResponseTruncatedError:
+                        raise
+                    except Exception as fallback_error:
+                        # A transient failure on the fallback request still uses
+                        # the remaining retry budget below.
+                        e = fallback_error
 
                 last_exception = e
                 error_msg = str(e).lower()
@@ -744,7 +757,7 @@ class LLMRequestHandler:
                         continue
 
                 # For other errors, don't retry
-                logger.error("LLM API error for %s: %s", context, e)
+                logger.error("LLM API error for %s (%s)", context, type(e).__name__)
                 break
 
         if last_exception is not None:
@@ -981,8 +994,14 @@ class LLMRequestHandler:
                     )
                     self._use_plain_json_output = True
                     retry_body = self._build_bedrock_mantle_body(messages, force_json_object=True)
-                    payload = await loop.run_in_executor(None, self._post_bedrock_mantle, retry_body)
-                    return self._read_bedrock_mantle_content(payload, context)
+                    try:
+                        payload = await loop.run_in_executor(None, self._post_bedrock_mantle, retry_body)
+                        return self._read_bedrock_mantle_content(payload, context)
+                    except LLMResponseTruncatedError:
+                        raise
+                    except Exception as fallback_error:
+                        # The next attempt uses plain JSON output as well.
+                        error = fallback_error
 
                 last_exception = error
                 error_msg = str(error).lower()
@@ -999,7 +1018,7 @@ class LLMRequestHandler:
                         await asyncio.sleep(delay)
                         continue
 
-                logger.error("Bedrock mantle API error for %s: %s", context, error)
+                logger.error("Bedrock mantle API error for %s (%s)", context, type(error).__name__)
                 break
 
         if last_exception is not None:
