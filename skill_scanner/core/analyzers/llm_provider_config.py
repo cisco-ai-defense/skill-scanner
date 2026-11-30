@@ -221,27 +221,14 @@ class ProviderConfig:
         self.is_apple_fm = not self.is_openai_compatible and (
             self.provider == "apple-fm" or model_lower.startswith("apple-fm/")
         )
-        # Mantle is dispatched before Apple FM. A mixed selection would send
-        # skill content to the remote SigV4 endpoint while the caller asked
-        # for the on-device model.
-        if self.is_apple_fm and self.is_bedrock_mantle:
-            raise ValueError(
-                "Apple Foundation Models run on-device and cannot be combined with a "
-                "Bedrock Mantle model. Use provider 'apple-fm' with an apple-fm/ model, "
-                "or a bedrock-mantle model without the apple-fm provider."
-            )
-        # Runcrate is a remote endpoint. A mixed selection would send skill
-        # content there while the caller asked for local Ollama.
-        if self.is_runcrate and (self.is_ollama or self.provider == "ollama"):
-            raise ValueError(
-                "Ollama runs locally and cannot be combined with a Runcrate model. "
-                "Use provider 'ollama' with an ollama/ model, "
-                "or a runcrate model without the ollama provider."
-            )
         self.is_openrouter = not self.is_openai_compatible and model_lower.startswith("openrouter/")
         self.is_orcarouter = self.provider == "orcarouter" or (
             not self.is_openai_compatible and model_lower.startswith("orcarouter/")
         )
+        # Reject every local/remote conflict before any route or endpoint is
+        # selected, so skill content cannot reach a remote service when the
+        # caller chose a local model.
+        self._reject_local_remote_conflict()
         self.is_gpt5 = "gpt-5" in model_lower
 
         if self.is_ollama:
@@ -311,8 +298,46 @@ class ProviderConfig:
         # Resolve API key (may acquire Entra ID token for Azure)
         self._using_entra_id = False
         self.api_key = self._resolve_api_key(api_key)
+        # Runcrate is a remote endpoint. Never let it go out without its own
+        # key: LiteLLM's OpenAI adapter would otherwise fall back to an ambient
+        # OPENAI_API_KEY and send that credential to Runcrate.
+        if self.is_runcrate and not self.api_key:
+            raise ValueError(f"API key required for model {self.model}")
 
         # Note: Google SDK client is created per-request, not configured globally
+
+    def _reject_local_remote_conflict(self) -> None:
+        """Raise when a local provider or model is combined with a remote route.
+
+        Local routes are Ollama and on-device Apple Foundation Models. Remote
+        routes are Bedrock Mantle, Runcrate, OrcaRouter and OpenRouter, whether
+        selected by provider or by model prefix.
+        """
+        if self.is_ollama or self.provider == "ollama":
+            local = ("Ollama runs locally", "ollama", "ollama/")
+        elif self.is_apple_fm:
+            local = ("Apple Foundation Models run on-device", "apple-fm", "apple-fm/")
+        else:
+            return
+
+        if self.is_bedrock_mantle:
+            remote = ("Bedrock Mantle", "bedrock-mantle")
+        elif self.is_runcrate:
+            remote = ("Runcrate", "runcrate")
+        elif self.is_orcarouter:
+            remote = ("OrcaRouter", "orcarouter")
+        elif self.is_openrouter or self.provider == "openrouter":
+            remote = ("OpenRouter", "openrouter")
+        else:
+            return
+
+        description, local_provider, local_prefix = local
+        remote_name, remote_provider = remote
+        raise ValueError(
+            f"{description} and cannot be combined with a {remote_name} model. "
+            f"Use provider '{local_provider}' with an {local_prefix} model, "
+            f"or a {remote_provider} model without the {local_provider} provider."
+        )
 
     def _normalize_provider(self, provider: str | None) -> str | None:
         """Normalize provider aliases used by env vars, CLI, and SDK callers."""

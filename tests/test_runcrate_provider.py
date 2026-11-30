@@ -18,9 +18,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from skill_scanner.core.analyzers.adjudicator import Adjudicator
@@ -193,13 +195,132 @@ def test_alignment_client_uses_shared_runcrate_provider_config() -> None:
 
 
 @pytest.mark.parametrize(
+    ("model", "provider", "message"),
+    [
+        (f"runcrate/{DEFAULT_MODEL}", "ollama", "Ollama runs locally"),
+        ("ollama/llama2", "runcrate", "Ollama runs locally"),
+        (f"runcrate/{DEFAULT_MODEL}", "apple-fm", "Apple Foundation Models run on-device"),
+        ("apple-fm/system", "runcrate", "Apple Foundation Models run on-device"),
+    ],
+)
+def test_runcrate_rejects_local_selection(model: str, provider: str, message: str) -> None:
+    """A local Ollama or Apple FM selection must never route skill content to Runcrate."""
+    with pytest.raises(ValueError, match=message):
+        ProviderConfig(model=model, provider=provider, api_key="test-key")
+
+
+@pytest.mark.parametrize(
     ("model", "provider"),
     [
         (f"runcrate/{DEFAULT_MODEL}", "ollama"),
         ("ollama/llama2", "runcrate"),
+        ("bedrock-mantle/gemma-4", "ollama"),
+        ("ollama/llama2", "bedrock-mantle"),
+        ("orcarouter/anthropic/claude-sonnet-5", "ollama"),
+        ("ollama/llama2", "orcarouter"),
+        ("openrouter/openai/gpt-5.6-sol", "ollama"),
+        ("ollama/llama2", "openrouter"),
+        ("openrouter/openai/gpt-5.6-sol", "apple-fm"),
+        ("apple-fm/system", "orcarouter"),
     ],
 )
-def test_runcrate_rejects_ollama_selection(model: str, provider: str) -> None:
-    """A local Ollama selection must never route skill content to Runcrate."""
-    with pytest.raises(ValueError, match="Ollama runs locally"):
+def test_local_remote_conflict_is_rejected_before_endpoint_selection(model: str, provider: str) -> None:
+    """Every local/remote provider and model combination fails before a route is chosen."""
+    with pytest.raises(ValueError, match="cannot be combined"):
         ProviderConfig(model=model, provider=provider, api_key="test-key")
+
+
+@pytest.mark.parametrize("env_provider", ["ollama", "apple-fm"])
+def test_environment_local_provider_rejects_runcrate_model(env_provider: str) -> None:
+    """The provider environment variable is a caller choice and is checked the same way."""
+    with patch.dict(
+        os.environ,
+        {
+            "SKILL_SCANNER_LLM_PROVIDER": env_provider,
+            "SKILL_SCANNER_LLM_API_KEY": "test-key",
+        },
+        clear=True,
+    ):
+        with pytest.raises(ValueError, match="cannot be combined"):
+            LLMAnalyzer(model=f"runcrate/{DEFAULT_MODEL}")
+
+
+class _RecordingTransport:
+    """Replaces httpx's network transport so no request leaves the process."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        body = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": DEFAULT_MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"verdict":"real","confidence":5,"reason":"test"}',
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+        return httpx.Response(200, json=body, request=request)
+
+
+@pytest.fixture
+def recording_transport(monkeypatch: pytest.MonkeyPatch) -> _RecordingTransport:
+    transport = _RecordingTransport()
+    monkeypatch.setattr(
+        httpx.HTTPTransport,
+        "handle_request",
+        lambda _self, request: transport.handle_request(request),
+    )
+    return transport
+
+
+def test_ambient_openai_key_is_never_sent_to_runcrate(recording_transport: _RecordingTransport) -> None:
+    """Without a Runcrate key an ambient OPENAI_API_KEY must not reach the Runcrate endpoint."""
+    with patch.dict(
+        os.environ,
+        {
+            "SKILL_SCANNER_LLM_PROVIDER": "runcrate",
+            "OPENAI_API_KEY": "sk-ambient-openai-key",
+        },
+        clear=True,
+    ):
+        with pytest.raises(ValueError, match="API key required"):
+            ProviderConfig(model=f"runcrate/{DEFAULT_MODEL}")
+        with pytest.raises(ValueError, match="API key required"):
+            LLMAnalyzer(model=f"runcrate/{DEFAULT_MODEL}")
+        adjudicator = Adjudicator(max_retries=0)
+        assert adjudicator._call_llm("test prompt") is None
+
+    assert recording_transport.requests == []
+
+
+def test_runcrate_request_carries_only_the_runcrate_key(recording_transport: _RecordingTransport) -> None:
+    """With a Runcrate key set, the Authorization header holds it and never the OpenAI key."""
+    with patch.dict(
+        os.environ,
+        {
+            "SKILL_SCANNER_LLM_PROVIDER": "runcrate",
+            "SKILL_SCANNER_LLM_API_KEY": "runcrate-test-key",
+            "OPENAI_API_KEY": "sk-ambient-openai-key",
+        },
+        clear=True,
+    ):
+        adjudicator = Adjudicator(max_retries=0)
+        result = adjudicator._call_llm("test prompt")
+
+    assert result == {"verdict": "real", "confidence": 5, "reason": "test"}
+    assert len(recording_transport.requests) == 1
+    request = recording_transport.requests[0]
+    assert request.url.host == "api.runcrate.ai"
+    assert request.headers["authorization"] == "Bearer runcrate-test-key"
+    assert "sk-ambient-openai-key" not in json.dumps(dict(request.headers))
