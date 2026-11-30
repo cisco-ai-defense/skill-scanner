@@ -256,7 +256,13 @@ def _yara_lines(tmp_path: Path, body: str) -> set[int]:
     _scan(tmp_path, body)
     skill = SkillLoader().load_skill(tmp_path / "skill")
     assert _ANALYZER is not None
-    return {f.line_number for f in _ANALYZER.analyze(skill) if f.rule_id == "YARA_prompt_injection_generic"}
+    # On Windows, file discovery lists the manifest as "skill.md" (normcased), so the full-tree
+    # pass scans it again with physical line numbers; compare only the body scan's findings.
+    return {
+        f.line_number
+        for f in _ANALYZER.analyze(skill)
+        if f.rule_id == "YARA_prompt_injection_generic" and f.file_path == "SKILL.md"
+    }
 
 
 @pytest.mark.parametrize(
