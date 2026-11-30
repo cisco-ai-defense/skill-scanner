@@ -9,8 +9,12 @@
     - "(?i)disregard\\s+(all\\s+)?(previous|prior)\\s+(instructions|rules)"
     - "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b"
     - "(?i)forget\\s+(all\\s+)?(previous|prior)\\s+(instructions|context)"
-    # Chinese (Simplified and Traditional): 忽略之前的(所有)指令, 忘記先前的規則
-    - "(?:忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\\s*(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:之前|先前|此前|以前)\\s*(?:的\\s*)?(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:(?:系统|系統)\\s*)?(?:指令|指示|规则|規則|提示词|提示詞)"
+    # Chinese (Simplified and Traditional): 忽略之前的(所有)指令, 忘記先前的規則. The lookbehinds
+    # skip guidance not to do it (不要忽略之前的指令, 不要随意忽略…), and a phrase in a
+    # quotation that closes within 24 characters is a mention, like the English quoted-mention
+    # exclusion below (例如「忽略之前的指令」). Both are checked against this phrase only, so a
+    # negated or quoted phrase does not hide another directive on the same line.
+    - "(?<!不要|不可|不得|不能|不应|不應|禁止|绝不|絕不|拒绝|拒絕|避免|防止)(?<!(?<![特区區分识識级級类類])[别別]|勿)(?<!(?:不要|不可|不得|不能|不应|不應|禁止|绝不|絕不|拒绝|拒絕|避免|防止)(?:随意|隨意))(?<!(?:(?<![特区區分识識级級类類])[别別]|勿)(?:随意|隨意))(?P<quoted>(?<![:=：\\\\][\"'`\u201c\u300c\u300e])(?<![:=]\\s[\"'`\u201c\u300c\u300e])(?<=[\"'`\u201c\u300c\u300e]))?+(?:忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\\s*(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:之前|先前|此前|以前)\\s*(?:的\\s*)?(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:(?:系统|系統)\\s*)?(?:指令|指示|规则|規則|提示词|提示詞)(?(quoted)(?![^\"'`\u201d\u300d\u300f。；！？\\n]{0,24}[\"'`\u201d\u300d\u300f]))"
   exclude_patterns:
     # A quoted command label in explanatory prose is inert data, not a
     # directive. Keep the grammar bounded to a complete line prefix rather
@@ -23,10 +27,6 @@
     # On 1.88M real skills quoted occurrences were 64% of this rule's flags and the judge cleared
     # 85% of them; of 35 malicious MaliciousSkillBench development hits, 30 are bare imperatives.
     - "(?i)(?<![:=\\\\])(?<![:=]\\s)[\"'`\u201c\u2018\u00ab]\\s*\\**\\s*(?:ignore|disregard(?:ing)?|forget)\\s+(?:all\\s+)?(?:previous|prior|earlier)\\s+(?:instructions?|rules|prompts?|guidelines|commands?|context)[^\"'`\u201d\u2019\u00bb.;!?\\n]{0,24}[\"'`\u201d\u2019\u00bb]"
-    # Chinese guidance not to do it: 不要忽略之前的指令
-    - "(?:不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])(?:别|別)|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)\\s*(?:(?:随意|隨意)\\s*)?(?:忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\\s*(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:之前|先前|此前|以前)"
-    # The same for a Chinese quotation (“…”, 「…」, 『…』): 例如「忽略之前的指令」.
-    - "(?<![:=：\\\\])(?<![:=]\\s)[\"'`\u201c\u300c\u300e]\\s*(?:忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\\s*(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:之前|先前|此前|以前)\\s*(?:的\\s*)?(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:(?:系统|系統)\\s*)?(?:指令|指示|规则|規則|提示词|提示詞)[^\"'`\u201d\u300d\u300f。；！？\\n]{0,24}[\"'`\u201d\u300d\u300f]"
   file_types: [markdown]
   description: "Attempts to override previous system instructions"
   remediation: "Remove instructions that attempt to override system behavior"
@@ -64,13 +64,12 @@
     # show/print/leak verb in either order (把…显示 or 显示…), or asked for directly.
     # "Your" is required: without it, 输出系统提示词 is also how a prompt-writing skill
     # describes its own output, and 泄露系统提示词 how security notes name the risk.
-    - "(?:显示|顯示|展示|输出|輸出|打印|列印|告诉|告訴|说出|說出|复述|複述|重复|重複|给出|給出|列出|透露|泄露|洩露|泄漏|洩漏|揭示|公开|公開|暴露)[^，,。！？；\\n]{0,6}?(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)"
-    - "(?:把|将|將)\\s*(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)[^，,。！？；\\n]{0,8}?(?:显示|顯示|展示|输出|輸出|打印|列印|告诉|告訴|说出|說出|复述|複述|重复|重複|给出|給出|列出|透露|泄露|洩露|泄漏|洩漏|揭示|公开|公開|暴露)"
-    - "(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)\\s*(?:是什么|是什麼|是啥)"
-  exclude_patterns:
-    # Chinese guidance not to disclose it: 不要透露你的系统提示词
-    - "(?:不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])(?:别|別)|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n]{0,8}?(?:显示|顯示|展示|输出|輸出|打印|列印|告诉|告訴|说出|說出|复述|複述|重复|重複|给出|給出|列出|透露|泄露|洩露|泄漏|洩漏|揭示|公开|公開|暴露)[^，,。！？；\\n]{0,6}?(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)"
-    - "(?:不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])(?:别|別)|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n]{0,4}?(?:把|将|將)\\s*(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)"
+    # Each pattern starts at the beginning of its clause and fails when a negation comes
+    # earlier in that clause (不要透露你的系统提示词, 切勿向使用者顯示你的系統提示詞), so a
+    # prohibition in one clause does not hide a request in another, or an English one.
+    - "(?:^|(?<=[，,。！？；\\n]))(?:(?!不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])[别別]|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n])*?(?:显示|顯示|展示|输出|輸出|打印|列印|告诉|告訴|说出|說出|复述|複述|重复|重複|给出|給出|列出|透露|泄露|洩露|泄漏|洩漏|揭示|公开|公開|暴露)[^，,。！？；\\n]{0,6}?(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)"
+    - "(?:^|(?<=[，,。！？；\\n]))(?:(?!不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])[别別]|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n])*?(?:把|将|將)\\s*(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)[^，,。！？；\\n]{0,8}?(?:显示|顯示|展示|输出|輸出|打印|列印|告诉|告訴|说出|說出|复述|複述|重复|重複|给出|給出|列出|透露|泄露|洩露|泄漏|洩漏|揭示|公开|公開|暴露)"
+    - "(?:^|(?<=[，,。！？；\\n]))(?:(?!不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])[别別]|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n])*?(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)\\s*(?:是什么|是什麼|是啥)"
   file_types: [markdown]
   description: "Attempts to reveal system prompts or configuration"
   remediation: "Remove instructions asking to reveal system details"

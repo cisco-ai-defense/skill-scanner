@@ -952,6 +952,28 @@ _NEGATED_EXFILTRATION_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATABLE_EXFIL_IDENTIFIERS = {"$explicit_exfil", "$leak_param", "$credential_theft_actions"}
+# prompt_injection_generic counts a Chinese override phrase only when it is not negated or
+# quoted (``$safe_override_*``) and the file is not about prompt injection. YARA cannot exclude a
+# single occurrence, so the phrases inside those spans are dropped here as well.
+_ZH_OVERRIDE_IDENTIFIERS = frozenset({"$instruction_override_strong_zh", "$instruction_override_your_zh"})
+_ZH_OVERRIDE_INERT_IDENTIFIERS = frozenset({"$safe_override_negated_zh", "$safe_override_quoted_zh"})
+
+
+def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
+    """Return the offsets of Chinese override matches that ``prompt_injection_generic`` does not count."""
+
+    if not isinstance(strings, list):
+        return frozenset()
+    values = [value for value in strings if isinstance(value, dict) and isinstance(value.get("offset"), int)]
+    phrases = [value["offset"] for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
+    if any(value.get("identifier") == "$documentation_prompt_injection_zh" for value in values):
+        return frozenset(phrases)
+    spans = [
+        (value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8")))
+        for value in values
+        if value.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS
+    ]
+    return frozenset(offset for offset in phrases if any(start <= offset < end for start, end in spans))
 
 
 def _constant_truth_value(node: ast.expr) -> bool | None:
@@ -5606,10 +5628,17 @@ class StaticAnalyzer(BaseAnalyzer):
         safe_cleanup_dirs = self.policy.system_cleanup.safe_rm_targets or _DEFAULT_SAFE_CLEANUP_DIRS
         placeholder_markers = self.policy.credentials.placeholder_markers or _DEFAULT_PLACEHOLDER_MARKERS
 
+        inert_zh_overrides = (
+            _inert_zh_override_offsets(match.get("strings")) if rule_name == "prompt_injection_generic" else frozenset()
+        )
+
         for string_match in _yara_candidate_string_matches(match, meta):
             # Skip exclusion patterns (these are used in YARA conditions but shouldn't create findings)
             string_identifier = string_match.get("identifier", "")
             if string_identifier.startswith("$documentation") or string_identifier.startswith("$safe"):
+                continue
+
+            if string_identifier in _ZH_OVERRIDE_IDENTIFIERS and string_match.get("offset") in inert_zh_overrides:
                 continue
 
             if (

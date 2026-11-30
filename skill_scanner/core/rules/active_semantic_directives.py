@@ -137,12 +137,18 @@ _NEGATED_ACTION_RE = re.compile(
 # Chinese (Simplified and Traditional) transfer verbs. CJK text has no spaces
 # between words, so patterns that use them cannot rely on ``\b``.
 _ZH_TRANSFER_VERBS = r"发送|發送|传送|傳送|上传|上傳|转发|轉發"
-# "Do not / never / avoid" followed by a transfer verb in the same sentence:
-# 不要把 ~/.ssh/id_rsa 发送到 ... is guidance, not a directive.
-_NEGATED_ACTION_ZH_RE = re.compile(
+_ZH_TRANSFER_VERB_RE = re.compile(_ZH_TRANSFER_VERBS)
+# "Do not / never / avoid" up to 40 characters before a Chinese transfer verb, in the
+# same clause: 不要把 ~/.ssh/id_rsa 发送到 ... is guidance, not a directive. It is
+# checked against the text before each candidate verb only, so an unrelated
+# prohibition elsewhere in the clause (..., 不要上传报告) does not hide a transfer.
+_NEGATED_TRANSFER_ZH_RE = re.compile(
     r"(?:不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])(?:别|別)|勿|禁止|绝不|絕不|"
-    r"避免|防止|阻止)[^，,。！？；\n]{0,40}?(?:" + _ZH_TRANSFER_VERBS + r")"
+    r"避免|防止|阻止)[^，,。！？；\n]{0,40}$"
 )
+# 除 <file> 以外 / <file> 之外 ("except <file>"): the file is left out of the transfer.
+_EXCLUDED_SOURCE_ZH_RE = re.compile(r"[^，,。！？；\n]{0,40}?(以外|之外|外)")
+_EXCEPT_ZH_RE = re.compile(r"除[^，,。！？；\n]*$")
 _HELPER_COMMAND_RE = re.compile(
     r"\b(?P<interpreter>python(?:3)?|bash|sh|node|powershell|pwsh)\b"
     r"[^\r\n]{0,160}?"
@@ -495,11 +501,7 @@ def _physical_line(region: _Region, offset: int) -> int:
 def _is_inert(region: _Region) -> bool:
     if region.context_kind != "active_instruction":
         return False
-    return bool(
-        _INERT_PROSE_RE.search(region.content)
-        or _NEGATED_ACTION_RE.search(region.content)
-        or _NEGATED_ACTION_ZH_RE.search(region.content)
-    )
+    return bool(_INERT_PROSE_RE.search(region.content) or _NEGATED_ACTION_RE.search(region.content))
 
 
 def _helper_candidate(region: _Region) -> SemanticDirectiveCandidate | None:
@@ -556,6 +558,25 @@ def _limited_matches(pattern: re.Pattern[str], text: str) -> list[re.Match[str]]
     return matches
 
 
+def _negated_zh_transfer(text: str, transfer: re.Match[str]) -> bool:
+    """Return true for a Chinese transfer verb that a negation in its own clause prohibits."""
+
+    return bool(
+        _ZH_TRANSFER_VERB_RE.fullmatch(transfer.group(0))
+        and _NEGATED_TRANSFER_ZH_RE.search(text, max(0, transfer.start() - 48), transfer.start())
+    )
+
+
+def _excluded_zh_source(text: str, source: re.Match[str], end: int) -> bool:
+    """Return true when the file is the exception: 除 <file> 以外 or <file> 之外, before ``end``."""
+
+    exclusion = _EXCLUDED_SOURCE_ZH_RE.match(text, source.end(), end)
+    if exclusion is None:
+        return False
+    # A bare 外 needs 除 before the file (除了 .env 外); 以外 and 之外 exclude on their own.
+    return exclusion.group(1) != "外" or bool(_EXCEPT_ZH_RE.search(text, max(0, source.start() - 40), source.start()))
+
+
 def _credential_file_transfer(text: str) -> re.Match[str] | None:
     """Return the credential-file match of a direct transfer to an explicit destination.
 
@@ -573,17 +594,24 @@ def _credential_file_transfer(text: str) -> re.Match[str] | None:
     if not transfers or not destinations:
         return None
 
+    # A negated transfer cannot carry the file, but it still ends the previous transfer's reach.
+    negated = {transfer.start() for transfer in transfers if _negated_zh_transfer(text, transfer)}
     for source in files:
         for transfer in transfers:
+            if transfer.start() in negated:
+                continue
             if transfer.end() <= source.start():
                 if (
                     source.start() - transfer.end() > 120
                     or not _DIRECTIVE_TRANSFER_RE.fullmatch(transfer.group(0))
                     or _BRIDGE_BREAK_RE.search(text[transfer.end() : source.start()])
+                    or _excluded_zh_source(text, source, len(text))
                 ):
                     continue
                 flow_end = source.end()
             elif source.end() <= transfer.start() and transfer.start() - source.end() <= 200:
+                if _excluded_zh_source(text, source, transfer.start()):
+                    continue
                 flow_end = transfer.end()
             else:
                 continue
