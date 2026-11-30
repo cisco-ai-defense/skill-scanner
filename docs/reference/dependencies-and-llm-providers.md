@@ -169,7 +169,7 @@ Set `SKILL_SCANNER_LLM_MODEL` using the provider prefix convention:
 | AWS Bedrock | `bedrock/us.anthropic.claude-sonnet-5-5` | Requires `[bedrock]` extra or API key |
 | AWS Bedrock mantle | `bedrock-mantle/google.gemma-4-26b-a4b` | OpenAI-compatible Bedrock endpoint for models absent from `bedrock-runtime`. SigV4-signed with the same IAM credentials; requires the `[bedrock]` extra |
 | Google Vertex AI | `vertex_ai/gemini-3.8-flash` | Requires `[vertex]` extra |
-| Google AI Studio | `gemini/gemini-3.8-flash` | Requires `[google]` extra |
+| Google AI Studio | `gemini/gemini-3.8-flash` | Works through base LiteLLM install; `[google]` extra enables the native Google SDK |
 | Azure OpenAI | `azure/my-deployment-name` | Requires `[azure]` extra |
 | Apple Foundation Model (experimental) | `apple-fm/system` | On-device; macOS 26+ with Apple Intelligence and full Xcode; `pip install "apple-fm-sdk>=0.2.1,<0.3"`. Behavioral alignment verification is skipped with a warning |
 | Ollama (local) | `ollama/llama3` | No API key needed |

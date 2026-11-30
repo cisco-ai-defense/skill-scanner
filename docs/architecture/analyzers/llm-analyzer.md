@@ -123,7 +123,7 @@ analyzer = LLMAnalyzer(model="anthropic/claude-opus-5-5", api_key=key)
 ### OpenAI GPT
 ```python
 analyzer = LLMAnalyzer(model="openai/<model>", api_key=key)
-analyzer = LLMAnalyzer(model="gpt-5.6-sol", api_key=key)
+analyzer = LLMAnalyzer(model="openai/gpt-5.6-sol", api_key=key)
 ```
 
 ### AWS Bedrock
