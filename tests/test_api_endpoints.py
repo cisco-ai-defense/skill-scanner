@@ -964,8 +964,11 @@ class TestScanEndpointLLMUsage:
 
     def test_batch_meta_failure_is_logged(self, client, safe_skill_dir, caplog):
         """Per-skill meta-analysis failures in /scan-batch must be logged, not silently dropped."""
+        private_token = "PRIVATE_TOKEN_DO_NOT_LOG_123"
         failing_meta = MagicMock()
-        failing_meta.analyze_with_findings = AsyncMock(side_effect=RuntimeError("meta boom\nforged line " + "x" * 2000))
+        failing_meta.analyze_with_findings = AsyncMock(
+            side_effect=RuntimeError("meta boom\nforged line " + private_token + "x" * 2000)
+        )
 
         result = MagicMock()
         result.findings = ["original-finding"]
@@ -1001,10 +1004,44 @@ class TestScanEndpointLLMUsage:
         assert status["result"] == {"findings": ["original-finding"]}
 
         [message] = [r.getMessage() for r in caplog.records if "Meta-analysis failed" in r.getMessage()]
-        assert "demo-skill" in message and "RuntimeError" in message and "meta boom" in message
-        # Neither the manifest-controlled name nor the exception text can forge or flood log lines.
+        assert "demo-skill" in message and "RuntimeError" in message
+        assert "meta boom" not in message and private_token not in caplog.text
+        # The manifest-controlled name cannot forge or flood log lines.
         assert "\n" not in message
-        assert len(message) < 800
+        assert len(message) < 300
+
+    def test_batch_meta_outer_failure_omits_private_error_text(self, client, safe_skill_dir, caplog):
+        """A failure outside the per-skill handler must not expose exception text."""
+        private_token = "PRIVATE_TOKEN_DO_NOT_LOG_OUTER"
+
+        class FailingResults:
+            def __iter__(self):
+                raise RuntimeError(f"request failed with {private_token}")
+
+        report = MagicMock()
+        report.scan_results = FailingResults()
+        report.to_dict.return_value = {"findings": []}
+        scanner = MagicMock()
+        scanner.scan_directory.return_value = report
+
+        with (
+            patch("skill_scanner.api.router._create_api_scanner", return_value=scanner),
+            patch("skill_scanner.api.router._build_api_meta_analyzer", return_value=MagicMock()),
+            patch("skill_scanner.api.router._recompute_report_summary"),
+            caplog.at_level("WARNING", logger="skill_scanner.api"),
+        ):
+            response = client.post(
+                "/scan-batch",
+                json={"skills_directory": str(safe_skill_dir.parent), "use_llm": False, "enable_meta": True},
+            )
+            assert response.status_code == 200
+            time.sleep(1)
+            status = client.get(f"/scan-batch/{response.json()['scan_id']}").json()
+
+        assert status["status"] == "completed"
+        [message] = [r.getMessage() for r in caplog.records if "Batch meta-analysis failed" in r.getMessage()]
+        assert "RuntimeError" in message
+        assert "request failed" not in message and private_token not in caplog.text
 
     def test_virustotal_without_key_returns_400(self, client, safe_skill_dir):
         """Test that VirusTotal without API key returns 400."""
