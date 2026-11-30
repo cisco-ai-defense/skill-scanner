@@ -2186,6 +2186,16 @@ rules:
       enabled: true
     description: "Meta analysis detected a previously unreported supply-chain threat"
 
+  AIDEFENSE_ANALYSIS_FAILED:
+    source: python
+    analyzer: aidefense
+    category: policy_violation
+    taxonomy: not_applicable
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "AI Defense could not inspect content, so the scan result is incomplete"
+
   AIDEFENSE_BLOCKED:
     source: python
     analyzer: aidefense
