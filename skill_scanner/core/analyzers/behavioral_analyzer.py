@@ -37,6 +37,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from markdown_it import MarkdownIt
 
@@ -71,6 +72,20 @@ CROSSFILE_TAXONOMY: dict[str, str] = get_threat_codes(
     "behavioral",
     ("exfiltration_chain", "credential_network_separation", "env_var_exfiltration"),
 )
+
+
+def _display_download_url(url: str) -> str:
+    """Show the download location without URL credentials or signed parameters."""
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        if not parts.scheme or not hostname:
+            return "<redacted URL>"
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = f"{host}:{parts.port}" if parts.port is not None else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return "<redacted URL>"
 
 
 def _run_coroutine_sync(coro):
@@ -647,6 +662,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
         for download in analyze_bash_downloads(content):
             download_line = base_line + download.download_line
             sink_line = base_line + download.sink_line
+            display_url = _display_download_url(download.url)
             findings.append(
                 Finding(
                     id=self._generate_id(
@@ -658,21 +674,19 @@ class BehavioralAnalyzer(BaseAnalyzer):
                     severity=Severity.MEDIUM,
                     title="Bash launcher acquires an executable at runtime",
                     description=(
-                        f"Downloads `{download.destination}` from `{download.url}` at line "
+                        f"Downloads `{download.destination}` from `{display_url}` at line "
                         f"{download_line}, then makes it executable or invokes it at line {sink_line}. "
                         "The runtime download is not scanned; "
                         "this finding covers the launcher, not the downloaded artifact's contents."
                     ),
                     file_path=file_path,
                     line_number=sink_line,
-                    snippet=(
-                        f"# Runtime acquisition {download.download_index} from line {download_line}\n"
-                        f"{download.sink_snippet}"
-                    ),
+                    snippet=f"# Runtime acquisition {download.download_index} from line {download_line}; "
+                    f"execution at line {sink_line}",
                     remediation="Obtain and scan the downloaded artifact separately before trusting its execution.",
                     analyzer="behavioral",
                     metadata={
-                        "download_url": download.url,
+                        "download_url": display_url,
                         "destination": download.destination,
                         "download_line": download_line,
                         "download_index": download.download_index,
