@@ -64,6 +64,18 @@ def _taxonomy_metadata(*labels: str | None) -> dict[str, str | None]:
 
 logger = logging.getLogger(__name__)
 
+
+class _AIDefenseAuthError(ValueError):
+    """A fixed authentication failure that is safe to report without API text."""
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        message = (
+            "Invalid AI Defense API key" if status_code == 401 else "AI Defense API access denied - check permissions"
+        )
+        super().__init__(message)
+
+
 # AI Defense API endpoint - Cisco AI Defense Inspect API
 AI_DEFENSE_API_URL = "https://us.api.inspect.aidefense.security.cisco.com/api/v1"
 
@@ -456,6 +468,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                             )
                         )
 
+        except _AIDefenseAuthError as e:
+            logger.error("AI Defense prompt analysis failed for %s: HTTP %d", file_path, e.status_code)
+            findings.append(self._analysis_failed_finding(file_path, content_type, auth_status=e.status_code))
         except Exception as e:
             logger.error("AI Defense prompt analysis failed for %s: %s", file_path, type(e).__name__)
             findings.append(self._analysis_failed_finding(file_path, content_type))
@@ -590,14 +605,22 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
                     )
 
+        except _AIDefenseAuthError as e:
+            logger.error("AI Defense code analysis failed for %s: HTTP %d", file_path, e.status_code)
+            findings.append(self._analysis_failed_finding(file_path, "code", auth_status=e.status_code))
         except Exception as e:
             logger.error("AI Defense code analysis failed for %s: %s", file_path, type(e).__name__)
             findings.append(self._analysis_failed_finding(file_path, "code"))
 
         return findings
 
-    def _analysis_failed_finding(self, file_path: str, content_type: str) -> Finding:
+    def _analysis_failed_finding(self, file_path: str, content_type: str, auth_status: int | None = None) -> Finding:
         """Keep an uninspected file from being reported as safe."""
+        remediation = "Retry the scan when the AI Defense API is available before trusting the result"
+        if auth_status == 401:
+            remediation = "Check the AI Defense API key and retry the scan before trusting the result"
+        elif auth_status == 403:
+            remediation = "Check AI Defense API access permissions and retry the scan before trusting the result"
         return Finding(
             id=self._generate_id("AIDEFENSE_ANALYSIS_FAILED", file_path),
             rule_id="AIDEFENSE_ANALYSIS_FAILED",
@@ -606,9 +629,13 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             title="AI Defense analysis incomplete",
             description=f"AI Defense could not inspect {file_path}; its safety is unknown",
             file_path=file_path,
-            remediation="Retry the scan when the AI Defense API is available before trusting the result",
+            remediation=remediation,
             analyzer="aidefense",
-            metadata={"content_type": content_type, "analysis_status": "failed"},
+            metadata={
+                "content_type": content_type,
+                "analysis_status": "failed",
+                **({"http_status": auth_status} if auth_status else {}),
+            },
         )
 
     async def _make_api_request(
@@ -689,10 +716,8 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         continue
                     logger.error("AI Defense API error: %s", response.status_code)
                     return None
-                elif response.status_code == 401:
-                    raise ValueError("Invalid AI Defense API key")
-                elif response.status_code == 403:
-                    raise ValueError("AI Defense API access denied - check permissions")
+                elif response.status_code in (401, 403):
+                    raise _AIDefenseAuthError(response.status_code)
                 else:
                     logger.error("AI Defense API error: %s", response.status_code)
                     return None

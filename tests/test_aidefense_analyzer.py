@@ -420,6 +420,28 @@ class TestAPIRequestHandling:
         assert "secret-exception-token" not in caplog.text
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,remediation", [(401, "API key"), (403, "access permissions")])
+    @pytest.mark.parametrize("content_kind", ["prompt", "code"])
+    @patch("httpx.AsyncClient.post")
+    async def test_auth_failure_keeps_safe_reason(self, mock_post, content_kind, status, remediation, caplog):
+        analyzer = AIDefenseAnalyzer(api_key="test-key", max_retries=1)
+        mock_post.return_value = MagicMock(status_code=status, text="secret-response-token")
+
+        if content_kind == "prompt":
+            findings = await analyzer._analyze_prompt_content(
+                "Inspect this instruction", "test-skill", "SKILL.md", "skill_instructions"
+            )
+        else:
+            findings = await analyzer._analyze_code_content("print('hello')", "test-skill", "script.py", "python")
+
+        assert len(findings) == 1
+        assert findings[0].rule_id == "AIDEFENSE_ANALYSIS_FAILED"
+        assert findings[0].metadata["http_status"] == status
+        assert remediation in findings[0].remediation
+        assert f"HTTP {status}" in caplog.text
+        assert "secret-response-token" not in caplog.text
+
+    @pytest.mark.asyncio
     @patch("httpx.AsyncClient.post")
     async def test_handles_unauthorized(self, mock_post):
         """Test handling of unauthorized response (401)."""
