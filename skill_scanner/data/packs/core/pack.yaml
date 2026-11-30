@@ -651,6 +651,16 @@ rules:
       enabled: true
     description: "Generic prompt injection patterns"
 
+  PROMPT_INJECTION_ANALYSIS_INCOMPLETE:
+    source: python
+    analyzer: static
+    category: policy_violation
+    taxonomy: not_applicable
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Chinese prompt-injection analysis exceeded its bounded YARA rescan work limit"
+
   YARA_indirect_prompt_injection_generic:
     source: yara
     category: transitive_trust_abuse
