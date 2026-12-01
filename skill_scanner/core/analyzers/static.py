@@ -4862,13 +4862,16 @@ class StaticAnalyzer(BaseAnalyzer):
             )
 
         # Track which files have been scanned
-        scanned_files = {skill_md_key}
+        scanned_files: set[str] = set()
         # Scan ALL files, not just scripts
         for skill_file in skill.files:
-            file_key = os.path.normcase(skill_file.relative_path)
-            if file_key in scanned_files:
+            # SKILL.md was scanned above; only the manifest check is case-folded, so
+            # archive members whose names differ only by case are still each scanned.
+            if os.path.normcase(skill_file.relative_path) == skill_md_key:
                 continue
-            scanned_files.add(file_key)
+            if skill_file.relative_path in scanned_files:
+                continue
+            scanned_files.add(skill_file.relative_path)
 
             if skill_file.file_type == "binary":
                 # For binary files, scan with YARA directly on disk.

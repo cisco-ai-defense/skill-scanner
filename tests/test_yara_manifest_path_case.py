@@ -107,3 +107,29 @@ def test_loaded_skill_reports_each_yara_match_once(tmp_path: Path, analyzer: Sta
     skill = SkillLoader().load_skill(skill_dir)
 
     assert _hits(analyzer, skill) == [("SKILL.md", 3)]
+
+
+def test_archive_members_differing_only_by_case_are_each_scanned(
+    tmp_path: Path, analyzer: StaticAnalyzer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Case folding applies to the manifest check only, not to every relative path."""
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    members = []
+    benign = "# Notes\n\nNothing to see here.\n"
+    for name, text in (("Notes.md", benign), ("notes.md", _BODY)):
+        disk = tmp_path / f"member-{len(members)}.md"
+        disk.write_text(text, encoding="utf-8")
+        members.append(
+            SkillFile(
+                path=disk,
+                relative_path=f"assets/bundle.zip!/{name}",
+                file_type="markdown",
+                content=text,
+                size_bytes=len(text.encode()),
+                extracted_from="assets/bundle.zip",
+                archive_depth=1,
+            )
+        )
+    skill = _skill(tmp_path, members)
+
+    assert ("assets/bundle.zip!/notes.md", 3) in _hits(analyzer, skill)
