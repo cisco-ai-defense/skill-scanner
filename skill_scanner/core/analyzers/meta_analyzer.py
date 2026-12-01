@@ -219,6 +219,62 @@ def _stable_request_error_code(error: Exception, *, repair: bool) -> str:
     return f"{prefix}_RUNTIME_FAILED"
 
 
+_BEDROCK_META_OMIT_KEYWORDS = frozenset(
+    {
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minimum",
+        "maximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        # Meta's allOf branches use if/then/contains, which Bedrock does not support.
+        "allOf",
+    }
+)
+_BEDROCK_META_ALLOWED_KEYWORDS = frozenset(
+    {"type", "additionalProperties", "required", "properties", "enum", "items", "anyOf", "pattern"}
+)
+
+
+def _bedrock_meta_schema_subset(schema: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the Bedrock-supported Meta schema subset, checking every nested schema."""
+
+    unexpected = schema.keys() - _BEDROCK_META_ALLOWED_KEYWORDS - _BEDROCK_META_OMIT_KEYWORDS
+    if unexpected:
+        raise ValueError(f"Unsupported Bedrock Meta schema keywords: {sorted(unexpected)}")
+
+    result: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _BEDROCK_META_OMIT_KEYWORDS:
+            continue
+        if key == "properties":
+            result[key] = {name: _bedrock_meta_schema_subset(child) for name, child in value.items()}
+        elif key == "items":
+            result[key] = _bedrock_meta_schema_subset(value)
+        elif key == "anyOf":
+            result[key] = [_bedrock_meta_schema_subset(child) for child in value]
+        else:
+            result[key] = value
+
+    if result.get("type") == "object" and result.get("additionalProperties") is not False:
+        raise ValueError("Bedrock Meta object schemas must set additionalProperties to false")
+    return result
+
+
+def _bedrock_meta_response_format() -> dict[str, Any]:
+    """Return a Bedrock-compatible copy of Meta's strict response schema.
+
+    The downstream Meta contract still enforces the bounds and conditional
+    relationships omitted from Bedrock's constrained-decoding subset.
+    """
+
+    fmt = _ollama_meta_response_format()
+    fmt["json_schema"]["schema"] = _bedrock_meta_schema_subset(fmt["json_schema"]["schema"])
+    return fmt
+
+
 def _ollama_meta_response_format() -> dict[str, Any]:
     """Return the closed JSON schema used by the local Meta model."""
 
@@ -880,6 +936,9 @@ class MetaAnalyzer(BaseAnalyzer):
             getattr(self.provider_config, "use_bedrock_mantle", False) is True
             or (self.model and self.model.lower().startswith("bedrock-mantle/"))
         )
+        # A model/region that rejects the Meta schema will reject it again for
+        # every batch, so remember the fallback for this analyzer instance.
+        self._bedrock_meta_schema_supported = True
         self.is_ollama = bool(self.model and self.model.lower().startswith("ollama/"))
         if self.is_ollama:
             self.base_url = resolve_ollama_base_url(self.base_url)
@@ -2022,6 +2081,14 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             # LiteLLM translates this to Ollama's ``think=false`` option.
             api_params["reasoning_effort"] = "none"
             api_params["response_format"] = _ollama_meta_response_format()
+        elif (
+            str(self.model).lower().startswith("bedrock/")
+            and not self.is_bedrock_mantle
+            and self._bedrock_meta_schema_supported
+        ):
+            # Without a schema Bedrock models often return malformed ``missed_threats``
+            # entries, which the contract check rejects and (non-Ollama) never repairs.
+            api_params["response_format"] = _bedrock_meta_response_format()
 
         if self.llm_user and supports_openai_user_param(self.model, self.provider):
             api_params["user"] = self.llm_user
@@ -2087,7 +2154,8 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         # Retry logic with exponential backoff
         last_exception = None
         completion = acompletion or _get_litellm_acompletion(local_only=bool(self.is_ollama))
-        for attempt in range(self.max_retries):
+        attempt = 0
+        while attempt < self.max_retries:
             try:
                 response = await completion(**api_params, drop_params=True)
                 _add_token_usage(self._llm_usage, _extract_token_usage(response))
@@ -2118,6 +2186,21 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 last_exception = e
                 error_msg = str(e).lower()
 
+                if (
+                    api_params.get("response_format") is not None
+                    and not self.is_ollama
+                    and ("output_config.format" in error_msg or "response_format" in error_msg)
+                ):
+                    # This model/region rejects structured output: degrade to the
+                    # previous unconstrained request instead of failing the batch.
+                    logger.warning(
+                        "Meta-analysis structured output rejected (%s), retrying without it",
+                        type(e).__name__,
+                    )
+                    api_params.pop("response_format", None)
+                    self._bedrock_meta_schema_supported = False
+                    continue
+
                 is_retryable = any(
                     keyword in error_msg
                     for keyword in [
@@ -2135,8 +2218,13 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
 
                 if attempt < self.max_retries - 1 and is_retryable:
                     delay = (2**attempt) * 1.0
-                    logger.warning("Meta-analysis LLM request failed (attempt %d): %s", attempt + 1, e)
+                    logger.warning(
+                        "Meta-analysis LLM request failed (attempt %d): %s",
+                        attempt + 1,
+                        type(e).__name__,
+                    )
                     await asyncio.sleep(delay)
+                    attempt += 1
                 else:
                     if last_exception is not None:
                         raise last_exception
