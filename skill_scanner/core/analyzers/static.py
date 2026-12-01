@@ -4831,18 +4831,19 @@ class StaticAnalyzer(BaseAnalyzer):
 
         # Scan SKILL.md instruction body, then the frontmatter description and
         # when_to_use fields that agents load into context before invocation.
-        yara_matches = self.yara_scanner.scan_content(skill.instruction_body, "SKILL.md")
+        manifest_views = [(skill.instruction_body, max(0, skill.instruction_body_line_offset))]
         frontmatter_view = _frontmatter_text_view(skill)
         if frontmatter_view:
-            yara_matches = [*yara_matches, *self.yara_scanner.scan_content(frontmatter_view, "SKILL.md")]
-        for match in yara_matches:
-            rule_name = match.get("rule_name", "")
-            if not self._is_rule_enabled(rule_name):
-                continue
-            # embedded_shebang_in_binary only applies to binary files, not text
-            if rule_name == "embedded_shebang_in_binary":
-                continue
-            findings.extend(self._create_findings_from_yara_match(match, skill))
+            manifest_views.append((frontmatter_view, 0))
+        for content, line_offset in manifest_views:
+            for match in self.yara_scanner.scan_content(content, "SKILL.md"):
+                rule_name = match.get("rule_name", "")
+                if not self._is_rule_enabled(rule_name):
+                    continue
+                # embedded_shebang_in_binary only applies to binary files, not text
+                if rule_name == "embedded_shebang_in_binary":
+                    continue
+                findings.extend(self._create_findings_from_yara_match(match, skill, line_offset=line_offset))
 
         # Use policy-defined rule scoping (org-customisable)
         _SKILLMD_AND_SCRIPTS_ONLY = self.policy.rule_scoping.skillmd_and_scripts_only
@@ -5592,7 +5593,7 @@ class StaticAnalyzer(BaseAnalyzer):
         return findings
 
     def _create_findings_from_yara_match(
-        self, match: dict[str, Any], skill: Skill, file_content: str | None = None
+        self, match: dict[str, Any], skill: Skill, file_content: str | None = None, *, line_offset: int = 0
     ) -> list[Finding]:
         """Convert YARA match to Finding objects."""
         findings = []
@@ -5739,7 +5740,10 @@ class StaticAnalyzer(BaseAnalyzer):
                     if cyrillic_cjk_pattern and len(matched_data) < cyrillic_cjk_min:
                         continue
 
-            finding_id = self._generate_finding_id(f"YARA_{rule_name}", f"{file_path}:{string_match['line_number']}")
+            line_number = string_match["line_number"]
+            if line_number > 0:
+                line_number += line_offset
+            finding_id = self._generate_finding_id(f"YARA_{rule_name}", f"{file_path}:{line_number}")
 
             description = meta.get("description", f"YARA rule {rule_name} matched")
             threat_type = meta.get("threat_type", "SECURITY THREAT")
@@ -5753,7 +5757,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     title=f"{threat_type} detected by YARA",
                     description=f"{description}: {string_match['matched_data'][:100]}",
                     file_path=file_path,
-                    line_number=string_match["line_number"],
+                    line_number=line_number,
                     snippet=string_match["line_content"],
                     remediation=f"Review and remove {threat_type.lower()} pattern",
                     analyzer="static",

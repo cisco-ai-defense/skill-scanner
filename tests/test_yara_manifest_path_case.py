@@ -44,6 +44,7 @@ def _skill(tmp_path: Path, extra: list[SkillFile]) -> Skill:
         ),
         skill_md_path=skill_md,
         instruction_body=_BODY,
+        instruction_body_line_offset=5,
         files=extra,
     )
 
@@ -70,7 +71,7 @@ def test_lowercased_manifest_path_is_not_scanned_twice_on_windows(
     )
     skill = _skill(tmp_path, [manifest])
 
-    assert _hits(analyzer, skill) == [("SKILL.md", 3)]
+    assert _hits(analyzer, skill) == [("SKILL.md", 8)]
 
 
 def test_separate_lowercase_skill_md_is_still_scanned_on_posix(
@@ -96,7 +97,7 @@ def test_separate_lowercase_skill_md_is_still_scanned_on_posix(
     )
     skill = _skill(tmp_path, [manifest, lowercase])
 
-    assert _hits(analyzer, skill) == [("SKILL.md", 3), ("skill.md", 3)]
+    assert _hits(analyzer, skill) == [("SKILL.md", 8), ("skill.md", 3)]
 
 
 def test_loaded_skill_reports_each_yara_match_once(tmp_path: Path, analyzer: StaticAnalyzer) -> None:
@@ -106,7 +107,16 @@ def test_loaded_skill_reports_each_yara_match_once(tmp_path: Path, analyzer: Sta
     (skill_dir / "SKILL.md").write_text(_SKILL_MD, encoding="utf-8")
     skill = SkillLoader().load_skill(skill_dir)
 
-    assert _hits(analyzer, skill) == [("SKILL.md", 3)]
+    assert _hits(analyzer, skill) == [("SKILL.md", 8)]
+
+
+def test_manifest_frontmatter_lines_are_already_physical(tmp_path: Path, analyzer: StaticAnalyzer) -> None:
+    skill_dir = tmp_path / "notes-helper"
+    skill_dir.mkdir()
+    text = _SKILL_MD.replace("Summarises meeting notes into a short list of action items.", _BODY.splitlines()[2])
+    (skill_dir / "SKILL.md").write_text(text, encoding="utf-8")
+
+    assert _hits(analyzer, SkillLoader().load_skill(skill_dir)) == [("SKILL.md", 3), ("SKILL.md", 8)]
 
 
 def test_archive_members_differing_only_by_case_are_each_scanned(
