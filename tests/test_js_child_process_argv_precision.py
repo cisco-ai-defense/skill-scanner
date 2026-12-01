@@ -46,6 +46,7 @@ def _hits(tmp_path: Path, script: str) -> list:
         _IMPORT + 'execFile("git", ["status"], async (err, out) => write(out));\n',
         _IMPORT + 'execFile("git", ["status"], function callback(err, out) { write(out); });\n',
         _IMPORT + 'const bin = "git";\nexecFile(bin, ["status"]);\nexecFile(bin, ["version"]);\n',
+        _IMPORT + 'const bin = "git"\nexecFile(bin, ["status"])\n',
     ],
 )
 def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) -> None:
@@ -72,6 +73,7 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         _IMPORT + 'execFile("ls", [dir], options);\n',
         _IMPORT + 'execFile("git", ["status"], (options));\n',
         _IMPORT + 'execFile("git", ["status"], async);\n',
+        _IMPORT + 'execFile("git", ["status"], { __proto__: defaults });\n',
         _IMPORT + 'const bin = "git" + suffix;\nexecFile(bin, ["status"]);\n',
         _IMPORT + 'const args = [] || options;\nexecFile("git", args);\n',
         _IMPORT + 'execFile("ls", options);\n',

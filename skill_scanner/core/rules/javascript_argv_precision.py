@@ -57,7 +57,9 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
     if argument[0].value != "{" or _closing_bracket(argument, 0) != len(argument) - 1:
         return False
     entries = _arguments(argument, 0)
-    return entries is not None and all(entry[0].value not in {".", "["} for entry in entries)
+    return entries is not None and all(
+        entry[0].value not in {".", "[", "__proto__"} and "\\" not in entry[0].value for entry in entries
+    )
 
 
 def _is_direct_executable(name: str) -> bool:
@@ -102,8 +104,19 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, Ja
             end = _closing_bracket(tokens, first)
         else:
             continue
-        if end is not None and (end + 1 == len(tokens) or tokens[end + 1].value in {";", ",", "}"}):
-            constants[name.value] = (index, literal)
+        if end is None:
+            continue
+        if end + 1 < len(tokens):
+            following = tokens[end + 1]
+            statement_boundary = following.kind == "punctuation" and following.value in {";", ",", "}"}
+            automatic_semicolon = (
+                following.kind == "identifier"
+                and following.line > tokens[end].line
+                and following.value not in {"in", "instanceof", "as", "satisfies"}
+            )
+            if not statement_boundary and not automatic_semicolon:
+                continue
+        constants[name.value] = (index, literal)
     return constants
 
 
