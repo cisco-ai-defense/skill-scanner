@@ -181,7 +181,8 @@ def test_adjudicator_uses_runcrate_adapter_and_endpoint() -> None:
     assert kwargs["api_base"] == RUNCRATE_BASE_URL
 
 
-def test_alignment_client_uses_shared_runcrate_provider_config() -> None:
+@pytest.mark.asyncio
+async def test_alignment_client_uses_shared_runcrate_provider_config() -> None:
     """The behavioral alignment client must resolve the Runcrate key and endpoint via ProviderConfig."""
     with patch.dict(os.environ, {}, clear=True):
         client = AlignmentLLMClient(
@@ -189,9 +190,18 @@ def test_alignment_client_uses_shared_runcrate_provider_config() -> None:
             api_key="test-key",
         )
 
-    assert client._provider_config is not None
-    assert client._provider_config.is_runcrate
-    assert client._api_key == "test-key"
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content="{}"))]
+    with patch(
+        "skill_scanner.core.analyzers.behavioral.alignment.alignment_llm_client.acompletion",
+        new_callable=AsyncMock,
+        return_value=response,
+    ) as mock_acompletion:
+        assert await client._make_llm_request("test") == "{}"
+    kwargs = mock_acompletion.call_args.kwargs
+    assert kwargs["model"] == f"openai/{DEFAULT_MODEL}"
+    assert kwargs["api_key"] == "test-key"
+    assert kwargs["api_base"] == RUNCRATE_BASE_URL
 
 
 @pytest.mark.parametrize(
@@ -227,6 +237,22 @@ def test_runcrate_rejects_local_selection(model: str, provider: str, message: st
 def test_local_remote_conflict_is_rejected_before_endpoint_selection(model: str, provider: str) -> None:
     """Every local/remote provider and model combination fails before a route is chosen."""
     with pytest.raises(ValueError, match="cannot be combined"):
+        ProviderConfig(model=model, provider=provider, api_key="test-key")
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [
+        ("orcarouter/test-model", "runcrate"),
+        (f"runcrate/{DEFAULT_MODEL}", "orcarouter"),
+        ("bedrock-mantle/test-model", "runcrate"),
+        (f"runcrate/{DEFAULT_MODEL}", "bedrock-mantle"),
+        ("openrouter/test-model", "runcrate"),
+        (f"runcrate/{DEFAULT_MODEL}", "openrouter"),
+    ],
+)
+def test_runcrate_rejects_competing_remote_route(model: str, provider: str) -> None:
+    with pytest.raises(ValueError, match="Conflicting remote provider selection"):
         ProviderConfig(model=model, provider=provider, api_key="test-key")
 
 

@@ -229,6 +229,10 @@ class ProviderConfig:
         # selected, so skill content cannot reach a remote service when the
         # caller chose a local model.
         self._reject_local_remote_conflict()
+        if self.is_runcrate and (
+            self.is_orcarouter or self.is_bedrock_mantle or self.is_openrouter or self.provider == "openrouter"
+        ):
+            raise ValueError("Conflicting remote provider selection: Runcrate cannot be combined with another route")
         self.is_gpt5 = "gpt-5" in model_lower
 
         if self.is_ollama:
