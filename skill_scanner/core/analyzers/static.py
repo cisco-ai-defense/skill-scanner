@@ -4937,16 +4937,16 @@ class StaticAnalyzer(BaseAnalyzer):
 
         # Scan SKILL.md instruction body, then the frontmatter description and
         # when_to_use fields that agents load into context before invocation.
-        yara_matches = [
+        manifest_matches = [
             (match, skill.instruction_body)
             for match in self.yara_scanner.scan_content(skill.instruction_body, "SKILL.md")
         ]
         frontmatter_view = _frontmatter_text_view(skill)
         if frontmatter_view:
-            yara_matches.extend(
+            manifest_matches.extend(
                 (match, frontmatter_view) for match in self.yara_scanner.scan_content(frontmatter_view, "SKILL.md")
             )
-        for match, matched_content in yara_matches:
+        for match, matched_content in manifest_matches:
             rule_name = match.get("rule_name", "")
             if not self._is_rule_enabled(rule_name):
                 continue

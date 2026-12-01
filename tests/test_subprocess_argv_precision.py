@@ -128,12 +128,12 @@ def test_process_environment_changes_keep_finding(command_rule, environment_chan
 
 
 def test_malformed_source_keeps_regex_finding(command_rule):
-    source = 'import subprocess\nsubprocess.run(["gh", f"repos/{repo}"])\nif (\n'
+    source = 'import subprocess\nsubprocess.run(["gh", "api", f"repos/{repo}"])\nif (\n'
     assert command_rule.scan_content(source, "scripts/main.py")
 
 
 def test_source_and_ast_limits_keep_regex_finding(command_rule, monkeypatch):
-    source = 'import subprocess\nsubprocess.run(["gh", f"repos/{repo}"])\n'
+    source = 'import subprocess\nsubprocess.run(["gh", "api", f"repos/{repo}"])\n'
     monkeypatch.setattr(rule_patterns, "_MAX_SUBPROCESS_SOURCE_BYTES", 20)
     assert command_rule.scan_content(source, "scripts/main.py")
     monkeypatch.setattr(rule_patterns, "_MAX_SUBPROCESS_SOURCE_BYTES", 1024 * 1024)
