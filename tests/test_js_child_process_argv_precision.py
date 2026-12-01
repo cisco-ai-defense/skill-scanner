@@ -1,0 +1,96 @@
+# Copyright 2026 Cisco Systems, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""``COMMAND_INJECTION_JS_CHILD_PROCESS`` severity follows the call site, not the import."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from skill_scanner.core.analyzers.static import StaticAnalyzer
+from skill_scanner.core.loader import SkillLoader
+from skill_scanner.core.models import Severity
+
+_IMPORT = 'import { execFile } from "node:child_process";\n'
+
+
+def _hits(tmp_path: Path, script: str) -> list:
+    skill_dir = tmp_path / "skill"
+    (skill_dir / "scripts").mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: argv-precision\ndescription: argv precision fixture\n---\n\nUse [it](scripts/tool.mjs).\n",
+        encoding="utf-8",
+    )
+    (skill_dir / "scripts" / "tool.mjs").write_text(script, encoding="utf-8")
+    findings = StaticAnalyzer(use_yara=False).analyze(SkillLoader().load_skill(skill_dir))
+    return [item for item in findings if item.rule_id == "COMMAND_INJECTION_JS_CHILD_PROCESS"]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        _IMPORT,
+        _IMPORT + 'execFile("curl", ["--silent", url]);\n',
+        _IMPORT + 'execFile("git", ["status"], { windowsHide: true }, (error, out) => done(out));\n',
+        _IMPORT
+        + 'import { promisify } from "node:util";\n'
+        + 'const execFileAsync = promisify(execFile);\nconst executable = "curl";\n'
+        + 'const args = ["--output", bodyPath, url];\nawait execFileAsync(executable, args, { windowsHide: true });\n',
+        'const { execFileSync } = require("child_process");\nexecFileSync("unzip", ["-p", source]);\n',
+        'const cp = require("node:child_process");\ncp.execFile("curl", [url]);\n',
+        'import { spawn } from "node:child_process";\nspawn("git", ["status"]);\n',
+        'import * as cp from "node:child_process";\ncp.spawn("git", ["status"]);\n',
+        'const { spawnSync: run } = require("child_process");\nrun("git", ["status"]);\n',
+        _IMPORT + 'execFile("git", ["status"], async (err, out) => write(out));\n',
+        _IMPORT + 'execFile("git", ["status"], function callback(err, out) { write(out); });\n',
+        _IMPORT + 'const bin = "git";\nexecFile(bin, ["status"]);\nexecFile(bin, ["version"]);\n',
+        _IMPORT + 'const bin = "git"\nexecFile(bin, ["status"])\n',
+    ],
+)
+def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) -> None:
+    hits = _hits(tmp_path, script)
+
+    assert hits
+    assert {item.severity for item in hits} == {Severity.LOW}
+    assert {item.title for item in hits} == {"child_process argv execution without a shell (review)"}
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "const cp = require('child_process');\ncp.exec(input);\n",
+        "const cp = require('child_process');\ncp.execSync(input);\n",
+        "require('child_process').exec(input);\n",
+        "const { exec } = require('child_process');\nexec(input);\n",
+        "const { exec: run } = require('child_process');\nrun(input);\n",
+        'import { exec as run } from "child_process";\nrun(input);\n',
+        'import * as cp from "node:child_process";\ncp.exec(input);\n',
+        'import cp from "node:child_process";\ncp.exec(input);\n',
+        'import { spawn } from "node:child_process";\nspawn("ls", [dir], { shell: true });\n',
+        _IMPORT + 'execFile("ls", [dir], { shell: true });\n',
+        _IMPORT + 'execFile("ls", [dir], options);\n',
+        _IMPORT + 'execFile("git", ["status"], (options));\n',
+        _IMPORT + 'execFile("git", ["status"], async);\n',
+        _IMPORT + 'execFile("git", ["status"], { __proto__: defaults });\n',
+        _IMPORT + 'const bin = "git" + suffix;\nexecFile(bin, ["status"]);\n',
+        _IMPORT + 'const args = [] || options;\nexecFile("git", args);\n',
+        _IMPORT + 'execFile("ls", options);\n',
+        _IMPORT + 'execFile("ls", [dir], { ...options });\n',
+        _IMPORT + 'execFile("sh", ["-c", input]);\n',
+        _IMPORT + 'execFile("C:\\\\Windows\\\\System32\\\\cmd.exe", ["/c", input]);\n',
+        _IMPORT + 'execFile("python3.12", ["-c", input]);\n',
+        _IMPORT + "execFile(binary, [input]);\n",
+        _IMPORT + 'const bin = "ls";\nfunction run(bin) { execFile(bin, []); }\n',
+        _IMPORT + "export { execFile };\n",
+        _IMPORT + "helpers.register(execFile);\n",
+        _IMPORT + "const out = `${execFile(input, [])}`;\n",
+        'export { exec } from "node:child_process";\n',
+    ],
+)
+def test_shell_capable_or_unproven_use_stays_critical(tmp_path: Path, script: str) -> None:
+    hits = _hits(tmp_path, script)
+
+    assert hits
+    assert {item.severity for item in hits} == {Severity.CRITICAL}
