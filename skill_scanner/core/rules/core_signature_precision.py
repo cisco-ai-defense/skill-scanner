@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 from ..models import Finding, Severity, Skill
 from ..static_analysis.url_classifier import classify_url, extract_urls
+from .javascript_argv_precision import child_process_use_is_shell_free
 
 CORE_PRECISION_RULE_IDS = frozenset(
     {
@@ -50,6 +51,8 @@ _JS_PROCESS_CALL_RE = re.compile(
     r"(?P<api>exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\s*\("
 )
 _JS_PROCESS_IMPORT_RE = re.compile(r"\b(?:child_process|node:child_process)\b")
+_JS_CHILD_PROCESS_IMPORT_LINE_RE = re.compile(r"""(?:\bfrom\s+|\brequire\s*\(\s*)['"](?:node:)?child_process['"]""")
+_JS_SOURCE_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
 _JS_WRITE_OPERATIONS = frozenset({"writeFile", "writeFileSync", "createWriteStream", "appendFile", "appendFileSync"})
 _JS_SENSITIVE_PATH_RE = re.compile(
     r"(?i)(?:"
@@ -872,6 +875,20 @@ def _annotate_retained_candidate(finding: Finding, decision: CorePrecisionDecisi
         facts["destination_class"] = decision.destination_class
 
 
+def _is_shell_free_child_process_import(finding: Finding, files: dict[str, Any]) -> bool:
+    """Whether an import-line match belongs to a file that never reaches a shell."""
+
+    if finding.rule_id != "COMMAND_INJECTION_JS_CHILD_PROCESS":
+        return False
+    path = Path(finding.file_path or "")
+    skill_file = files.get(path.as_posix())
+    if skill_file is None or path.suffix.lower() not in _JS_SOURCE_SUFFIXES:
+        return False
+    if not _JS_CHILD_PROCESS_IMPORT_LINE_RE.search(finding.snippet or ""):
+        return False
+    return child_process_use_is_shell_free(skill_file.read_content())
+
+
 def refine_core_signature_findings(
     skill: Skill,
     findings: list[Finding],
@@ -884,6 +901,8 @@ def refine_core_signature_findings(
     unreferenced = {Path(path).as_posix() for path in unreferenced_scripts}
     refined: list[Finding] = []
     for finding in findings:
+        if _is_shell_free_child_process_import(finding, files):
+            continue
         if finding.rule_id not in CORE_PRECISION_RULE_IDS:
             refined.append(finding)
             continue
