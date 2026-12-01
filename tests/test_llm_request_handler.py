@@ -242,6 +242,28 @@ class TestLiteLLMRequestFallback:
         assert litellm_handler._use_plain_json_output is True
 
     @pytest.mark.asyncio
+    async def test_transient_error_on_json_fallback_uses_remaining_retry_budget(
+        self, litellm_handler: LLMRequestHandler
+    ):
+        litellm_handler.max_retries = 1
+        schema_error = RuntimeError("Missing required parameter: 'response_format.json_schema'")
+        transient_error = RuntimeError("HTTP 502 Bad Gateway")
+        ok = self._mock_litellm_response('{"overall_assessment":"safe","findings":[]}')
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[schema_error, transient_error, ok]),
+        ) as completion:
+            result = await litellm_handler.make_request([{"role": "user", "content": "Scan this"}], context="demo")
+
+        assert result == '{"overall_assessment":"safe","findings":[]}'
+        assert [call.kwargs["response_format"]["type"] for call in completion.await_args_list] == [
+            "json_schema",
+            "json_object",
+            "json_object",
+        ]
+
+    @pytest.mark.asyncio
     async def test_force_json_object_env_skips_schema_attempt(self, litellm_handler: LLMRequestHandler):
         plain_json_response = TestLiteLLMRequestFallback._mock_litellm_response(
             '{"overall_assessment":"unsafe","findings":[]}'
@@ -260,6 +282,137 @@ class TestLiteLLMRequestFallback:
         assert result == '{"overall_assessment":"unsafe","findings":[]}'
         assert mocked_acompletion.await_count == 1
         assert mocked_acompletion.await_args_list[0].kwargs["response_format"]["type"] == "json_object"
+
+
+class TestTransientErrorRetry:
+    """Transient provider errors (overloaded/503/timeout) are retried, not fatal."""
+
+    @pytest.fixture
+    def handler(self) -> LLMRequestHandler:
+        provider_config = MagicMock()
+        provider_config.model = "gpt-4o"
+        provider_config.use_google_sdk = False
+        provider_config.get_request_params.return_value = {}
+        return LLMRequestHandler(provider_config=provider_config, max_retries=2, rate_limit_delay=0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Overloaded",
+            "503 Service Unavailable",
+            "HTTP 502 Bad Gateway",
+            "HTTP 504 Gateway Timeout",
+            "HTTP 529",
+            "Request timed out",
+        ],
+    )
+    async def test_retries_transient_error_then_succeeds(self, handler: LLMRequestHandler, message: str):
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[RuntimeError(message), ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_retries_litellm_status_without_status_in_message(self, handler: LLMRequestHandler, caplog):
+        from litellm.exceptions import ServiceUnavailableError
+
+        error = ServiceUnavailableError(
+            message="AzureException ServiceUnavailableError - upstream failed api_key=PRIVATE_LOG_TOKEN",
+            llm_provider="azure",
+            model="deployment",
+        )
+        assert "503" not in str(error)
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[error, ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+        assert "PRIVATE_LOG_TOKEN" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_retries_litellm_overload_status(self, handler: LLMRequestHandler):
+        from litellm.exceptions import APIError
+
+        error = APIError(status_code=529, message="Upstream error", llm_provider="openai", model="deployment")
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[error, ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_retries_empty_timeout_by_exception_type(self, handler: LLMRequestHandler):
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[TimeoutError(), ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_permanent_status_is_not_retried_despite_message(self, handler: LLMRequestHandler):
+        error = RuntimeError("Service Unavailable")
+        error.status_code = 401
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=error),
+        ) as mocked:
+            with pytest.raises(RuntimeError):
+                await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert mocked.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("message", ["invalid api key", "invalid model: max_output_tokens=503"])
+    async def test_non_transient_error_is_not_retried(self, handler: LLMRequestHandler, message: str):
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=RuntimeError(message)),
+        ) as mocked:
+            with pytest.raises(RuntimeError):
+                await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert mocked.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_exhausted_retry_does_not_log_provider_error_text(self, handler: LLMRequestHandler, caplog):
+        handler.max_retries = 0
+        error = RuntimeError("HTTP 502 Bad Gateway: api_key=PRIVATE_LOG_TOKEN")
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=error),
+        ):
+            with pytest.raises(RuntimeError):
+                await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert "PRIVATE_LOG_TOKEN" not in caplog.text
+        assert "RuntimeError" in caplog.text
 
 
 class TestTokenUsageHelpers:
