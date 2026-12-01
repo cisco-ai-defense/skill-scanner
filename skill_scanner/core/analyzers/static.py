@@ -25,6 +25,7 @@ import configparser
 import dataclasses
 import hashlib
 import logging
+import os
 import pickletools
 import re
 import tomllib
@@ -4848,21 +4849,26 @@ class StaticAnalyzer(BaseAnalyzer):
         _SCRIPT_ONLY_YARA_RULES = self.policy.rule_scoping.skip_in_docs
         _CODE_ONLY_YARA_RULES = self.policy.rule_scoping.code_only
 
+        # The loader resolves paths through os.path.normcase, which lowercases them
+        # on Windows, so compare relative paths in that form.
+        skill_md_key = os.path.normcase("SKILL.md")
+
         def _is_skillmd_or_script(skill_file) -> bool:
             """Check if this is SKILL.md or an executable script."""
             return (
-                skill_file.relative_path == "SKILL.md"
+                os.path.normcase(skill_file.relative_path) == skill_md_key
                 or skill_file.file_type in ("python", "bash")
                 or Path(skill_file.relative_path).suffix.lower() in {".py", ".sh", ".bash", ".rb", ".pl", ".js", ".ts"}
             )
 
         # Track which files have been scanned
-        scanned_files = {"SKILL.md"}
+        scanned_files = {skill_md_key}
         # Scan ALL files, not just scripts
         for skill_file in skill.files:
-            if skill_file.relative_path in scanned_files:
+            file_key = os.path.normcase(skill_file.relative_path)
+            if file_key in scanned_files:
                 continue
-            scanned_files.add(skill_file.relative_path)
+            scanned_files.add(file_key)
 
             if skill_file.file_type == "binary":
                 # For binary files, scan with YARA directly on disk.
