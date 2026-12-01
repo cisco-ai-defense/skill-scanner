@@ -25,6 +25,7 @@ import configparser
 import dataclasses
 import hashlib
 import logging
+import os
 import pickletools
 import re
 import tomllib
@@ -4828,20 +4829,28 @@ class StaticAnalyzer(BaseAnalyzer):
 
         findings: list[Finding] = []
 
+        primary_manifest = None if skill.load_metadata.get("synthetic_instruction_body") else skill.skill_md_path
+        manifest_display_path = "SKILL.md"
+        if primary_manifest is not None and primary_manifest.is_relative_to(skill.directory):
+            relative_manifest = primary_manifest.relative_to(skill.directory).as_posix()
+            if os.path.normcase(relative_manifest) != os.path.normcase("SKILL.md"):
+                manifest_display_path = relative_manifest
+
         # Scan SKILL.md instruction body, then the frontmatter description and
         # when_to_use fields that agents load into context before invocation.
-        yara_matches = self.yara_scanner.scan_content(skill.instruction_body, "SKILL.md")
+        manifest_views = [(skill.instruction_body, max(0, skill.instruction_body_line_offset))]
         frontmatter_view = _frontmatter_text_view(skill)
         if frontmatter_view:
-            yara_matches = [*yara_matches, *self.yara_scanner.scan_content(frontmatter_view, "SKILL.md")]
-        for match in yara_matches:
-            rule_name = match.get("rule_name", "")
-            if not self._is_rule_enabled(rule_name):
-                continue
-            # embedded_shebang_in_binary only applies to binary files, not text
-            if rule_name == "embedded_shebang_in_binary":
-                continue
-            findings.extend(self._create_findings_from_yara_match(match, skill))
+            manifest_views.append((frontmatter_view, 0))
+        for content, line_offset in manifest_views:
+            for match in self.yara_scanner.scan_content(content, manifest_display_path):
+                rule_name = match.get("rule_name", "")
+                if not self._is_rule_enabled(rule_name):
+                    continue
+                # embedded_shebang_in_binary only applies to binary files, not text
+                if rule_name == "embedded_shebang_in_binary":
+                    continue
+                findings.extend(self._create_findings_from_yara_match(match, skill, line_offset=line_offset))
 
         # Use policy-defined rule scoping (org-customisable)
         _SKILLMD_AND_SCRIPTS_ONLY = self.policy.rule_scoping.skillmd_and_scripts_only
@@ -4849,17 +4858,20 @@ class StaticAnalyzer(BaseAnalyzer):
         _CODE_ONLY_YARA_RULES = self.policy.rule_scoping.code_only
 
         def _is_skillmd_or_script(skill_file) -> bool:
-            """Check if this is SKILL.md or an executable script."""
+            """Check if this is the selected manifest or an executable script."""
             return (
-                skill_file.relative_path == "SKILL.md"
+                skill_file.path == primary_manifest
                 or skill_file.file_type in ("python", "bash")
                 or Path(skill_file.relative_path).suffix.lower() in {".py", ".sh", ".bash", ".rb", ".pl", ".js", ".ts"}
             )
 
         # Track which files have been scanned
-        scanned_files = {"SKILL.md"}
+        scanned_files: set[str] = set()
         # Scan ALL files, not just scripts
         for skill_file in skill.files:
+            # Skip the selected manifest. Other files retain their distinct scan paths.
+            if skill_file.path == primary_manifest:
+                continue
             if skill_file.relative_path in scanned_files:
                 continue
             scanned_files.add(skill_file.relative_path)
@@ -5583,7 +5595,7 @@ class StaticAnalyzer(BaseAnalyzer):
         return findings
 
     def _create_findings_from_yara_match(
-        self, match: dict[str, Any], skill: Skill, file_content: str | None = None
+        self, match: dict[str, Any], skill: Skill, file_content: str | None = None, *, line_offset: int = 0
     ) -> list[Finding]:
         """Convert YARA match to Finding objects."""
         findings = []
@@ -5730,7 +5742,10 @@ class StaticAnalyzer(BaseAnalyzer):
                     if cyrillic_cjk_pattern and len(matched_data) < cyrillic_cjk_min:
                         continue
 
-            finding_id = self._generate_finding_id(f"YARA_{rule_name}", f"{file_path}:{string_match['line_number']}")
+            line_number = string_match["line_number"]
+            if line_number > 0:
+                line_number += line_offset
+            finding_id = self._generate_finding_id(f"YARA_{rule_name}", f"{file_path}:{line_number}")
 
             description = meta.get("description", f"YARA rule {rule_name} matched")
             threat_type = meta.get("threat_type", "SECURITY THREAT")
@@ -5744,7 +5759,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     title=f"{threat_type} detected by YARA",
                     description=f"{description}: {string_match['matched_data'][:100]}",
                     file_path=file_path,
-                    line_number=string_match["line_number"],
+                    line_number=line_number,
                     snippet=string_match["line_content"],
                     remediation=f"Review and remove {threat_type.lower()} pattern",
                     analyzer="static",
