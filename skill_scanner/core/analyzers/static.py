@@ -4829,6 +4829,13 @@ class StaticAnalyzer(BaseAnalyzer):
 
         findings: list[Finding] = []
 
+        primary_manifest = None if skill.load_metadata.get("synthetic_instruction_body") else skill.skill_md_path
+        manifest_display_path = "SKILL.md"
+        if primary_manifest is not None and primary_manifest.is_relative_to(skill.directory):
+            relative_manifest = primary_manifest.relative_to(skill.directory).as_posix()
+            if os.path.normcase(relative_manifest) != os.path.normcase("SKILL.md"):
+                manifest_display_path = relative_manifest
+
         # Scan SKILL.md instruction body, then the frontmatter description and
         # when_to_use fields that agents load into context before invocation.
         manifest_views = [(skill.instruction_body, max(0, skill.instruction_body_line_offset))]
@@ -4836,7 +4843,7 @@ class StaticAnalyzer(BaseAnalyzer):
         if frontmatter_view:
             manifest_views.append((frontmatter_view, 0))
         for content, line_offset in manifest_views:
-            for match in self.yara_scanner.scan_content(content, "SKILL.md"):
+            for match in self.yara_scanner.scan_content(content, manifest_display_path):
                 rule_name = match.get("rule_name", "")
                 if not self._is_rule_enabled(rule_name):
                     continue
@@ -4850,14 +4857,10 @@ class StaticAnalyzer(BaseAnalyzer):
         _SCRIPT_ONLY_YARA_RULES = self.policy.rule_scoping.skip_in_docs
         _CODE_ONLY_YARA_RULES = self.policy.rule_scoping.code_only
 
-        # The loader resolves paths through os.path.normcase, which lowercases them
-        # on Windows, so compare relative paths in that form.
-        skill_md_key = os.path.normcase("SKILL.md")
-
         def _is_skillmd_or_script(skill_file) -> bool:
-            """Check if this is SKILL.md or an executable script."""
+            """Check if this is the selected manifest or an executable script."""
             return (
-                os.path.normcase(skill_file.relative_path) == skill_md_key
+                skill_file.path == primary_manifest
                 or skill_file.file_type in ("python", "bash")
                 or Path(skill_file.relative_path).suffix.lower() in {".py", ".sh", ".bash", ".rb", ".pl", ".js", ".ts"}
             )
@@ -4866,9 +4869,8 @@ class StaticAnalyzer(BaseAnalyzer):
         scanned_files: set[str] = set()
         # Scan ALL files, not just scripts
         for skill_file in skill.files:
-            # SKILL.md was scanned above; only the manifest check is case-folded, so
-            # archive members whose names differ only by case are still each scanned.
-            if os.path.normcase(skill_file.relative_path) == skill_md_key:
+            # Skip the selected manifest. Other files retain their distinct scan paths.
+            if skill_file.path == primary_manifest:
                 continue
             if skill_file.relative_path in scanned_files:
                 continue

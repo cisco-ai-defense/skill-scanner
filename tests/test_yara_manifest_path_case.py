@@ -119,6 +119,16 @@ def test_manifest_frontmatter_lines_are_already_physical(tmp_path: Path, analyze
     assert _hits(analyzer, SkillLoader().load_skill(skill_dir)) == [("SKILL.md", 3), ("SKILL.md", 8)]
 
 
+def test_custom_manifest_does_not_hide_separate_skill_md(tmp_path: Path, analyzer: StaticAnalyzer) -> None:
+    skill_dir = tmp_path / "notes-helper"
+    skill_dir.mkdir()
+    (skill_dir / "README.md").write_text(_SKILL_MD, encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text(_BODY, encoding="utf-8")
+    skill = SkillLoader().load_skill(skill_dir, skill_file="README.md")
+
+    assert _hits(analyzer, skill) == [("README.md", 8), ("SKILL.md", 3)]
+
+
 def test_archive_members_differing_only_by_case_are_each_scanned(
     tmp_path: Path, analyzer: StaticAnalyzer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
