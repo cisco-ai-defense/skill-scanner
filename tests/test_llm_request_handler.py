@@ -303,6 +303,7 @@ class TestTransientErrorRetry:
             "503 Service Unavailable",
             "HTTP 502 Bad Gateway",
             "HTTP 504 Gateway Timeout",
+            "HTTP 529",
             "Request timed out",
         ],
     )
@@ -341,6 +342,23 @@ class TestTransientErrorRetry:
         assert result == "{}"
         assert mocked.await_count == 2
         assert "PRIVATE_LOG_TOKEN" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_retries_litellm_overload_status(self, handler: LLMRequestHandler):
+        from litellm.exceptions import APIError
+
+        error = APIError(status_code=529, message="Upstream error", llm_provider="openai", model="deployment")
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[error, ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
 
     @pytest.mark.asyncio
     async def test_retries_empty_timeout_by_exception_type(self, handler: LLMRequestHandler):

@@ -347,7 +347,7 @@ _RETRYABLE_ERROR_KEYWORDS = (
     "timed out",
 )
 _RETRYABLE_HTTP_STATUS = re.compile(
-    r"\b(?:http(?:\s+error)?|status[_\s-]*code|status)\s*[:=]?\s*(?:429|502|503|504)\b"
+    r"\b(?:http(?:\s+error)?|status[_\s-]*code|status)\s*[:=]?\s*(?:429|502|503|504|529)\b"
     r"|\b(?:429\s+too many requests|502\s+bad gateway|503\s+service unavailable|504\s+gateway timeout)\b"
 )
 
@@ -365,7 +365,7 @@ def _is_retryable_error(error: Exception) -> bool:
     if status is None:
         status = getattr(getattr(error, "response", None), "status_code", None)
     if isinstance(status, int) and not isinstance(status, bool):
-        return status in {408, 429, 500, 502, 503, 504}
+        return status in {408, 429, 500, 502, 503, 504, 529}
     if isinstance(error, (TimeoutError, ConnectionError)):
         return True
     return _is_retryable_error_message(str(error).lower())
