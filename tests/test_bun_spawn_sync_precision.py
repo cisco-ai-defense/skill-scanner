@@ -16,6 +16,8 @@ SAFE_RESTART = (
     'env: process.env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });'
 )
 
+SAFE_INSTALL = 'Bun.spawnSync([process.execPath, "install", "--frozen-lockfile"], { cwd: scriptsDirectory });'
+
 
 @pytest.fixture(scope="module")
 def command_rules():
@@ -89,6 +91,18 @@ def test_dangerous_or_unknown_bun_calls_remain_detected(command_rules, source):
 def test_bun_or_process_shadowing_retains_execution_finding(command_rules, source, call_line):
     rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
     assert any(finding["line_number"] == call_line for finding in rule.scan_content(source, "runner.ts"))
+
+
+def test_similarly_named_bun_receiver_does_not_qualify(command_rules):
+    rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
+    assert rule.scan_content("$" + SAFE_RESTART, "runner.ts")
+
+
+@pytest.mark.parametrize("scope", ["scriptsDirectory => {", "const runner = { run(scriptsDirectory) {"])
+def test_bun_install_retains_finding_after_cwd_binding(command_rules, scope):
+    rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
+    source = "const scriptsDirectory = import.meta.dir;\n" + scope + "\n" + SAFE_INSTALL + "\n}"
+    assert rule.scan_content(source, "runner.ts")
 
 
 def test_bun_bootstrap_and_dynamic_orchestrator_calls(command_rules):

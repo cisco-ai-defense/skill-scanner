@@ -208,6 +208,12 @@ class TestDetectMagicFromBytes:
         assert result is not None
         assert result.content_family == "archive"
 
+    def test_fallback_requires_complete_cpio_fields(self, monkeypatch):
+        monkeypatch.setattr("skill_scanner.core.file_magic._get_magika", lambda: None)
+        assert detect_magic_from_bytes(b"070701: example\n") is None
+        header = b"070701" + b"00000000" * 11 + b"00000001" + b"00000000"
+        assert detect_magic_from_bytes(header).content_type == "archive/cpio"
+
     def test_from_bytes_empty(self):
         result = detect_magic_from_bytes(b"")
         assert result is None
@@ -225,6 +231,38 @@ class TestDetectMagicFromBytes:
 
 class TestExtensionMismatch:
     """Test extension vs. content mismatch detection (binary cases)."""
+
+    @pytest.mark.parametrize(
+        ("name", "line", "extensions"),
+        [
+            ("main.py", "#!/usr/bin/env -S uv run --script", None),
+            ("main.py", "#!/usr/bin/env -S PYTHONUNBUFFERED=1 python3", None),
+            ("main.txt", "#!/bin/sh", {".txt"}),
+        ],
+    )
+    def test_supported_shebang_exceptions_respect_strict_mode(self, tmp_path, monkeypatch, name, line, extensions):
+        path = tmp_path / name
+        path.write_text(line + "\n")
+        monkeypatch.setattr(
+            "skill_scanner.core.file_magic.detect_magic",
+            lambda _path: MagicMatch("executable/script", "executable", "Script with shebang"),
+        )
+        assert check_extension_mismatch(path, shebang_compatible_extensions=extensions) is None
+        assert (
+            check_extension_mismatch(
+                path, allow_script_shebang_text_extensions=False, shebang_compatible_extensions=extensions
+            )[0]
+            == "CRITICAL"
+        )
+
+    def test_yaml_merges_are_not_used_to_override_archive_classification(self, tmp_path, monkeypatch):
+        path = tmp_path / "config.yaml"
+        path.write_text("defaults: &defaults {enabled: true}\nsetting: {<<: *defaults}\n")
+        monkeypatch.setattr(
+            "skill_scanner.core.file_magic.detect_magic",
+            lambda _path: MagicMatch("archive/snap", "archive", "Snap archive", 0.87),
+        )
+        assert check_extension_mismatch(path)[0] == "HIGH"
 
     def test_mismatch_image_ext_but_elf(self, tmp_path):
         """photo.png with ELF content → CRITICAL."""

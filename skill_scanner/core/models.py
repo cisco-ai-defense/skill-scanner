@@ -71,7 +71,7 @@ def _split_allowed_tools(value: str) -> list[str]:
             current.append(char)
             if escaped:
                 escaped = False
-            elif char == "\\":
+            elif char == "\\" and quote == '"':
                 escaped = True
             elif char == quote:
                 quote = None

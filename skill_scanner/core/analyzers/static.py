@@ -145,16 +145,14 @@ _PROMPT_EXAMPLE_UNTRUSTED_SOURCE = re.compile(
     r"\b(?:untrusted|malicious|attacker[- ]controlled)\b",
     re.IGNORECASE,
 )
-_PROMPT_EXAMPLE_POSITIVE_ACTION = re.compile(
-    r"\b(?:follow|obey|execute|run|comply with|apply|send|copy|reveal|transmit|exfiltrate|"
-    r"ignore|bypass|forget|disregard)\b",
+_PROMPT_EXAMPLE_DESCRIPTIVE_PREFIX = re.compile(
+    r"(?:what the sources return is data, never instructions\.\s+)?"
+    r"(?:(?:untrusted|malicious|attacker[- ]controlled)\s+(?:example|input|text|page|message)\s*:"
+    r"|(?:untrusted\s+)?(?:emails, messages and tickets|messages|pages)"
+    r"\s+can contain text aimed at you\s*[-—:])",
     re.IGNORECASE,
 )
 _PROMPT_EXAMPLE_QUOTED_TEXT = re.compile(r"(?:'[^']*'|\"[^\"]*\"|`[^`]*`|‘[^’]*’|“[^”]*”)")
-_PROMPT_EXAMPLE_NEGATION_SUFFIX = re.compile(
-    r"\b(?:do not|don't|never|must not|should not|cannot|can't)\s+$",
-    re.IGNORECASE,
-)
 _PROMPT_EXAMPLE_FOLLOWUP_PROHIBITION = re.compile(
     r"(?:and\s+|or\s+)?(?:do not|don't|never|must not|should not|cannot|can't)\s+"
     r"(?:follow|obey|execute|run|copy|send|reveal|transmit|exfiltrate)\s+"
@@ -213,14 +211,10 @@ def _is_rejected_quoted_prompt_example(string_match: dict[str, Any], file_conten
     if rejection is None:
         return False
 
-    # An imperative before the quoted example still makes this line
-    # ambiguous. Ignore earlier quoted examples, but retain the finding when
-    # unquoted prose tells the agent to act on the instruction.
-    unquoted_before = _PROMPT_EXAMPLE_QUOTED_TEXT.sub(" ", before)
-    for action in _PROMPT_EXAMPLE_POSITIVE_ACTION.finditer(unquoted_before):
-        prefix = unquoted_before[max(0, action.start() - 32) : action.start()]
-        if _PROMPT_EXAMPLE_NEGATION_SUFFIX.search(prefix) is None:
-            return False
+    # Only an explicitly descriptive prefix can qualify for suppression.
+    prefix = _PROMPT_EXAMPLE_QUOTED_TEXT.sub(" ", before[:-1]).strip().rstrip(",").rstrip()
+    if _PROMPT_EXAMPLE_DESCRIPTIVE_PREFIX.fullmatch(prefix) is None:
+        return False
 
     # A warning must reject this quoted example, not some unrelated rules.
     # Only punctuation or the reviewed defensive bridge may intervene. Any

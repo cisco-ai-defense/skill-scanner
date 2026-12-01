@@ -296,6 +296,9 @@ _SHEBANG_INTERPRETERS: dict[str, re.Pattern[str]] = {
     ".pl": re.compile(r"perl\d*(?:\.\d+)?$"),
     ".php": re.compile(r"php\d*(?:\.\d+)?$"),
 }
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+_CPIO_NEWC_FIELDS = re.compile(rb"[0-9a-fA-F]{104}")
+_CPIO_ODC_FIELDS = re.compile(rb"[0-7]{70}")
 
 
 def _shebang_matches_extension(file_path: Path, ext: str) -> bool:
@@ -315,13 +318,23 @@ def _shebang_matches_extension(file_path: Path, ext: str) -> bool:
         return False
 
     interpreter = Path(tokens[0]).name.lower()
+    args = tokens[1:]
     if interpreter == "env":
-        remaining = tokens[1:]
-        if remaining and remaining[0] == "-S":
-            remaining = remaining[1:]
-        if not remaining or remaining[0].startswith("-"):
+        if args and args[0] in {"-S", "--split-string"}:
+            args = args[1:]
+        command = 0
+        while command < len(args) and (
+            args[command] in {"-i", "--ignore-environment"} or _ENV_ASSIGNMENT.match(args[command])
+        ):
+            command += 1
+        if command < len(args) and args[command] == "--":
+            command += 1
+        if command >= len(args) or args[command].startswith("-"):
             return False
-        interpreter = Path(remaining[0]).name.lower()
+        interpreter = Path(args[command]).name.lower()
+        args = args[command + 1 :]
+    if ext == ".py" and interpreter == "uv":
+        return args == ["run", "--script"]
     return expected.fullmatch(interpreter) is not None
 
 
@@ -405,6 +418,12 @@ def _match_magic_bytes(data: bytes) -> MagicMatch | None:
     for offset, signature, match in _MAGIC_SIGNATURES:
         if len(data) >= offset + len(signature):
             if data[offset : offset + len(signature)] == signature:
+                if match.content_type == "archive/cpio":
+                    if signature == b"070707":
+                        if not _CPIO_ODC_FIELDS.fullmatch(data[6:76]) or int(data[59:65], 8) == 0:
+                            continue
+                    elif not _CPIO_NEWC_FIELDS.fullmatch(data[6:110]) or int(data[94:102], 16) == 0:
+                        continue
                 return match
     return None
 
@@ -529,6 +548,14 @@ def get_extension_family(ext: str) -> str | None:
 _MAX_VERIFIED_JSON_DEPTH = 256
 
 
+class _StructuredTextYAMLLoader(yaml.SafeLoader):
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        # This precision check does not need to expand YAML merges.
+        if any(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value):
+            raise yaml.YAMLError("merge keys are not used as structured-text evidence")
+        super().flatten_mapping(node)
+
+
 def _json_nesting_within_limit(content: str) -> bool:
     """Bound JSON nesting before parsing, independent of interpreter limits."""
     depth = 0
@@ -585,7 +612,7 @@ def _is_structured_text_without_conflicting_magic(file_path: Path, ext: str) -> 
             json.loads(content)
             return True
         if ext in {".yaml", ".yml"}:
-            return isinstance(yaml.safe_load(content), (dict, list))
+            return isinstance(yaml.load(content, Loader=_StructuredTextYAMLLoader), (dict, list))
     except (ValueError, yaml.YAMLError, RecursionError):
         return False
     return False
@@ -717,7 +744,7 @@ def _severity_for_group_mismatch(
         and actual_family == "executable"
         and ext in shebang_exts
         and magic.content_type.startswith("executable/script")
-        and _shebang_matches_extension(file_path, ext)
+        and (ext not in _SHEBANG_INTERPRETERS or _shebang_matches_extension(file_path, ext))
     ):
         return None
 

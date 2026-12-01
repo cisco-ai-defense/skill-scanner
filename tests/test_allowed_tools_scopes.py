@@ -100,3 +100,8 @@ def test_space_separated_tools_keep_scoped_command_together() -> None:
     )
 
     assert manifest.allowed_tools == ["Read", "Bash(scripts/cli --arg a,b)", "Grep"]
+
+
+def test_single_quoted_backslash_does_not_hide_next_tool() -> None:
+    manifest = SkillManifest("tool-test", "Test tool declaration", allowed_tools=r"Bash(echo 'C:\'), Read")
+    assert manifest.allowed_tools == [r"Bash(echo 'C:\')", "Read"]

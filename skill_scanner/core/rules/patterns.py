@@ -103,7 +103,8 @@ SIGNATURE_POLARITIES = frozenset({"active", "illustrative", "negative", "unknown
 # contains \n for genuine multiline spanning (vs single-line [^\n] anchoring).
 _CHAR_CLASS_RE = re.compile(r"\[[^\]]*\]")
 
-_JS_BUN_SPAWN_PREFIX = re.compile(r"\bBun\s*\.\s*$")
+_JS_BUN_SPAWN_PREFIX = re.compile(r"(?<![\w$.\u200c\u200d])Bun\s*\.\s*$")
+_SUBPROCESS_CALL_START = re.compile(r"\bsubprocess\.(?:call|run|Popen)\s*\(")
 _JS_BUN_GUARD_MAX_CHARS = 65_536
 _JS_BUN_GUARD_MAX_TOKENS = 4096
 _JS_BUN_DYNAMIC_CODE = frozenset(
@@ -321,8 +322,7 @@ def _is_safe_bun_spawn_sync(source: str, open_paren: int) -> bool:
             options == {"cwd": "scriptsDirectory"}
             and len(declarations) == 1
             and re.fullmatch(r"const\s+scriptsDirectory\s*=\s*import\.meta\.dir\s*;", declarations[0]) is not None
-            and not re.search(r"\bfunction\b[^{};]*\([^)]*\bscriptsDirectory\b", code_prefix)
-            and not re.search(r"\([^)]*\bscriptsDirectory\b[^)]*\)\s*=>", code_prefix)
+            and len(re.findall(r"\bscriptsDirectory\b", code_prefix)) == 1
         )
     if len(argv) == 2 and argv[1] == "...process.argv.slice(1)":
         return options == {
@@ -503,12 +503,16 @@ def _safe_subprocess_argv_calls(content: str) -> dict[tuple[int, int], tuple[int
         and node.type.value.id == "subprocess"
         and node.type.attr in {"TimeoutExpired", "CalledProcessError"}
     )
-    imported = False
+    module_statements = {id(statement) for statement in tree.body}
+    import_end: tuple[int, int] | None = None
     for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "subprocess" and alias.asname is None:
-                    imported = True
+                    if id(node) not in module_statements:
+                        return {}
+                    if import_end is None:
+                        import_end = (node.end_lineno or node.lineno, node.end_col_offset or node.col_offset)
                 elif alias.asname == "subprocess" or alias.name.split(".", 1)[0] == "subprocess":
                     return {}
         elif isinstance(node, ast.ImportFrom):
@@ -560,12 +564,14 @@ def _safe_subprocess_argv_calls(content: str) -> dict[tuple[int, int], tuple[int
             return {}
         elif isinstance(node, ast.MatchMapping) and node.rest == "subprocess":
             return {}
-    if not imported:
+    if import_end is None:
         return {}
 
     safe_spans: dict[tuple[int, int], tuple[int, int]] = {}
     for node in nodes:
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if (node.lineno, node.col_offset) < import_end:
             continue
         if not isinstance(node.func.value, ast.Name) or node.func.value.id != "subprocess":
             continue
@@ -1408,15 +1414,17 @@ class SecurityRule:
         bun_globals_unchanged: bool | None = None
 
         def is_safe_subprocess_match(
-            match: re.Match[str], line_number: int, line: str, start: int, end: tuple[int, int]
+            match: re.Match[str], line_number: int, line: str, start: int, end_line: int, end_text: str
         ) -> bool:
             nonlocal safe_subprocess_calls
             if self.id != "COMMAND_INJECTION_OS_SYSTEM" or not match.group(0).startswith("subprocess."):
                 return False
             if safe_subprocess_calls is None:
                 safe_subprocess_calls = _safe_subprocess_argv_calls(content)
+            if not safe_subprocess_calls:
+                return False
             call_end = safe_subprocess_calls.get((line_number, len(line[:start].encode("utf-8"))))
-            return call_end is not None and end <= call_end
+            return call_end is not None and (end_line, len(end_text.encode("utf-8"))) <= call_end
 
         def is_safe_bun_match(match: re.Match[str], line_number: int, line: str) -> bool:
             nonlocal bun_source, bun_line_offsets, bun_globals_unchanged
@@ -1424,11 +1432,15 @@ class SecurityRule:
                 self.id != "COMMAND_INJECTION_JS_CHILD_PROCESS"
                 or match.re.pattern != r"\bspawnSync\s*\("
                 or _JS_BUN_SPAWN_PREFIX.search(line[: match.start()]) is None
+                or bun_globals_unchanged is False
             ):
                 return False
             if bun_source is None:
                 # SignatureScanContext normalizes CRLF/CR, so offsets must use
                 # the same normalized source as its line and match positions.
+                if sum(len(source_line) + 1 for source_line in lines) - 1 > _JS_BUN_GUARD_MAX_CHARS:
+                    bun_globals_unchanged = False
+                    return False
                 bun_source = "\n".join(lines)
                 bun_line_offsets = []
                 offset = 0
@@ -1457,19 +1469,28 @@ class SecurityRule:
             for pattern_index, pattern in enumerate(self.compiled_patterns):
                 # When a safe argv call is skipped, continue looking for a
                 # second call on the same line that still merits a finding.
-                candidate_matches = (
-                    pattern.finditer(line)
-                    if self.id == "COMMAND_INJECTION_OS_SYSTEM"
-                    or (self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(")
-                    else (pattern.search(line),)
+                is_subprocess_pattern = self.id == "COMMAND_INJECTION_OS_SYSTEM" and pattern.pattern.startswith(
+                    r"subprocess\."
                 )
+                if is_subprocess_pattern:
+                    starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(line)]
+                    ends = starts[1:] + [len(line)] if starts else []
+                    bounded = [
+                        match
+                        for start, end in zip(starts, ends, strict=True)
+                        if (match := pattern.match(line, start, end)) is not None
+                    ]
+                    candidate_matches = iter(bounded) if bounded else pattern.finditer(line)
+                elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
+                    candidate_matches = pattern.finditer(line)
+                else:
+                    candidate_matches = iter((pattern.search(line),))
                 for match in candidate_matches:
                     if match is None:
                         continue
-                    match_end = (line_num, len(line[: match.end()].encode("utf-8")))
-                    if is_safe_subprocess_match(match, line_num, line, match.start(), match_end) or is_safe_bun_match(
-                        match, line_num, line
-                    ):
+                    if is_safe_subprocess_match(
+                        match, line_num, line, match.start(), line_num, line[: match.end()]
+                    ) or is_safe_bun_match(match, line_num, line):
                         continue
                     stripped_line = line.strip()
                     leading_space = len(line) - len(line.lstrip())
@@ -1500,11 +1521,13 @@ class SecurityRule:
                         "polarity": polarity,
                     }
                     matches.append(result)
-                    break
+                    if not is_subprocess_pattern:
+                        break
 
         # Some rules intentionally span lines (for example "...\\n...open(...)").
         # The primary pass above is line-based for speed; this pass captures
         # multiline-only regexes and maps matches back to starting line number.
+        normalized = "\n".join(lines) if "\r" in content else content
         for pattern_index, pattern in enumerate(self.compiled_patterns):
             # Check for \\n *outside* character classes.  Patterns that use
             # [^\\n] (negated newline inside a character class) are still
@@ -1513,7 +1536,7 @@ class SecurityRule:
             stripped = _CHAR_CLASS_RE.sub("", pattern.pattern)
             if "\\n" not in stripped:
                 continue
-            for match in pattern.finditer(content):
+            for match in pattern.finditer(normalized):
                 matched_text = match.group(0)
                 excluded = False
                 for exclude_pattern in self.compiled_exclude_patterns:
@@ -1523,16 +1546,17 @@ class SecurityRule:
                 if excluded:
                     continue
 
-                start_line = content.count("\n", 0, match.start()) + 1
+                start_line = normalized.count("\n", 0, match.start()) + 1
                 snippet = lines[start_line - 1].strip() if 0 <= start_line - 1 < len(lines) else ""
-                line_start = content.rfind("\n", 0, match.start()) + 1
+                line_start = normalized.rfind("\n", 0, match.start()) + 1
                 context_line = lines[start_line - 1]
                 leading_space = len(context_line) - len(context_line.lstrip())
                 source_start = match.start() - line_start
-                end_line = content.count("\n", 0, match.end()) + 1
-                end_line_start = content.rfind("\n", 0, match.end()) + 1
-                end_column = len(content[end_line_start : match.end()].encode("utf-8"))
-                if is_safe_subprocess_match(match, start_line, context_line, source_start, (end_line, end_column)):
+                end_line = normalized.count("\n", 0, match.end()) + 1
+                end_line_start = normalized.rfind("\n", 0, match.end()) + 1
+                if is_safe_subprocess_match(
+                    match, start_line, context_line, source_start, end_line, normalized[end_line_start : match.end()]
+                ):
                     continue
                 relative_start = max(0, source_start - leading_space)
                 relative_end = min(len(snippet), max(relative_start, match.end() - line_start - leading_space))

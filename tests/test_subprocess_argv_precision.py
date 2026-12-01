@@ -142,13 +142,23 @@ def test_source_and_ast_limits_keep_regex_finding(command_rule, monkeypatch):
 
 
 def test_safe_first_call_does_not_hide_unsafe_second_call(command_rule):
-    source = (
-        "import subprocess\n"
-        'subprocess.run(["gh", "api", f"repos/{repo}"]); subprocess.run(f"echo {user}", shell=True)\n'
-    )
+    first = 'subprocess.run(["gh", "api", f"repos/{repo}"]); '
+    source = "import subprocess\n" + first + 'subprocess.run(f"echo {user}", shell=True)\n'
+    assert [result["match_start"] for result in command_rule.scan_content(source, "scripts/main.py")] == [len(first)]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_newline_variants_are_still_precisely_classified(command_rule, newline):
+    source = f'import subprocess{newline}# note\nsubprocess.run(\n ["gh", "api", f"repos/{{repo}}"],\n)\n'
+    assert command_rule.scan_content(source, "scripts/main.py") == []
+
+
+@pytest.mark.parametrize("binding", ["def helper():\n    import subprocess", "if configured:\n    import subprocess"])
+def test_subprocess_import_must_reach_the_call(command_rule, binding):
+    source = binding + '\nsubprocess.run(["gh", "api", f"repos/{repo}"])\n'
     assert command_rule.scan_content(source, "scripts/main.py")
 
 
-def test_crlf_source_is_still_precisely_classified(command_rule):
-    source = 'import subprocess\r\nsubprocess.run(\r\n ["gh", "api", f"repos/{repo}"],\r\n)\r\n'
-    assert command_rule.scan_content(source, "scripts/main.py") == []
+def test_unencodable_text_still_reports_a_finding(command_rule):
+    source = 'import subprocess\nsubprocess.run(f"example \ud800 {value}")\n'
+    assert command_rule.scan_content(source, "scripts/main.py")
