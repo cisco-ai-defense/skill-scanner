@@ -177,7 +177,9 @@ class ProviderConfig:
         self.api_version = api_version
         self.provider = self._normalize_provider(provider or os.getenv("SKILL_SCANNER_LLM_PROVIDER"))
         self.llm_user = resolve_llm_user(llm_user)
-        self.aws_region = aws_region or os.getenv("AWS_REGION", "us-east-1")
+        env_region = os.getenv("AWS_REGION")
+        self._aws_region: str | None = aws_region or (env_region if env_region is not None else "us-east-1")
+        self._aws_region_explicit = bool(aws_region or env_region)
         self.aws_profile = aws_profile or os.getenv("AWS_PROFILE")
         self.aws_session_token = aws_session_token or os.getenv("AWS_SESSION_TOKEN")
 
@@ -236,7 +238,11 @@ class ProviderConfig:
             # cannot sign a body it builds itself.
             self.use_bedrock_mantle = True
             self.model = self._normalize_bedrock_mantle_model_name(model)
-            if not self.base_url:
+            self._mantle_base_url_derived = not bool(self.base_url)
+            # Freeze one resolved region for both the endpoint and SigV4 signing.
+            self._aws_region = self._resolve_bedrock_region() or "us-east-1"
+            self._aws_region_explicit = True
+            if self._mantle_base_url_derived:
                 self.base_url = default_bedrock_mantle_base_url(self.aws_region)
         elif self.is_openai_compatible:
             if not LITELLM_AVAILABLE:
@@ -285,6 +291,42 @@ class ProviderConfig:
         self.api_key = self._resolve_api_key(api_key)
 
         # Note: Google SDK client is created per-request, not configured globally
+
+    @property
+    def aws_region(self) -> str | None:
+        """Configured AWS region, with direct assignments treated as explicit."""
+        return self._aws_region
+
+    @aws_region.setter
+    def aws_region(self, region: str | None) -> None:
+        self._aws_region = region
+        self._aws_region_explicit = True
+        if self.is_bedrock_mantle and self._mantle_base_url_derived:
+            self.base_url = default_bedrock_mantle_base_url(region)
+
+    def _resolve_bedrock_region(self) -> str | None:
+        """Region to send to LiteLLM: explicit > AWS_DEFAULT_REGION > boto3 session > default."""
+        if self._aws_region_explicit:
+            return self.aws_region
+        env_region = os.getenv("AWS_DEFAULT_REGION")
+        if env_region:
+            return env_region
+        try:
+            import boto3
+
+            session_region = boto3.Session(profile_name=self.aws_profile).region_name
+            if session_region:
+                return str(session_region)
+        except ImportError:
+            # Boto3 is optional for LiteLLM Bedrock users.
+            pass
+        except Exception as exc:
+            logger.warning(
+                "Could not resolve AWS region from the configured profile (%s); using %s",
+                type(exc).__name__,
+                self.aws_region,
+            )
+        return self.aws_region
 
     def _normalize_provider(self, provider: str | None) -> str | None:
         """Normalize provider aliases used by env vars, CLI, and SDK callers."""
@@ -483,8 +525,9 @@ class ProviderConfig:
             # AWS Bedrock supports:
             # 1. Bearer token auth via api_key (format: bedrock-api-key-*)
             # 2. IAM credentials via boto3 (falls back if no bearer token)
-            if self.aws_region:
-                params["aws_region_name"] = self.aws_region
+            region = self._resolve_bedrock_region()
+            if region:
+                params["aws_region_name"] = region
             if self.aws_session_token:
                 params["aws_session_token"] = self.aws_session_token
             if self.aws_profile:
