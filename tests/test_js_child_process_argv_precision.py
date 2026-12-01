@@ -40,6 +40,12 @@ def _hits(tmp_path: Path, script: str) -> list:
         + 'const args = ["--output", bodyPath, url];\nawait execFileAsync(executable, args, { windowsHide: true });\n',
         'const { execFileSync } = require("child_process");\nexecFileSync("unzip", ["-p", source]);\n',
         'const cp = require("node:child_process");\ncp.execFile("curl", [url]);\n',
+        'import { spawn } from "node:child_process";\nspawn("git", ["status"]);\n',
+        'import * as cp from "node:child_process";\ncp.spawn("git", ["status"]);\n',
+        'const { spawnSync: run } = require("child_process");\nrun("git", ["status"]);\n',
+        _IMPORT + 'execFile("git", ["status"], async (err, out) => write(out));\n',
+        _IMPORT + 'execFile("git", ["status"], function callback(err, out) { write(out); });\n',
+        _IMPORT + 'const bin = "git";\nexecFile(bin, ["status"]);\nexecFile(bin, ["version"]);\n',
     ],
 )
 def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) -> None:
@@ -64,6 +70,10 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         'import { spawn } from "node:child_process";\nspawn("ls", [dir], { shell: true });\n',
         _IMPORT + 'execFile("ls", [dir], { shell: true });\n',
         _IMPORT + 'execFile("ls", [dir], options);\n',
+        _IMPORT + 'execFile("git", ["status"], (options));\n',
+        _IMPORT + 'execFile("git", ["status"], async);\n',
+        _IMPORT + 'const bin = "git" + suffix;\nexecFile(bin, ["status"]);\n',
+        _IMPORT + 'const args = [] || options;\nexecFile("git", args);\n',
         _IMPORT + 'execFile("ls", options);\n',
         _IMPORT + 'execFile("ls", [dir], { ...options });\n',
         _IMPORT + 'execFile("sh", ["-c", input]);\n',
