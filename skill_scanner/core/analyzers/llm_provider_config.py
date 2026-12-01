@@ -272,8 +272,7 @@ class ProviderConfig:
         elif self.is_gemini and LITELLM_AVAILABLE:
             # Google AI Studio through LiteLLM when google-genai is not installed.
             if not model.startswith("gemini/"):
-                model_name = model.replace("gemini-", "").replace("gemini/", "")
-                self.model = f"gemini/{model_name}"
+                self.model = f"gemini/{model}"
             else:
                 self.model = model
         elif self.is_gemini:
