@@ -218,13 +218,33 @@ class YaraScanner:
         scanner.max_matches_per_pattern(self.max_matches_per_pattern)
         return scanner
 
-    def scan_content(self, content: str, file_path: str | None = None) -> list[dict[str, Any]]:
+    def matches_rule_bytes(self, content: bytes, rule_identifier: str) -> bool | None:
+        """Check one rule without materializing its evidence; None means the probe failed."""
+
+        if self.rules is None or len(content) > self.max_scan_file_size + 128:
+            return None
+        try:
+            return any(rule.identifier == rule_identifier for rule in self._new_scanner().scan(content).matching_rules)
+        except yara_x.ScanError as exc:
+            logger.warning("YARA rule probe failed: %s", exc)
+            return None
+
+    def scan_content(
+        self,
+        content: str,
+        file_path: str | None = None,
+        *,
+        rule_filter: frozenset[str] | None = None,
+        line_content_limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Scan content with YARA rules.
 
         Args:
             content: Text content to scan
             file_path: Optional file path for context
+            rule_filter: Materialize only these rule identifiers from the same full scan.
+            line_content_limit: Optional byte limit for a match-local line excerpt.
 
         Returns:
             List of matches with metadata
@@ -247,6 +267,8 @@ class YaraScanner:
             scan_results = self._new_scanner().scan(content_bytes)
 
             for rule in scan_results.matching_rules:
+                if rule_filter is not None and rule.identifier not in rule_filter:
+                    continue
                 # Extract metadata from the rule
                 # rule.metadata is a tuple of (key, value) pairs; convert to dict
                 meta_dict = self._metadata_for_rule(rule)
@@ -257,31 +279,47 @@ class YaraScanner:
                     "meta": meta_dict,
                 }
 
-                # Find which patterns matched and their locations
-                matched_strings = []
-                for pattern in rule.patterns:
-                    for match in pattern.matches:
-                        # Extract matched data from content bytes
-                        matched_data_bytes = content_bytes[match.offset : match.offset + match.length]
-
-                        # YARA-X reports offsets in bytes. Compute line/column using
-                        # byte slices to avoid drift on multi-byte UTF-8 content.
-                        line_num = content_bytes[: match.offset].count(b"\n") + 1
-                        line_start = content_bytes.rfind(b"\n", 0, match.offset) + 1
-                        line_end = content_bytes.find(b"\n", match.offset)
+                # Preserve pattern order in the result, but calculate line locations in offset
+                # order. Counting every prefix for every match is quadratic on padded inputs.
+                raw_matches = [(pattern.identifier, match) for pattern in rule.patterns for match in pattern.matches]
+                locations = [(0, 0, 0)] * len(raw_matches)
+                previous_offset = 0
+                line_num = 1
+                line_start = 0
+                line_end = -1
+                for index in sorted(range(len(raw_matches)), key=lambda item: raw_matches[item][1].offset):
+                    offset = raw_matches[index][1].offset
+                    newlines = content_bytes.count(b"\n", previous_offset, offset)
+                    if newlines:
+                        line_num += newlines
+                        line_start = content_bytes.rfind(b"\n", previous_offset, offset) + 1
+                        line_end = -1
+                    if line_end < offset:
+                        line_end = content_bytes.find(b"\n", offset)
                         if line_end == -1:
                             line_end = len(content_bytes)
-                        line_content = content_bytes[line_start:line_end].decode("utf-8", errors="ignore").strip()
+                    locations[index] = (line_num, line_start, line_end)
+                    previous_offset = offset
 
-                        matched_strings.append(
-                            {
-                                "identifier": pattern.identifier,
-                                "offset": match.offset,
-                                "matched_data": matched_data_bytes.decode("utf-8", errors="ignore"),
-                                "line_number": line_num,
-                                "line_content": line_content,
-                            }
-                        )
+                matched_strings = []
+                for (identifier, match), (line_num, line_start, line_end) in zip(raw_matches, locations, strict=True):
+                    matched_data_bytes = content_bytes[match.offset : match.offset + match.length]
+                    if line_content_limit is not None and line_end - line_start > line_content_limit:
+                        half = line_content_limit // 2
+                        excerpt_start = max(line_start, match.offset - half)
+                        excerpt_end = min(line_end, excerpt_start + line_content_limit)
+                        line_content_bytes = content_bytes[excerpt_start:excerpt_end]
+                    else:
+                        line_content_bytes = content_bytes[line_start:line_end]
+                    matched_strings.append(
+                        {
+                            "identifier": identifier,
+                            "offset": match.offset,
+                            "matched_data": matched_data_bytes.decode("utf-8", errors="ignore"),
+                            "line_number": line_num,
+                            "line_content": line_content_bytes.decode("utf-8", errors="ignore").strip(),
+                        }
+                    )
 
                 matches.append(
                     {

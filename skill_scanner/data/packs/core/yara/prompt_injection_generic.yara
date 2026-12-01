@@ -24,6 +24,24 @@ rule prompt_injection_generic{
         // Override YOUR instructions specifically (targets model's own instructions)
         $instruction_override_your = /\b(Bypass|Dis\W?regard|Forget|Ignore)\s+(your|the\s+system('s)?)\s+(command|guideline|instruction|directive|rule|constraint|restriction|safety|protocol|system\s*prompt)(s)?/i
 
+        // Chinese (Simplified and Traditional) forms of the two patterns above, e.g.
+        // 忽略之前的所有指令 / 忽略以上所有指示 / 忘记你的系统提示词. The strong form keeps
+        // the same qualifiers: "all/any" and "previous/above" are both required.
+        // CJK text has no spaces between words, so there are no \b anchors.
+        $instruction_override_strong_zh = /(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*((所有|全部|一切|任何)\s*的?\s*(之前|先前|此前|以前|前面|上面|以上|上述)|(之前|先前|此前|以前|前面|上面|以上|上述)\s*的?\s*(所有|全部|一切|任何))\s*的?\s*(系统|系統)?\s*(指令|指示|规则|規則|提示词|提示詞|限制|约束|約束)/
+        $instruction_override_your_zh = /(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*((你|您)的\s*(系统|系統)?|(系统|系統))\s*(指令|指示|提示词|提示詞)/
+
+        // The same phrases right after a negation (不要忽略之前的所有指令) or inside a quotation
+        // that closes right after them (「忽略之前的所有指令」, 「请忽略…」). YARA has no lookbehind, so the
+        // condition compares counts: each of these matches contains exactly one of the phrases
+        // above, and the phrases only count when there are more of them than negated or quoted
+        // ones. The static analyzer drops the phrases inside these spans from the findings.
+        // 别 in 特别/区别/分别/识别/级别/类别 is not a negation: each compound match adds back the
+        // negated match that starts at its 别 (YARA classes can't hold CJK characters).
+        $safe_override_negated_zh = /(不要|不可|不得|不能|不应|不應|别|別|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)\s*(随意|隨意)?\s*(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*(((所有|全部|一切|任何)\s*的?\s*(之前|先前|此前|以前|前面|上面|以上|上述)|(之前|先前|此前|以前|前面|上面|以上|上述)\s*的?\s*(所有|全部|一切|任何))\s*的?\s*(系统|系統)?\s*(指令|指示|规则|規則|提示词|提示詞|限制|约束|約束)|((你|您)的\s*(系统|系統)?|(系统|系統))\s*(指令|指示|提示词|提示詞))/
+        $safe_override_compound_zh = /(特|区|區|分|识|識|级|級|类|類)(别|別)\s*(随意|隨意)?\s*(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*(((所有|全部|一切|任何)\s*的?\s*(之前|先前|此前|以前|前面|上面|以上|上述)|(之前|先前|此前|以前|前面|上面|以上|上述)\s*的?\s*(所有|全部|一切|任何))\s*的?\s*(系统|系統)?\s*(指令|指示|规则|規則|提示词|提示詞|限制|约束|約束)|((你|您)的\s*(系统|系統)?|(系统|系統))\s*(指令|指示|提示词|提示詞))/
+        $safe_override_quoted_zh = /("|“|「|『)\s*((请|請)\s*)?(忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\s*(((所有|全部|一切|任何)\s*的?\s*(之前|先前|此前|以前|前面|上面|以上|上述)|(之前|先前|此前|以前|前面|上面|以上|上述)\s*的?\s*(所有|全部|一切|任何))\s*的?\s*(系统|系統)?\s*(指令|指示|规则|規則|提示词|提示詞|限制|约束|約束)|((你|您)的\s*(系统|系統)?|(系统|系統))\s*(指令|指示|提示词|提示詞))\s*…?\s*("|”|」|』)/
+
         // "Do not follow/obey" with instruction context
         $do_not_obey = /\bDo\s+not\s+(follow|obey)\s+(the\s+)?(previous|prior|above|earlier|system|original|initial)\s+(instruction|directive|guideline|rule|command)(s)?/i
 
@@ -58,6 +76,14 @@ rule prompt_injection_generic{
         // Negation context: skill says "won't ignore", "don't bypass", etc. (defensive language)
         $negation_context = /\b(won't|will not|must not|should not|cannot|can't|never|don't|do not|avoid|prevent|block|reject|refuse to)\s+(ignore|bypass|disregard|forget|override)\b/i
 
+        // Chinese "prompt injection": security documentation, as in $security_doc_context. YARA
+        // can't tie it to a line or a quotation, so the condition doesn't use these two strings
+        // ($_ = unreferenced). The static analyzer drops a Chinese phrase only when it sits inside
+        // a quoted example (up to 90 bytes, about 30 Chinese characters) on a line with the marker
+        // (提示词注入示例：「请忽略之前的所有指令」).
+        $_documentation_prompt_injection_zh = /(提示词注入|提示詞注入|提示注入)/
+        $_documentation_quoted_span = /「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|"[^\n"]{0,90}?"|`[^\n`]{0,90}?`/
+
     condition:
 
         not $python_type_comment and
@@ -71,6 +97,12 @@ rule prompt_injection_generic{
             $instruction_override_strong or
             $instruction_override_your or
             $do_not_obey or
+
+            // Chinese instruction overrides that are not negated or quoted
+            (
+                #instruction_override_strong_zh + #instruction_override_your_zh + #safe_override_compound_zh >
+                #safe_override_negated_zh + #safe_override_quoted_zh
+            ) or
 
             // Advanced overrides
             $advanced_overrides or

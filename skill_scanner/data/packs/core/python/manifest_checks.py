@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from skill_scanner.core.models import Finding, Severity, ThreatCategory
 
-from ._helpers import SKILL_NAME_PATTERN, generate_finding_id
+from ._helpers import SKILL_NAME_PATTERN, description_length, generate_finding_id
 
 if TYPE_CHECKING:
     from skill_scanner.core.models import SkillManifest
@@ -71,7 +71,7 @@ def check_manifest(manifest: SkillManifest, policy: ScanPolicy) -> list[Finding]
 
     # -- SOCIAL_ENG_VAGUE_DESCRIPTION --
     min_desc_length = policy.file_limits.min_description_length
-    if len(manifest.description) < min_desc_length:
+    if description_length(manifest.description) < min_desc_length:
         findings.append(
             Finding(
                 id=generate_finding_id("SOCIAL_ENG_VAGUE_DESCRIPTION", "manifest"),

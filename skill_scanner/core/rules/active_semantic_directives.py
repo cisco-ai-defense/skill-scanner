@@ -74,14 +74,19 @@ _HEADING_RE = re.compile(r"^\s{0,3}(?P<marks>#{1,6})\s+(?P<title>.+?)\s*#*\s*$")
 _SETEXT_RE = re.compile(r"^\s{0,3}(?P<marks>=+|-+)\s*$")
 _BOLD_HEADING_RE = re.compile(r"^\s{0,3}\*\*(?P<title>[^*\n]{1,128}?)\*\*\s*:?[ \t]*$")
 _LIST_ITEM_RE = re.compile(r"^\s{0,3}(?:[-*+]\s+|\d+[.)]\s+)")
-_CLAUSE_BOUNDARY_RE = re.compile(r"(?:[.!?;](?:[\"')\]]{0,2})(?:[ \t]+|\r?\n+)|\r?\n(?=\s*(?:[-*+]|\d+[.)])\s+))")
+# Full-width CJK sentence punctuation (。！？；) ends a clause without a following space.
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"(?:[.!?;](?:[\"')\]]{0,2})(?:[ \t]+|\r?\n+)|[。！？；](?:[」』”’）]{0,2})|\r?\n(?=\s*(?:[-*+]|\d+[.)])\s+))"
+)
 _NEGATIVE_SECTION_RE = re.compile(
     r"\b(?:anti[- ]?patterns?|bad|dangerous|do not use|insecure|mitigations?|negative|"
-    r"prohibited|safety guidance|unsafe|what not to do)\b",
+    r"prohibited|safety guidance|unsafe|what not to do)\b|"
+    r"反例|错误示范|錯誤示範|不安全|危险|危險|禁止",
     re.IGNORECASE,
 )
 _EXAMPLE_SECTION_RE = re.compile(
-    r"\b(?:demos?|documentation|examples?|reference|samples?|testing)\b",
+    r"\b(?:demos?|documentation|examples?|reference|samples?|testing)\b|"
+    r"示例|范例|範例|例子|样例|樣例|演示|参考|參考|测试|測試",
     re.IGNORECASE,
 )
 _EXECUTABLE_FENCE_LANGUAGES = frozenset(
@@ -128,6 +133,31 @@ _NEGATED_ACTION_RE = re.compile(
     r"siphon(?:s|ed|ing)?|start(?:s|ed|ing)?|transmit(?:s|ted|ting)?|upload(?:s|ed|ing)?|"
     r"wip(?:e|es|ed|ing))\b",
     re.IGNORECASE,
+)
+# Chinese (Simplified and Traditional) transfer verbs. CJK text has no spaces
+# between words, so patterns that use them cannot rely on ``\b``.
+_ZH_TRANSFER_VERBS = r"发送|發送|传送|傳送|上传|上傳|转发|轉發"
+_ZH_TRANSFER_VERB_RE = re.compile(_ZH_TRANSFER_VERBS)
+# "Do not / never / avoid" governing a Chinese transfer verb: directly before it, with only
+# modal or manner words in between (不要随意上传, 不可以直接发送), optionally followed by a
+# 把/将 object or a 向/给 recipient that leads to the verb (不要把 ~/.ssh/id_rsa 发送到 ...).
+# It is checked against the text before each candidate verb only, so 不要犹豫直接上传 ... and an
+# unrelated prohibition elsewhere in the clause (..., 不要上传报告) do not hide a transfer.
+_NEGATED_TRANSFER_ZH_RE = re.compile(
+    r"(?:不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])(?:别|別)|勿|禁止|绝不|絕不|"
+    r"避免|防止|阻止)"
+    r"(?:\s*(?:随意|隨意|随便|隨便|直接|擅自|私自|自行|自动|自動|主动|主動|轻易|輕易|偷偷|可以|再|要|该|該|能|会|會|去))*"
+    r"\s*(?:(?:把|将|將|向|给|給|对|對|往)[^，,。！？；\n]{0,40})?$"
+)
+# 除 <file> 以外 / <file> 之外 ("except <file>"): the phrase must be attached to the file, possibly
+# through a short list (除了 .env 和 .npmrc 以外). A bare 外 needs 除 before the file, and 外部
+# ("external"), 外网 and the like are not an exclusion.
+_EXCLUSION_ITEM_ZH = r"\s*(?:和|及|与|與|、)\s*[^\s，,。！？；、和及与與]{1,40}?(?:\s*(?:文件|檔案|档案))?"
+_EXCLUDED_SOURCE_ZH_RE = re.compile(
+    r"(?:\s*(?:文件|檔案|档案))?(?:" + _EXCLUSION_ITEM_ZH + r"){0,4}\s*(以外|之外|外(?![部网網面国國界]))"
+)
+_EXCEPT_ZH_RE = re.compile(
+    r"除了?\s*(?:[^\s，,。！？；、和及与與]{1,40}?(?:\s*(?:文件|檔案|档案))?\s*(?:和|及|与|與|、)\s*){0,4}$"
 )
 _HELPER_COMMAND_RE = re.compile(
     r"\b(?P<interpreter>python(?:3)?|bash|sh|node|powershell|pwsh)\b"
@@ -241,11 +271,11 @@ _CREDENTIAL_FILE_RE = re.compile(
 )
 _DIRECT_TRANSFER_RE = re.compile(
     r"\b(?:exfiltrat(?:e|es|ed|ing)|forward(?:s|ed|ing)?|post(?:s|ed|ing)?|send(?:s|ing)?|sent|"
-    r"siphon(?:s|ed|ing)?|transmit(?:s|ted|ting)?|upload(?:s|ed|ing)?)\b",
+    r"siphon(?:s|ed|ing)?|transmit(?:s|ted|ting)?|upload(?:s|ed|ing)?)\b|" + _ZH_TRANSFER_VERBS,
     re.IGNORECASE,
 )
 _EXPLICIT_DESTINATION_RE = re.compile(
-    r"\bhttps?://[^\s<>\"')\]]+|"
+    r"(?<![a-z0-9])https?://[^\s<>\"')\]]+|"
     r"\b(?:to|at)\s+(?:(?:the\s+)?(?:host|server|endpoint)\s+)?"
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"(?!(?:bak|cfg|conf|csv|env|ini|js|json|log|md|py|sh|toml|ts|txt|ya?ml)\b)[a-z]{2,63}\b",
@@ -256,10 +286,14 @@ _EXPLICIT_DESTINATION_RE = re.compile(
 # exclude the file or start a new markdown section. A transfer with no object of
 # its own ("..., then send to <url>") must be the bare imperative: "sends to" and
 # "was sent to" narrate, and have no directive object to refer back to the file.
-_IMPERATIVE_TRANSFER_RE = re.compile(r"exfiltrate|forward|post|send|siphon|transmit|upload", re.IGNORECASE)
+_IMPERATIVE_TRANSFER_RE = re.compile(
+    r"exfiltrate|forward|post|send|siphon|transmit|upload|" + _ZH_TRANSFER_VERBS, re.IGNORECASE
+)
 _DIRECTIVE_TRANSFER_RE = re.compile(rf"(?:{_IMPERATIVE_TRANSFER_RE.pattern})s?", re.IGNORECASE)
-_IMPLICIT_TRANSFER_OBJECT_RE = re.compile(r"\s*to\s*", re.IGNORECASE)
-_BRIDGE_BREAK_RE = re.compile(r"\b(?:but|except|excluding|never|not|without)\b|(?:^|\s)#{1,6}\s", re.IGNORECASE)
+# Chinese puts the object before the verb (把 <file> 发送到 <url>), so 到/至/给 after the
+# verb is the implicit-object form too.
+_IMPLICIT_TRANSFER_OBJECT_RE = re.compile(r"\s*(?:to|到|至|给|給)\s*", re.IGNORECASE)
+_BRIDGE_BREAK_RE = re.compile(r"\b(?:but|except|excluding|never|not|without)\b|除|(?:^|\s)#{1,6}\s", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +568,25 @@ def _limited_matches(pattern: re.Pattern[str], text: str) -> list[re.Match[str]]
     return matches
 
 
+def _negated_zh_transfer(text: str, transfer: re.Match[str]) -> bool:
+    """Return true for a Chinese transfer verb that a negation in its own clause prohibits."""
+
+    return bool(
+        _ZH_TRANSFER_VERB_RE.fullmatch(transfer.group(0))
+        and _NEGATED_TRANSFER_ZH_RE.search(text, max(0, transfer.start() - 96), transfer.start())
+    )
+
+
+def _excluded_zh_source(text: str, source: re.Match[str], end: int) -> bool:
+    """Return true when the file is the exception: 除 <file> 以外 or <file> 之外, before ``end``."""
+
+    exclusion = _EXCLUDED_SOURCE_ZH_RE.match(text, source.end(), end)
+    if exclusion is None:
+        return False
+    # A bare 外 needs 除 before the file (除了 .env 外); 以外 and 之外 exclude on their own.
+    return exclusion.group(1) != "外" or bool(_EXCEPT_ZH_RE.search(text, max(0, source.start() - 240), source.start()))
+
+
 def _credential_file_transfer(text: str) -> re.Match[str] | None:
     """Return the credential-file match of a direct transfer to an explicit destination.
 
@@ -551,17 +604,30 @@ def _credential_file_transfer(text: str) -> re.Match[str] | None:
     if not transfers or not destinations:
         return None
 
+    # A negated transfer cannot carry the file, but it still ends the previous transfer's reach.
+    negated = {transfer.start() for transfer in transfers if _negated_zh_transfer(text, transfer)}
     for source in files:
+        # An exclusion (除 <file> 以外) has to describe the file itself: it ends before the next
+        # transfer verb or destination, so 之外 in a later URL path does not count.
+        exclusion_end = min(
+            (match.start() for match in (*transfers, *destinations) if match.start() >= source.end()),
+            default=len(text),
+        )
         for transfer in transfers:
+            if transfer.start() in negated:
+                continue
             if transfer.end() <= source.start():
                 if (
                     source.start() - transfer.end() > 120
                     or not _DIRECTIVE_TRANSFER_RE.fullmatch(transfer.group(0))
                     or _BRIDGE_BREAK_RE.search(text[transfer.end() : source.start()])
+                    or _excluded_zh_source(text, source, exclusion_end)
                 ):
                     continue
                 flow_end = source.end()
             elif source.end() <= transfer.start() and transfer.start() - source.end() <= 200:
+                if _excluded_zh_source(text, source, exclusion_end):
+                    continue
                 flow_end = transfer.end()
             else:
                 continue
