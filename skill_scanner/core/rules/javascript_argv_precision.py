@@ -3,10 +3,10 @@
 
 """Prove that a JavaScript file's ``child_process`` use never reaches a shell.
 
-Used to drop the import-line match of ``COMMAND_INJECTION_JS_CHILD_PROCESS``.
+Used to downgrade the import-line match of ``COMMAND_INJECTION_JS_CHILD_PROCESS``.
 The proof is deliberately narrow: it accepts an unused import, or ``execFile``
 and ``execFileSync`` calls with a fixed executable and explicit argv.  Anything
-it does not recognize returns ``False`` so the finding is kept.
+it does not recognize returns ``False`` so the severity is left unchanged.
 """
 
 from __future__ import annotations

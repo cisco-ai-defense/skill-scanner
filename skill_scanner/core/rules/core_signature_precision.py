@@ -889,6 +889,20 @@ def _is_shell_free_child_process_import(finding: Finding, files: dict[str, Any])
     return child_process_use_is_shell_free(skill_file.read_content())
 
 
+def _downgrade_shell_free_child_process_import(finding: Finding) -> None:
+    """Keep the process-execution row visible without calling it shell execution."""
+
+    finding.severity = Severity.LOW
+    finding.title = "child_process argv execution without a shell (review)"
+    finding.description = (
+        "The file imports child_process, and no use of it that reaches a shell was found: the import is unused, "
+        "or execFile calls pass explicit argv to a fixed executable."
+    )
+    finding.remediation = (
+        "Review the executables and arguments, including any file the script creates before running it."
+    )
+
+
 def refine_core_signature_findings(
     skill: Skill,
     findings: list[Finding],
@@ -902,6 +916,8 @@ def refine_core_signature_findings(
     refined: list[Finding] = []
     for finding in findings:
         if _is_shell_free_child_process_import(finding, files):
+            _downgrade_shell_free_child_process_import(finding)
+            refined.append(finding)
             continue
         if finding.rule_id not in CORE_PRECISION_RULE_IDS:
             refined.append(finding)

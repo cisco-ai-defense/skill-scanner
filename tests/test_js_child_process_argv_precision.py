@@ -1,7 +1,7 @@
 # Copyright 2026 Cisco Systems, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``COMMAND_INJECTION_JS_CHILD_PROCESS`` follows the call site, not the import."""
+"""``COMMAND_INJECTION_JS_CHILD_PROCESS`` severity follows the call site, not the import."""
 
 from __future__ import annotations
 
@@ -42,8 +42,12 @@ def _hits(tmp_path: Path, script: str) -> list:
         'const cp = require("node:child_process");\ncp.execFile("curl", [url]);\n',
     ],
 )
-def test_argv_only_use_is_not_reported_as_shell_execution(tmp_path: Path, script: str) -> None:
-    assert not _hits(tmp_path, script)
+def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) -> None:
+    hits = _hits(tmp_path, script)
+
+    assert hits
+    assert {item.severity for item in hits} == {Severity.LOW}
+    assert {item.title for item in hits} == {"child_process argv execution without a shell (review)"}
 
 
 @pytest.mark.parametrize(
