@@ -1386,6 +1386,13 @@ class SkillScanner:
                 winner.severity = max_severity
 
             merged_rule_ids = sorted({f.rule_id for f in group if f.rule_id != winner.rule_id})
+            merged_rule_severities: dict[str, Severity] = {}
+            for finding in group:
+                if finding.rule_id == winner.rule_id:
+                    continue
+                previous = merged_rule_severities.get(finding.rule_id)
+                if previous is None or self._severity_rank(finding.severity) > self._severity_rank(previous):
+                    merged_rule_severities[finding.rule_id] = finding.severity
             merged_analyzers = sorted(
                 {(f.analyzer or "") for f in group if (f.analyzer or "") != (winner.analyzer or "")}
             )
@@ -1406,6 +1413,9 @@ class SkillScanner:
 
             if merged_rule_ids:
                 winner.metadata["deduped_rule_ids"] = merged_rule_ids
+                winner.metadata["deduped_rule_severities"] = {
+                    rule_id: merged_rule_severities[rule_id].value for rule_id in merged_rule_ids
+                }
             if merged_analyzers:
                 winner.metadata["deduped_analyzers"] = merged_analyzers
             winner.metadata["deduped_count"] = len(group) - 1

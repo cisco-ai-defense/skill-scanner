@@ -27,13 +27,16 @@ import pytest
 
 from evals.lib.cross_tool_adapters import _finding_row
 from evals.runners.detection_impact import (
+    MEDIUM,
     DetectionImpactError,
     Tolerance,
     compare,
     degraded,
+    fired,
     main,
     refuse_leaks,
     render_comment,
+    rules_at,
 )
 from skill_scanner.core.models import Severity, ThreatCategory
 
@@ -187,7 +190,10 @@ class TestRuleAccounting:
             severity=Severity.CRITICAL,
             file_path="SKILL.md",
             line_number=60,
-            metadata={"deduped_rule_ids": ["ACTIVE_DYNAMIC_EXECUTION"]},
+            metadata={
+                "deduped_rule_ids": ["ACTIVE_DYNAMIC_EXECUTION"],
+                "deduped_rule_severities": {"ACTIVE_DYNAMIC_EXECUTION": "HIGH"},
+            },
         )
         base = [
             _row(
@@ -209,6 +215,20 @@ class TestRuleAccounting:
         assert report["passed"]
         assert report["evidence_checks"][0]["matches"]
         assert report["corpora"]["msb-trainval"]["rules"] == []
+
+    def test_collapsed_low_rule_is_not_counted_as_medium(self) -> None:
+        finding = SimpleNamespace(
+            analyzer="static",
+            rule_id="RULE_HIGH",
+            category=ThreatCategory.COMMAND_INJECTION,
+            severity=Severity.HIGH,
+            file_path="SKILL.md",
+            line_number=2,
+            metadata={"deduped_rule_ids": ["RULE_LOW"], "deduped_rule_severities": {"RULE_LOW": "LOW"}},
+        )
+        row = {"findings": [_finding_row(finding)]}
+        assert fired(row) == {"RULE_HIGH", "RULE_LOW"}
+        assert rules_at(row, MEDIUM) == {"RULE_HIGH"}
 
     @staticmethod
     def _fixture_for_collapsed_rule(repo: Path) -> None:

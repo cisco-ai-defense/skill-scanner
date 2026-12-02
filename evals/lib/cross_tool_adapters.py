@@ -385,6 +385,9 @@ def _finding_row(finding: Any) -> dict[str, Any]:
     deduped_rule_ids = metadata.get("deduped_rule_ids")
     if not isinstance(deduped_rule_ids, list):
         deduped_rule_ids = []
+    deduped_rule_severities = metadata.get("deduped_rule_severities")
+    if not isinstance(deduped_rule_severities, dict):
+        deduped_rule_severities = {}
     return {
         "analyzer": str(getattr(finding, "analyzer", None) or "unknown"),
         "rule_id": str(getattr(finding, "rule_id", "") or ""),
@@ -392,6 +395,11 @@ def _finding_row(finding: Any) -> dict[str, Any]:
         # their rule IDs so evidence checks do not mistake deduplication for a
         # detector regression.
         "deduped_rule_ids": [rule_id for rule_id in deduped_rule_ids if isinstance(rule_id, str)],
+        "deduped_rule_severities": {
+            rule_id: severity
+            for rule_id, severity in deduped_rule_severities.items()
+            if isinstance(rule_id, str) and isinstance(severity, str)
+        },
         "category": str(getattr(category, "value", category) or ""),
         "severity": _enum_value(getattr(finding, "severity", None)),
         "file_path": getattr(finding, "file_path", None),
