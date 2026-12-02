@@ -5208,10 +5208,29 @@ class StaticAnalyzer(BaseAnalyzer):
 
         primary_manifest = None if skill.load_metadata.get("synthetic_instruction_body") else skill.skill_md_path
         manifest_display_path = "SKILL.md"
+        relative_manifest: str | None = None
         if primary_manifest is not None and primary_manifest.is_relative_to(skill.directory):
             relative_manifest = primary_manifest.relative_to(skill.directory).as_posix()
             if os.path.normcase(relative_manifest) != os.path.normcase("SKILL.md"):
                 manifest_display_path = relative_manifest
+
+        def _is_selected_manifest(skill_file: SkillFile) -> bool:
+            if primary_manifest is None:
+                return False
+            if skill_file.path == primary_manifest:
+                return True
+            # POSIX path equality is case-sensitive even on case-insensitive macOS
+            # volumes. Require both a case-only path alias and the same physical file,
+            # so a distinct skill.md on a case-sensitive volume is still scanned.
+            if (
+                relative_manifest is None
+                or Path(skill_file.relative_path).as_posix().casefold() != relative_manifest.casefold()
+            ):
+                return False
+            try:
+                return skill_file.path.samefile(primary_manifest)
+            except (OSError, ValueError):
+                return False
 
         # Keep the source view for evidence filtering and report physical manifest lines.
         manifest_views = [(skill.instruction_body, max(0, skill.instruction_body_line_offset))]
@@ -5236,7 +5255,7 @@ class StaticAnalyzer(BaseAnalyzer):
         def _is_skillmd_or_script(skill_file) -> bool:
             """Check if this is the selected manifest or an executable script."""
             return (
-                skill_file.path == primary_manifest
+                _is_selected_manifest(skill_file)
                 or skill_file.file_type in ("python", "bash")
                 or Path(skill_file.relative_path).suffix.lower() in {".py", ".sh", ".bash", ".rb", ".pl", ".js", ".ts"}
             )
@@ -5246,7 +5265,7 @@ class StaticAnalyzer(BaseAnalyzer):
         # Scan ALL files, not just scripts
         for skill_file in skill.files:
             # Skip the selected manifest. Other files retain their distinct scan paths.
-            if skill_file.path == primary_manifest:
+            if _is_selected_manifest(skill_file):
                 continue
             if skill_file.relative_path in scanned_files:
                 continue

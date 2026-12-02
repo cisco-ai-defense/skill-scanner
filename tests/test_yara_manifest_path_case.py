@@ -110,6 +110,21 @@ def test_loaded_skill_reports_each_yara_match_once(tmp_path: Path, analyzer: Sta
     assert _hits(analyzer, skill) == [("SKILL.md", 8)]
 
 
+def test_case_alias_of_selected_manifest_is_not_scanned_again(tmp_path: Path, analyzer: StaticAnalyzer) -> None:
+    actual = tmp_path / "SKILL.md"
+    actual.write_text(_SKILL_MD, encoding="utf-8")
+    alias = tmp_path / "skill.md"
+    if not alias.exists():
+        # On a case-sensitive filesystem, a hardlink models the same physical
+        # file reached through another case spelling.
+        alias.hardlink_to(actual)
+
+    skill = SkillLoader().load_skill(tmp_path, skill_file="skill.md")
+    hits = _hits(analyzer, skill)
+    assert len(hits) == 1
+    assert hits[0][1] == 8
+
+
 def test_manifest_frontmatter_lines_are_already_physical(tmp_path: Path, analyzer: StaticAnalyzer) -> None:
     skill_dir = tmp_path / "notes-helper"
     skill_dir.mkdir()
