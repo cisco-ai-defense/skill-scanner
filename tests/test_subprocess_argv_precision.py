@@ -147,6 +147,35 @@ def test_safe_first_call_does_not_hide_unsafe_second_call(command_rule):
     assert [result["match_start"] for result in command_rule.scan_content(source, "scripts/main.py")] == [len(first)]
 
 
+def test_unsafe_outer_call_is_not_hidden_by_safe_nested_call(command_rule):
+    source = 'import subprocess\nsubprocess.run(helper(subprocess.run(["gh", "api", f"repos/{repo}"])))\n'
+    matches = command_rule.scan_content(source, "scripts/main.py")
+    assert [match["match_start"] for match in matches] == [0]
+
+
+def test_unformatted_call_is_not_attributed_to_later_unsafe_call(command_rule):
+    first = 'subprocess.run(["ls"]); '
+    source = "import subprocess\n" + first + 'subprocess.run(f"echo {user}", shell=True)\n'
+    matches = command_rule.scan_content(source, "scripts/main.py")
+    assert [match["match_start"] for match in matches] == [len(first)]
+
+
+def test_many_same_line_calls_reuse_context(command_rule, monkeypatch):
+    calls = ['subprocess.run(f"echo {user}")'] * 256
+    source = "import subprocess\n" + "; ".join(calls) + "\n"
+    classifications = 0
+    original = rule_patterns._classify_signature_context
+
+    def counting_classification(*args, **kwargs):
+        nonlocal classifications
+        classifications += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(rule_patterns, "_classify_signature_context", counting_classification)
+    assert len(command_rule.scan_content(source, "scripts/main.py")) == len(calls)
+    assert classifications == 1
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
 def test_newline_variants_are_still_precisely_classified(command_rule, newline):
     source = f'import subprocess{newline}# note\nsubprocess.run(\n ["gh", "api", f"repos/{{repo}}"],\n)\n'

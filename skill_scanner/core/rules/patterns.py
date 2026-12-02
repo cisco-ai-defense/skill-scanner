@@ -630,6 +630,37 @@ def _safe_subprocess_argv_calls(content: str) -> dict[tuple[int, int], tuple[int
     return safe_spans
 
 
+def _subprocess_call_ends(content: str) -> dict[tuple[int, int], tuple[int, int]] | None:
+    """Return syntactic call boundaries, or None when source cannot be parsed.
+
+    Regex windows split at the next subprocess token. A nested call can be
+    inside the outer call, while an independent later call cannot contribute
+    evidence to it. AST boundaries distinguish those cases without trusting
+    the command text or suppressing a finding on parse failure.
+    """
+
+    try:
+        if len(content) > _MAX_SUBPROCESS_SOURCE_BYTES or len(content.encode("utf-8")) > _MAX_SUBPROCESS_SOURCE_BYTES:
+            return None
+        tree = ast.parse(content)
+    except (SyntaxError, RecursionError, MemoryError, ValueError, UnicodeError):
+        return None
+
+    spans: dict[tuple[int, int], tuple[int, int]] = {}
+    for count, node in enumerate(ast.walk(tree), start=1):
+        if count > _MAX_SUBPROCESS_AST_NODES:
+            return None
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess"
+            and node.func.attr in _SUBPROCESS_SAFE_KEYWORDS
+        ):
+            spans[(node.lineno, node.col_offset)] = (node.end_lineno, node.end_col_offset)
+    return spans
+
+
 _CODE_SUFFIXES = frozenset({".bash", ".js", ".py", ".sh", ".ts", ".zsh"})
 _EXAMPLE_PATH_PARTS = frozenset(
     {
@@ -925,20 +956,18 @@ class SignatureScanContext:
         )
 
 
-def _has_additional_pattern_match(
-    patterns: list[re.Pattern[str]],
-    line: str,
-    current_pattern: re.Pattern[str],
-    current_span: tuple[int, int],
-) -> bool:
-    """Conservatively detect another active signature primitive on a line."""
+def _first_two_pattern_matches(
+    patterns: list[re.Pattern[str]], line: str
+) -> tuple[tuple[re.Pattern[str], tuple[int, int]], ...]:
+    """Cache enough matches to classify every candidate on one line."""
 
+    matches: list[tuple[re.Pattern[str], tuple[int, int]]] = []
     for pattern in patterns:
         for candidate in pattern.finditer(line):
-            if pattern is current_pattern and candidate.span() == current_span:
-                continue
-            return True
-    return False
+            matches.append((pattern, candidate.span()))
+            if len(matches) == 2:
+                return tuple(matches)
+    return tuple(matches)
 
 
 _PYTHON_WHOLE_ENV = r"""
@@ -1445,6 +1474,8 @@ class SecurityRule:
             return _scan_env_dump_content(content, file_path, scan_context)
         lines = scan_context.lines
         safe_subprocess_calls: dict[tuple[int, int], tuple[int, int]] | None = None
+        subprocess_call_ends: dict[tuple[int, int], tuple[int, int]] | None = None
+        subprocess_call_ends_known = False
         bun_source: str | None = None
         bun_line_offsets: list[int] | None = None
         bun_globals_unchanged: bool | None = None
@@ -1503,6 +1534,8 @@ class SecurityRule:
             if excluded:
                 continue
 
+            line_pattern_matches: tuple[tuple[re.Pattern[str], tuple[int, int]], ...] | None = None
+            shared_line_context: tuple[str, str] | None = None
             for pattern_index, pattern in enumerate(self.compiled_patterns):
                 # When a safe argv call is skipped, continue looking for a
                 # second call on the same line that still merits a finding.
@@ -1512,11 +1545,48 @@ class SecurityRule:
                 if is_subprocess_pattern:
                     starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(line)]
                     ends = starts[1:] + [len(line)] if starts else []
-                    bounded = [
-                        match
-                        for start, end in zip(starts, ends, strict=True)
-                        if (match := pattern.match(line, start, end)) is not None
-                    ]
+                    bounded = []
+                    unbounded_fallback = False
+                    for start, end in zip(starts, ends, strict=True):
+                        if match := pattern.match(line, start, end):
+                            bounded.append(match)
+                            continue
+                        if end == len(line):
+                            continue
+                        if not subprocess_call_ends_known:
+                            subprocess_call_ends = _subprocess_call_ends(content)
+                            subprocess_call_ends_known = True
+                        if subprocess_call_ends is None:
+                            unbounded_fallback = True
+                            continue
+                        try:
+                            start_offset = len(line[:start].encode("utf-8"))
+                            next_offset = len(line[:end].encode("utf-8"))
+                        except UnicodeError:
+                            unbounded_fallback = True
+                            continue
+                        call_end = subprocess_call_ends.get((line_num, start_offset))
+                        # A later independent call cannot make this call
+                        # match the formatted-command signature.
+                        if call_end is None or call_end <= (line_num, next_offset):
+                            continue
+                        match = pattern.match(line, start)
+                        if match is None:
+                            continue
+                        try:
+                            match_end = (line_num, len(line[: match.end()].encode("utf-8")))
+                        except UnicodeError:
+                            unbounded_fallback = True
+                            continue
+                        if match_end > call_end:
+                            continue
+                        bounded.append(match)
+                    if unbounded_fallback:
+                        # Parse failure keeps the original regex evidence.
+                        # Scan it once, even for thousands of calls on a line.
+                        bounded_starts = {match.start() for match in bounded}
+                        bounded.extend(match for match in pattern.finditer(line) if match.start() not in bounded_starts)
+                        bounded.sort(key=lambda match: match.start())
                     candidate_matches = iter(bounded) if bounded else pattern.finditer(line)
                 elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
                     candidate_matches = pattern.finditer(line)
@@ -1533,18 +1603,35 @@ class SecurityRule:
                     leading_space = len(line) - len(line.lstrip())
                     relative_match_start = max(0, match.start() - leading_space)
                     relative_match_end = min(len(stripped_line), match.end() - leading_space)
-                    context_kind, polarity = scan_context.classify_match(
-                        line_num - 1,
-                        file_path,
-                        match_start=match.start(),
-                        match_end=match.end(),
-                        additional_active_match=_has_additional_pattern_match(
-                            self.compiled_patterns,
-                            line,
-                            pattern,
-                            match.span(),
-                        ),
+                    if line_pattern_matches is None:
+                        line_pattern_matches = _first_two_pattern_matches(self.compiled_patterns, line)
+                    additional_active_match = bool(
+                        len(line_pattern_matches) == 2
+                        or (
+                            line_pattern_matches
+                            and (
+                                line_pattern_matches[0][0] is not pattern or line_pattern_matches[0][1] != match.span()
+                            )
+                        )
                     )
+                    if additional_active_match:
+                        if shared_line_context is None:
+                            shared_line_context = scan_context.classify_match(
+                                line_num - 1,
+                                file_path,
+                                match_start=match.start(),
+                                match_end=match.end(),
+                                additional_active_match=True,
+                            )
+                        context_kind, polarity = shared_line_context
+                    else:
+                        context_kind, polarity = scan_context.classify_match(
+                            line_num - 1,
+                            file_path,
+                            match_start=match.start(),
+                            match_end=match.end(),
+                            additional_active_match=additional_active_match,
+                        )
                     result: dict[str, Any] = {
                         "line_number": line_num,
                         "line_content": stripped_line,
