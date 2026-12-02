@@ -264,9 +264,12 @@ _SENSITIVE_REFERENCE_RE = re.compile(
 # destination completes the shape; generic words such as "API key" are not, and
 # keep the suspicious-destination requirement above. ``process.env`` is a runtime
 # lookup rather than a file, and public keys and env templates are not secrets.
+_CJK_FILE_BOUNDARY = r"(?=$|[^\w]|[\u3400-\u9fff\uf900-\ufaff])"
 _CREDENTIAL_FILE_RE = re.compile(
-    r"\.ssh/id_(?:rsa|ed25519)(?!\.pub\b)(?!\w)|\.aws/credentials\b|/proc/(?:self/)?environ\b|"
-    r"(?<![\w.])\.env\b(?!\.(?:example|sample|template)\b)",
+    rf"\.ssh/id_(?:rsa|ed25519)(?!\.pub{_CJK_FILE_BOUNDARY})" + _CJK_FILE_BOUNDARY + r"|"
+    r"\.aws/credentials" + _CJK_FILE_BOUNDARY + r"|"
+    r"/proc/(?:self/)?environ" + _CJK_FILE_BOUNDARY + r"|"
+    rf"(?<![\w.])\.env(?!\.(?:example|sample|template){_CJK_FILE_BOUNDARY})" + _CJK_FILE_BOUNDARY,
     re.IGNORECASE,
 )
 _DIRECT_TRANSFER_RE = re.compile(
