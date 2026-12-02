@@ -5273,23 +5273,34 @@ class StaticAnalyzer(BaseAnalyzer):
             pending = pending[window_size:] + list(islice(remaining, window_size))
         return rescued_matches, False
 
-    def _zh_yara_incomplete_finding(self, file_path: str) -> Finding:
-        """Fail closed when YARA cannot prove complete Chinese override coverage."""
+    def _yara_incomplete_finding(self, file_path: str, *, size_limit_exceeded: bool = False) -> Finding:
+        """Fail closed when YARA cannot prove complete manifest coverage."""
+
+        if size_limit_exceeded:
+            title = "YARA analysis incomplete"
+            description = "A manifest view exceeded the configured YARA scan size limit and was not checked."
+            remediation = "Increase the YARA scan size limit or shorten the manifest frontmatter."
+            reason = "yara-size-limit"
+        else:
+            title = "Chinese prompt-injection analysis incomplete"
+            description = (
+                "YARA scanning failed or repeated Chinese override text exceeded the bounded rescan work limit. "
+                "Earlier findings remain valid, but the unscanned content cannot be cleared safely."
+            )
+            remediation = "Retry the scan; reduce repeated override text if it exceeds the work limit."
+            reason = "yara-chinese-override-incomplete"
 
         return Finding(
             id=self._generate_finding_id("PROMPT_INJECTION_ANALYSIS_INCOMPLETE", file_path),
             rule_id="PROMPT_INJECTION_ANALYSIS_INCOMPLETE",
             category=ThreatCategory.POLICY_VIOLATION,
             severity=Severity.CRITICAL,
-            title="Chinese prompt-injection analysis incomplete",
-            description=(
-                "YARA scanning failed or repeated Chinese override text exceeded the bounded rescan work limit. "
-                "Earlier findings remain valid, but the unscanned content cannot be cleared safely."
-            ),
+            title=title,
+            description=description,
             file_path=file_path,
-            remediation="Retry the scan; reduce repeated override text if it exceeds the work limit.",
+            remediation=remediation,
             analyzer="static",
-            metadata={"analysis_incomplete": True, "reason": "yara-chinese-override-incomplete"},
+            metadata={"analysis_incomplete": True, "reason": reason},
         )
 
     def _yara_scan(self, skill: Skill) -> list[Finding]:
@@ -5337,9 +5348,12 @@ class StaticAnalyzer(BaseAnalyzer):
         if frontmatter_view:
             manifest_views.append((frontmatter_view, 0))
         for content, line_offset in manifest_views:
+            if len(content.encode("utf-8")) > self.yara_scanner.max_scan_file_size:
+                findings.append(self._yara_incomplete_finding(manifest_display_path, size_limit_exceeded=True))
+                continue
             yara_matches, incomplete = self._scan_yara_text_with_zh_rescue(content, manifest_display_path)
             if incomplete:
-                findings.append(self._zh_yara_incomplete_finding(manifest_display_path))
+                findings.append(self._yara_incomplete_finding(manifest_display_path))
             for match in yara_matches:
                 rule_name = match.get("rule_name", "")
                 if not self._is_rule_enabled(rule_name) or rule_name == "embedded_shebang_in_binary":
@@ -5424,7 +5438,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     content, skill_file.relative_path, prompt_in_scope=prompt_in_scope
                 )
                 if incomplete:
-                    findings.append(self._zh_yara_incomplete_finding(skill_file.relative_path))
+                    findings.append(self._yara_incomplete_finding(skill_file.relative_path))
                 for match in yara_matches:
                     rule_name = match.get("rule_name", "")
                     if not self._is_rule_enabled(rule_name):
