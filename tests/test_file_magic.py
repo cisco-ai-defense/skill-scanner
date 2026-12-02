@@ -264,7 +264,7 @@ class TestExtensionMismatch:
         )
         assert check_extension_mismatch(path)[0] == "HIGH"
 
-    @pytest.mark.parametrize("value", ["!!bool invalid", "!!int invalid"])
+    @pytest.mark.parametrize("value", ["!!bool invalid", "!!int invalid", "!!timestamp invalid", "!!int "])
     def test_invalid_yaml_tags_keep_archive_finding(self, tmp_path, monkeypatch, value):
         path = tmp_path / "config.yaml"
         path.write_text(f"value: {value}\n")
