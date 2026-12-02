@@ -895,6 +895,18 @@ exec "$bin" "$@"
 class TestDownloadExpansionMemory(unittest.TestCase):
     """Repeated arguments must not retain a full expansion for every token."""
 
+    def test_findings_do_not_copy_a_shared_long_sink_line(self):
+        """One long logical line with many sinks must retain bounded evidence."""
+        count = 8
+        script = "\n".join(f"curl -o /tmp/tool{i} https://example.test/tool{i}" for i in range(count))
+        script += "\n  echo " + "x" * 100_000 + "; "
+        script += "; ".join(f"chmod +x /tmp/tool{i}" for i in range(count))
+
+        findings = analyze_bash_downloads(script)
+
+        self.assertEqual(len(findings), count)
+        self.assertLess(sum(len(repr(finding)) for finding in findings), 10_000)
+
     def test_expansion_is_bounded_for_each_command(self):
         """Limit repeated-argument memory amplification and continue scanning subsequent commands."""
         for command in ["chmod +x /tmp/tool ", "curl https://example.test/tool -o /tmp/tool "]:

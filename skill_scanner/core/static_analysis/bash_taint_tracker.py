@@ -80,7 +80,6 @@ class BashDownloadedExecutable:
     destination: str
     download_line: int
     sink_line: int
-    sink_snippet: str
     download_index: int = 0
 
 
@@ -677,9 +676,7 @@ def analyze_bash_downloads(content: str) -> list[BashDownloadedExecutable]:
                     url, download_line, identity = downloads[destination]
                     if identity in reported:
                         continue
-                    findings.append(
-                        BashDownloadedExecutable(url, destination, download_line, start_line, line.strip(), identity)
-                    )
+                    findings.append(BashDownloadedExecutable(url, destination, download_line, start_line, identity))
                     reported.add(identity)
             command = []
     return findings
