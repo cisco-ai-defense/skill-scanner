@@ -21,6 +21,7 @@ Pattern matching utilities for security rules.
 import ast
 import logging
 import re
+from array import array
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -659,6 +660,20 @@ def _subprocess_call_ends(content: str) -> dict[tuple[int, int], tuple[int, int]
         ):
             spans[(node.lineno, node.col_offset)] = (node.end_lineno, node.end_col_offset)
     return spans
+
+
+def _utf8_byte_offsets(line: str) -> array | None:
+    """Map character positions to AST byte columns once for a non-ASCII line."""
+
+    offsets = array("I", [0])
+    total = 0
+    try:
+        for char in line:
+            total += len(char.encode("utf-8"))
+            offsets.append(total)
+    except UnicodeError:
+        return None
+    return offsets
 
 
 _CODE_SUFFIXES = frozenset({".bash", ".js", ".py", ".sh", ".ts", ".zsh"})
@@ -1476,12 +1491,23 @@ class SecurityRule:
         safe_subprocess_calls: dict[tuple[int, int], tuple[int, int]] | None = None
         subprocess_call_ends: dict[tuple[int, int], tuple[int, int]] | None = None
         subprocess_call_ends_known = False
+        # False means ASCII; None means a line cannot be encoded as UTF-8.
+        utf8_offset_cache: dict[int, array | None | bool] = {}
         bun_source: str | None = None
         bun_line_offsets: list[int] | None = None
         bun_globals_unchanged: bool | None = None
 
+        def utf8_byte_offset(line_number: int, position: int) -> int | None:
+            if line_number not in utf8_offset_cache:
+                source_line = lines[line_number - 1]
+                utf8_offset_cache[line_number] = False if source_line.isascii() else _utf8_byte_offsets(source_line)
+            offsets = utf8_offset_cache[line_number]
+            if offsets is False:
+                return position
+            return None if offsets is None else offsets[position]
+
         def is_safe_subprocess_match(
-            match: re.Match[str], line_number: int, line: str, start: int, end_line: int, end_text: str
+            match: re.Match[str], line_number: int, start: int, end_line: int, end_column: int
         ) -> bool:
             nonlocal safe_subprocess_calls
             if self.id != "COMMAND_INJECTION_OS_SYSTEM" or not match.group(0).startswith("subprocess."):
@@ -1490,8 +1516,12 @@ class SecurityRule:
                 safe_subprocess_calls = _safe_subprocess_argv_calls(content)
             if not safe_subprocess_calls:
                 return False
-            call_end = safe_subprocess_calls.get((line_number, len(line[:start].encode("utf-8"))))
-            return call_end is not None and (end_line, len(end_text.encode("utf-8"))) <= call_end
+            start_byte = utf8_byte_offset(line_number, start)
+            end_byte = utf8_byte_offset(end_line, end_column)
+            if start_byte is None or end_byte is None:
+                return False
+            call_end = safe_subprocess_calls.get((line_number, start_byte))
+            return call_end is not None and (end_line, end_byte) <= call_end
 
         def is_safe_bun_match(match: re.Match[str], line_number: int, line: str) -> bool:
             nonlocal bun_source, bun_line_offsets, bun_globals_unchanged
@@ -1548,24 +1578,36 @@ class SecurityRule:
                     bounded = []
                     unbounded_fallback = False
                     for start, end in zip(starts, ends, strict=True):
-                        if match := pattern.match(line, start, end):
-                            bounded.append(match)
-                            continue
-                        if end == len(line):
+                        match = pattern.match(line, start, end)
+                        if match is None and end == len(line):
                             continue
                         if not subprocess_call_ends_known:
                             subprocess_call_ends = _subprocess_call_ends(content)
                             subprocess_call_ends_known = True
+                        call_end = None
+                        if subprocess_call_ends is not None:
+                            start_offset = utf8_byte_offset(line_num, start)
+                            if start_offset is None:
+                                unbounded_fallback = True
+                                continue
+                            call_end = subprocess_call_ends.get((line_num, start_offset))
+                        if match is not None:
+                            if call_end is not None:
+                                match_end = utf8_byte_offset(line_num, match.end())
+                                if match_end is None:
+                                    unbounded_fallback = True
+                                    continue
+                                if (line_num, match_end) > call_end:
+                                    continue
+                            bounded.append(match)
+                            continue
                         if subprocess_call_ends is None:
                             unbounded_fallback = True
                             continue
-                        try:
-                            start_offset = len(line[:start].encode("utf-8"))
-                            next_offset = len(line[:end].encode("utf-8"))
-                        except UnicodeError:
+                        next_offset = utf8_byte_offset(line_num, end)
+                        if next_offset is None:
                             unbounded_fallback = True
                             continue
-                        call_end = subprocess_call_ends.get((line_num, start_offset))
                         # A later independent call cannot make this call
                         # match the formatted-command signature.
                         if call_end is None or call_end <= (line_num, next_offset):
@@ -1573,12 +1615,11 @@ class SecurityRule:
                         match = pattern.match(line, start)
                         if match is None:
                             continue
-                        try:
-                            match_end = (line_num, len(line[: match.end()].encode("utf-8")))
-                        except UnicodeError:
+                        match_end = utf8_byte_offset(line_num, match.end())
+                        if match_end is None:
                             unbounded_fallback = True
                             continue
-                        if match_end > call_end:
+                        if (line_num, match_end) > call_end:
                             continue
                         bounded.append(match)
                     if unbounded_fallback:
@@ -1587,7 +1628,7 @@ class SecurityRule:
                         bounded_starts = {match.start() for match in bounded}
                         bounded.extend(match for match in pattern.finditer(line) if match.start() not in bounded_starts)
                         bounded.sort(key=lambda match: match.start())
-                    candidate_matches = iter(bounded) if bounded else pattern.finditer(line)
+                    candidate_matches = iter(bounded)
                 elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
                     candidate_matches = pattern.finditer(line)
                 else:
@@ -1596,7 +1637,7 @@ class SecurityRule:
                     if match is None:
                         continue
                     if is_safe_subprocess_match(
-                        match, line_num, line, match.start(), line_num, line[: match.end()]
+                        match, line_num, match.start(), line_num, match.end()
                     ) or is_safe_bun_match(match, line_num, line):
                         continue
                     stripped_line = line.strip()
@@ -1678,9 +1719,7 @@ class SecurityRule:
                 source_start = match.start() - line_start
                 end_line = normalized.count("\n", 0, match.end()) + 1
                 end_line_start = normalized.rfind("\n", 0, match.end()) + 1
-                if is_safe_subprocess_match(
-                    match, start_line, context_line, source_start, end_line, normalized[end_line_start : match.end()]
-                ):
+                if is_safe_subprocess_match(match, start_line, source_start, end_line, match.end() - end_line_start):
                     continue
                 relative_start = max(0, source_start - leading_space)
                 relative_end = min(len(snippet), max(relative_start, match.end() - line_start - leading_space))

@@ -160,6 +160,46 @@ def test_unformatted_call_is_not_attributed_to_later_unsafe_call(command_rule):
     assert [match["match_start"] for match in matches] == [len(first)]
 
 
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'subprocess.run(["ls"]); print(f"{user}")',
+        'subprocess.run(["ls"]); subprocess.run(command); print(f"{user}")',
+    ],
+)
+def test_unformatted_call_does_not_absorb_later_formatting(command_rule, statement):
+    source = f"import subprocess\n{statement}\n"
+    assert command_rule.scan_content(source, "scripts/main.py") == []
+
+
+def test_nested_call_keeps_regex_evidence_when_ast_parse_fails(command_rule):
+    source = 'import subprocess\nsubprocess.run(helper(subprocess.run(["gh", "api", f"repos/{repo}"])))\nif (\n'
+    matches = command_rule.scan_content(source, "scripts/main.py")
+    assert any(match["match_start"] == 0 for match in matches)
+
+
+def test_non_ascii_same_line_offsets_are_built_once(command_rule, monkeypatch):
+    source = 'import subprocess\nlabel = "é"; ' + "; ".join(['subprocess.run(["ls"])'] * 200) + "\n"
+    offsets_built = 0
+    original = rule_patterns._utf8_byte_offsets
+
+    def counting_offsets(line):
+        nonlocal offsets_built
+        offsets_built += 1
+        return original(line)
+
+    monkeypatch.setattr(rule_patterns, "_utf8_byte_offsets", counting_offsets)
+    assert command_rule.scan_content(source, "scripts/main.py") == []
+    assert offsets_built == 1
+
+
+def test_non_ascii_safe_call_does_not_hide_later_unsafe_call(command_rule):
+    prefix = 'label = "é"; subprocess.run(["gh", "api", f"repos/{repo}"]); '
+    source = "import subprocess\n" + prefix + 'subprocess.run(f"run {user}")\n'
+    matches = command_rule.scan_content(source, "scripts/main.py")
+    assert [match["match_start"] for match in matches] == [len(prefix)]
+
+
 def test_many_same_line_calls_reuse_context(command_rule, monkeypatch):
     calls = ['subprocess.run(f"echo {user}")'] * 256
     source = "import subprocess\n" + "; ".join(calls) + "\n"
