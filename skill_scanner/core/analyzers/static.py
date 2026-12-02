@@ -6092,7 +6092,12 @@ class StaticAnalyzer(BaseAnalyzer):
             # in custom rules, so filtering that prefix would hide matches.
             if string_identifier.startswith(("$documentation", "$safe")) or (
                 rule_name == "prompt_injection_generic"
-                and string_identifier in {"$_documentation_prompt_injection_zh", "$_documentation_quoted_span"}
+                and string_identifier
+                in {
+                    "$_documentation_prompt_injection_zh",
+                    "$_documentation_quoted_span",
+                    "$_rescued_documentation_quote",
+                }
             ):
                 continue
             if (
