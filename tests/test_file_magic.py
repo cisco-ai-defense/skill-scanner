@@ -264,6 +264,17 @@ class TestExtensionMismatch:
         )
         assert check_extension_mismatch(path)[0] == "HIGH"
 
+    @pytest.mark.parametrize("value", ["!!bool invalid", "!!int invalid"])
+    def test_invalid_yaml_tags_keep_archive_finding(self, tmp_path, monkeypatch, value):
+        path = tmp_path / "config.yaml"
+        path.write_text(f"value: {value}\n")
+        monkeypatch.setattr(
+            "skill_scanner.core.file_magic.detect_magic",
+            lambda _path: MagicMatch("archive/snap", "archive", "Snap archive", 0.67),
+        )
+
+        assert check_extension_mismatch(path, min_confidence=0.6)[0] == "HIGH"
+
     def test_mismatch_image_ext_but_elf(self, tmp_path):
         """photo.png with ELF content → CRITICAL."""
         f = tmp_path / "photo.png"

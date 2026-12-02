@@ -613,7 +613,7 @@ def _is_structured_text_without_conflicting_magic(file_path: Path, ext: str) -> 
             return True
         if ext in {".yaml", ".yml"}:
             return isinstance(yaml.load(content, Loader=_StructuredTextYAMLLoader), (dict, list))
-    except (ValueError, yaml.YAMLError, RecursionError):
+    except (KeyError, ValueError, yaml.YAMLError, RecursionError):
         return False
     return False
 
