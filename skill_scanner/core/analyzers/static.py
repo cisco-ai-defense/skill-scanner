@@ -6010,8 +6010,13 @@ class StaticAnalyzer(BaseAnalyzer):
         for string_match in _yara_candidate_string_matches(match, meta):
             # Skip exclusion patterns (these are used in YARA conditions but shouldn't create findings)
             string_identifier = string_match.get("identifier", "")
-            # ``$_`` patterns are unreferenced by the condition (YARA's own convention).
-            if string_identifier.startswith(("$documentation", "$safe", "$_")):
+            # Only the bundled prompt rule's two documentation helpers are
+            # non-evidence. YARA permits condition-referenced ``$_`` strings
+            # in custom rules, so filtering that prefix would hide matches.
+            if string_identifier.startswith(("$documentation", "$safe")) or (
+                rule_name == "prompt_injection_generic"
+                and string_identifier in {"$_documentation_prompt_injection_zh", "$_documentation_quoted_span"}
+            ):
                 continue
 
             if string_identifier in _ZH_OVERRIDE_IDENTIFIERS and string_match.get("offset") in inert_zh_overrides:

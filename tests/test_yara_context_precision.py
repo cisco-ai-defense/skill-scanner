@@ -95,6 +95,24 @@ def _prompt_findings(analyzer: StaticAnalyzer, directory: Path, body: str):
     return [f for f in analyzer._yara_scan(skill) if f.rule_id == "YARA_prompt_injection_generic"]
 
 
+def test_custom_yara_condition_referenced_underscore_string_emits_finding(tmp_path: Path) -> None:
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "custom.yara").write_text(
+        'rule custom_marker { strings: $_marker = "SECRET_MARKER" condition: $_marker }',
+        encoding="utf-8",
+    )
+    analyzer = StaticAnalyzer(custom_yara_rules_path=rules_dir)
+    skill = Skill(
+        directory=tmp_path,
+        manifest=SkillManifest(name="example", description="example"),
+        skill_md_path=tmp_path / "SKILL.md",
+        instruction_body="SECRET_MARKER",
+    )
+
+    assert [finding.rule_id for finding in analyzer._yara_scan(skill)] == ["YARA_custom_marker"]
+
+
 def test_rejected_quoted_override_does_not_hide_separate_attack(tmp_path: Path) -> None:
     analyzer = StaticAnalyzer()
     defensive_line = (
