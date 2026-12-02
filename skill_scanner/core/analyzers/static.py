@@ -1130,6 +1130,7 @@ class _ZhDocumentationQuoteTracker:
         self.spans: Iterator[re.Match[bytes]] = iter(())
         self.next_span: re.Match[bytes] | None = None
         self.active: deque[tuple[int, int, bool]] = deque()
+        self.active_max_end = -1
         self.symmetric_counts = {b'"': 0, b"`": 0}
         self.last_offset = -1
 
@@ -1148,6 +1149,7 @@ class _ZhDocumentationQuoteTracker:
             self.spans = _ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
             self.next_span = next(self.spans, None)
             self.active.clear()
+            self.active_max_end = -1
             self.symmetric_counts = {b'"': 0, b"`": 0}
         self.last_offset = offset
         if not self.heading_marker and self.next_marker is None and not self.marker_before_quote:
@@ -1158,16 +1160,20 @@ class _ZhDocumentationQuoteTracker:
             start, end = span.span(1)
             while self.next_marker is not None and self.next_marker.start() < start:
                 marker_offset = self.next_marker.start()
-                if not any(quote_start <= marker_offset < quote_end for quote_start, quote_end, _ in self.active):
+                # All active spans started before this marker. Their furthest
+                # end is enough to tell whether the marker is inside a quote.
+                if not self.marker_before_quote and self.active_max_end <= marker_offset:
                     self.marker_before_quote = True
                 self.next_marker = next(self.markers, None)
             opening = span.group(1)[:1]
             if opening in self.symmetric_counts:
                 if self.symmetric_counts[opening] % 2 == 0:
                     self.active.append((start, end, self.heading_marker or self.marker_before_quote))
+                    self.active_max_end = max(self.active_max_end, end)
                 self.symmetric_counts[opening] += 1
             else:
                 self.active.append((start, end, self.heading_marker or self.marker_before_quote))
+                self.active_max_end = max(self.active_max_end, end)
             self.next_span = next(self.spans, None)
         self.active = deque((start, end, documented) for start, end, documented in self.active if end > offset)
         return any(start <= offset < end and documented for start, end, documented in self.active)
@@ -2073,6 +2079,11 @@ class StaticAnalyzer(BaseAnalyzer):
         self.use_yara = use_yara
         self.yara_scanner = None
         if use_yara:
+            if (
+                self.policy.file_limits.max_loader_file_size_bytes
+                > self.policy.file_limits.max_yara_scan_file_size_bytes
+            ):
+                raise ValueError("YARA scan size limit must be at least the content loader size limit")
             trusted_yara_dirs: list[Path] = []
             trusted_yara_metadata: dict[str, dict[str, Any]] = {}
             if self.custom_yara_rules_path is None:
@@ -2140,6 +2151,15 @@ class StaticAnalyzer(BaseAnalyzer):
                     raise
                 logger.warning("Could not load YARA scanner: %s", e)
                 self.yara_scanner = None
+
+        # A custom-only generation may reuse the bundled rule name with
+        # unrelated strings. Its evidence must never enter bundled filters.
+        self._bundled_prompt_rule_loaded = (
+            self.custom_yara_rules_path is None
+            and self.yara_scanner is not None
+            and self.yara_scanner.rules is not None
+            and any(rule.identifier == "prompt_injection_generic" for rule in self.yara_scanner.rules)
+        )
 
     def _is_rule_enabled(self, rule_name: str) -> bool:
         """
@@ -5120,7 +5140,9 @@ class StaticAnalyzer(BaseAnalyzer):
         """Rescan dense Chinese overrides in match-bounded windows."""
 
         assert self.yara_scanner is not None
-        strict_prompt_scan = prompt_in_scope and self._is_rule_enabled("prompt_injection_generic")
+        strict_prompt_scan = (
+            prompt_in_scope and self._bundled_prompt_rule_loaded and self._is_rule_enabled("prompt_injection_generic")
+        )
         try:
             matches = self.yara_scanner.scan_content(content, file_path, raise_on_scan_error=strict_prompt_scan)
         except yara_x.ScanError:
@@ -5129,13 +5151,14 @@ class StaticAnalyzer(BaseAnalyzer):
         content_bytes = content.encode("utf-8")
         documentation_quotes = _ZhDocumentationQuoteTracker(content_bytes)
         for match in matches:
-            if match.get("rule_name") != "prompt_injection_generic":
+            if match.get("rule_name") != "prompt_injection_generic" or not self._bundled_prompt_rule_loaded:
                 continue
             strings = match.get("strings")
             if isinstance(strings, list):
                 strings.extend(_zh_documentation_quote_evidence(strings, documentation_quotes))
         if (
             not prompt_in_scope
+            or not self._bundled_prompt_rule_loaded
             or not self._is_rule_enabled("prompt_injection_generic")
             or len(content_bytes) > self.yara_scanner.max_scan_file_size
         ):
@@ -5165,6 +5188,29 @@ class StaticAnalyzer(BaseAnalyzer):
                 }
             rescued_matches.append(match)
 
+        def incomplete_with_first_pass(unfinished_offset: int) -> tuple[list[dict[str, Any]], bool]:
+            """Keep first-pass Chinese evidence for windows we could not rescan."""
+
+            fallback: list[dict[str, Any]] = []
+            for match in matches:
+                if match.get("rule_name") != "prompt_injection_generic":
+                    continue
+                strings = [
+                    value
+                    for value in match.get("strings", [])
+                    if value.get("identifier") in _ZH_YARA_WINDOW_IDENTIFIERS
+                    or value.get("identifier") == "$_rescued_documentation_quote"
+                ]
+                strings = [
+                    value
+                    for value in strings
+                    if value.get("identifier") not in _ZH_OVERRIDE_IDENTIFIERS
+                    or value.get("offset", -1) >= unfinished_offset
+                ]
+                if any(value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS for value in strings):
+                    fallback.append({**match, "strings": strings})
+            return [*rescued_matches, *fallback], True
+
         window_size = min(_ZH_YARA_WINDOW_VERBS, base_cap - 64)
         remaining = chain(first, verbs)
         pending = list(islice(remaining, window_size + 1))
@@ -5174,7 +5220,7 @@ class StaticAnalyzer(BaseAnalyzer):
         windows = 0
         while pending:
             if windows >= _ZH_YARA_MAX_WINDOWS:
-                return rescued_matches, True
+                return incomplete_with_first_pass(pending[0].start())
             group = pending[:window_size]
             core_start = group[0].start()
             core_end = group[-1].end()
@@ -5199,7 +5245,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 )
             except yara_x.ScanError:
                 logger.warning("YARA Chinese override rescan failed for %s", file_path)
-                return rescued_matches, True
+                return incomplete_with_first_pass(core_start)
             for match in window_matches:
                 strings = [
                     {
@@ -5270,7 +5316,7 @@ class StaticAnalyzer(BaseAnalyzer):
         def _is_selected_manifest(skill_file: SkillFile) -> bool:
             if primary_manifest is None:
                 return False
-            if skill_file.path == primary_manifest:
+            if str(skill_file.path) == str(primary_manifest):
                 return True
             # POSIX path equality is case-sensitive even on case-insensitive macOS
             # volumes. Require both a case-only path alias and the same physical file,
@@ -6075,10 +6121,9 @@ class StaticAnalyzer(BaseAnalyzer):
         safe_cleanup_dirs = self.policy.system_cleanup.safe_rm_targets or _DEFAULT_SAFE_CLEANUP_DIRS
         placeholder_markers = self.policy.credentials.placeholder_markers or _DEFAULT_PLACEHOLDER_MARKERS
 
-        inert_zh_overrides = (
-            _inert_zh_override_offsets(match.get("strings")) if rule_name == "prompt_injection_generic" else frozenset()
-        )
-        prompt_global_exclusion = rule_name == "prompt_injection_generic" and any(
+        bundled_prompt_match = self._bundled_prompt_rule_loaded and rule_name == "prompt_injection_generic"
+        inert_zh_overrides = _inert_zh_override_offsets(match.get("strings")) if bundled_prompt_match else frozenset()
+        prompt_global_exclusion = bundled_prompt_match and any(
             value.get("identifier") in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS
             for value in match.get("strings", [])
             if isinstance(value, dict)
@@ -6090,8 +6135,8 @@ class StaticAnalyzer(BaseAnalyzer):
             # Only the bundled prompt rule's two documentation helpers are
             # non-evidence. YARA permits condition-referenced ``$_`` strings
             # in custom rules, so filtering that prefix would hide matches.
-            if string_identifier.startswith(("$documentation", "$safe")) or (
-                rule_name == "prompt_injection_generic"
+            if (self.custom_yara_rules_path is None and string_identifier.startswith(("$documentation", "$safe"))) or (
+                bundled_prompt_match
                 and string_identifier
                 in {
                     "$_documentation_prompt_injection_zh",
@@ -6100,10 +6145,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 }
             ):
                 continue
-            if (
-                rule_name == "prompt_injection_generic"
-                and string_identifier in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS
-            ):
+            if bundled_prompt_match and string_identifier in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS:
                 continue
             if prompt_global_exclusion and string_identifier not in _ZH_OVERRIDE_IDENTIFIERS:
                 continue
@@ -6112,7 +6154,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 continue
 
             if (
-                rule_name == "prompt_injection_generic"
+                bundled_prompt_match
                 and string_identifier in _PROMPT_OVERRIDE_EXAMPLE_PATTERNS
                 and _is_rejected_quoted_prompt_example(string_match, file_content)
             ):

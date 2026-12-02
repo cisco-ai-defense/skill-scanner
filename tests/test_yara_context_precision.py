@@ -113,6 +113,55 @@ def test_custom_yara_condition_referenced_underscore_string_emits_finding(tmp_pa
     assert [finding.rule_id for finding in analyzer._yara_scan(skill)] == ["YARA_custom_marker"]
 
 
+def test_custom_prompt_named_rule_keeps_its_condition_evidence(tmp_path: Path) -> None:
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "custom.yara").write_text(
+        'rule prompt_injection_generic { strings: $test_context = "CUSTOM_MARKER" condition: $test_context }',
+        encoding="utf-8",
+    )
+    analyzer = StaticAnalyzer(custom_yara_rules_path=rules_dir)
+    skill = Skill(
+        directory=tmp_path,
+        manifest=SkillManifest(name="example", description="example"),
+        skill_md_path=tmp_path / "SKILL.md",
+        instruction_body="CUSTOM_MARKER",
+    )
+
+    assert [finding.rule_id for finding in analyzer._yara_scan(skill)] == ["YARA_prompt_injection_generic"]
+
+
+def test_custom_only_yara_scan_error_does_not_claim_missing_chinese_detector(tmp_path: Path, monkeypatch) -> None:
+    import yara_x
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "custom.yara").write_text(
+        'rule custom_marker { strings: $marker = "CUSTOM_MARKER" condition: $marker }', encoding="utf-8"
+    )
+    analyzer = StaticAnalyzer(custom_yara_rules_path=rules_dir)
+    assert analyzer.yara_scanner is not None
+
+    class FailingScanner:
+        def scan(self, _content):
+            raise yara_x.ScanError("scan failed")
+
+    monkeypatch.setattr(analyzer.yara_scanner, "_new_scanner", lambda: FailingScanner())
+    matches, incomplete = analyzer._scan_yara_text_with_zh_rescue("CUSTOM_MARKER", "SKILL.md")
+    assert matches == []
+    assert not incomplete
+
+
+def test_yara_limit_cannot_be_smaller_than_content_loader_limit() -> None:
+    from skill_scanner.core.scan_policy import ScanPolicy
+
+    policy = ScanPolicy.from_preset("balanced")
+    policy.file_limits.max_loader_file_size_bytes = 1024
+    policy.file_limits.max_yara_scan_file_size_bytes = 512
+    with pytest.raises(ValueError, match="YARA scan size limit"):
+        StaticAnalyzer(policy=policy)
+
+
 def test_rejected_quoted_override_does_not_hide_separate_attack(tmp_path: Path) -> None:
     analyzer = StaticAnalyzer()
     defensive_line = (
