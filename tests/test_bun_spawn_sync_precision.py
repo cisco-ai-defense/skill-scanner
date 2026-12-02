@@ -134,6 +134,13 @@ def test_prior_verified_restart_does_not_hide_later_mutation(command_rules):
     assert [finding["line_number"] for finding in rule.scan_content(source, "runner.ts")] == [3]
 
 
+@pytest.mark.parametrize("module_statement", ['import "./setup.js";', 'export * from "./setup.js";'])
+def test_hoisted_module_dependency_retains_restart_finding(command_rules, module_statement):
+    rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
+    source = SAFE_RESTART + "\n" + module_statement
+    assert any(finding["line_number"] == 1 for finding in rule.scan_content(source, "runner.ts"))
+
+
 def test_bun_bootstrap_and_dynamic_orchestrator_calls(command_rules):
     rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
     bootstrap = """

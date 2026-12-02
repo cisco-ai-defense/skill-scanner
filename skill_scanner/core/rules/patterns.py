@@ -336,6 +336,11 @@ def _js_bun_prefix_is_inert(source: str, call_start: int) -> bool:
 
     if len(source) > _JS_BUN_GUARD_MAX_CHARS or call_start > 4096 or "\x00" in source:
         return False
+    # Static imports and re-exports are evaluated before module statements,
+    # even when written after this call. Conservatively retain the finding
+    # whenever the remaining source could load another module first.
+    if re.search(r"\b(?:import|export)\b", source[call_start:]):
+        return False
     prefix = source[:call_start]
     verified_calls: list[tuple[int, int]] = []
     for match in _JS_BUN_SPAWN_CALL.finditer(prefix):
