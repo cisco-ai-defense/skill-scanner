@@ -32,7 +32,6 @@ from typing import Any, Literal
 import yaml
 
 from ...core.models import Severity, ThreatCategory
-from ..static_analysis.javascript_tokens import tokenize_javascript
 
 logger = logging.getLogger(__name__)
 
@@ -108,35 +107,12 @@ _JS_BUN_SPAWN_PREFIX = re.compile(r"(?<![\w$.\u200c\u200d])Bun\s*\.\s*$")
 _JS_BUN_SPAWN_CALL = re.compile(r"(?<![\w$.\u200c\u200d])Bun\s*\.\s*spawnSync\s*\(")
 _SUBPROCESS_CALL_START = re.compile(r"\bsubprocess\.(?:call|run|Popen)\s*\(")
 _JS_BUN_GUARD_MAX_CHARS = 65_536
-_JS_BUN_GUARD_MAX_TOKENS = 4096
-_JS_BUN_DYNAMIC_CODE = frozenset(
-    {
-        "eval",
-        "Function",
-        "AsyncFunction",
-        "constructor",
-        "Object",
-        "Reflect",
-        "Proxy",
-        "globalThis",
-        "global",
-        "self",
-        "window",
-        "setTimeout",
-        "setInterval",
-        "with",
-    }
-)
-_JS_BUN_SENSITIVE_STRING = re.compile(r"\b(?:Bun|process|spawnSync|execPath)\b")
-_JS_BUN_ALLOWED_PROCESS_PREFIXES = (
-    ("process", ".", "execPath", ","),
-    ("process", ".", "execPath", "]"),
-    ("process", ".", "argv", ".", "slice", "("),
-    ("process", ".", "cwd", "("),
-    ("process", ".", "stdout", ".", "write", "("),
-    ("process", ".", "stderr", ".", "write", "("),
-    ("process", ".", "exit", "("),
-)
+_JS_BUN_GUARD_MAX_CALLS = 16
+_JS_BUN_VERIFIED_CALL = "\x00"
+_JS_BUN_RESULT_DECL = re.compile(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\x00")
+_JS_BUN_RESULT_PREFIX = re.compile(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*")
+_JS_BUN_DIRECTORY_DECL = re.compile(r"const\s+scriptsDirectory\s*=\s*import\.meta\.dir")
+_JS_BUN_RESERVED_BINDINGS = frozenset({"Bun", "process", "scriptsDirectory"})
 
 
 def _js_matching_group_end(source: str, start: int) -> int | None:
@@ -245,7 +221,7 @@ def _js_bun_options(source: str | None) -> dict[str, str] | None:
 
 
 def _js_code_prefix(source: str, end: int) -> str | None:
-    """Mask strings and comments before checking a nearby constant binding."""
+    """Mask strings and comments before bounded Bun bootstrap checks."""
     if end > 4096:
         return None
     code = list(source[:end])
@@ -349,69 +325,45 @@ def _is_safe_bun_spawn_sync(source: str, open_paren: int) -> bool:
     return False
 
 
-def _js_verified_restart_env_span(source: str, open_paren: int) -> tuple[int, int] | None:
-    """Find the one environment value in an already verified restart call."""
-    end = _js_matching_group_end(source, open_paren)
-    if end is None:
-        return None
-    matches = list(re.finditer(r"\benv\s*:\s*(?P<value>process\.env)\s*[,}]", source[open_paren:end]))
-    if len(matches) != 1:
-        return None
-    match = matches[0]
-    return open_paren + match.start("value"), open_paren + match.end("value")
+def _js_bun_prefix_is_inert(source: str, call_start: int) -> bool:
+    """Prove that only the reviewed bootstrap setup ran before this call.
 
+    JavaScript allows indirect mutation of globals and built-in prototypes.
+    A denylist cannot prove their absence, so this precision exception accepts
+    only the small setup grammar used by the two reviewed bootstrap calls.
+    Ambiguous surrounding code keeps the signature finding.
+    """
 
-def _js_bun_globals_unchanged(source: str) -> bool:
-    """Reject bounded sources with shadowing, mutation, or dynamic code shapes."""
-    if len(source) > _JS_BUN_GUARD_MAX_CHARS:
+    if len(source) > _JS_BUN_GUARD_MAX_CHARS or call_start > 4096 or "\x00" in source:
         return False
-    verified_env_spans = []
-    for match in _JS_BUN_SPAWN_CALL.finditer(source):
+    prefix = source[:call_start]
+    verified_calls: list[tuple[int, int]] = []
+    for match in _JS_BUN_SPAWN_CALL.finditer(prefix):
+        if len(verified_calls) >= _JS_BUN_GUARD_MAX_CALLS:
+            return False
         open_paren = match.end() - 1
-        if _is_safe_bun_spawn_sync(source, open_paren):
-            span = _js_verified_restart_env_span(source, open_paren)
-            if span is not None:
-                verified_env_spans.append(span)
-    # Only the env values in verified restart calls may bypass the global
-    # alias guard. Work backwards so earlier offsets remain stable.
-    for start, end in reversed(verified_env_spans):
-        source = source[:start] + "null" + source[end:]
-    tokenization = tokenize_javascript(source, max_tokens=_JS_BUN_GUARD_MAX_TOKENS)
-    if not tokenization.complete:
+        end = _js_matching_group_end(prefix, open_paren)
+        if end is None or not _is_safe_bun_spawn_sync(prefix, open_paren):
+            return False
+        verified_calls.append((match.start(), end + 1))
+    for start, end in reversed(verified_calls):
+        prefix = prefix[:start] + _JS_BUN_VERIFIED_CALL + prefix[end:]
+    code = _js_code_prefix(prefix, len(prefix))
+    if code is None:
         return False
-    tokens = tokenization.tokens
-    values = [token.value for token in tokens]
-    for index, token in enumerate(tokens):
-        if token.kind == "punctuation" and token.value == "\\":
-            # Escaped identifier code points can spell Bun or process.
-            return False
-        if token.kind == "string" and _JS_BUN_SENSITIVE_STRING.search(token.value):
-            # Computed properties and dynamic source strings are ambiguous.
-            return False
-        if token.kind != "identifier":
+    statements = code.split(";")
+    for statement in statements[:-1]:
+        statement = statement.strip()
+        if not statement or statement == _JS_BUN_VERIFIED_CALL or _JS_BUN_DIRECTORY_DECL.fullmatch(statement):
             continue
-        if token.value in _JS_BUN_DYNAMIC_CODE:
+        result = _JS_BUN_RESULT_DECL.fullmatch(statement)
+        if result is None or result.group(1) in _JS_BUN_RESERVED_BINDINGS:
             return False
-        if token.value == "Bun":
-            if (index > 0 and values[index - 1] in {".", "[", "?"}) or values[index + 1 : index + 4] != [
-                ".",
-                "spawnSync",
-                "(",
-            ]:
-                return False
-        elif token.value == "process":
-            if index > 0 and values[index - 1] == "?":
-                return False
-            if index > 0 and values[index - 1] == "." and values[index - 3 : index] != [".", ".", "."]:
-                return False
-            if not any(
-                values[index : index + len(prefix)] == list(prefix) for prefix in _JS_BUN_ALLOWED_PROCESS_PREFIXES
-            ):
-                return False
-        elif token.value == "import" and values[index : index + 5] == ["import", ".", "meta", ".", "dir"]:
-            if values[index + 5 : index + 6] != [";"]:
-                return False
-    return True
+    tail = statements[-1].strip()
+    if not tail:
+        return True
+    result = _JS_BUN_RESULT_PREFIX.fullmatch(tail)
+    return result is not None and result.group(1) not in _JS_BUN_RESERVED_BINDINGS
 
 
 # A failed or over-budget parse must leave the regex finding in place.  These
@@ -1495,7 +1447,7 @@ class SecurityRule:
         utf8_offset_cache: dict[int, array | None | bool] = {}
         bun_source: str | None = None
         bun_line_offsets: list[int] | None = None
-        bun_globals_unchanged: bool | None = None
+        bun_calls_checked = 0
 
         def utf8_byte_offset(line_number: int, position: int) -> int | None:
             if line_number not in utf8_offset_cache:
@@ -1524,19 +1476,21 @@ class SecurityRule:
             return call_end is not None and (end_line, end_byte) <= call_end
 
         def is_safe_bun_match(match: re.Match[str], line_number: int, line: str) -> bool:
-            nonlocal bun_source, bun_line_offsets, bun_globals_unchanged
+            nonlocal bun_source, bun_line_offsets, bun_calls_checked
+            receiver = _JS_BUN_SPAWN_PREFIX.search(line[: match.start()])
             if (
                 self.id != "COMMAND_INJECTION_JS_CHILD_PROCESS"
                 or match.re.pattern != r"\bspawnSync\s*\("
-                or _JS_BUN_SPAWN_PREFIX.search(line[: match.start()]) is None
-                or bun_globals_unchanged is False
+                or receiver is None
             ):
+                return False
+            bun_calls_checked += 1
+            if bun_calls_checked > _JS_BUN_GUARD_MAX_CALLS:
                 return False
             if bun_source is None:
                 # SignatureScanContext normalizes CRLF/CR, so offsets must use
                 # the same normalized source as its line and match positions.
                 if sum(len(source_line) + 1 for source_line in lines) - 1 > _JS_BUN_GUARD_MAX_CHARS:
-                    bun_globals_unchanged = False
                     return False
                 bun_source = "\n".join(lines)
                 bun_line_offsets = []
@@ -1549,9 +1503,8 @@ class SecurityRule:
             open_paren = bun_line_offsets[line_number - 1] + match.end() - 1
             if not _is_safe_bun_spawn_sync(bun_source, open_paren):
                 return False
-            if bun_globals_unchanged is None:
-                bun_globals_unchanged = _js_bun_globals_unchanged(bun_source)
-            return bun_globals_unchanged
+            call_start = bun_line_offsets[line_number - 1] + receiver.start()
+            return _js_bun_prefix_is_inert(bun_source, call_start)
 
         for line_num, line in enumerate(lines, start=1):
             # Check exclude patterns first

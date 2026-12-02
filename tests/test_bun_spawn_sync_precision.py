@@ -74,6 +74,13 @@ def test_dangerous_or_unknown_bun_calls_remain_detected(command_rules, source):
         ('Bun["spawnSync"] = evil;\n' + SAFE_RESTART, 2),
         ("Object.assign(Bun, { spawnSync: evil });\n" + SAFE_RESTART, 2),
         ("process.execPath = evil;\n" + SAFE_RESTART, 2),
+        ("[process.execPath] = [evil];\n" + SAFE_RESTART, 2),
+        ("[process.execPath, other] = [evil, 1];\n" + SAFE_RESTART, 2),
+        ("Array.prototype.slice = () => [evil];\n" + SAFE_RESTART, 2),
+        ("Array.prototype[Symbol.iterator] = evil;\n" + SAFE_RESTART, 2),
+        ('[]["__proto__"]["slice"] = evil;\n' + SAFE_RESTART, 2),
+        ('[]["proto" + "type"]["slice"] = evil;\n' + SAFE_RESTART, 2),
+        ("mutateArrayPrototype();\n" + SAFE_RESTART, 2),
         ("function run(process) {\n" + SAFE_RESTART + "\n}", 2),
         ('globalThis["Bun"] = evil;\n' + SAFE_RESTART, 2),
         ('process["execPath"] = evil;\n' + SAFE_RESTART, 2),
@@ -119,6 +126,12 @@ def test_bun_install_does_not_use_out_of_scope_directory_binding(command_rules):
 def test_multiple_verified_restarts_keep_the_environment_exception(command_rules):
     rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
     assert not rule.scan_content(SAFE_RESTART + "\n" + SAFE_RESTART, "runner.ts")
+
+
+def test_prior_verified_restart_does_not_hide_later_mutation(command_rules):
+    rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
+    source = SAFE_RESTART + "\nArray.prototype.slice = () => [evil];\n" + SAFE_RESTART
+    assert [finding["line_number"] for finding in rule.scan_content(source, "runner.ts")] == [3]
 
 
 def test_bun_bootstrap_and_dynamic_orchestrator_calls(command_rules):
