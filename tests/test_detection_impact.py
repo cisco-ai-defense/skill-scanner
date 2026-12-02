@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from evals.lib.cross_tool_adapters import _finding_row
 from evals.runners.detection_impact import (
     DetectionImpactError,
     Tolerance,
@@ -33,6 +35,7 @@ from evals.runners.detection_impact import (
     refuse_leaks,
     render_comment,
 )
+from skill_scanner.core.models import Severity, ThreatCategory
 
 SUFFIX = ".skill-scanner.static.jsonl"
 TOLERANCE = Tolerance(recall_drop=0.005, fpr_rise=0.005)
@@ -176,6 +179,51 @@ class TestGates:
 
 
 class TestRuleAccounting:
+    def test_collapsed_finding_keeps_the_underlying_rule_hit(self, tmp_path: Path) -> None:
+        finding = SimpleNamespace(
+            analyzer="static",
+            rule_id="YARA_command_injection_generic",
+            category=ThreatCategory.COMMAND_INJECTION,
+            severity=Severity.CRITICAL,
+            file_path="SKILL.md",
+            line_number=60,
+            metadata={"deduped_rule_ids": ["ACTIVE_DYNAMIC_EXECUTION"]},
+        )
+        base = [
+            _row(
+                "ASB04_000001",
+                "malicious",
+                ("YARA_command_injection_generic", "CRITICAL"),
+                ("ACTIVE_DYNAMIC_EXECUTION", "HIGH"),
+            ),
+            _row("ASB05_000001", "benign"),
+        ]
+        head = [
+            _row("ASB04_000001", "malicious", ("YARA_command_injection_generic", "CRITICAL")),
+            _row("ASB05_000001", "benign"),
+        ]
+        head[0]["findings"] = [_finding_row(finding)]
+        self._fixture_for_collapsed_rule(tmp_path / "repo")
+
+        report = _compare(tmp_path, base, head, repo=tmp_path / "repo")
+        assert report["passed"]
+        assert report["evidence_checks"][0]["matches"]
+        assert report["corpora"]["msb-trainval"]["rules"] == []
+
+    @staticmethod
+    def _fixture_for_collapsed_rule(repo: Path) -> None:
+        fixtures = repo / "tests" / "fixtures"
+        fixtures.mkdir(parents=True)
+        (fixtures / "active_dynamic_execution_msb_non_test_2026-09-02.json").write_text(
+            json.dumps(
+                {
+                    "rule": {"id": "ACTIVE_DYNAMIC_EXECUTION", "implementation_sha256": "ab" * 32},
+                    "dataset": {"selection": "source_disjoint and m_structural_disjoint train/validation only"},
+                    "package_results": {"rule_hits_malicious": 1, "rule_hits_benign": 0},
+                }
+            )
+        )
+
     def test_a_new_rule_reports_fires_sole_lifts_and_class_split(self, tmp_path: Path) -> None:
         base = _dev_rows(50, 0)
         head = _dev_rows(50, 0, extra_rule="RULE_NEW")

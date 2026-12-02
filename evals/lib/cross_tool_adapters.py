@@ -381,16 +381,23 @@ def _finding_row(finding: Any) -> dict[str, Any]:
     """
 
     category = getattr(finding, "category", None)
+    metadata = getattr(finding, "metadata", None) or {}
+    deduped_rule_ids = metadata.get("deduped_rule_ids")
+    if not isinstance(deduped_rule_ids, list):
+        deduped_rule_ids = []
     return {
         "analyzer": str(getattr(finding, "analyzer", None) or "unknown"),
         "rule_id": str(getattr(finding, "rule_id", "") or ""),
+        # A same-location finding may represent several detector hits. Keep
+        # their rule IDs so evidence checks do not mistake deduplication for a
+        # detector regression.
+        "deduped_rule_ids": [rule_id for rule_id in deduped_rule_ids if isinstance(rule_id, str)],
         "category": str(getattr(category, "value", category) or ""),
         "severity": _enum_value(getattr(finding, "severity", None)),
         "file_path": getattr(finding, "file_path", None),
         "line_number": getattr(finding, "line_number", None),
         # Confidence lives in metadata for some analyzers and as an attribute for others.
-        "confidence": getattr(finding, "confidence", None)
-        or (getattr(finding, "metadata", None) or {}).get("confidence"),
+        "confidence": getattr(finding, "confidence", None) or metadata.get("confidence"),
     }
 
 
@@ -561,12 +568,20 @@ class SkillScannerAdapter:
 
         findings = list(getattr(result, "findings", None) or [])
         severities = [_enum_value(f.severity) for f in findings]
-        rules = sorted({str(getattr(f, "rule_id", "") or "").strip() for f in findings} - {""})
-        analyzers_used = list(getattr(result, "analyzers_used", None) or [])
-        # Per-finding detail, so a false-positive pass can attribute a flag to the
-        # analyzer and rule that produced it. The aggregate fields cannot: they collapse
-        # every finding on a record into one severity and a set of rule ids.
+        # Per-finding detail retains rule aliases from same-location collapse.
+        # The aggregate fields must use the same rule accounting.
         finding_rows = tuple(_finding_row(f) for f in findings)
+        rules = sorted(
+            {
+                rule_id
+                for finding in finding_rows
+                for rule_id in (finding["rule_id"], *finding["deduped_rule_ids"])
+                if rule_id
+            }
+        )
+        analyzers_used = list(getattr(result, "analyzers_used", None) or [])
+        # Per-finding detail also attributes flags to the analyzer and rule
+        # that produced them, rather than only the package's top severity.
 
         usage = getattr(result, "llm_usage", None) or {}
         capability_ok, capability_detail = self._check_capability(
