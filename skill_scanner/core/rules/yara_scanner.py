@@ -236,6 +236,7 @@ class YaraScanner:
         *,
         rule_filter: frozenset[str] | None = None,
         line_content_limit: int | None = None,
+        raise_on_scan_error: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Scan content with YARA rules.
@@ -245,6 +246,7 @@ class YaraScanner:
             file_path: Optional file path for context
             rule_filter: Materialize only these rule identifiers from the same full scan.
             line_content_limit: Optional byte limit for a match-local line excerpt.
+            raise_on_scan_error: Let callers that require complete coverage handle YARA scan failures.
 
         Returns:
             List of matches with metadata
@@ -332,6 +334,8 @@ class YaraScanner:
                 )
 
         except yara_x.ScanError as e:
+            if raise_on_scan_error:
+                raise
             logger.warning("YARA scanning error: %s", e)
 
         return matches

@@ -775,8 +775,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
                     category = ThreatCategory.DATA_EXFILTRATION
                     title = "Bash: sensitive data exfiltration via network"
                     desc = (
-                        f"Variable ${flow.source_var} (tainted at line {flow.source_line}: "
-                        f"`{flow.source_snippet}`) flows to network sink "
+                        f"Variable ${flow.source_var} (tainted at line {flow.source_line}) flows to network sink "
                         f"`{flow.sink_command}` at line {flow.sink_line}. "
                         f"This sends sensitive data over the network."
                     )
@@ -784,16 +783,14 @@ class BehavioralAnalyzer(BaseAnalyzer):
                     category = ThreatCategory.COMMAND_INJECTION
                     title = "Bash: sensitive data flows to execution sink"
                     desc = (
-                        f"Variable ${flow.source_var} (tainted at line {flow.source_line}: "
-                        f"`{flow.source_snippet}`) flows to execution sink "
+                        f"Variable ${flow.source_var} (tainted at line {flow.source_line}) flows to execution sink "
                         f"`{flow.sink_command}` at line {flow.sink_line}."
                     )
             elif BashTaintType.NETWORK_INPUT in flow.taints:
                 category = ThreatCategory.COMMAND_INJECTION
                 title = "Bash: network input flows to execution"
                 desc = (
-                    f"Variable ${flow.source_var} (from network at line {flow.source_line}: "
-                    f"`{flow.source_snippet}`) flows to execution sink "
+                    f"Variable ${flow.source_var} (from network at line {flow.source_line}) flows to execution sink "
                     f"`{flow.sink_command}` at line {flow.sink_line}. "
                     f"Executing network-sourced data is a remote code execution vector."
                 )
@@ -815,7 +812,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
                     description=desc,
                     file_path=file_path,
                     line_number=flow.sink_line,
-                    snippet=flow.sink_snippet,
+                    snippet=f"{flow.sink_command} uses ${flow.source_var}",
                     remediation=(
                         "Review the data flow from source to sink. "
                         "Avoid sending sensitive or untrusted data to network or execution commands."

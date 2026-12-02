@@ -42,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 import frontmatter
 import frontmatter.default_handlers as frontmatter_handlers
 import yaml
+import yara_x
 
 from ...config.yara_modes import YaraModeConfig
 from ...core.brand_claims import claims_anthropic_affiliation
@@ -5119,7 +5120,12 @@ class StaticAnalyzer(BaseAnalyzer):
         """Rescan dense Chinese overrides in match-bounded windows."""
 
         assert self.yara_scanner is not None
-        matches = self.yara_scanner.scan_content(content, file_path)
+        strict_prompt_scan = prompt_in_scope and self._is_rule_enabled("prompt_injection_generic")
+        try:
+            matches = self.yara_scanner.scan_content(content, file_path, raise_on_scan_error=strict_prompt_scan)
+        except yara_x.ScanError:
+            logger.warning("YARA prompt-injection scan failed for %s", file_path)
+            return [], True
         content_bytes = content.encode("utf-8")
         documentation_quotes = _ZhDocumentationQuoteTracker(content_bytes)
         for match in matches:
@@ -5183,12 +5189,17 @@ class StaticAnalyzer(BaseAnalyzer):
             line_offset += content_bytes.count(b"\n", previous_start, window_start)
             previous_start = window_start
             window = content_bytes[window_start:window_end].decode("utf-8")
-            window_matches = self.yara_scanner.scan_content(
-                window,
-                file_path,
-                rule_filter=frozenset({"prompt_injection_generic"}),
-                line_content_limit=1024,
-            )
+            try:
+                window_matches = self.yara_scanner.scan_content(
+                    window,
+                    file_path,
+                    rule_filter=frozenset({"prompt_injection_generic"}),
+                    line_content_limit=1024,
+                    raise_on_scan_error=True,
+                )
+            except yara_x.ScanError:
+                logger.warning("YARA Chinese override rescan failed for %s", file_path)
+                return rescued_matches, True
             for match in window_matches:
                 strings = [
                     {
@@ -5217,7 +5228,7 @@ class StaticAnalyzer(BaseAnalyzer):
         return rescued_matches, False
 
     def _zh_yara_incomplete_finding(self, file_path: str) -> Finding:
-        """Fail closed when even the bounded rescue cannot prove complete coverage."""
+        """Fail closed when YARA cannot prove complete Chinese override coverage."""
 
         return Finding(
             id=self._generate_finding_id("PROMPT_INJECTION_ANALYSIS_INCOMPLETE", file_path),
@@ -5226,13 +5237,13 @@ class StaticAnalyzer(BaseAnalyzer):
             severity=Severity.CRITICAL,
             title="Chinese prompt-injection analysis incomplete",
             description=(
-                "Repeated Chinese override text exceeded the bounded YARA rescan work limit. "
-                "Earlier findings remain valid, but the unscanned remainder cannot be cleared safely."
+                "YARA scanning failed or repeated Chinese override text exceeded the bounded rescan work limit. "
+                "Earlier findings remain valid, but the unscanned content cannot be cleared safely."
             ),
             file_path=file_path,
-            remediation="Reduce repeated override text and rescan the complete file.",
+            remediation="Retry the scan; reduce repeated override text if it exceeds the work limit.",
             analyzer="static",
-            metadata={"analysis_incomplete": True, "reason": "yara-chinese-override-work-limit"},
+            metadata={"analysis_incomplete": True, "reason": "yara-chinese-override-incomplete"},
         )
 
     def _yara_scan(self, skill: Skill) -> list[Finding]:
