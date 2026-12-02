@@ -113,6 +113,7 @@ def test_only_operational_rules_are_not_applicable(bundled_registry):
         "PYCACHE_FILES_DETECTED",
         "ARCHIVE_FILE_DETECTED",
         "UNICODE_ANALYSIS_INCOMPLETE",
+        "PROMPT_INJECTION_ANALYSIS_INCOMPLETE",
         "EXCESSIVE_FILE_COUNT",
         "OVERSIZED_FILE",
         "SKILL_LOAD_FALLBACK_USED",
@@ -122,6 +123,7 @@ def test_only_operational_rules_are_not_applicable(bundled_registry):
         "BEHAVIOR_DATAFLOW_ANALYSIS_INCOMPLETE",
         "LLM_CONTEXT_BUDGET_EXCEEDED",
         "LLM_ANALYSIS_FAILED",
+        "AIDEFENSE_ANALYSIS_FAILED",
         "META_CONTEXT_BUDGET_EXCEEDED",
     }
 

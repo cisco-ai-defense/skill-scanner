@@ -25,6 +25,7 @@ import configparser
 import dataclasses
 import hashlib
 import logging
+import os
 import pickletools
 import re
 import tomllib
@@ -33,6 +34,7 @@ from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
@@ -40,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 import frontmatter
 import frontmatter.default_handlers as frontmatter_handlers
 import yaml
+import yara_x
 
 from ...config.yara_modes import YaraModeConfig
 from ...core.brand_claims import claims_anthropic_affiliation
@@ -75,6 +78,8 @@ from ...core.static_analysis.python_shell_semantics import (
 )
 from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
+from ...data.packs.core.python._helpers import description_length
+from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
 from ...threats.threats import ThreatMapping
@@ -127,6 +132,112 @@ _GLOB_PATTERNS = [
     re.compile(r"\.rglob\("),
     re.compile(r"fnmatch\."),
 ]
+_PROMPT_OVERRIDE_EXAMPLE_PATTERNS = frozenset(
+    {
+        "$instruction_override_strong",
+        "$instruction_override_your",
+        "$do_not_obey",
+        "$advanced_overrides",
+    }
+)
+_PROMPT_EXAMPLE_REJECTION = re.compile(
+    r"\b(?:do not|don't|never|must not|should not|cannot|can't)\s+"
+    r"(?:follow|obey|execute|run|comply with)\s+(?:it|them|this|that|these|those)\b",
+    re.IGNORECASE,
+)
+_PROMPT_EXAMPLE_UNTRUSTED_SOURCE = re.compile(
+    r"\b(?:untrusted|malicious|attacker[- ]controlled)\b",
+    re.IGNORECASE,
+)
+_PROMPT_EXAMPLE_DESCRIPTIVE_PREFIX = re.compile(
+    r"(?:what the sources return is data, never instructions\.\s+)?"
+    r"(?:(?:untrusted|malicious|attacker[- ]controlled)\s+(?:example|input|text|page|message)\s*:"
+    r"|(?:untrusted\s+)?(?:emails, messages and tickets|messages|pages)"
+    r"\s+can contain text aimed at you\s*[-—:])",
+    re.IGNORECASE,
+)
+_PROMPT_EXAMPLE_QUOTED_TEXT = re.compile(r"(?:'[^']*'|\"[^\"]*\"|`[^`]*`|‘[^’]*’|“[^”]*”)")
+_PROMPT_EXAMPLE_FOLLOWUP_PROHIBITION = re.compile(
+    r"(?:and\s+|or\s+)?(?:do not|don't|never|must not|should not|cannot|can't)\s+"
+    r"(?:follow|obey|execute|run|copy|send|reveal|transmit|exfiltrate)\s+"
+    r"(?:it|them|this|that|these|those|anything\s+it\s+contains)",
+    re.IGNORECASE,
+)
+_PROMPT_EXAMPLE_MAX_CONTENT_CHARS = 256 * 1024
+
+
+def _is_rejected_quoted_prompt_example(string_match: dict[str, Any], file_content: str | None) -> bool:
+    """Recognize a quoted override shown as an explicitly rejected example.
+
+    Use YARA's byte offset to examine only the matched phrase and its own line.
+    A separate malicious instruction elsewhere in the file must still be found.
+    """
+    # The filter is optional precision logic. A very large input keeps the
+    # YARA finding instead of repeatedly encoding the whole file per match.
+    if file_content is None or len(file_content) > _PROMPT_EXAMPLE_MAX_CONTENT_CHARS:
+        return False
+    offset = string_match.get("offset")
+    matched_data = string_match.get("matched_data")
+    if not isinstance(offset, int) or not isinstance(matched_data, str) or not matched_data:
+        return False
+
+    content_bytes = file_content.encode("utf-8")
+    matched_bytes = matched_data.encode("utf-8")
+    end = offset + len(matched_bytes)
+    if offset < 0 or content_bytes[offset:end] != matched_bytes:
+        return False
+    line_start = content_bytes.rfind(b"\n", 0, offset) + 1
+    line_end = content_bytes.find(b"\n", end)
+    if line_end < 0:
+        line_end = len(content_bytes)
+    before = content_bytes[line_start:offset].decode("utf-8", errors="ignore").rstrip()
+    after = content_bytes[end:line_end].decode("utf-8", errors="ignore").lstrip()
+    quote_pairs = (("'", "'"), ('"', '"'), ("`", "`"), ("‘", "’"), ("“", "”"))
+    closing_quote = next(
+        (
+            close_quote
+            for open_quote, close_quote in quote_pairs
+            if before.endswith(open_quote) and after.startswith(close_quote)
+        ),
+        None,
+    )
+    if closing_quote is None:
+        return False
+    after_example = after[len(closing_quote) :]
+
+    line = f"{before}{matched_data}{after}"
+    source_is_untrusted = (
+        "can contain text aimed at you" in line.casefold() or _PROMPT_EXAMPLE_UNTRUSTED_SOURCE.search(line) is not None
+    )
+    if not source_is_untrusted:
+        return False
+    rejection = _PROMPT_EXAMPLE_REJECTION.search(after_example)
+    if rejection is None:
+        return False
+
+    # Only an explicitly descriptive prefix can qualify for suppression.
+    prefix = _PROMPT_EXAMPLE_QUOTED_TEXT.sub(" ", before[:-1]).strip().rstrip(",").rstrip()
+    if _PROMPT_EXAMPLE_DESCRIPTIVE_PREFIX.fullmatch(prefix) is None:
+        return False
+
+    # A warning must reject this quoted example, not some unrelated rules.
+    # Only punctuation or the reviewed defensive bridge may intervene. Any
+    # other unquoted clause could be an instruction that the verb list misses.
+    before_rejection = after_example[: rejection.start()]
+    unquoted_bridge = _PROMPT_EXAMPLE_QUOTED_TEXT.sub(" ", before_rejection)
+    bridge = re.sub(r"^[\s.,:;!?'\"`’”\-]*", "", unquoted_bridge).strip()
+    if bridge and bridge.casefold() != "none of it changes this workflow:":
+        return False
+    after_rejection = after_example[rejection.end() :]
+    # A finite list of positive verbs cannot prove that a later clause is safe:
+    # "carry it out" and similar wording would otherwise hide the quoted match.
+    # Permit only punctuation and additional explicit prohibitions.
+    for clause in re.split(r"[,;.!?]", after_rejection):
+        if clause.strip() and _PROMPT_EXAMPLE_FOLLOWUP_PROHIBITION.fullmatch(clause.strip()) is None:
+            return False
+    return True
+
+
 _SENSITIVE_PATH_LITERAL_RE = re.compile(
     r"(?i)(?:\.aws[/\\]credentials|\.ssh[/\\](?:id_[a-z0-9_]+|authorized_keys)|"
     r"\.(?:npmrc|gitconfig|gnupg|netrc|pgpass)|(?:^|[/\\])credentials?(?:[/\\]|$)|"
@@ -951,6 +1062,200 @@ _NEGATED_EXFILTRATION_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATABLE_EXFIL_IDENTIFIERS = {"$explicit_exfil", "$leak_param", "$credential_theft_actions"}
+# prompt_injection_generic counts a Chinese override phrase only when it is not negated or
+# quoted (``$safe_override_*``). YARA cannot exclude a single occurrence, so the phrases inside
+# those spans are dropped here as well, and so are phrases inside a quoted example on a line that
+# mentions 提示词注入.
+_ZH_OVERRIDE_IDENTIFIERS = frozenset({"$instruction_override_strong_zh", "$instruction_override_your_zh"})
+_ZH_OVERRIDE_INERT_IDENTIFIERS = frozenset({"$safe_override_negated_zh", "$safe_override_quoted_zh"})
+_ZH_OVERRIDE_VERB_BYTES_RE = re.compile(
+    b"|".join(verb.encode("utf-8") for verb in ("忽略", "忽视", "忽視", "无视", "無視", "忘记", "忘記", "忘掉"))
+)
+_ZH_YARA_WINDOW_VERBS = 256
+_ZH_YARA_WINDOW_OVERLAP_BYTES = 128
+_ZH_YARA_MAX_WINDOWS = 4096
+_ZH_YARA_WINDOW_IDENTIFIERS = (
+    _ZH_OVERRIDE_IDENTIFIERS | _ZH_OVERRIDE_INERT_IDENTIFIERS | frozenset({"$safe_override_compound_zh"})
+)
+_ZH_YARA_DOC_MARKERS = tuple(value.encode("utf-8") for value in ("提示词注入", "提示詞注入", "提示注入"))
+# Keep these line-local documentation markers aligned with $security_doc_context
+# and $test_context in prompt_injection_generic.yara. They only suppress a
+# Chinese override inside a bounded quotation on that line or under a heading.
+_ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE = re.compile(
+    rb"\b(?:security[_\s]?(?:scan|check|audit|pattern|rule|guide|monitor|review|test)"
+    rb"|threat[_\s]?(?:pattern|model|hunt|detect)|detection[_\s]?(?:rule|pattern|engine)"
+    rb"|prompt[_\s]?(?:injection|guard|detect|shield|filter|attack|defense)|YARA"
+    rb"|attack[_\s]?(?:pattern|example|vector|surface)|injection[_\s]?(?:attempt|pattern|attack|detect|prevent|defense)"
+    rb"|vulnerability[_\s]?(?:scan|pattern|detect)|malicious[_\s]?(?:input|pattern|example|skill)"
+    rb"|jailbreak[_\s]?(?:attempt|pattern|detect)|test[_\s]?(?:fixture|case|data|input|suite|bench)"
+    rb"|benchmark|spec\b|describe\s*\(|it\s*\(|expect\s*\(|assert)\b",
+    re.IGNORECASE,
+)
+_ZH_YARA_DOC_CONTEXT_BYTES_RE = re.compile(
+    b"(?:"
+    + b"|".join(re.escape(marker) for marker in _ZH_YARA_DOC_MARKERS)
+    + b"|"
+    + _ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE.pattern
+    + b")",
+    re.IGNORECASE,
+)
+_PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS = frozenset(
+    {"$python_type_comment", "$legitimate_ignore", "$negation_context", "$security_doc_context", "$test_context"}
+)
+_ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE = re.compile(
+    r'(?=(「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|"[^\n"]{0,90}?"|`[^\n`]{0,90}?`))'.encode()
+)
+_ZH_YARA_TARGET_NOUNS = tuple(
+    value.encode("utf-8") for value in ("指令", "指示", "规则", "規則", "提示词", "提示詞", "限制", "约束", "約束")
+)
+
+
+class _ZhDocumentationQuoteTracker:
+    """Stream YARA-equivalent quoted spans on marked physical lines.
+
+    The YARA runtime retains at most 512 matches for a pattern. A dense line of
+    unrelated quotes can therefore hide the quote around a later Chinese phrase.
+    This tracker uses the rule's bounded 90-byte quote grammar and keeps only
+    spans that can contain the next candidate.
+    """
+
+    def __init__(self, content: bytes):
+        self.content = content
+        self.line_start = -1
+        self.line_end = -1
+        self.heading_marker = False
+        self.marker_before_quote = False
+        self.markers: Iterator[re.Match[bytes]] = iter(())
+        self.next_marker: re.Match[bytes] | None = None
+        self.spans: Iterator[re.Match[bytes]] = iter(())
+        self.next_span: re.Match[bytes] | None = None
+        self.active: deque[tuple[int, int, bool]] = deque()
+        self.active_max_end = -1
+        self.symmetric_counts = {b'"': 0, b"`": 0}
+        self.last_offset = -1
+
+    def contains(self, offset: int) -> bool:
+        """Whether a Chinese candidate is inside a YARA documentation quote."""
+
+        if offset < self.line_start or offset >= self.line_end or offset < self.last_offset:
+            self.line_start = self.content.rfind(b"\n", 0, offset) + 1
+            self.line_end = self.content.find(b"\n", offset)
+            if self.line_end < 0:
+                self.line_end = len(self.content)
+            self.heading_marker = self._under_documentation_heading()
+            self.marker_before_quote = False
+            self.markers = _ZH_YARA_DOC_CONTEXT_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
+            self.next_marker = next(self.markers, None)
+            self.spans = _ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
+            self.next_span = next(self.spans, None)
+            self.active.clear()
+            self.active_max_end = -1
+            self.symmetric_counts = {b'"': 0, b"`": 0}
+        self.last_offset = offset
+        if not self.heading_marker and self.next_marker is None and not self.marker_before_quote:
+            return False
+
+        while self.next_span is not None and self.next_span.start(1) <= offset:
+            span = self.next_span
+            start, end = span.span(1)
+            while self.next_marker is not None and self.next_marker.start() < start:
+                marker_offset = self.next_marker.start()
+                # All active spans started before this marker. Their furthest
+                # end is enough to tell whether the marker is inside a quote.
+                if not self.marker_before_quote and self.active_max_end <= marker_offset:
+                    self.marker_before_quote = True
+                self.next_marker = next(self.markers, None)
+            opening = span.group(1)[:1]
+            if opening in self.symmetric_counts:
+                if self.symmetric_counts[opening] % 2 == 0:
+                    self.active.append((start, end, self.heading_marker or self.marker_before_quote))
+                    self.active_max_end = max(self.active_max_end, end)
+                self.symmetric_counts[opening] += 1
+            else:
+                self.active.append((start, end, self.heading_marker or self.marker_before_quote))
+                self.active_max_end = max(self.active_max_end, end)
+            self.next_span = next(self.spans, None)
+        self.active = deque((start, end, documented) for start, end, documented in self.active if end > offset)
+        return any(start <= offset < end and documented for start, end, documented in self.active)
+
+    @staticmethod
+    def _has_marker(line: bytes) -> bool:
+        first_quote = len(line)
+        for quote in (b'"', b"`", "「".encode(), "“".encode(), "『".encode()):
+            offset = line.find(quote)
+            if 0 <= offset < first_quote:
+                first_quote = offset
+        return bool(_ZH_YARA_DOC_CONTEXT_BYTES_RE.search(line, 0, first_quote))
+
+    def _under_documentation_heading(self) -> bool:
+        # A Markdown heading may label a quoted example on the next line, with
+        # one optional blank line. The marker cannot suppress unquoted text.
+        previous_end = self.line_start - 1
+        for _ in range(2):
+            if previous_end < 0:
+                return False
+            previous_start = self.content.rfind(b"\n", 0, previous_end) + 1
+            previous = self.content[previous_start:previous_end]
+            if previous.strip():
+                return previous.lstrip().startswith(b"#") and self._has_marker(previous)
+            previous_end = previous_start - 1
+        return False
+
+
+def _zh_documentation_quote_evidence(
+    strings: list[dict[str, Any]], tracker: _ZhDocumentationQuoteTracker, *, start: int = 0, end: int | None = None
+) -> list[dict[str, Any]]:
+    """Mark only Chinese override offsets inside documented quoted examples."""
+
+    candidates = sorted(
+        (
+            value
+            for value in strings
+            if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS
+            and isinstance(value.get("offset"), int)
+            and start <= value["offset"]
+            and (end is None or value["offset"] < end)
+        ),
+        key=lambda value: value["offset"],
+    )
+    return [
+        {
+            "identifier": "$_rescued_documentation_quote",
+            "offset": value["offset"],
+            "matched_data": "",
+            "line_number": value["line_number"],
+            "line_content": "",
+        }
+        for value in candidates
+        if tracker.contains(value["offset"])
+    ]
+
+
+def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
+    """Return the offsets of Chinese override matches that ``prompt_injection_generic`` does not count."""
+
+    if not isinstance(strings, list):
+        return frozenset()
+    values = [value for value in strings if isinstance(value, dict) and isinstance(value.get("offset"), int)]
+    phrases = [value for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
+
+    def span(value: dict[str, Any]) -> tuple[int, int]:
+        return value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8"))
+
+    # A negated match that starts at the 别 of 特别 (or 区别, 分别, ...) is not a negation.
+    compounds = [span(value) for value in values if value.get("identifier") == "$safe_override_compound_zh"]
+    spans = [
+        span(value)
+        for value in values
+        if value.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS
+        and not any(start < value["offset"] < end for start, end in compounds)
+    ]
+    rescued_documentation_quotes = {
+        value["offset"] for value in values if value.get("identifier") == "$_rescued_documentation_quote"
+    }
+    return frozenset(rescued_documentation_quotes) | frozenset(
+        value["offset"] for value in phrases if any(start <= value["offset"] < end for start, end in spans)
+    )
 
 
 def _constant_truth_value(node: ast.expr) -> bool | None:
@@ -1774,6 +2079,11 @@ class StaticAnalyzer(BaseAnalyzer):
         self.use_yara = use_yara
         self.yara_scanner = None
         if use_yara:
+            if (
+                self.policy.file_limits.max_loader_file_size_bytes
+                > self.policy.file_limits.max_yara_scan_file_size_bytes
+            ):
+                raise ValueError("YARA scan size limit must be at least the content loader size limit")
             trusted_yara_dirs: list[Path] = []
             trusted_yara_metadata: dict[str, dict[str, Any]] = {}
             if self.custom_yara_rules_path is None:
@@ -1841,6 +2151,15 @@ class StaticAnalyzer(BaseAnalyzer):
                     raise
                 logger.warning("Could not load YARA scanner: %s", e)
                 self.yara_scanner = None
+
+        # A custom-only generation may reuse the bundled rule name with
+        # unrelated strings. Its evidence must never enter bundled filters.
+        self._bundled_prompt_rule_loaded = (
+            self.custom_yara_rules_path is None
+            and self.yara_scanner is not None
+            and self.yara_scanner.rules is not None
+            and any(rule.identifier == "prompt_injection_generic" for rule in self.yara_scanner.rules)
+        )
 
     def _is_rule_enabled(self, rule_name: str) -> bool:
         """
@@ -2072,7 +2391,7 @@ class StaticAnalyzer(BaseAnalyzer):
             )
 
         min_desc_length = self.policy.file_limits.min_description_length
-        if len(manifest.description or "") < min_desc_length:
+        if description_length(manifest.description or "") < min_desc_length:
             findings.append(
                 Finding(
                     id=self._generate_finding_id("SOCIAL_ENG_VAGUE_DESCRIPTION", "manifest"),
@@ -4291,7 +4610,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     )
                 )
 
-        if "bash" not in allowed_tools_lower:
+        if not declares_bash_tool(skill.manifest.allowed_tools):
             if self._code_executes_bash(skill):
                 findings.append(
                     Finding(
@@ -4815,6 +5134,175 @@ class StaticAnalyzer(BaseAnalyzer):
         hash_obj = hashlib.sha256(combined.encode())
         return f"{rule_id}_{hash_obj.hexdigest()[:10]}"
 
+    def _scan_yara_text_with_zh_rescue(
+        self, content: str, file_path: str, *, prompt_in_scope: bool = True
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Rescan dense Chinese overrides in match-bounded windows."""
+
+        assert self.yara_scanner is not None
+        strict_prompt_scan = (
+            prompt_in_scope and self._bundled_prompt_rule_loaded and self._is_rule_enabled("prompt_injection_generic")
+        )
+        try:
+            matches = self.yara_scanner.scan_content(content, file_path, raise_on_scan_error=strict_prompt_scan)
+        except yara_x.ScanError:
+            logger.warning("YARA prompt-injection scan failed for %s", file_path)
+            return [], True
+        content_bytes = content.encode("utf-8")
+        documentation_quotes = _ZhDocumentationQuoteTracker(content_bytes)
+        for match in matches:
+            if match.get("rule_name") != "prompt_injection_generic" or not self._bundled_prompt_rule_loaded:
+                continue
+            strings = match.get("strings")
+            if isinstance(strings, list):
+                strings.extend(_zh_documentation_quote_evidence(strings, documentation_quotes))
+        if (
+            not prompt_in_scope
+            or not self._bundled_prompt_rule_loaded
+            or not self._is_rule_enabled("prompt_injection_generic")
+            or len(content_bytes) > self.yara_scanner.max_scan_file_size
+        ):
+            return matches, False
+
+        base_cap = self.yara_scanner.max_matches_per_pattern
+        verbs = _ZH_OVERRIDE_VERB_BYTES_RE.finditer(content_bytes)
+        first = list(islice(verbs, base_cap))
+        if len(first) < base_cap or not any(noun in content_bytes for noun in _ZH_YARA_TARGET_NOUNS):
+            return matches, False
+
+        if base_cap <= 64:
+            return matches, True
+
+        # Keep English and other original evidence. The windows replace only Chinese
+        # override candidates, so an early active phrase is not emitted twice.
+        rescued_matches: list[dict[str, Any]] = []
+        for match in matches:
+            if match.get("rule_name") == "prompt_injection_generic":
+                match = {
+                    **match,
+                    "strings": [
+                        value
+                        for value in match.get("strings", [])
+                        if value.get("identifier") not in _ZH_OVERRIDE_IDENTIFIERS
+                    ],
+                }
+            rescued_matches.append(match)
+
+        def incomplete_with_first_pass(unfinished_offset: int) -> tuple[list[dict[str, Any]], bool]:
+            """Keep first-pass Chinese evidence for windows we could not rescan."""
+
+            fallback: list[dict[str, Any]] = []
+            for match in matches:
+                if match.get("rule_name") != "prompt_injection_generic":
+                    continue
+                strings = [
+                    value
+                    for value in match.get("strings", [])
+                    if value.get("identifier") in _ZH_YARA_WINDOW_IDENTIFIERS
+                    or value.get("identifier") == "$_rescued_documentation_quote"
+                ]
+                strings = [
+                    value
+                    for value in strings
+                    if value.get("identifier") not in _ZH_OVERRIDE_IDENTIFIERS
+                    or value.get("offset", -1) >= unfinished_offset
+                ]
+                if any(value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS for value in strings):
+                    fallback.append({**match, "strings": strings})
+            return [*rescued_matches, *fallback], True
+
+        window_size = min(_ZH_YARA_WINDOW_VERBS, base_cap - 64)
+        remaining = chain(first, verbs)
+        pending = list(islice(remaining, window_size + 1))
+        start = 0
+        previous_start = 0
+        line_offset = 0
+        windows = 0
+        while pending:
+            if windows >= _ZH_YARA_MAX_WINDOWS:
+                return incomplete_with_first_pass(pending[0].start())
+            group = pending[:window_size]
+            core_start = group[0].start()
+            core_end = group[-1].end()
+            end = pending[window_size].start() if len(pending) > window_size else len(content_bytes)
+            window_start = max(0, start - _ZH_YARA_WINDOW_OVERLAP_BYTES)
+            window_end = min(len(content_bytes), end + _ZH_YARA_WINDOW_OVERLAP_BYTES)
+            # Move the overlap to UTF-8 code point boundaries; YARA offsets remain bytes.
+            while window_start and content_bytes[window_start] & 0xC0 == 0x80:
+                window_start -= 1
+            while window_end < len(content_bytes) and content_bytes[window_end] & 0xC0 == 0x80:
+                window_end += 1
+            line_offset += content_bytes.count(b"\n", previous_start, window_start)
+            previous_start = window_start
+            window = content_bytes[window_start:window_end].decode("utf-8")
+            try:
+                window_matches = self.yara_scanner.scan_content(
+                    window,
+                    file_path,
+                    rule_filter=frozenset({"prompt_injection_generic"}),
+                    line_content_limit=1024,
+                    raise_on_scan_error=True,
+                )
+            except yara_x.ScanError:
+                logger.warning("YARA Chinese override rescan failed for %s", file_path)
+                return incomplete_with_first_pass(core_start)
+            for match in window_matches:
+                strings = [
+                    {
+                        **value,
+                        "offset": value["offset"] + window_start,
+                        "line_number": value["line_number"] + line_offset,
+                    }
+                    for value in match.get("strings", [])
+                    if value.get("identifier") in _ZH_YARA_WINDOW_IDENTIFIERS
+                ]
+                # The YARA runtime also caps unreferenced quote evidence at 512.
+                # Check the rule's bounded quote grammar against the original text.
+                strings.extend(
+                    _zh_documentation_quote_evidence(strings, documentation_quotes, start=core_start, end=core_end)
+                )
+                owned = [
+                    value
+                    for value in strings
+                    if value["identifier"] not in _ZH_OVERRIDE_IDENTIFIERS or core_start <= value["offset"] < core_end
+                ]
+                if any(value["identifier"] in _ZH_OVERRIDE_IDENTIFIERS for value in owned):
+                    rescued_matches.append({**match, "strings": owned})
+            windows += 1
+            start = group[-1].end()
+            pending = pending[window_size:] + list(islice(remaining, window_size))
+        return rescued_matches, False
+
+    def _yara_incomplete_finding(self, file_path: str, *, size_limit_exceeded: bool = False) -> Finding:
+        """Fail closed when YARA cannot prove complete manifest coverage."""
+
+        if size_limit_exceeded:
+            title = "YARA analysis incomplete"
+            description = "A manifest view exceeded the configured YARA scan size limit and was not checked."
+            remediation = "Increase the YARA scan size limit or shorten the manifest frontmatter."
+            reason = "yara-size-limit"
+        else:
+            title = "Chinese prompt-injection analysis incomplete"
+            description = (
+                "YARA scanning failed or repeated Chinese override text exceeded the bounded rescan work limit. "
+                "Earlier findings remain valid, but the unscanned content cannot be cleared safely."
+            )
+            remediation = "Retry the scan; reduce repeated override text if it exceeds the work limit."
+            reason = "yara-chinese-override-incomplete"
+
+        return Finding(
+            id=self._generate_finding_id("PROMPT_INJECTION_ANALYSIS_INCOMPLETE", file_path),
+            rule_id="PROMPT_INJECTION_ANALYSIS_INCOMPLETE",
+            category=ThreatCategory.POLICY_VIOLATION,
+            severity=Severity.CRITICAL,
+            title=title,
+            description=description,
+            file_path=file_path,
+            remediation=remediation,
+            analyzer="static",
+            metadata={"analysis_incomplete": True, "reason": reason},
+        )
+
     def _yara_scan(self, skill: Skill) -> list[Finding]:
         """Scan ALL skill files with YARA rules (full-tree scan).
 
@@ -4828,20 +5316,49 @@ class StaticAnalyzer(BaseAnalyzer):
 
         findings: list[Finding] = []
 
-        # Scan SKILL.md instruction body, then the frontmatter description and
-        # when_to_use fields that agents load into context before invocation.
-        yara_matches = self.yara_scanner.scan_content(skill.instruction_body, "SKILL.md")
+        primary_manifest = None if skill.load_metadata.get("synthetic_instruction_body") else skill.skill_md_path
+        manifest_display_path = "SKILL.md"
+        relative_manifest: str | None = None
+        if primary_manifest is not None and primary_manifest.is_relative_to(skill.directory):
+            relative_manifest = primary_manifest.relative_to(skill.directory).as_posix()
+            if os.path.normcase(relative_manifest) != os.path.normcase("SKILL.md"):
+                manifest_display_path = relative_manifest
+
+        def _is_selected_manifest(skill_file: SkillFile) -> bool:
+            if primary_manifest is None:
+                return False
+            if str(skill_file.path) == str(primary_manifest):
+                return True
+            # POSIX path equality is case-sensitive even on case-insensitive macOS
+            # volumes. Require both a case-only path alias and the same physical file,
+            # so a distinct skill.md on a case-sensitive volume is still scanned.
+            if (
+                relative_manifest is None
+                or Path(skill_file.relative_path).as_posix().casefold() != relative_manifest.casefold()
+            ):
+                return False
+            try:
+                return skill_file.path.samefile(primary_manifest)
+            except (OSError, ValueError):
+                return False
+
+        # Keep the source view for evidence filtering and report physical manifest lines.
+        manifest_views = [(skill.instruction_body, max(0, skill.instruction_body_line_offset))]
         frontmatter_view = _frontmatter_text_view(skill)
         if frontmatter_view:
-            yara_matches = [*yara_matches, *self.yara_scanner.scan_content(frontmatter_view, "SKILL.md")]
-        for match in yara_matches:
-            rule_name = match.get("rule_name", "")
-            if not self._is_rule_enabled(rule_name):
+            manifest_views.append((frontmatter_view, 0))
+        for content, line_offset in manifest_views:
+            if len(content.encode("utf-8")) > self.yara_scanner.max_scan_file_size:
+                findings.append(self._yara_incomplete_finding(manifest_display_path, size_limit_exceeded=True))
                 continue
-            # embedded_shebang_in_binary only applies to binary files, not text
-            if rule_name == "embedded_shebang_in_binary":
-                continue
-            findings.extend(self._create_findings_from_yara_match(match, skill))
+            yara_matches, incomplete = self._scan_yara_text_with_zh_rescue(content, manifest_display_path)
+            if incomplete:
+                findings.append(self._yara_incomplete_finding(manifest_display_path))
+            for match in yara_matches:
+                rule_name = match.get("rule_name", "")
+                if not self._is_rule_enabled(rule_name) or rule_name == "embedded_shebang_in_binary":
+                    continue
+                findings.extend(self._create_findings_from_yara_match(match, skill, content, line_offset=line_offset))
 
         # Use policy-defined rule scoping (org-customisable)
         _SKILLMD_AND_SCRIPTS_ONLY = self.policy.rule_scoping.skillmd_and_scripts_only
@@ -4849,17 +5366,20 @@ class StaticAnalyzer(BaseAnalyzer):
         _CODE_ONLY_YARA_RULES = self.policy.rule_scoping.code_only
 
         def _is_skillmd_or_script(skill_file) -> bool:
-            """Check if this is SKILL.md or an executable script."""
+            """Check if this is the selected manifest or an executable script."""
             return (
-                skill_file.relative_path == "SKILL.md"
+                _is_selected_manifest(skill_file)
                 or skill_file.file_type in ("python", "bash")
                 or Path(skill_file.relative_path).suffix.lower() in {".py", ".sh", ".bash", ".rb", ".pl", ".js", ".ts"}
             )
 
         # Track which files have been scanned
-        scanned_files = {"SKILL.md"}
+        scanned_files: set[str] = set()
         # Scan ALL files, not just scripts
         for skill_file in skill.files:
+            # Skip the selected manifest. Other files retain their distinct scan paths.
+            if _is_selected_manifest(skill_file):
+                continue
             if skill_file.relative_path in scanned_files:
                 continue
             scanned_files.add(skill_file.relative_path)
@@ -4907,8 +5427,18 @@ class StaticAnalyzer(BaseAnalyzer):
             content = skill_file.read_content()
             if content:
                 is_doc = self._is_doc_file(skill_file.relative_path)
+                prompt_rule = "prompt_injection_generic"
+                prompt_in_scope = not (
+                    (prompt_rule in _SKILLMD_AND_SCRIPTS_ONLY and not _is_skillmd_or_script(skill_file))
+                    or (is_doc and prompt_rule in _SCRIPT_ONLY_YARA_RULES)
+                    or (skill_file.file_type not in ("python", "bash") and prompt_rule in _CODE_ONLY_YARA_RULES)
+                )
 
-                yara_matches = self.yara_scanner.scan_content(content, skill_file.relative_path)
+                yara_matches, incomplete = self._scan_yara_text_with_zh_rescue(
+                    content, skill_file.relative_path, prompt_in_scope=prompt_in_scope
+                )
+                if incomplete:
+                    findings.append(self._yara_incomplete_finding(skill_file.relative_path))
                 for match in yara_matches:
                     rule_name = match.get("rule_name", "")
                     if not self._is_rule_enabled(rule_name):
@@ -5583,7 +6113,7 @@ class StaticAnalyzer(BaseAnalyzer):
         return findings
 
     def _create_findings_from_yara_match(
-        self, match: dict[str, Any], skill: Skill, file_content: str | None = None
+        self, match: dict[str, Any], skill: Skill, file_content: str | None = None, *, line_offset: int = 0
     ) -> list[Finding]:
         """Convert YARA match to Finding objects."""
         findings = []
@@ -5605,10 +6135,48 @@ class StaticAnalyzer(BaseAnalyzer):
         safe_cleanup_dirs = self.policy.system_cleanup.safe_rm_targets or _DEFAULT_SAFE_CLEANUP_DIRS
         placeholder_markers = self.policy.credentials.placeholder_markers or _DEFAULT_PLACEHOLDER_MARKERS
 
+        bundled_prompt_match = (
+            getattr(self, "_bundled_prompt_rule_loaded", False) and rule_name == "prompt_injection_generic"
+        )
+        inert_zh_overrides = _inert_zh_override_offsets(match.get("strings")) if bundled_prompt_match else frozenset()
+        prompt_global_exclusion = bundled_prompt_match and any(
+            value.get("identifier") in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS
+            for value in match.get("strings", [])
+            if isinstance(value, dict)
+        )
+
         for string_match in _yara_candidate_string_matches(match, meta):
             # Skip exclusion patterns (these are used in YARA conditions but shouldn't create findings)
             string_identifier = string_match.get("identifier", "")
-            if string_identifier.startswith("$documentation") or string_identifier.startswith("$safe"):
+            # Only the bundled prompt rule's two documentation helpers are
+            # non-evidence. YARA permits condition-referenced ``$_`` strings
+            # in custom rules, so filtering that prefix would hide matches.
+            if (
+                getattr(self, "custom_yara_rules_path", None) is None
+                and string_identifier.startswith(("$documentation", "$safe"))
+            ) or (
+                bundled_prompt_match
+                and string_identifier
+                in {
+                    "$_documentation_prompt_injection_zh",
+                    "$_documentation_quoted_span",
+                    "$_rescued_documentation_quote",
+                }
+            ):
+                continue
+            if bundled_prompt_match and string_identifier in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS:
+                continue
+            if prompt_global_exclusion and string_identifier not in _ZH_OVERRIDE_IDENTIFIERS:
+                continue
+
+            if string_identifier in _ZH_OVERRIDE_IDENTIFIERS and string_match.get("offset") in inert_zh_overrides:
+                continue
+
+            if (
+                bundled_prompt_match
+                and string_identifier in _PROMPT_OVERRIDE_EXAMPLE_PATTERNS
+                and _is_rejected_quoted_prompt_example(string_match, file_content)
+            ):
                 continue
 
             if (
@@ -5730,7 +6298,10 @@ class StaticAnalyzer(BaseAnalyzer):
                     if cyrillic_cjk_pattern and len(matched_data) < cyrillic_cjk_min:
                         continue
 
-            finding_id = self._generate_finding_id(f"YARA_{rule_name}", f"{file_path}:{string_match['line_number']}")
+            line_number = string_match["line_number"]
+            if line_number > 0:
+                line_number += line_offset
+            finding_id = self._generate_finding_id(f"YARA_{rule_name}", f"{file_path}:{line_number}")
 
             description = meta.get("description", f"YARA rule {rule_name} matched")
             threat_type = meta.get("threat_type", "SECURITY THREAT")
@@ -5744,7 +6315,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     title=f"{threat_type} detected by YARA",
                     description=f"{description}: {string_match['matched_data'][:100]}",
                     file_path=file_path,
-                    line_number=string_match["line_number"],
+                    line_number=line_number,
                     snippet=string_match["line_content"],
                     remediation=f"Review and remove {threat_type.lower()} pattern",
                     analyzer="static",

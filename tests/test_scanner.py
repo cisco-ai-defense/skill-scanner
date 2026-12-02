@@ -384,6 +384,7 @@ def test_finding_output_same_issue_dedupe_knob(example_skills_dir):
     assert len(deduped.findings) == 1
     assert deduped.findings[0].rule_id == "RULE_HIGH"
     assert deduped.findings[0].metadata.get("deduped_rule_ids") == ["RULE_MEDIUM"]
+    assert deduped.findings[0].metadata.get("deduped_rule_severities") == {"RULE_MEDIUM": "MEDIUM"}
 
     raw_policy = ScanPolicy.default()
     raw_policy.finding_output.dedupe_exact_findings = False

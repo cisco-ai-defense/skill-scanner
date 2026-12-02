@@ -1232,9 +1232,15 @@ class SkillScanner:
             override = self.policy.get_severity_override(finding.rule_id)
             if override:
                 try:
-                    finding.severity = Severity(override)
+                    severity = Severity(override)
                 except (ValueError, KeyError):
+                    severity = None
+                # SAFE is not a finding severity; policy loading rejects it, and an
+                # override built in code must not turn a finding into SAFE either.
+                if severity is None or severity is Severity.SAFE:
                     logger.warning("Invalid severity override '%s' for rule %s", override, finding.rule_id)
+                    continue
+                finding.severity = severity
 
     def _apply_scoped_suppressions(
         self,
@@ -1380,6 +1386,13 @@ class SkillScanner:
                 winner.severity = max_severity
 
             merged_rule_ids = sorted({f.rule_id for f in group if f.rule_id != winner.rule_id})
+            merged_rule_severities: dict[str, Severity] = {}
+            for finding in group:
+                if finding.rule_id == winner.rule_id:
+                    continue
+                previous = merged_rule_severities.get(finding.rule_id)
+                if previous is None or self._severity_rank(finding.severity) > self._severity_rank(previous):
+                    merged_rule_severities[finding.rule_id] = finding.severity
             merged_analyzers = sorted(
                 {(f.analyzer or "") for f in group if (f.analyzer or "") != (winner.analyzer or "")}
             )
@@ -1400,6 +1413,9 @@ class SkillScanner:
 
             if merged_rule_ids:
                 winner.metadata["deduped_rule_ids"] = merged_rule_ids
+                winner.metadata["deduped_rule_severities"] = {
+                    rule_id: merged_rule_severities[rule_id].value for rule_id in merged_rule_ids
+                }
             if merged_analyzers:
                 winner.metadata["deduped_analyzers"] = merged_analyzers
             winner.metadata["deduped_count"] = len(group) - 1

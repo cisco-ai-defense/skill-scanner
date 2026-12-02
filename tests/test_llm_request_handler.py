@@ -23,6 +23,7 @@ that are incompatible with the Google GenAI SDK's structured output format.
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -242,6 +243,28 @@ class TestLiteLLMRequestFallback:
         assert litellm_handler._use_plain_json_output is True
 
     @pytest.mark.asyncio
+    async def test_transient_error_on_json_fallback_uses_remaining_retry_budget(
+        self, litellm_handler: LLMRequestHandler
+    ):
+        litellm_handler.max_retries = 1
+        schema_error = RuntimeError("Missing required parameter: 'response_format.json_schema'")
+        transient_error = RuntimeError("HTTP 502 Bad Gateway")
+        ok = self._mock_litellm_response('{"overall_assessment":"safe","findings":[]}')
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[schema_error, transient_error, ok]),
+        ) as completion:
+            result = await litellm_handler.make_request([{"role": "user", "content": "Scan this"}], context="demo")
+
+        assert result == '{"overall_assessment":"safe","findings":[]}'
+        assert [call.kwargs["response_format"]["type"] for call in completion.await_args_list] == [
+            "json_schema",
+            "json_object",
+            "json_object",
+        ]
+
+    @pytest.mark.asyncio
     async def test_force_json_object_env_skips_schema_attempt(self, litellm_handler: LLMRequestHandler):
         plain_json_response = TestLiteLLMRequestFallback._mock_litellm_response(
             '{"overall_assessment":"unsafe","findings":[]}'
@@ -260,6 +283,137 @@ class TestLiteLLMRequestFallback:
         assert result == '{"overall_assessment":"unsafe","findings":[]}'
         assert mocked_acompletion.await_count == 1
         assert mocked_acompletion.await_args_list[0].kwargs["response_format"]["type"] == "json_object"
+
+
+class TestTransientErrorRetry:
+    """Transient provider errors (overloaded/503/timeout) are retried, not fatal."""
+
+    @pytest.fixture
+    def handler(self) -> LLMRequestHandler:
+        provider_config = MagicMock()
+        provider_config.model = "gpt-4o"
+        provider_config.use_google_sdk = False
+        provider_config.get_request_params.return_value = {}
+        return LLMRequestHandler(provider_config=provider_config, max_retries=2, rate_limit_delay=0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Overloaded",
+            "503 Service Unavailable",
+            "HTTP 502 Bad Gateway",
+            "HTTP 504 Gateway Timeout",
+            "HTTP 529",
+            "Request timed out",
+        ],
+    )
+    async def test_retries_transient_error_then_succeeds(self, handler: LLMRequestHandler, message: str):
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[RuntimeError(message), ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_retries_litellm_status_without_status_in_message(self, handler: LLMRequestHandler, caplog):
+        from litellm.exceptions import ServiceUnavailableError
+
+        error = ServiceUnavailableError(
+            message="AzureException ServiceUnavailableError - upstream failed api_key=PRIVATE_LOG_TOKEN",
+            llm_provider="azure",
+            model="deployment",
+        )
+        assert "503" not in str(error)
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[error, ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+        assert "PRIVATE_LOG_TOKEN" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_retries_litellm_overload_status(self, handler: LLMRequestHandler):
+        from litellm.exceptions import APIError
+
+        error = APIError(status_code=529, message="Upstream error", llm_provider="openai", model="deployment")
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[error, ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_retries_empty_timeout_by_exception_type(self, handler: LLMRequestHandler):
+        ok = MagicMock()
+        ok.choices = [MagicMock(message=MagicMock(content="{}"))]
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=[TimeoutError(), ok]),
+        ) as mocked:
+            result = await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert result == "{}"
+        assert mocked.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_permanent_status_is_not_retried_despite_message(self, handler: LLMRequestHandler):
+        error = RuntimeError("Service Unavailable")
+        error.status_code = 401
+
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=error),
+        ) as mocked:
+            with pytest.raises(RuntimeError):
+                await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert mocked.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("message", ["invalid api key", "invalid model: max_output_tokens=503"])
+    async def test_non_transient_error_is_not_retried(self, handler: LLMRequestHandler, message: str):
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=RuntimeError(message)),
+        ) as mocked:
+            with pytest.raises(RuntimeError):
+                await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert mocked.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_exhausted_retry_does_not_log_provider_error_text(self, handler: LLMRequestHandler, caplog):
+        handler.max_retries = 0
+        error = RuntimeError("HTTP 502 Bad Gateway: api_key=PRIVATE_LOG_TOKEN")
+        with patch(
+            "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+            AsyncMock(side_effect=error),
+        ):
+            with pytest.raises(RuntimeError):
+                await handler.make_request([{"role": "user", "content": "x"}], context="demo")
+
+        assert "PRIVATE_LOG_TOKEN" not in caplog.text
+        assert "RuntimeError" in caplog.text
 
 
 class TestTokenUsageHelpers:
@@ -362,7 +516,9 @@ class TestExtractGoogleSdkTokenUsage:
         from skill_scanner.core.analyzers.llm_request_handler import _extract_google_sdk_token_usage
 
         response = MagicMock()
-        response.usage_metadata = MagicMock(prompt_token_count=120, candidates_token_count=45, total_token_count=165)
+        response.usage_metadata = SimpleNamespace(
+            prompt_token_count=120, candidates_token_count=45, total_token_count=165
+        )
         u = _extract_google_sdk_token_usage(response)
         assert u == {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}
 
@@ -370,9 +526,68 @@ class TestExtractGoogleSdkTokenUsage:
         from skill_scanner.core.analyzers.llm_request_handler import _extract_google_sdk_token_usage
 
         response = MagicMock()
-        response.usage_metadata = MagicMock(prompt_token_count=50, candidates_token_count=10, total_token_count=0)
+        response.usage_metadata = SimpleNamespace(prompt_token_count=50, candidates_token_count=10, total_token_count=0)
         u = _extract_google_sdk_token_usage(response)
         assert u["total_tokens"] == 60
+
+    @pytest.mark.parametrize("total", [None, 0, 205])
+    def test_total_includes_tool_use_and_preserves_provider_total(self, total: int | None) -> None:
+        from skill_scanner.core.analyzers.llm_request_handler import _extract_google_sdk_token_usage
+
+        response = SimpleNamespace(
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=120,
+                candidates_token_count=45,
+                thoughts_token_count=30,
+                tool_use_prompt_token_count=10,
+                total_token_count=total,
+            )
+        )
+
+        assert _extract_google_sdk_token_usage(response) == {
+            "input_tokens": 120,
+            "output_tokens": 75,
+            "total_tokens": 205,
+        }
+
+    @pytest.mark.parametrize("thoughts", [None, 0, 30])
+    @pytest.mark.parametrize("total", [None, 0, 195])
+    def test_includes_thinking_tokens(self, thoughts: int | None, total: int | None) -> None:
+        from skill_scanner.core.analyzers.llm_request_handler import _extract_google_sdk_token_usage
+
+        response = SimpleNamespace(
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=120,
+                candidates_token_count=45,
+                thoughts_token_count=thoughts,
+                total_token_count=total,
+            )
+        )
+        assert _extract_google_sdk_token_usage(response) == {
+            "input_tokens": 120,
+            "output_tokens": 45 + (thoughts or 0),
+            "total_tokens": total or 165 + (thoughts or 0),
+        }
+
+    @pytest.mark.parametrize("tool_use", [None, 0, 10])
+    def test_does_not_double_count_inclusive_candidates(self, tool_use: int | None) -> None:
+        from skill_scanner.core.analyzers.llm_request_handler import _extract_google_sdk_token_usage
+
+        total = 195 + (tool_use or 0)
+        response = SimpleNamespace(
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=120,
+                candidates_token_count=75,
+                thoughts_token_count=30,
+                tool_use_prompt_token_count=tool_use,
+                total_token_count=total,
+            )
+        )
+        assert _extract_google_sdk_token_usage(response) == {
+            "input_tokens": 120,
+            "output_tokens": 75,
+            "total_tokens": total,
+        }
 
     def test_returns_zeros_when_no_usage_metadata(self) -> None:
         from skill_scanner.core.analyzers.llm_request_handler import _extract_google_sdk_token_usage
@@ -406,7 +621,7 @@ class TestGoogleSdkRequestTokenUsage:
     def _google_response(text: str, prompt: int = 0, candidates: int = 0, total: int = 0) -> MagicMock:
         response = MagicMock()
         response.text = text
-        response.usage_metadata = MagicMock(
+        response.usage_metadata = SimpleNamespace(
             prompt_token_count=prompt, candidates_token_count=candidates, total_token_count=total
         )
         return response

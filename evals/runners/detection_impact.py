@@ -157,15 +157,31 @@ def errored(row: Mapping[str, Any]) -> bool:
 
 
 def rules_at(row: Mapping[str, Any], threshold: int) -> set[str]:
-    return {
-        str(f["rule_id"])
-        for f in row.get("findings") or []
-        if SEVERITY_RANK.get(str(f.get("severity") or "").upper(), 0) >= threshold
-    }
+    rules: set[str] = set()
+    for finding in row.get("findings") or []:
+        if SEVERITY_RANK.get(str(finding.get("severity") or "").upper(), 0) >= threshold:
+            rules.add(str(finding["rule_id"]))
+        aliases = finding.get("deduped_rule_severities")
+        if isinstance(aliases, Mapping):
+            rules.update(
+                rule_id
+                for rule_id, severity in aliases.items()
+                if isinstance(rule_id, str) and SEVERITY_RANK.get(str(severity).upper(), 0) >= threshold
+            )
+    return rules
 
 
 def fired(row: Mapping[str, Any]) -> set[str]:
-    return {str(f["rule_id"]) for f in row.get("findings") or []}
+    return {rule_id for f in row.get("findings") or [] for rule_id in _finding_rule_ids(f)}
+
+
+def _finding_rule_ids(finding: Mapping[str, Any]) -> set[str]:
+    """Include detectors retained as aliases by same-location deduplication."""
+
+    aliases = finding.get("deduped_rule_ids")
+    if not isinstance(aliases, list):
+        aliases = []
+    return {rule_id for rule_id in (finding.get("rule_id"), *aliases) if isinstance(rule_id, str) and rule_id}
 
 
 def _rate(k: int, n: int) -> dict[str, Any]:
