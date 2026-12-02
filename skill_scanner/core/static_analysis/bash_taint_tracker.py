@@ -730,10 +730,10 @@ _VAR_ASSIGN_SIMPLE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$"
 # Download-path expansion accepts only a plain reference with an optional
 # closing brace; a brace after an unbraced name is literal shell text.
 _VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)\})")
-# Taint tracking must also see references with Bash parameter operators such
-# as ${name:-default}. Match only the reference prefix so nested defaults can
-# still expose their own references.
-_TAINT_VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)(?=[}:#%/+=?^,@-]))")
+# Taint tracking must also see parameter operators and array subscripts such
+# as ${name:-default} and ${name[0]}. Match only the reference prefix so nested
+# defaults can still expose their own references.
+_TAINT_VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)(?=[}:#%/+=?^,@-]|\[))")
 
 
 def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
