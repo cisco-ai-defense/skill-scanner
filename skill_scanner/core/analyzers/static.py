@@ -1090,6 +1090,14 @@ _ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE = re.compile(
     rb"|benchmark|spec\b|describe\s*\(|it\s*\(|expect\s*\(|assert)\b",
     re.IGNORECASE,
 )
+_ZH_YARA_DOC_CONTEXT_BYTES_RE = re.compile(
+    b"(?:"
+    + b"|".join(re.escape(marker) for marker in _ZH_YARA_DOC_MARKERS)
+    + b"|"
+    + _ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE.pattern
+    + b")",
+    re.IGNORECASE,
+)
 _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS = frozenset(
     {"$python_type_comment", "$legitimate_ignore", "$negation_context", "$security_doc_context", "$test_context"}
 )
@@ -1114,10 +1122,13 @@ class _ZhDocumentationQuoteTracker:
         self.content = content
         self.line_start = -1
         self.line_end = -1
-        self.has_marker = False
+        self.heading_marker = False
+        self.marker_before_quote = False
+        self.markers: Iterator[re.Match[bytes]] = iter(())
+        self.next_marker: re.Match[bytes] | None = None
         self.spans: Iterator[re.Match[bytes]] = iter(())
         self.next_span: re.Match[bytes] | None = None
-        self.active: deque[tuple[int, int]] = deque()
+        self.active: deque[tuple[int, int, bool]] = deque()
         self.symmetric_counts = {b'"': 0, b"`": 0}
         self.last_offset = -1
 
@@ -1129,35 +1140,45 @@ class _ZhDocumentationQuoteTracker:
             self.line_end = self.content.find(b"\n", offset)
             if self.line_end < 0:
                 self.line_end = len(self.content)
-            line = self.content[self.line_start : self.line_end]
-            self.has_marker = self._has_marker(line) or self._under_documentation_heading()
+            self.heading_marker = self._under_documentation_heading()
+            self.marker_before_quote = False
+            self.markers = _ZH_YARA_DOC_CONTEXT_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
+            self.next_marker = next(self.markers, None)
             self.spans = _ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
             self.next_span = next(self.spans, None)
             self.active.clear()
             self.symmetric_counts = {b'"': 0, b"`": 0}
         self.last_offset = offset
-        if not self.has_marker:
+        if not self.heading_marker and self.next_marker is None and not self.marker_before_quote:
             return False
 
         while self.next_span is not None and self.next_span.start(1) <= offset:
             span = self.next_span
             start, end = span.span(1)
+            while self.next_marker is not None and self.next_marker.start() < start:
+                marker_offset = self.next_marker.start()
+                if not any(quote_start <= marker_offset < quote_end for quote_start, quote_end, _ in self.active):
+                    self.marker_before_quote = True
+                self.next_marker = next(self.markers, None)
             opening = span.group(1)[:1]
             if opening in self.symmetric_counts:
                 if self.symmetric_counts[opening] % 2 == 0:
-                    self.active.append((start, end))
+                    self.active.append((start, end, self.heading_marker or self.marker_before_quote))
                 self.symmetric_counts[opening] += 1
             else:
-                self.active.append((start, end))
+                self.active.append((start, end, self.heading_marker or self.marker_before_quote))
             self.next_span = next(self.spans, None)
-        self.active = deque((start, end) for start, end in self.active if end > offset)
-        return bool(self.active)
+        self.active = deque((start, end, documented) for start, end, documented in self.active if end > offset)
+        return any(start <= offset < end and documented for start, end, documented in self.active)
 
     @staticmethod
     def _has_marker(line: bytes) -> bool:
-        return any(marker in line for marker in _ZH_YARA_DOC_MARKERS) or bool(
-            _ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE.search(line)
-        )
+        first_quote = len(line)
+        for quote in (b'"', b"`", "「".encode(), "“".encode(), "『".encode()):
+            offset = line.find(quote)
+            if 0 <= offset < first_quote:
+                first_quote = offset
+        return bool(_ZH_YARA_DOC_CONTEXT_BYTES_RE.search(line, 0, first_quote))
 
     def _under_documentation_heading(self) -> bool:
         # A Markdown heading may label a quoted example on the next line, with
@@ -1211,17 +1232,6 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
     values = [value for value in strings if isinstance(value, dict) and isinstance(value.get("offset"), int)]
     phrases = [value for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
 
-    # Binary scans report line 0 for every match, so only real (positive) line numbers pair up.
-    def line_of(value: dict[str, Any]) -> int | None:
-        line = value.get("line_number")
-        return line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else None
-
-    documentation_lines = {
-        line_of(value)
-        for value in values
-        if value.get("identifier") in {"$_documentation_prompt_injection_zh", "$security_doc_context", "$test_context"}
-    } - {None}
-
     def span(value: dict[str, Any]) -> tuple[int, int]:
         return value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8"))
 
@@ -1233,26 +1243,11 @@ def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
         if value.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS
         and not any(start < value["offset"] < end for start, end in compounds)
     ]
-    # Quoted examples on those lines. YARA reports a span from every quote character, so for
-    # the symmetric " and ` only every other span on a line is a real quotation.
-    quoted: list[tuple[int, int]] = []
-    symmetric: dict[tuple[int, str], list[tuple[int, int]]] = {}
-    for value in values:
-        line = line_of(value)
-        if value.get("identifier") != "$_documentation_quoted_span" or line not in documentation_lines:
-            continue
-        opening = str(value.get("matched_data", ""))[:1]
-        if opening in {'"', "`"}:
-            symmetric.setdefault((line, opening), []).append(span(value))
-        else:
-            quoted.append(span(value))
-    for pairs in symmetric.values():
-        quoted.extend(sorted(pairs)[::2])
     rescued_documentation_quotes = {
         value["offset"] for value in values if value.get("identifier") == "$_rescued_documentation_quote"
     }
     return frozenset(rescued_documentation_quotes) | frozenset(
-        value["offset"] for value in phrases if any(start <= value["offset"] < end for start, end in (*spans, *quoted))
+        value["offset"] for value in phrases if any(start <= value["offset"] < end for start, end in spans)
     )
 
 
