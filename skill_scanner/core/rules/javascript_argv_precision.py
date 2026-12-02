@@ -11,20 +11,21 @@ it does not recognize returns ``False`` so the severity is left unchanged.
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 
-from ..static_analysis.javascript_tokens import JavascriptToken, tokenize_javascript
+from ..static_analysis.javascript_tokens import (
+    MAX_JAVASCRIPT_STRING_CHARS,
+    JavascriptToken,
+    tokenize_javascript,
+)
 
 _MODULES = frozenset({"child_process", "node:child_process"})
 _ARGV_METHODS = frozenset({"execFile", "execFileSync", "spawn", "spawnSync"})
 _DECLARATORS = frozenset({"const", "let", "var"})
-# Executables that run their arguments as code or as another command.
-_INDIRECT_EXECUTABLES = frozenset(
-    "ash awk bash bun busybox cmd csh dash deno env find fish ksh lua nice node nohup npm npx osascript "
-    "perl php pnpm powershell pwsh python ruby sh ssh sudo tcsh timeout wsl xargs yarn zsh".split()
-)
-_SCRIPT_SUFFIXES = (".bat", ".cmd", ".ps1", ".sh", ".js", ".py")
+# A binary not on this list may be a script or another command interpreter.
+_DIRECT_EXECUTABLES = frozenset({"curl", "git", "ls", "unzip"})
+_GIT_READ_ONLY_COMMANDS = frozenset({"status", "version"})
+_SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding"})
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -52,21 +53,35 @@ def _arguments(tokens: list[JavascriptToken], opening: int) -> list[list[Javascr
 
 
 def _is_plain_object(argument: list[JavascriptToken]) -> bool:
-    """Accept an object literal whose keys are all visible (no spread/computed)."""
+    """Accept only explicit options that cannot select a shell or executable."""
 
     if argument[0].value != "{" or _closing_bracket(argument, 0) != len(argument) - 1:
         return False
     entries = _arguments(argument, 0)
-    return entries is not None and all(
-        entry[0].value not in {".", "[", "__proto__"} and "\\" not in entry[0].value for entry in entries
-    )
+    if entries is None:
+        return False
+    for entry in entries:
+        if (
+            len(entry) < 3
+            or entry[0].kind not in {"identifier", "string"}
+            or entry[0].value not in _SAFE_OPTION_KEYS
+            or entry[1].value != ":"
+        ):
+            return False
+        key, value = entry[0].value, entry[2:]
+        if key == "windowsHide":
+            if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in {"true", "false"}:
+                return False
+        elif key == "encoding":
+            if len(value) != 1 or value[0].kind != "string":
+                return False
+        elif not value or any(token.kind != "punctuation" or token.value not in "0123456789" for token in value):
+            return False
+    return True
 
 
 def _is_direct_executable(name: str) -> bool:
-    base = re.split(r"[/\\]", name.lower())[-1].removesuffix(".exe")
-    if not base or base.endswith(_SCRIPT_SUFFIXES):
-        return False
-    return base.rstrip("0123456789.") not in _INDIRECT_EXECUTABLES
+    return name in _DIRECT_EXECUTABLES
 
 
 def _closing_bracket(tokens: list[JavascriptToken], opening: int) -> int | None:
@@ -84,9 +99,9 @@ def _closing_bracket(tokens: list[JavascriptToken], opening: int) -> int | None:
     return None
 
 
-def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, JavascriptToken]]:
+def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, list[JavascriptToken]]]:
     """Index complete, simple constant initializers by binding."""
-    constants: dict[str, tuple[int, JavascriptToken]] = {}
+    constants: dict[str, tuple[int, list[JavascriptToken]]] = {}
     seen: set[str] = set()
     for index in range(1, len(tokens) - 2):
         name = tokens[index]
@@ -116,8 +131,23 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, Ja
             )
             if not statement_boundary and not automatic_semicolon:
                 continue
-        constants[name.value] = (index, literal)
+        constants[name.value] = (index, tokens[first : end + 1])
     return constants
+
+
+def _is_safe_argv(executable: str, argument: list[JavascriptToken]) -> bool:
+    """Accept visible argv elements and a bounded set of Git operations."""
+
+    if not argument or argument[0].value != "[" or _closing_bracket(argument, 0) != len(argument) - 1:
+        return False
+    elements = _arguments(argument, 0)
+    if elements is None or any(
+        len(element) != 1 or element[0].kind not in {"identifier", "string"} for element in elements
+    ):
+        return False
+    if executable == "git":
+        return bool(elements and elements[0][0].kind == "string" and elements[0][0].value in _GIT_READ_ONLY_COMMANDS)
+    return True
 
 
 def _is_callback(argument: list[JavascriptToken]) -> bool:
@@ -150,7 +180,7 @@ def _is_argv_call(
     tokens: list[JavascriptToken],
     opening: int,
     method: str,
-    constants: dict[str, tuple[int, JavascriptToken]],
+    constants: dict[str, tuple[int, list[JavascriptToken]]],
     token_positions: dict[int, int],
     constant_uses: dict[str, set[int]],
 ) -> bool:
@@ -165,26 +195,30 @@ def _is_argv_call(
         name = literal.value
         if name not in constants:
             return False
-        declaration, literal = constants[name]
+        declaration, value = constants[name]
+        if len(value) != 1:
+            return False
+        literal = value[0]
         constant_uses[name].update((declaration, opening + 1))
     if literal.kind != "string" or not _is_direct_executable(literal.value):
         return False
+    executable_name = literal.value
     if not rest:
-        return method.startswith("execFile")
+        return method.startswith("execFile") and executable_name != "git"
 
     argv, options = rest[0], rest[1:]
     if argv[0].value == "{":
-        if not method.startswith("execFile") or not _is_plain_object(argv):
+        if not method.startswith("execFile") or executable_name == "git" or not _is_plain_object(argv):
             return False
     elif argv[0].value != "[":
         name = argv[0].value
         if len(argv) != 1 or argv[0].kind != "identifier" or name not in constants:
             return False
         declaration, value = constants[name]
-        if value.kind != "punctuation" or value.value != "[":
+        if not _is_safe_argv(executable_name, value):
             return False
         constant_uses[name].update((declaration, token_positions[id(argv[0])]))
-    elif _closing_bracket(argv, 0) != len(argv) - 1:
+    elif not _is_safe_argv(executable_name, argv):
         return False
     for argument in options:
         if not _is_callback(argument) and not _is_plain_object(argument):
@@ -192,14 +226,75 @@ def _is_argv_call(
     return True
 
 
+def _bind_promisified_exec_file(
+    tokens: list[JavascriptToken], bindings: dict[str, str], namespaces: set[str], declarations: set[int]
+) -> bool:
+    """Trust ``promisify`` only when its own binding is an explicit util import."""
+
+    uses = [index for index, token in enumerate(tokens) if token.kind == "identifier" and token.value == "promisify"]
+    if not uses:
+        return True
+    imports = [
+        index
+        for index in uses
+        if index >= 2
+        and index + 3 < len(tokens)
+        and [token.value for token in tokens[index - 2 : index + 3]] == ["import", "{", "promisify", "}", "from"]
+        and tokens[index + 3].kind == "string"
+        and tokens[index + 3].value in {"util", "node:util"}
+    ]
+    if len(imports) != 1 or "promisify" in bindings or "promisify" in namespaces:
+        return False
+
+    direct_exec_file = {name for name, method in bindings.items() if method == "execFile"}
+    for index in uses:
+        if index == imports[0]:
+            continue
+        start = index - 3
+        end = index + 3
+        if (
+            start < 0
+            or end >= len(tokens)
+            or tokens[start].value != "const"
+            or tokens[start + 1].kind != "identifier"
+            or tokens[start + 2].value != "="
+            or tokens[index + 1].value != "("
+            or tokens[index + 2].kind != "identifier"
+            or tokens[index + 2].value not in direct_exec_file
+            or tokens[end].value != ")"
+        ):
+            return False
+        if end + 1 < len(tokens):
+            following = tokens[end + 1]
+            if following.value not in {";", "}"} and not (
+                following.kind == "identifier"
+                and following.line > tokens[end].line
+                and following.value not in {"in", "instanceof", "as", "satisfies"}
+            ):
+                return False
+        alias = tokens[start + 1].value
+        if alias in bindings or alias in namespaces or alias == "promisify":
+            return False
+        bindings[alias] = "execFile"
+        declarations.update({start + 1, index + 2})
+    return True
+
+
 def child_process_use_is_shell_free(source: str) -> bool:
     """Return ``True`` only when every ``child_process`` use is proven shell-free."""
 
     tokenization = tokenize_javascript(source)
-    if not tokenization.complete:
+    # The shared lexer decodes escapes only approximately and truncates long
+    # literals. Neither representation can prove a shell option or executable.
+    if not tokenization.complete or "\\" in source:
         return False
     tokens = list(tokenization.tokens)
-    if any(token.value in {"shell", "eval"} for token in tokens):
+    if any(
+        token.value in {"shell", "eval"}
+        or token.value in {"/template/", "/regex/"}
+        or (token.kind == "string" and len(token.value) >= MAX_JAVASCRIPT_STRING_CHARS)
+        for token in tokens
+    ):
         return False
 
     # Local name -> original API, including APIs that cannot be downgraded.
@@ -232,7 +327,10 @@ def child_process_use_is_shell_free(source: str) -> bool:
                 start -= 1
             if start < 1 or tokens[start - 1].value not in keywords:
                 return False
-            for entry in _arguments(tokens, start) or []:
+            entries = _arguments(tokens, start)
+            if entries is None:
+                return False
+            for entry in entries:
                 values = [item.value for item in entry]
                 if len(values) == 1:
                     imported = local = values[0]
@@ -240,31 +338,33 @@ def child_process_use_is_shell_free(source: str) -> bool:
                     imported, _, local = values
                 else:
                     return False
+                if (
+                    entry[0].kind != "identifier"
+                    or entry[-1].kind != "identifier"
+                    or local in bindings
+                    or local in namespaces
+                ):
+                    return False
                 bindings[local] = imported
             declarations.update(range(start, end + 1))
         elif rename == "as" and end >= 3 and [t.value for t in tokens[end - 3 : end]] == ["import", "*", "as"]:
-            namespaces.add(tokens[end].value)
+            local = tokens[end]
+            if local.kind != "identifier" or local.value in bindings or local.value in namespaces:
+                return False
+            namespaces.add(local.value)
             declarations.add(end)
         elif rename == ":" and end >= 1 and tokens[end - 1].value in _DECLARATORS:
-            namespaces.add(tokens[end].value)
+            local = tokens[end]
+            if local.kind != "identifier" or local.value in bindings or local.value in namespaces:
+                return False
+            namespaces.add(local.value)
             declarations.add(end)
         else:
             return False
 
     # ``const run = promisify(execFile)`` keeps the argv calling convention.
-    if any(token.kind == "string" and token.value in {"util", "node:util"} for token in tokens):
-        for index in range(len(tokens) - 5):
-            window = [item.value for item in tokens[index : index + 6]]
-            if (
-                window[0] == "const"
-                and window[2:4] == ["=", "promisify"]
-                and window[4] == "("
-                and bindings.get(window[5]) == "execFile"
-                and index + 6 < len(tokens)
-                and tokens[index + 6].value == ")"
-            ):
-                bindings[window[1]] = "execFile"
-                declarations.update({index + 1, index + 5})
+    if not _bind_promisified_exec_file(tokens, bindings, namespaces, declarations):
+        return False
 
     constants = _constant_literals(tokens)
     token_positions = {id(token): index for index, token in enumerate(tokens)}
