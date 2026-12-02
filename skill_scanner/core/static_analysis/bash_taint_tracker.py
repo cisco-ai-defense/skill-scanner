@@ -130,7 +130,7 @@ def _download_value(token: str, variables: dict[str, str], *, expand: bool = Tru
                 value = char
                 index += 1
         elif expand and quote != "'" and (match := _VAR_REF.match(token, index)):
-            value = variables.get(match[1], "${" + match[1] + "}")
+            value = variables.get(match[2], "${" + match[2] + "}")
             index = match.end()
         else:
             value = char
@@ -503,7 +503,19 @@ def _download_sink(command: list[str], expansion: _DownloadExpansion, stdin: str
         targets = command[:1]
     if reads_stdin:
         return [stdin] if stdin else []
-    return [posixpath.normpath(value) for token in targets if (value := expansion.value(token))]
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for token in targets:
+        try:
+            value = expansion.value(token)
+        except _DownloadExpansionLimit:
+            break
+        if value:
+            path = posixpath.normpath(value)
+            if path not in seen:
+                seen.add(path)
+                resolved.append(path)
+    return resolved
 
 
 def _download_shell_line(line: str, quote: str, in_word: bool) -> tuple[str, str, bool, bool]:
@@ -716,7 +728,7 @@ _VAR_ASSIGN_BACKTICK = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=`(.*
 _VAR_ASSIGN_SIMPLE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 
 # Variable reference pattern
-_VAR_REF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
+_VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)\})")
 
 
 def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
@@ -793,7 +805,7 @@ def _track_variable_assignment(
 
         # Also propagate taints from variables used in the command
         for ref_match in _VAR_REF.finditer(command):
-            ref_name = ref_match.group(1)
+            ref_name = ref_match.group(2)
             if ref_name in tainted_vars:
                 taints.update(tainted_vars[ref_name].taints)
 
@@ -813,7 +825,7 @@ def _track_variable_assignment(
 
         propagated_taints: set[BashTaintType] = set()
         for ref_match in _VAR_REF.finditer(rhs):
-            ref_name = ref_match.group(1)
+            ref_name = ref_match.group(2)
             if ref_name in tainted_vars:
                 propagated_taints.update(tainted_vars[ref_name].taints)
 
@@ -842,7 +854,7 @@ def _check_sinks(
     # Find all variable references in this line
     referenced_tainted: list[TaintedVariable] = []
     for ref_match in _VAR_REF.finditer(line):
-        ref_name = ref_match.group(1)
+        ref_name = ref_match.group(2)
         if ref_name in tainted_vars:
             referenced_tainted.append(tainted_vars[ref_name])
 

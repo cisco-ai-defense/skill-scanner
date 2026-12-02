@@ -561,6 +561,16 @@ exec "$bin" "$@"
             [],
         )
 
+    def test_unbraced_variable_preserves_a_literal_closing_brace(self):
+        script = 'p=/tmp/tool\ncurl -o "$p}" https://example.test/tool\n'
+
+        findings = self.scan(script + 'bash "$p}"')
+
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].metadata["destination"], "/tmp/tool}")
+        self.assertEqual(self.scan(script + 'bash "$p"'), [])
+        self.assertEqual(len(self.scan('p=/tmp/tool\ncurl -o "${p}" https://example.test/tool\nbash "$p"')), 1)
+
     def test_quoted_comments_and_heredoc_are_not_commands(self):
         """Exclude inert command text in comments, quotes, and heredoc bodies."""
         for script in [
@@ -908,7 +918,7 @@ class TestDownloadExpansionMemory(unittest.TestCase):
         self.assertLess(sum(len(repr(finding)) for finding in findings), 10_000)
 
     def test_expansion_is_bounded_for_each_command(self):
-        """Limit repeated-argument memory amplification and continue scanning subsequent commands."""
+        """Limit repeated arguments, keep proven targets, and scan later commands."""
         for command in ["chmod +x /tmp/tool ", "curl https://example.test/tool -o /tmp/tool "]:
             with self.subTest(command=command):
                 script = "v=" + "x" * 4000 + "\n"
@@ -925,7 +935,15 @@ class TestDownloadExpansionMemory(unittest.TestCase):
                 finally:
                     tracemalloc.stop()
                 self.assertLess(peak, 16 * 1024 * 1024)
-                self.assertEqual([finding.destination for finding in findings], ["/tmp/later"])
+                expected = ["/tmp/tool", "/tmp/later"] if command.startswith("chmod") else ["/tmp/later"]
+                self.assertEqual([finding.destination for finding in findings], expected)
+
+    def test_budget_exhaustion_keeps_resolved_execution_target(self):
+        script = "curl -o /tmp/tool https://example.test/tool\nchmod +x " + " /tmp/tool" * 7300
+
+        findings = analyze_bash_downloads(script)
+
+        self.assertEqual([finding.destination for finding in findings], ["/tmp/tool"])
 
 
 if __name__ == "__main__":

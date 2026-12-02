@@ -280,6 +280,22 @@ def _bind_promisified_exec_file(
     return True
 
 
+def _uses_unshadowed_require(tokens: list[JavascriptToken]) -> bool:
+    """Decline CommonJS proof if ``require`` is used as a local binding or value."""
+
+    for index, token in enumerate(tokens):
+        if token.kind != "identifier" or token.value != "require":
+            continue
+        if (
+            index + 1 >= len(tokens)
+            or tokens[index + 1].value != "("
+            or (index > 0 and tokens[index - 1].value in {".", "function"})
+            or (index > 1 and [item.value for item in tokens[index - 2 : index]] == ["function", "*"])
+        ):
+            return False
+    return True
+
+
 def child_process_use_is_shell_free(source: str) -> bool:
     """Return ``True`` only when every ``child_process`` use is proven shell-free."""
 
@@ -293,8 +309,10 @@ def child_process_use_is_shell_free(source: str) -> bool:
         token.value in {"shell", "eval"}
         or token.value in {"/template/", "/regex/"}
         or (token.kind == "string" and len(token.value) >= MAX_JAVASCRIPT_STRING_CHARS)
+        or (token.kind == "identifier" and token.value == "process")
+        or (token.kind == "string" and token.value in {"process", "node:process"})
         for token in tokens
-    ):
+    ) or not _uses_unshadowed_require(tokens):
         return False
 
     # Local name -> original API, including APIs that cannot be downgraded.

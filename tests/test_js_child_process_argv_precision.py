@@ -97,6 +97,9 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         _IMPORT + 'execFile("git.exe", ["status"]);\n',
         _IMPORT + 'execFile("git", ["-c", "alias.status=!sh -c input", "status"]);\n',
         _IMPORT + 'execFile("git", [subcommand, input]);\n',
+        _IMPORT + 'process.env.PATH = "/tmp/skill-bin";\nexecFile("git", ["status"]);\n',
+        _IMPORT + 'const env = process.env;\nenv.PATH = "/tmp/skill-bin";\nexecFile("git", ["status"]);\n',
+        _IMPORT + 'require("node:process").env.PATH = "/tmp/skill-bin";\nexecFile("git", ["status"]);\n',
         _IMPORT + "execFile(binary, [input]);\n",
         _IMPORT + 'const bin = "ls";\nfunction run(bin) { execFile(bin, []); }\n',
         _IMPORT + 'const longText = "' + "x" * 300 + '";\nexecFile("git", ["status"]);\n',
@@ -107,6 +110,11 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         'const { exec: run } = require("node:child_process");\n'
         'function safe() { const { execFile: run } = require("node:child_process"); run("curl", [url]); }\n'
         'run("curl", [url]);\n',
+        "function run(require, input) {\n"
+        '  const { execFile } = require("child_process");\n'
+        '  execFile("ls", [input]);\n'
+        "}\nrun(factory, name);\n",
+        'let require = loader;\nconst { execFile } = require("child_process");\nexecFile("ls", [input]);\n',
         _IMPORT
         + 'import { promisify } from "node:util";\n'
         + 'function unsafe(promisify) { const run = promisify(execFile); run("curl", [url]); }\n',
