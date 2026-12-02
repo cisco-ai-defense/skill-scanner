@@ -104,6 +104,7 @@ SIGNATURE_POLARITIES = frozenset({"active", "illustrative", "negative", "unknown
 _CHAR_CLASS_RE = re.compile(r"\[[^\]]*\]")
 
 _JS_BUN_SPAWN_PREFIX = re.compile(r"(?<![\w$.\u200c\u200d])Bun\s*\.\s*$")
+_JS_BUN_SPAWN_CALL = re.compile(r"(?<![\w$.\u200c\u200d])Bun\s*\.\s*spawnSync\s*\(")
 _SUBPROCESS_CALL_START = re.compile(r"\bsubprocess\.(?:call|run|Popen)\s*\(")
 _JS_BUN_GUARD_MAX_CHARS = 65_536
 _JS_BUN_GUARD_MAX_TOKENS = 4096
@@ -131,8 +132,6 @@ _JS_BUN_ALLOWED_PROCESS_PREFIXES = (
     ("process", ".", "execPath", "]"),
     ("process", ".", "argv", ".", "slice", "("),
     ("process", ".", "cwd", "("),
-    ("process", ".", "env", ","),
-    ("process", ".", "env", "}"),
     ("process", ".", "stdout", ".", "write", "("),
     ("process", ".", "stderr", ".", "write", "("),
     ("process", ".", "exit", "("),
@@ -317,11 +316,25 @@ def _is_safe_bun_spawn_sync(source: str, open_paren: int) -> bool:
         code_prefix = _js_code_prefix(source, open_paren)
         if code_prefix is None:
             return False
-        declarations = re.findall(r"\b(?:const|let|var)\s+scriptsDirectory\b[^;]*;", code_prefix)
+        declarations = list(re.finditer(r"\b(?:const|let|var)\s+scriptsDirectory\b[^;]*;", code_prefix))
+        depth = 0
+        declaration_at_module_scope = False
+        for index, char in enumerate(code_prefix):
+            if declarations and index == declarations[0].start():
+                declaration_at_module_scope = depth == 0
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth < 0:
+                    return False
         return (
             options == {"cwd": "scriptsDirectory"}
             and len(declarations) == 1
-            and re.fullmatch(r"const\s+scriptsDirectory\s*=\s*import\.meta\.dir\s*;", declarations[0]) is not None
+            and re.fullmatch(r"const\s+scriptsDirectory\s*=\s*import\.meta\.dir\s*;", declarations[0].group(0))
+            is not None
+            and declaration_at_module_scope
+            and depth == 0
             and len(re.findall(r"\bscriptsDirectory\b", code_prefix)) == 1
         )
     if len(argv) == 2 and argv[1] == "...process.argv.slice(1)":
@@ -335,10 +348,33 @@ def _is_safe_bun_spawn_sync(source: str, open_paren: int) -> bool:
     return False
 
 
+def _js_verified_restart_env_span(source: str, open_paren: int) -> tuple[int, int] | None:
+    """Find the one environment value in an already verified restart call."""
+    end = _js_matching_group_end(source, open_paren)
+    if end is None:
+        return None
+    matches = list(re.finditer(r"\benv\s*:\s*(?P<value>process\.env)\s*[,}]", source[open_paren:end]))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    return open_paren + match.start("value"), open_paren + match.end("value")
+
+
 def _js_bun_globals_unchanged(source: str) -> bool:
     """Reject bounded sources with shadowing, mutation, or dynamic code shapes."""
     if len(source) > _JS_BUN_GUARD_MAX_CHARS:
         return False
+    verified_env_spans = []
+    for match in _JS_BUN_SPAWN_CALL.finditer(source):
+        open_paren = match.end() - 1
+        if _is_safe_bun_spawn_sync(source, open_paren):
+            span = _js_verified_restart_env_span(source, open_paren)
+            if span is not None:
+                verified_env_spans.append(span)
+    # Only the env values in verified restart calls may bypass the global
+    # alias guard. Work backwards so earlier offsets remain stable.
+    for start, end in reversed(verified_env_spans):
+        source = source[:start] + "null" + source[end:]
     tokenization = tokenize_javascript(source, max_tokens=_JS_BUN_GUARD_MAX_TOKENS)
     if not tokenization.complete:
         return False
@@ -1447,9 +1483,10 @@ class SecurityRule:
                 for source_line in lines:
                     bun_line_offsets.append(offset)
                     offset += len(source_line) + 1
-            if bun_line_offsets is None or not _is_safe_bun_spawn_sync(
-                bun_source, bun_line_offsets[line_number - 1] + match.end() - 1
-            ):
+            if bun_line_offsets is None:
+                return False
+            open_paren = bun_line_offsets[line_number - 1] + match.end() - 1
+            if not _is_safe_bun_spawn_sync(bun_source, open_paren):
                 return False
             if bun_globals_unchanged is None:
                 bun_globals_unchanged = _js_bun_globals_unchanged(bun_source)

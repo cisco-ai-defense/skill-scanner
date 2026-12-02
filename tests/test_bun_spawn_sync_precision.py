@@ -78,6 +78,7 @@ def test_dangerous_or_unknown_bun_calls_remain_detected(command_rules, source):
         ('globalThis["Bun"] = evil;\n' + SAFE_RESTART, 2),
         ('process["execPath"] = evil;\n' + SAFE_RESTART, 2),
         ("process.env.UNSAFE = userInput;\n" + SAFE_RESTART, 2),
+        ("const alias = { env: process.env }; alias.env.PATH = userPath;\n" + SAFE_RESTART, 2),
         ('eval("Bun.spawnSync = evil");\n' + SAFE_RESTART, 2),
         ('Object.defineProperty(globalThis, "\\u0042un", { value: { spawnSync: evil } });\n' + SAFE_RESTART, 2),
         ('Reflect.set(globalThis, "\\u0070rocess", { execPath: evil });\n' + SAFE_RESTART, 2),
@@ -103,6 +104,21 @@ def test_bun_install_retains_finding_after_cwd_binding(command_rules, scope):
     rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
     source = "const scriptsDirectory = import.meta.dir;\n" + scope + "\n" + SAFE_INSTALL + "\n}"
     assert rule.scan_content(source, "runner.ts")
+
+
+def test_bun_install_does_not_use_out_of_scope_directory_binding(command_rules):
+    rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
+    source = (
+        "if (true) { const scriptsDirectory = import.meta.dir; }\n"
+        "function install() { " + SAFE_INSTALL + " }\n"
+        "const scriptsDirectory = userDirectory; install();"
+    )
+    assert any(finding["line_number"] == 2 for finding in rule.scan_content(source, "runner.ts"))
+
+
+def test_multiple_verified_restarts_keep_the_environment_exception(command_rules):
+    rule = command_rules["COMMAND_INJECTION_JS_CHILD_PROCESS"]
+    assert not rule.scan_content(SAFE_RESTART + "\n" + SAFE_RESTART, "runner.ts")
 
 
 def test_bun_bootstrap_and_dynamic_orchestrator_calls(command_rules):
