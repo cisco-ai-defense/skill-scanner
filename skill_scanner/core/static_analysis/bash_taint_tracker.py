@@ -727,8 +727,13 @@ _VAR_ASSIGN_CMD_SUB = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\$\((
 _VAR_ASSIGN_BACKTICK = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=`(.*)`\s*$")
 _VAR_ASSIGN_SIMPLE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 
-# Variable reference pattern
+# Download-path expansion accepts only a plain reference with an optional
+# closing brace; a brace after an unbraced name is literal shell text.
 _VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)\})")
+# Taint tracking must also see references with Bash parameter operators such
+# as ${name:-default}. Match only the reference prefix so nested defaults can
+# still expose their own references.
+_TAINT_VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)(?=[}:#%/+=?^,@-]))")
 
 
 def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
@@ -804,7 +809,7 @@ def _track_variable_assignment(
         taints = _classify_command_taint(command)
 
         # Also propagate taints from variables used in the command
-        for ref_match in _VAR_REF.finditer(command):
+        for ref_match in _TAINT_VAR_REF.finditer(command):
             ref_name = ref_match.group(2)
             if ref_name in tainted_vars:
                 taints.update(tainted_vars[ref_name].taints)
@@ -824,7 +829,7 @@ def _track_variable_assignment(
         rhs = match.group(2)
 
         propagated_taints: set[BashTaintType] = set()
-        for ref_match in _VAR_REF.finditer(rhs):
+        for ref_match in _TAINT_VAR_REF.finditer(rhs):
             ref_name = ref_match.group(2)
             if ref_name in tainted_vars:
                 propagated_taints.update(tainted_vars[ref_name].taints)
@@ -853,7 +858,7 @@ def _check_sinks(
 
     # Find all variable references in this line
     referenced_tainted: list[TaintedVariable] = []
-    for ref_match in _VAR_REF.finditer(line):
+    for ref_match in _TAINT_VAR_REF.finditer(line):
         ref_name = ref_match.group(2)
         if ref_name in tainted_vars:
             referenced_tainted.append(tainted_vars[ref_name])
