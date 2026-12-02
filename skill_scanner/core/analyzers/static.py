@@ -6121,7 +6121,9 @@ class StaticAnalyzer(BaseAnalyzer):
         safe_cleanup_dirs = self.policy.system_cleanup.safe_rm_targets or _DEFAULT_SAFE_CLEANUP_DIRS
         placeholder_markers = self.policy.credentials.placeholder_markers or _DEFAULT_PLACEHOLDER_MARKERS
 
-        bundled_prompt_match = self._bundled_prompt_rule_loaded and rule_name == "prompt_injection_generic"
+        bundled_prompt_match = (
+            getattr(self, "_bundled_prompt_rule_loaded", False) and rule_name == "prompt_injection_generic"
+        )
         inert_zh_overrides = _inert_zh_override_offsets(match.get("strings")) if bundled_prompt_match else frozenset()
         prompt_global_exclusion = bundled_prompt_match and any(
             value.get("identifier") in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS
@@ -6135,7 +6137,10 @@ class StaticAnalyzer(BaseAnalyzer):
             # Only the bundled prompt rule's two documentation helpers are
             # non-evidence. YARA permits condition-referenced ``$_`` strings
             # in custom rules, so filtering that prefix would hide matches.
-            if (self.custom_yara_rules_path is None and string_identifier.startswith(("$documentation", "$safe"))) or (
+            if (
+                getattr(self, "custom_yara_rules_path", None) is None
+                and string_identifier.startswith(("$documentation", "$safe"))
+            ) or (
                 bundled_prompt_match
                 and string_identifier
                 in {
