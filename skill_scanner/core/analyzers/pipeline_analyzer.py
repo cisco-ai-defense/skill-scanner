@@ -43,37 +43,173 @@ from ..shell_semantics import interpreter_reads_stdin_program
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
 from .base import BaseAnalyzer
 
-_HEREDOC_OPENER = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 # A heredoc body fed to one of these runs as shell commands; any other
 # heredoc (``cat > file <<'EOF'``) is data written by the script.
 _HEREDOC_SHELLS = frozenset({"bash", "dash", "ksh", "sh", "ssh", "zsh"})
+_SHELL_WORD_END = frozenset(" \t|&;()<>")
+
+
+@dataclass
+class _HeredocOpener:
+    delimiter: str
+    strip_tabs: bool
+    quoted: bool
+
+
+def _read_shell_word(line: str, start: int) -> tuple[str, bool, int] | None:
+    """Read the shell word at ``start``, removing its quoting.
+
+    Returns the word, whether any part of it was quoted, and the index after it,
+    or ``None`` if a quote is left open.
+    """
+    word: list[str] = []
+    quoted = False
+    index = start
+    while index < len(line) and line[index] not in _SHELL_WORD_END:
+        char = line[index]
+        if char in "'\"":
+            end = line.find(char, index + 1)
+            if end < 0:
+                return None
+            word.append(line[index + 1 : end])
+            quoted = True
+            index = end + 1
+        elif char == "\\" and index + 1 < len(line):
+            word.append(line[index + 1])
+            quoted = True
+            index += 2
+        else:
+            word.append(char)
+            index += 1
+    return "".join(word), quoted, index
+
+
+def _heredoc_openers(line: str) -> tuple[list[_HeredocOpener], str] | None:
+    """Find the heredoc openers in the shell syntax of one line.
+
+    Text inside quotes and after an unquoted ``#`` comment is ignored. Returns
+    the openers and the line's command text with quoting removed, or ``None``
+    when a quote is left open or an opener's delimiter cannot be read.
+    """
+    openers: list[_HeredocOpener] = []
+    command: list[str] = []
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char in "'\"":
+            end = line.find(char, index + 1)
+            if end < 0:
+                return None
+            command.append(line[index + 1 : end])
+            index = end + 1
+        elif char == "\\":
+            command.append(line[index + 1 : index + 2])
+            index += 2
+        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+            break
+        elif line.startswith("<<<", index):
+            command.append(" ")
+            index += 3
+        elif line.startswith("<<", index):
+            index += 2
+            strip_tabs = line.startswith("-", index)
+            index += strip_tabs
+            while index < len(line) and line[index] in " \t":
+                index += 1
+            word = _read_shell_word(line, index)
+            if word is None or not word[0]:
+                return None
+            delimiter, quoted, index = word
+            openers.append(_HeredocOpener(delimiter, strip_tabs, quoted))
+            command.append(" ")
+        else:
+            command.append(char)
+            index += 1
+    return openers, "".join(command)
+
+
+def _command_substitution_text(lines: list[str]) -> list[str]:
+    """Keep only the ``$(...)`` and backtick command text of heredoc body lines.
+
+    The shell runs those commands while it writes an unquoted heredoc; the rest
+    of the body is data. Line positions are preserved.
+    """
+    kept: list[str] = []
+    depth = 0
+    in_backticks = False
+    for line in lines:
+        out: list[str] = []
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if char == "\\" and index + 1 < len(line):
+                out.append(line[index : index + 2] if depth or in_backticks else "  ")
+                index += 2
+                continue
+            if char == "`" and not depth:
+                in_backticks = not in_backticks
+                out.append(" ")
+            elif line.startswith("$(", index) and not line.startswith("$((", index):
+                if depth:
+                    out.append("$(")
+                else:
+                    out.append("  ")
+                depth += 1
+                index += 2
+                continue
+            elif depth and char == "(":
+                depth += 1
+                out.append(char)
+            elif depth and char == ")":
+                depth -= 1
+                out.append(char if depth else " ")
+            else:
+                out.append(char if depth or in_backticks else " ")
+            index += 1
+        kept.append("".join(out).rstrip())
+    return kept
 
 
 def _shell_lines_outside_data_heredocs(content: str) -> str:
     """Blank the bodies of heredocs that are data rather than shell commands.
 
-    Line positions are preserved, so pipelines keep their physical line number.
+    A body is only blanked once its terminator line is found, so an opener that
+    is misread can never hide the rest of the script. Command substitutions in
+    unquoted data heredocs are kept, since the shell runs them. Line positions
+    are preserved, so pipelines keep their physical line number.
     """
     lines = content.splitlines()
-    pending: list[tuple[str, bool]] = []
-    executes = True
-    for index, line in enumerate(lines):
-        if pending:
-            delimiter, strip_tabs = pending[0]
-            terminator = line.lstrip("\t") if strip_tabs else line
-            if terminator.rstrip("\r") == delimiter:
-                pending.pop(0)
-                lines[index] = ""
-            elif not executes:
-                lines[index] = ""
-            continue
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
         # ``$(( a << b ))`` is an arithmetic shift, not a heredoc.
-        openers = [] if "((" in line else list(_HEREDOC_OPENER.finditer(line))
-        if openers:
-            words = re.findall(r"[^\s|;&()<>]+", line)
-            executes = any(word.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for word in words)
-            pending = [(match.group(3), match.group(1) == "-") for match in openers]
+        parsed = None if "((" in line else _heredoc_openers(line)
+        if not parsed or not parsed[0]:
+            continue
+        openers, command = parsed
+        words = re.findall(r"[^\s|;&()<>]+", command)
+        executes = any(word.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for word in words)
+        for opener in openers:
+            body_start = index
+            while index < len(lines):
+                candidate = lines[index].rstrip("\r")
+                if (candidate.lstrip("\t") if opener.strip_tabs else candidate) == opener.delimiter:
+                    break
+                index += 1
+            else:
+                return "\n".join(lines)  # unterminated: leave the rest as commands
+            if not executes:
+                body = lines[body_start:index]
+                lines[body_start:index] = [""] * len(body) if opener.quoted else _command_substitution_text(body)
+            lines[index] = ""
+            index += 1
     return "\n".join(lines)
+
+
+def _without_comment_lines(content: str) -> str:
+    """Blank whole-line shell comments (including the shebang), keeping line positions."""
+    return "\n".join("" if line.lstrip().startswith("#") else line for line in content.splitlines())
 
 
 def _shell_command_text(content: str) -> str:
@@ -83,28 +219,52 @@ def _shell_command_text(content: str) -> str:
     only written out are blanked, and backslash-continued lines are joined onto
     the line where the command starts.
     """
-    uncommented = "\n".join("" if line.lstrip().startswith("#") else line for line in content.splitlines())
-    return _join_shell_continuations(_shell_lines_outside_data_heredocs(uncommented))
+    return _join_shell_continuations(_shell_lines_outside_data_heredocs(_without_comment_lines(content)))
+
+
+def _ends_in_comment(line: str) -> bool:
+    """Whether ``line`` has an unquoted ``#`` comment (``#`` at a word start)."""
+    quote: str | None = None
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = None
+        elif char == "\\":
+            index += 1
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+            return True
+        index += 1
+    return False
 
 
 def _join_shell_continuations(content: str) -> str:
     """Join backslash-continued shell lines onto the line where they start.
 
-    The continuation lines are left blank, so line positions are preserved and a
-    pipeline split over several lines is reported at its first line.
+    As in the shell, a line continues when it ends in an odd number of
+    backslashes outside a comment, and the escaped newline is removed without
+    adding a space. The continuation lines are left blank, so line positions are
+    preserved and a pipeline split over several lines is reported at its first
+    line.
     """
     lines = content.splitlines()
     start: int | None = None
     for index, line in enumerate(lines):
         stripped = line.rstrip("\r")
-        continued = stripped.endswith("\\") and not stripped.endswith("\\\\")
+        trailing_backslashes = len(stripped) - len(stripped.rstrip("\\"))
+        continued = trailing_backslashes % 2 == 1 and not _ends_in_comment(stripped)
         text = stripped[:-1] if continued else stripped
         if start is None:
             lines[index] = text
             if continued:
                 start = index
         else:
-            lines[start] += " " + text.strip()
+            lines[start] += text
             lines[index] = ""
             if not continued:
                 start = None
@@ -354,15 +514,20 @@ class PipelineAnalyzer(BaseAnalyzer):
                 content = sf.read_content()
                 if content:
                     if sf.file_type == "bash":
+                        # Comment lines are not commands, but every other line
+                        # stays: a heredoc fed to ``python3 -`` can still hold an
+                        # ``os.system(...)`` call for the patterns below.
+                        pipelines.extend(self._extract_pipelines(_without_comment_lines(content), sf.relative_path))
                         # Shell scripts are commands already, not prose with
                         # fenced blocks or prompts: read every command line,
-                        # but not comments or heredoc text the script writes.
-                        content = _shell_command_text(content)
-                    pipelines.extend(self._extract_pipelines(content, sf.relative_path))
-                    if sf.file_type == "python":
-                        pipelines.extend(self._extract_decoded_python_pipelines(content, sf.relative_path))
-                    if sf.file_type == "bash" or Path(sf.relative_path).suffix.lower() == ".ps1":
-                        pipelines.extend(self._extract_script_pipelines(content, sf.relative_path))
+                        # but not heredoc text the script only writes out.
+                        pipelines.extend(self._extract_script_pipelines(_shell_command_text(content), sf.relative_path))
+                    else:
+                        pipelines.extend(self._extract_pipelines(content, sf.relative_path))
+                        if sf.file_type == "python":
+                            pipelines.extend(self._extract_decoded_python_pipelines(content, sf.relative_path))
+                        if Path(sf.relative_path).suffix.lower() == ".ps1":
+                            pipelines.extend(self._extract_script_pipelines(content, sf.relative_path))
 
         # De-duplicate equivalent pipelines discovered through multiple
         # extraction patterns (e.g., markdown block + shell-line regex).
