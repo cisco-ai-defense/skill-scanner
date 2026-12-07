@@ -289,7 +289,9 @@ class PipelineAnalyzer(BaseAnalyzer):
                     pipelines.extend(self._extract_pipelines(content, sf.relative_path))
                     if sf.file_type == "python":
                         pipelines.extend(self._extract_decoded_python_pipelines(content, sf.relative_path))
-                    if Path(sf.relative_path).suffix.lower() == ".ps1":
+                    # Shell and PowerShell scripts are commands already, not
+                    # prose with fenced blocks or prompts, so read every line.
+                    if sf.file_type == "bash" or Path(sf.relative_path).suffix.lower() == ".ps1":
                         pipelines.extend(self._extract_script_pipelines(content, sf.relative_path))
 
         # De-duplicate equivalent pipelines discovered through multiple
