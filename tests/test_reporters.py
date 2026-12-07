@@ -21,12 +21,14 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime
+from html.parser import HTMLParser
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 import pytest
 from markdown_it import MarkdownIt
 
 from skill_scanner.core.models import Finding, Report, ScanResult, Severity, ThreatCategory
+from skill_scanner.core.reporters.html_reporter import HTMLReporter
 from skill_scanner.core.reporters.json_reporter import JSONReporter
 from skill_scanner.core.reporters.markdown_reporter import MarkdownReporter
 from skill_scanner.core.reporters.sarif_reporter import SARIFReporter
@@ -633,3 +635,134 @@ def test_markdown_indented_fences_keep_following_diagnostics_visible(
         for token in tokens
     )
     assert any(token.type == "inline" and findings[1].title in token.content for token in tokens)
+
+
+class _FindingsTableParser(HTMLParser):
+    """Collect the row groups of every HTML findings table.
+
+    Each table is a dict with its ``thead`` rows and a list of ``tbody``
+    groups; every row is a ``(class, cells)`` pair, where each cell is a
+    ``(data-sort, text)`` pair.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[dict] = []
+        self.ids: list[str] = []
+        self._table: dict | None = None
+        self._section: list | None = None
+        self._row: tuple[str, list] | None = None
+        self._cell: list | None = None
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if attributes.get("id"):
+            self.ids.append(attributes["id"])
+        if tag == "table" and "findings-table" in (attributes.get("class") or "").split():
+            self._table = {"thead": [], "tbody": []}
+            self.tables.append(self._table)
+        elif self._table is None:
+            return
+        elif tag == "thead":
+            self._section = self._table["thead"]
+        elif tag == "tbody":
+            self._section = []
+            self._table["tbody"].append(self._section)
+        elif tag == "tr":
+            assert self._section is not None, "findings table row outside <thead>/<tbody>"
+            self._row = (attributes.get("class") or "", [])
+            self._section.append(self._row)
+        elif tag in {"td", "th"} and self._row is not None:
+            self._cell = [attributes.get("data-sort"), ""]
+            self._row[1].append(self._cell)
+
+    def handle_endtag(self, tag):
+        if self._table is None:
+            return
+        if tag == "table":
+            self._table = None
+        elif tag in {"thead", "tbody"}:
+            self._section = None
+        elif tag == "tr":
+            self._row = None
+        elif tag in {"td", "th"}:
+            self._cell = None
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell[1] += data
+
+
+def _parse_findings_tables(html_output: str) -> _FindingsTableParser:
+    parser = _FindingsTableParser()
+    parser.feed(html_output)
+    parser.close()
+    return parser
+
+
+def test_html_reporter_groups_each_finding_with_its_detail_row(scan_result: ScanResult):
+    html_output = HTMLReporter().generate_report(scan_result)
+    parser = _parse_findings_tables(html_output)
+
+    assert len(parser.tables) == 1
+    table = parser.tables[0]
+    assert len(table["thead"]) == 1
+    assert [cell[1] for cell in table["thead"][0][1]][1:3] == ["#", "Severity"]
+
+    # The sort script reorders whole <tbody> groups, so a finding's detail row
+    # must live in the same group, directly after the finding row.
+    findings = scan_result.findings
+    assert len(table["tbody"]) == len(findings)
+    for finding, group in zip(findings, table["tbody"], strict=True):
+        assert group[0][0] == "expandable"
+        assert group[0][1][5][1] == finding.title
+        assert len(group) == 2
+        assert group[1][0] == "detail-row"
+        assert finding.description in group[1][1][0][1]
+    # The script must target the class the table is rendered with.
+    assert "querySelectorAll('table.findings-table')" in html_output
+
+
+def test_html_reporter_finding_without_details_has_a_single_row_group():
+    finding = _sample_findings()[0]
+    finding.description = ""
+    finding.snippet = None
+    result = ScanResult(skill_name="example", skill_directory=".", findings=[finding])
+
+    groups = _parse_findings_tables(HTMLReporter().generate_report(result)).tables[0]["tbody"]
+
+    assert len(groups) == 1
+    assert len(groups[0]) == 1
+    assert groups[0][0][0] == ""
+
+
+def test_html_reporter_severity_sorts_by_rank_not_label():
+    findings = []
+    for index, severity in enumerate([Severity.INFO, Severity.MEDIUM, Severity.CRITICAL, Severity.LOW, Severity.HIGH]):
+        finding = _sample_findings()[0]
+        finding.id = f"FIND-{index}"
+        finding.severity = severity
+        findings.append(finding)
+    result = ScanResult(skill_name="example", skill_directory=".", findings=findings)
+
+    groups = _parse_findings_tables(HTMLReporter().generate_report(result)).tables[0]["tbody"]
+    severity_cells = [group[0][1][2] for group in groups]
+    ranked = sorted(severity_cells, key=lambda cell: int(cell[0]))
+
+    assert [text for _, text in ranked] == ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+
+
+def test_html_reporter_multi_skill_tables_have_no_duplicate_ids(scan_result: ScanResult):
+    second = ScanResult(
+        skill_name="second-helper",
+        skill_directory="/tmp/second-helper",
+        findings=_sample_findings()[:1],
+    )
+    aggregate = Report()
+    aggregate.add_scan_result(scan_result)
+    aggregate.add_scan_result(second)
+
+    parser = _parse_findings_tables(HTMLReporter().generate_report(aggregate))
+
+    assert [len(table["tbody"]) for table in parser.tables] == [len(scan_result.findings), 1]
+    assert len(parser.ids) == len(set(parser.ids))
