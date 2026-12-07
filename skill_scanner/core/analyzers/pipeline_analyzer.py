@@ -76,6 +76,41 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
     return "\n".join(lines)
 
 
+def _shell_command_text(content: str) -> str:
+    """Reduce a shell script to its command lines, keeping line positions.
+
+    Comment lines (including the shebang) and the bodies of heredocs that are
+    only written out are blanked, and backslash-continued lines are joined onto
+    the line where the command starts.
+    """
+    uncommented = "\n".join("" if line.lstrip().startswith("#") else line for line in content.splitlines())
+    return _join_shell_continuations(_shell_lines_outside_data_heredocs(uncommented))
+
+
+def _join_shell_continuations(content: str) -> str:
+    """Join backslash-continued shell lines onto the line where they start.
+
+    The continuation lines are left blank, so line positions are preserved and a
+    pipeline split over several lines is reported at its first line.
+    """
+    lines = content.splitlines()
+    start: int | None = None
+    for index, line in enumerate(lines):
+        stripped = line.rstrip("\r")
+        continued = stripped.endswith("\\") and not stripped.endswith("\\\\")
+        text = stripped[:-1] if continued else stripped
+        if start is None:
+            lines[index] = text
+            if continued:
+                start = index
+        else:
+            lines[start] += " " + text.strip()
+            lines[index] = ""
+            if not continued:
+                start = None
+    return "\n".join(lines)
+
+
 class TaintType(Enum):
     """Types of taint that can flow through a pipeline."""
 
@@ -318,18 +353,15 @@ class PipelineAnalyzer(BaseAnalyzer):
             if sf.file_type in ("python", "bash", "markdown", "other"):
                 content = sf.read_content()
                 if content:
+                    if sf.file_type == "bash":
+                        # Shell scripts are commands already, not prose with
+                        # fenced blocks or prompts: read every command line,
+                        # but not comments or heredoc text the script writes.
+                        content = _shell_command_text(content)
                     pipelines.extend(self._extract_pipelines(content, sf.relative_path))
                     if sf.file_type == "python":
                         pipelines.extend(self._extract_decoded_python_pipelines(content, sf.relative_path))
-                    # Shell and PowerShell scripts are commands already, not
-                    # prose with fenced blocks or prompts, so read every line.
-                    if sf.file_type == "bash":
-                        pipelines.extend(
-                            self._extract_script_pipelines(
-                                _shell_lines_outside_data_heredocs(content), sf.relative_path
-                            )
-                        )
-                    elif Path(sf.relative_path).suffix.lower() == ".ps1":
+                    if sf.file_type == "bash" or Path(sf.relative_path).suffix.lower() == ".ps1":
                         pipelines.extend(self._extract_script_pipelines(content, sf.relative_path))
 
         # De-duplicate equivalent pipelines discovered through multiple
