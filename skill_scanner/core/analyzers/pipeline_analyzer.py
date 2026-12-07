@@ -43,6 +43,38 @@ from ..shell_semantics import interpreter_reads_stdin_program
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
 from .base import BaseAnalyzer
 
+_HEREDOC_OPENER = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+# A heredoc body fed to one of these runs as shell commands; any other
+# heredoc (``cat > file <<'EOF'``) is data written by the script.
+_HEREDOC_SHELLS = frozenset({"bash", "dash", "ksh", "sh", "ssh", "zsh"})
+
+
+def _shell_lines_outside_data_heredocs(content: str) -> str:
+    """Blank the bodies of heredocs that are data rather than shell commands.
+
+    Line positions are preserved, so pipelines keep their physical line number.
+    """
+    lines = content.splitlines()
+    pending: list[tuple[str, bool]] = []
+    executes = True
+    for index, line in enumerate(lines):
+        if pending:
+            delimiter, strip_tabs = pending[0]
+            terminator = line.lstrip("\t") if strip_tabs else line
+            if terminator.rstrip("\r") == delimiter:
+                pending.pop(0)
+                lines[index] = ""
+            elif not executes:
+                lines[index] = ""
+            continue
+        # ``$(( a << b ))`` is an arithmetic shift, not a heredoc.
+        openers = [] if "((" in line else list(_HEREDOC_OPENER.finditer(line))
+        if openers:
+            words = re.findall(r"[^\s|;&()<>]+", line)
+            executes = any(word.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for word in words)
+            pending = [(match.group(3), match.group(1) == "-") for match in openers]
+    return "\n".join(lines)
+
 
 class TaintType(Enum):
     """Types of taint that can flow through a pipeline."""
@@ -291,7 +323,13 @@ class PipelineAnalyzer(BaseAnalyzer):
                         pipelines.extend(self._extract_decoded_python_pipelines(content, sf.relative_path))
                     # Shell and PowerShell scripts are commands already, not
                     # prose with fenced blocks or prompts, so read every line.
-                    if sf.file_type == "bash" or Path(sf.relative_path).suffix.lower() == ".ps1":
+                    if sf.file_type == "bash":
+                        pipelines.extend(
+                            self._extract_script_pipelines(
+                                _shell_lines_outside_data_heredocs(content), sf.relative_path
+                            )
+                        )
+                    elif Path(sf.relative_path).suffix.lower() == ".ps1":
                         pipelines.extend(self._extract_script_pipelines(content, sf.relative_path))
 
         # De-duplicate equivalent pipelines discovered through multiple
