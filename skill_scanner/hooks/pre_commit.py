@@ -442,7 +442,12 @@ def main(args: list[str] | None = None) -> int:
             return EXIT_CONFIGURATION_ERROR
 
         if scan_result.get("error"):
+            # The skill was never scanned, so it cannot pass the threshold.
             print(f"  ⚠️  Error: {scan_result['error']}", file=sys.stderr)
+            print("  🚫 Blocked (skill could not be scanned)")
+            blocked = True
+            if config.get("fail_fast"):
+                break
             continue
 
         findings = scan_result.get("findings", [])
