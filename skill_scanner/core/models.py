@@ -117,12 +117,16 @@ class SkillManifest:
 
     def __post_init__(self):
         """Normalize allowed_tools to list."""
-        if self.allowed_tools is None:
-            self.allowed_tools = []
-        elif isinstance(self.allowed_tools, str):
+        if isinstance(self.allowed_tools, str):
             # Preserve scoped Bash patterns, including spaces and commas in
             # command arguments, while accepting both documented list forms.
             self.allowed_tools = _split_allowed_tools(self.allowed_tools)
+        elif isinstance(self.allowed_tools, list):
+            # Frontmatter is untrusted YAML: drop entries that are not tool
+            # names rather than let a number or null abort the scan later.
+            self.allowed_tools = [tool for tool in self.allowed_tools if isinstance(tool, str)]
+        else:
+            self.allowed_tools = []
 
     @property
     def short_description(self) -> str | None:

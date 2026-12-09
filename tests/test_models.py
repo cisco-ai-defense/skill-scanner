@@ -36,6 +36,20 @@ class TestSkillManifestAllowedTools:
         m = SkillManifest(name="s", description="d", allowed_tools="Read Write Bash")
         assert m.allowed_tools == ["Read", "Write", "Bash"]
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (["Read", 5, None, ["Bash"]], ["Read"]),
+            (True, []),
+            (5, []),
+            ({"Read": "yes"}, []),
+        ],
+    )
+    def test_non_string_values_are_dropped(self, raw, expected):
+        # YAML frontmatter can hold any type here; consumers expect list[str].
+        m = SkillManifest(name="s", description="d", allowed_tools=raw)
+        assert m.allowed_tools == expected
+
 
 class TestFindingModel:
     """Test Finding dataclass."""
