@@ -158,6 +158,24 @@ class TestScanPolicyCustomisation:
         assert "LAZY_LOAD_DEEP_NESTING" in policy.disabled_rules
         assert "ARCHIVE_FILE_DETECTED" in policy.disabled_rules
 
+    @pytest.mark.parametrize(
+        "value",
+        ["LAZY_LOAD_DEEP_NESTING", "LAZY_LOAD_DEEP_NESTING, ARCHIVE_FILE_DETECTED", "{LAZY_LOAD_DEEP_NESTING: true}"],
+    )
+    def test_disabled_rules_that_is_not_a_list_is_rejected(self, tmp_path, value):
+        # set("RULE") is a set of characters, so a scalar would disable nothing.
+        policy_file = tmp_path / "scalar.yaml"
+        policy_file.write_text(f"disabled_rules: {value}\n")
+        with pytest.raises(ValueError, match="'disabled_rules' must be a list of rule IDs"):
+            ScanPolicy.from_yaml(policy_file)
+
+    @pytest.mark.parametrize("entry", ["123", "[LAZY_LOAD_DEEP_NESTING]", '"  "'])
+    def test_disabled_rules_entry_that_is_not_a_rule_id_is_rejected(self, tmp_path, entry):
+        policy_file = tmp_path / "entry.yaml"
+        policy_file.write_text(f"disabled_rules:\n  - ARCHIVE_FILE_DETECTED\n  - {entry}\n")
+        with pytest.raises(ValueError, match="'disabled_rules' entries must be non-empty rule ID strings"):
+            ScanPolicy.from_yaml(policy_file)
+
     def test_severity_overrides(self, tmp_path):
         """An org that promotes BINARY_FILE_DETECTED back to MEDIUM."""
         policy_file = tmp_path / "strict.yaml"
