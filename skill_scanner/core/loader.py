@@ -41,6 +41,10 @@ from .models import Skill, SkillFile, SkillManifest
 
 logger = logging.getLogger(__name__)
 
+_FRONTMATTER_BLOCK_RE = re.compile(
+    r"\A(\s*-{3,}[^\S\r\n]*\r?\n)(.*?)(^-{3,}[^\S\r\n]*\r?$)",
+    re.MULTILINE | re.DOTALL,
+)
 _FRONTMATTER_QUOTE_RE = re.compile(r'^(description|name):[^\S\n]+(?!["\'])(.*:.*)$', re.MULTILINE)
 
 _SCRIPT_MAGIC_TYPES = {
@@ -66,12 +70,11 @@ def frontmatter_parse_input(content: str) -> str:
     does not read them as mappings. The static analyzer composes the same text, so
     the frontmatter values it scans are the ones the manifest gets.
     """
-    if "---" in content:
-        parts = content.split("---", 2)
-        if len(parts) >= 3:
-            fm = _FRONTMATTER_QUOTE_RE.sub(_quote_frontmatter_scalar, parts[1])
-            return f"---{fm}---{parts[2]}"
-    return content
+    match = _FRONTMATTER_BLOCK_RE.match(content)
+    if match is None:
+        return content
+    fm = _FRONTMATTER_QUOTE_RE.sub(_quote_frontmatter_scalar, match.group(2))
+    return f"{match.group(1)}{fm}{match.group(3)}{content[match.end() :]}"
 
 
 def _classify_extensionless_script(path: Path, file_type: str) -> str:

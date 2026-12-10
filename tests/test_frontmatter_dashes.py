@@ -1,0 +1,75 @@
+# Copyright 2026 Cisco Systems, Inc. and its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for line-based frontmatter delimiter splitting in SkillLoader."""
+
+from pathlib import Path
+
+import pytest
+
+from skill_scanner.core.loader import SkillLoader, frontmatter_parse_input
+
+
+def _write_skill(tmp_path: Path, description: str, name: str = "demo", body: str = "# Body\n") -> Path:
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: {description}\n---\n{body}",
+        encoding="utf-8",
+    )
+    return skill_dir
+
+
+@pytest.fixture
+def loader() -> SkillLoader:
+    return SkillLoader()
+
+
+def test_colon_description_without_dashes_loads(loader: SkillLoader, tmp_path: Path) -> None:
+    """Baseline: description with ':' and no dashes loads as expected."""
+    skill = loader.load_skill(_write_skill(tmp_path, "Format code: python and js"))
+    assert skill.manifest.description == "Format code: python and js"
+
+
+def test_colon_description_with_triple_dash_loads(loader: SkillLoader, tmp_path: Path) -> None:
+    """Description containing both '---' and ':' should be quoted and loaded."""
+    skill = loader.load_skill(_write_skill(tmp_path, "Format code --- python and js: fast"))
+    assert skill.manifest.description == "Format code --- python and js: fast"
+
+
+def test_parse_input_quotes_value_with_triple_dash() -> None:
+    """Inline '---' must not terminate the frontmatter slice early."""
+    text = "---\nname: demo\ndescription: Format code --- python: fast\n---\nbody\n"
+    assert 'description: "Format code --- python: fast"' in frontmatter_parse_input(text)
+
+
+def test_colon_name_with_triple_dash_loads(loader: SkillLoader, tmp_path: Path) -> None:
+    """Name containing both '---' and ':' should also be quoted."""
+    skill = loader.load_skill(_write_skill(tmp_path, "Test description", name="demo --- v2: beta"))
+    assert skill.manifest.name == "demo --- v2: beta"
+
+
+def test_non_delimiter_dash_line_in_frontmatter_does_not_close_block() -> None:
+    """A line starting with '---' plus trailing text is not a closing delimiter."""
+    text = "---\nname: demo\n# ---not-a-delimiter\ndescription: Format code: fast\n---\nbody\n"
+    parsed = frontmatter_parse_input(text)
+    assert 'description: "Format code: fast"' in parsed
+
+
+def test_non_frontmatter_dashes_are_left_unchanged() -> None:
+    """Text before an opening delimiter means the document has no frontmatter."""
+    text = "# Heading\n---\nname: demo\ndescription: Format code: fast\n---\n"
+    assert frontmatter_parse_input(text) == text
