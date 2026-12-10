@@ -42,10 +42,10 @@ from .models import Skill, SkillFile, SkillManifest
 logger = logging.getLogger(__name__)
 
 _FRONTMATTER_BLOCK_RE = re.compile(
-    r"\A(\s*-{3,}[^\S\r\n]*\r?\n)(.*?)(^-{3,}[^\S\r\n]*\r?$)",
+    r"\A(\s*-{3,}[^\S\n]*\n)(.*?)(^-{3,}[^\S\n]*$)",
     re.MULTILINE | re.DOTALL,
 )
-_FRONTMATTER_QUOTE_RE = re.compile(r'^(description|name):[^\S\n]+(?!["\'])(.*:.*)$', re.MULTILINE)
+_FRONTMATTER_QUOTE_RE = re.compile(r'^(description|name):[^\S\n]+(?!["\'])([^\r\n]*:[^\r\n]*)(?=\r?$)', re.MULTILINE)
 
 _SCRIPT_MAGIC_TYPES = {
     "code/javascript": "javascript",

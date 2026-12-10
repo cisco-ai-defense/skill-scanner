@@ -73,3 +73,20 @@ def test_non_frontmatter_dashes_are_left_unchanged() -> None:
     """Text before an opening delimiter means the document has no frontmatter."""
     text = "# Heading\n---\nname: demo\ndescription: Format code: fast\n---\n"
     assert frontmatter_parse_input(text) == text
+
+
+def test_closing_delimiter_with_extra_carriage_returns_loads(loader: SkillLoader, tmp_path: Path) -> None:
+    """python-frontmatter accepts trailing whitespace (including '\\r\\r') on delimiter lines."""
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_bytes(b"---\nname: demo\ndescription: Format code: fast\n---\r\r\nbody\n")
+    skill = loader.load_skill(skill_dir)
+    assert skill.manifest.description == "Format code: fast"
+
+
+def test_crlf_frontmatter_value_excludes_carriage_return() -> None:
+    """The CR of a CRLF line ending must stay outside the quoted scalar."""
+    text = "---\r\nname: demo\r\ndescription: Format --- code: fast\r\n---\r\nbody\r\n"
+    parsed = frontmatter_parse_input(text)
+    assert 'description: "Format --- code: fast"\r\n' in parsed
+    assert "\\r" not in parsed
