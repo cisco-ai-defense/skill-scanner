@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import frontmatter
+import yaml
 
 from ..utils.file_utils import (
     FileValidationError,
@@ -59,7 +60,17 @@ _SCRIPT_MAGIC_MIN_CONFIDENCE = 0.85
 
 
 def _quote_frontmatter_scalar(match: re.Match[str]) -> str:
-    """Quote a YAML scalar while preserving literal backslashes and quotes."""
+    """Quote a YAML scalar while preserving literal backslashes and quotes.
+
+    Lines that already parse to a string value (for example a plain scalar
+    followed by a ``#`` comment) are valid YAML and are left unchanged.
+    """
+    try:
+        parsed = yaml.safe_load(match.group(0))
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get(match.group(1)), str):
+        return match.group(0)
     return f"{match.group(1)}: {json.dumps(match.group(2), ensure_ascii=False)}"
 
 

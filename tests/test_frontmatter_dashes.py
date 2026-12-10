@@ -106,3 +106,15 @@ def test_multi_space_unquoted_value_is_still_quoted() -> None:
     """Unquoted values after several spaces still get repaired."""
     text = "---\nname: demo\ndescription:   a --- b: c\n---\nbody\n"
     assert 'description: "a --- b: c"' in frontmatter_parse_input(text)
+
+
+def test_valid_yaml_comment_after_triple_dash_is_preserved(loader: SkillLoader, tmp_path: Path) -> None:
+    """A plain scalar followed by a YAML comment is valid and must not be re-quoted."""
+    skill = loader.load_skill(_write_skill(tmp_path, "Format code # --- see: docs"))
+    assert skill.manifest.description == "Format code"
+
+
+def test_invalid_plain_scalar_with_triple_dash_is_still_repaired() -> None:
+    """Invalid plain scalars containing '---' and ':' are still quoted."""
+    text = "---\nname: demo\ndescription: Format --- code: fast\n---\nbody\n"
+    assert 'description: "Format --- code: fast"' in frontmatter_parse_input(text)
