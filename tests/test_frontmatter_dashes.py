@@ -90,3 +90,19 @@ def test_crlf_frontmatter_value_excludes_carriage_return() -> None:
     parsed = frontmatter_parse_input(text)
     assert 'description: "Format --- code: fast"\r\n' in parsed
     assert "\\r" not in parsed
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_multi_space_already_quoted_value_is_not_requoted(loader: SkillLoader, quote: str, tmp_path: Path) -> None:
+    """Several spaces before an already-quoted value must not trigger re-quoting."""
+    value = f"{quote}a --- b: c{quote}"
+    text = f"---\nname: demo\ndescription:  {value}\n---\nbody\n"
+    assert f"description:  {value}\n" in frontmatter_parse_input(text)
+    skill = loader.load_skill(_write_skill(tmp_path, f" {value}"))
+    assert skill.manifest.description == "a --- b: c"
+
+
+def test_multi_space_unquoted_value_is_still_quoted() -> None:
+    """Unquoted values after several spaces still get repaired."""
+    text = "---\nname: demo\ndescription:   a --- b: c\n---\nbody\n"
+    assert 'description: "a --- b: c"' in frontmatter_parse_input(text)
