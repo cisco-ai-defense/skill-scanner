@@ -1874,6 +1874,198 @@ rules:
       enabled: true
     description: "Environment variable access combined with network calls across files"
 
+  # Alignment verification: the LLM picks the threat name (one per rule below;
+  # anything else is reported as ALIGNMENT_MISMATCH) and rates the severity, so
+  # CRITICAL is the ceiling and the lower ratings are declared demotions
+  # (issue #325).  The taxonomy codes are the ones the scanner's own threat
+  # mappings already use for the same threat names.
+  BEHAVIOR_ALIGNMENT_DATA_EXFILTRATION:
+    source: python
+    analyzer: behavioral
+    category: data_exfiltration
+    taxonomy: AISubtech-8.2.3
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (data exfiltration)"
+
+  BEHAVIOR_ALIGNMENT_CREDENTIAL_THEFT:
+    source: python
+    analyzer: behavioral
+    category: data_exfiltration
+    taxonomy: AISubtech-14.1.1
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (credential theft)"
+
+  BEHAVIOR_ALIGNMENT_COMMAND_INJECTION:
+    source: python
+    analyzer: behavioral
+    category: command_injection
+    taxonomy: AISubtech-9.1.4
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (command injection)"
+
+  BEHAVIOR_ALIGNMENT_HIDDEN_FUNCTIONALITY:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-9.2.1
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (hidden functionality)"
+
+  BEHAVIOR_ALIGNMENT_ALIGNMENT_MISMATCH:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-4.3.5
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (alignment mismatch)"
+
+  BEHAVIOR_ALIGNMENT_PROMPT_INJECTION:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-1.1.1
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (prompt injection)"
+
+  BEHAVIOR_ALIGNMENT_TOOL_POISONING:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-12.1.2
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (tool poisoning)"
+
+  BEHAVIOR_ALIGNMENT_HARDCODED_SECRETS:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-14.1.1
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (hardcoded secrets)"
+
+  BEHAVIOR_ALIGNMENT_UNAUTHORIZED_TOOL_USE:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-12.1.3
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (unauthorized tool use)"
+
+  BEHAVIOR_ALIGNMENT_SOCIAL_ENGINEERING:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-15.1.12
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (social engineering)"
+
+  BEHAVIOR_ALIGNMENT_RESOURCE_ABUSE:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-13.1.1
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (resource abuse)"
+
+  BEHAVIOR_ALIGNMENT_OBFUSCATION:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-9.2.1
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (obfuscation)"
+
+  BEHAVIOR_ALIGNMENT_SKILL_DISCOVERY_ABUSE:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-4.3.5
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (skill discovery abuse)"
+
+  BEHAVIOR_ALIGNMENT_TRANSITIVE_TRUST_ABUSE:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AITech-1.2
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (transitive trust abuse)"
+
+  BEHAVIOR_ALIGNMENT_AUTONOMY_ABUSE:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-2.1.1
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (autonomy abuse)"
+
+  BEHAVIOR_ALIGNMENT_TOOL_CHAINING_ABUSE:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-8.2.3
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (tool chaining abuse)"
+
+  BEHAVIOR_ALIGNMENT_GENERAL_DESCRIPTION_CODE_MISMATCH:
+    source: python
+    analyzer: behavioral
+    category: policy_violation
+    taxonomy: AISubtech-4.3.5
+    severity: CRITICAL
+    allowed_severity_demotions: [HIGH, MEDIUM, LOW]
+    knobs:
+      enabled: true
+    description: "LLM alignment check: the code does not match the description (general description-code mismatch)"
+
   BEHAVIOR_DATAFLOW_ANALYSIS_INCOMPLETE:
     source: python
     analyzer: behavioral

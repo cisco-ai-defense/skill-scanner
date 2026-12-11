@@ -7,7 +7,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from skill_scanner.core.analyzers.behavioral_analyzer import BehavioralAnalyzer
+from skill_scanner.core.analyzers.behavioral_analyzer import (
+    ALIGNMENT_THREAT_CATEGORIES,
+    BehavioralAnalyzer,
+    alignment_rule_id,
+    alignment_rule_name,
+)
 from skill_scanner.core.analyzers.pipeline_analyzer import PipelineAnalyzer
 from skill_scanner.core.cel import CelMode, CelRollout, CelRule
 from skill_scanner.core.models import Finding, Severity, Skill, SkillFile, SkillManifest, ThreatCategory
@@ -278,3 +283,130 @@ def test_scoped_suppression_applies_to_a_cross_file_finding() -> None:
 
     assert all(item.rule_id != rule_id for item in result.findings)
     assert any(item.rule_id == rule_id for item in result.suppressed_findings)
+
+
+def _alignment_function_context():
+    from skill_scanner.core.static_analysis.context_extractor import SkillFunctionContext
+
+    return SkillFunctionContext(
+        name="probe",
+        imports=[],
+        function_calls=[],
+        assignments=[],
+        control_flow={},
+        parameter_flows=[],
+        constants={},
+        variable_dependencies={},
+        has_file_operations=False,
+        has_network_operations=False,
+        has_subprocess_calls=False,
+        has_eval_exec=False,
+    )
+
+
+def test_alignment_findings_pass_the_rule_contract_for_every_threat_name_and_severity() -> None:
+    """The LLM picks the threat name and severity; every combination it can return must validate (#325)."""
+
+    registry = _registry()
+    analyzer = BehavioralAnalyzer()
+    names = (
+        *ALIGNMENT_THREAT_CATEGORIES,
+        "",  # the model left it empty
+        None,  # the model returned null
+        "Something The Model Invented",  # a name outside the declared set
+    )
+    for name in names:
+        for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", None, "bogus"):
+            finding = analyzer._create_alignment_finding(
+                {"threat_name": name, "severity": severity, "summary": "s"},
+                _alignment_function_context(),
+                "script.py",
+            )
+            assert finding is not None, (name, severity)
+            assert finding.rule_id.startswith("BEHAVIOR_ALIGNMENT_"), finding.rule_id
+            assert registry.validate_bundled_python_finding(finding, require_known=True) == (), (
+                name,
+                severity,
+                finding.rule_id,
+            )
+
+
+def test_every_alignment_threat_name_has_its_own_declared_rule() -> None:
+    """The analyzer's name table, pack.yaml and the inventory agree on ids and categories (#325)."""
+
+    registry = _registry()
+    ids = set()
+    for name, category in ALIGNMENT_THREAT_CATEGORIES.items():
+        rule_id = alignment_rule_id(name)
+        ids.add(rule_id)
+        definition = registry.get(rule_id)
+        assert definition is not None, rule_id
+        assert definition.analyzer == "behavioral"
+        assert definition.category == category.value, rule_id
+    assert len(ids) == len(ALIGNMENT_THREAT_CATEGORIES)
+
+
+def test_alignment_name_matching_ignores_case_spacing_underscores_and_hyphens() -> None:
+    assert alignment_rule_name("prompt injection") == "PROMPT INJECTION"
+    assert alignment_rule_name("  Prompt_Injection ") == "PROMPT INJECTION"
+    assert alignment_rule_name("DATA-EXFILTRATION") == "DATA EXFILTRATION"
+    assert alignment_rule_name("General Description-Code Mismatch") == "GENERAL DESCRIPTION-CODE MISMATCH"
+    assert (
+        alignment_rule_id("GENERAL DESCRIPTION-CODE MISMATCH") == "BEHAVIOR_ALIGNMENT_GENERAL_DESCRIPTION_CODE_MISMATCH"
+    )
+
+
+def test_alignment_finding_keeps_its_own_rule_and_an_unknown_name_falls_back() -> None:
+    analyzer = BehavioralAnalyzer()
+    known = analyzer._create_alignment_finding(
+        {"threat_name": "PROMPT INJECTION", "severity": "HIGH", "summary": "s"},
+        _alignment_function_context(),
+        "script.py",
+    )
+    unknown = analyzer._create_alignment_finding(
+        {"threat_name": "Something The Model Invented", "severity": "HIGH", "summary": "s"},
+        _alignment_function_context(),
+        "script.py",
+    )
+
+    assert known is not None and unknown is not None
+    assert known.rule_id == "BEHAVIOR_ALIGNMENT_PROMPT_INJECTION"
+    assert unknown.rule_id == "BEHAVIOR_ALIGNMENT_ALIGNMENT_MISMATCH"
+    assert unknown.metadata["threat_name"] == "SOMETHING THE MODEL INVENTED"
+    assert "SOMETHING THE MODEL INVENTED" in unknown.title
+
+
+def test_alignment_table_covers_every_threat_name_the_prompt_offers() -> None:
+    """A name added to the alignment prompt must get a declared rule too (#325)."""
+
+    import re
+
+    prompt = (
+        Path(__file__).resolve().parents[1]
+        / "skill_scanner"
+        / "data"
+        / "prompts"
+        / "code_alignment_threat_analysis_prompt.md"
+    ).read_text(encoding="utf-8")
+    match = re.search(r'"threat_name": "([^"]+)"', prompt)
+    assert match is not None
+    offered = [name for name in match.group(1).split("|") if name.strip()]
+    assert offered
+    registry = _registry()
+    for name in offered:
+        assert alignment_rule_name(name) == name, name
+        assert registry.get(alignment_rule_id(name)) is not None, name
+
+
+def test_declared_alignment_rules_carry_a_valid_taxonomy_and_the_severity_ceiling() -> None:
+    from skill_scanner.core.analyzers.behavioral_analyzer import ALIGNMENT_TAXONOMY
+
+    registry = _registry()
+    for name in ALIGNMENT_THREAT_CATEGORIES:
+        definition = registry.get(alignment_rule_id(name))
+        assert definition is not None
+        assert definition.default_severity == "CRITICAL", name
+        assert definition.allowed_severity_demotions == {"HIGH", "MEDIUM", "LOW"}, name
+        assert definition.taxonomy, name
+        if name in ALIGNMENT_TAXONOMY:
+            assert definition.taxonomy == ALIGNMENT_TAXONOMY[name], name

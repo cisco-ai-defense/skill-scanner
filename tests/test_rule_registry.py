@@ -95,8 +95,8 @@ def _load_yara_rule_names() -> set[str]:
 
 EXEMPT_FROM_PACK = {
     # LLM analyzer: rule_id = f"LLM_{category}" – computed from model output
-    # Behavioral analyzer: BEHAVIOR_ALIGNMENT_* – dynamic (the LLM names the threat);
-    # BEHAVIOR_CROSSFILE_* are three fixed ids declared in pack.yaml
+    # Behavioral analyzer: BEHAVIOR_ALIGNMENT_* and BEHAVIOR_CROSSFILE_* are fixed ids
+    # declared in pack.yaml (an unknown LLM threat name maps to ALIGNMENT_MISMATCH)
     # Meta analyzer validates existing source identities and uses declared
     # META_DETECTED_<CATEGORY> identities for newly detected threats.
     # AIDefense analyzer: AIDEFENSE_* – computed from external API response
@@ -108,7 +108,6 @@ EXEMPT_FROM_PACK = {
 # Regex patterns for dynamic rule IDs that are exempt
 _EXEMPT_PATTERNS = [
     re.compile(r"^LLM_"),
-    re.compile(r"^BEHAVIOR_ALIGNMENT_"),
     re.compile(r"^AIDEFENSE_"),
     re.compile(r"^VIRUSTOTAL_"),
     re.compile(r"^SUPPLY_CHAIN_KNOWN_VULNERABILITY$"),
