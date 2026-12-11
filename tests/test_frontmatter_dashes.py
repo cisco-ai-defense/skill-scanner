@@ -143,3 +143,9 @@ def test_implicitly_typed_name_keeps_its_text(loader: SkillLoader, tmp_path: Pat
     """The same applies to name."""
     skill = loader.load_skill(_write_skill(tmp_path, "Test description", name="1:20"))
     assert skill.manifest.name == "1:20"
+
+
+def test_long_colon_run_before_a_stray_carriage_return_is_left_unchanged() -> None:
+    """A long run of ':' followed by a lone CR does not match, and is scanned in linear time."""
+    text = "---\nname: demo\ndescription: " + ":" * 20000 + "\rX\n---\nbody\n"
+    assert frontmatter_parse_input(text) == text
