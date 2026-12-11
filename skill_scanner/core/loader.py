@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import frontmatter
+import yaml
 
 from ..utils.file_utils import (
     FileValidationError,
@@ -41,7 +42,11 @@ from .models import Skill, SkillFile, SkillManifest
 
 logger = logging.getLogger(__name__)
 
-_FRONTMATTER_QUOTE_RE = re.compile(r'^(description|name):[^\S\n]+(?!["\'])(.*:.*)$', re.MULTILINE)
+_FRONTMATTER_BLOCK_RE = re.compile(
+    r"\A(\s*-{3,}[^\S\n]*\n)(.*?)(^-{3,}[^\S\n]*$)",
+    re.MULTILINE | re.DOTALL,
+)
+_FRONTMATTER_QUOTE_RE = re.compile(r'^(description|name):[^\S\n]+(?!["\']|[^\S\n])((?=[^\r\n]*:)[^\r\n]*)(?=\r?$)', re.MULTILINE)
 
 _SCRIPT_MAGIC_TYPES = {
     "code/javascript": "javascript",
@@ -55,7 +60,20 @@ _SCRIPT_MAGIC_MIN_CONFIDENCE = 0.85
 
 
 def _quote_frontmatter_scalar(match: re.Match[str]) -> str:
-    """Quote a YAML scalar while preserving literal backslashes and quotes."""
+    """Quote a YAML scalar while preserving literal backslashes and quotes.
+
+    Lines that already parse as YAML to a string, a flow sequence or a flow
+    mapping (for example a plain scalar followed by a ``#`` comment) are left
+    unchanged. Lines that fail to parse, or that YAML would turn into another
+    scalar type (``1:20`` is read as the integer 80), are quoted so the text
+    is kept as written.
+    """
+    try:
+        parsed = yaml.safe_load(match.group(0))
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get(match.group(1)), (str, list, dict)):
+        return match.group(0)
     return f"{match.group(1)}: {json.dumps(match.group(2), ensure_ascii=False)}"
 
 
@@ -66,12 +84,11 @@ def frontmatter_parse_input(content: str) -> str:
     does not read them as mappings. The static analyzer composes the same text, so
     the frontmatter values it scans are the ones the manifest gets.
     """
-    if "---" in content:
-        parts = content.split("---", 2)
-        if len(parts) >= 3:
-            fm = _FRONTMATTER_QUOTE_RE.sub(_quote_frontmatter_scalar, parts[1])
-            return f"---{fm}---{parts[2]}"
-    return content
+    match = _FRONTMATTER_BLOCK_RE.match(content)
+    if match is None:
+        return content
+    fm = _FRONTMATTER_QUOTE_RE.sub(_quote_frontmatter_scalar, match.group(2))
+    return f"{match.group(1)}{fm}{match.group(3)}{content[match.end() :]}"
 
 
 def _classify_extensionless_script(path: Path, file_type: str) -> str:
