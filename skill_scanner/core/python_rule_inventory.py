@@ -190,6 +190,28 @@ _IMPLEMENTATIONS = {
             ThreatCategory.UNAUTHORIZED_TOOL_USE,
             Severity.LOW,
         ),
+        # The behavioral analyzer builds these ids from the cross-file
+        # correlation's threat type (``BEHAVIOR_CROSSFILE_<THREAT_TYPE>``), so
+        # there is no literal ``Finding`` call to discover.  The three threat
+        # types and their fixed severities come from the cross-file analyzer.
+        _implementation(
+            "BEHAVIOR_CROSSFILE_EXFILTRATION_CHAIN",
+            "behavioral",
+            ThreatCategory.DATA_EXFILTRATION,
+            Severity.CRITICAL,
+        ),
+        _implementation(
+            "BEHAVIOR_CROSSFILE_CREDENTIAL_NETWORK_SEPARATION",
+            "behavioral",
+            ThreatCategory.DATA_EXFILTRATION,
+            Severity.HIGH,
+        ),
+        _implementation(
+            "BEHAVIOR_CROSSFILE_ENV_VAR_EXFILTRATION",
+            "behavioral",
+            ThreatCategory.DATA_EXFILTRATION,
+            Severity.CRITICAL,
+        ),
         *(
             _implementation(
                 meta_detected_rule_id(category),

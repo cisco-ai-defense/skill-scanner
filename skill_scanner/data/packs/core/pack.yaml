@@ -1840,6 +1840,40 @@ rules:
       enabled: true
     description: "HTTP POST in markdown Python code block"
 
+  # Cross-file correlations: one rule per threat type the cross-file analyzer
+  # can report (BEHAVIOR_CROSSFILE_<THREAT_TYPE>), with the fixed severity it
+  # assigns.  Declared so the runtime rule contract accepts them and policy
+  # suppressions can apply (issue #325).
+  BEHAVIOR_CROSSFILE_EXFILTRATION_CHAIN:
+    source: python
+    analyzer: behavioral
+    category: data_exfiltration
+    taxonomy: AISubtech-8.2.3
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Cross-file exfiltration chain: data read in one file reaches a network call in another"
+
+  BEHAVIOR_CROSSFILE_CREDENTIAL_NETWORK_SEPARATION:
+    source: python
+    analyzer: behavioral
+    category: data_exfiltration
+    taxonomy: AISubtech-14.1.1
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Credential access separated from network transmission across files"
+
+  BEHAVIOR_CROSSFILE_ENV_VAR_EXFILTRATION:
+    source: python
+    analyzer: behavioral
+    category: data_exfiltration
+    taxonomy: AISubtech-8.2.3
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Environment variable access combined with network calls across files"
+
   BEHAVIOR_DATAFLOW_ANALYSIS_INCOMPLETE:
     source: python
     analyzer: behavioral

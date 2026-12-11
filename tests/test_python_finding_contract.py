@@ -7,12 +7,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from skill_scanner.core.analyzers.behavioral_analyzer import BehavioralAnalyzer
 from skill_scanner.core.analyzers.pipeline_analyzer import PipelineAnalyzer
 from skill_scanner.core.cel import CelMode, CelRollout, CelRule
 from skill_scanner.core.models import Finding, Severity, Skill, SkillFile, SkillManifest, ThreatCategory
 from skill_scanner.core.rule_registry import PackLoader, RuleRegistry
 from skill_scanner.core.scan_policy import ScanPolicy
 from skill_scanner.core.scanner import SkillScanner
+from skill_scanner.core.suppressions import suppression_from_dict
+
+EXFILTRATOR_SKILL = Path(__file__).resolve().parents[1] / "evals" / "test_skills" / "malicious" / "exfiltrator"
 
 
 def _finding(
@@ -228,3 +232,49 @@ def test_contract_invalid_finding_is_retained_and_ineligible_for_cel(tmp_path: P
     assert telemetry.fallbacks == 1
     assert invalid.metadata["cel"]["decision"] == "fallback"
     assert invalid.metadata["cel"]["reason"] == "FINDING_CONTRACT_INVALID"
+
+
+def test_behavioral_cross_file_findings_match_declared_rules() -> None:
+    """Each cross-file threat the behavioral analyzer can emit has a declared core rule (#325)."""
+
+    registry = _registry()
+    for threat_type, severity in (
+        ("exfiltration_chain", Severity.CRITICAL),
+        ("credential_network_separation", Severity.HIGH),
+        ("env_var_exfiltration", Severity.CRITICAL),
+    ):
+        finding = _finding(
+            f"BEHAVIOR_CROSSFILE_{threat_type.upper()}",
+            analyzer="behavioral",
+            category=ThreatCategory.DATA_EXFILTRATION,
+            severity=severity,
+        )
+        assert registry.validate_bundled_python_finding(finding, require_known=True) == (), threat_type
+
+
+def test_scanned_cross_file_findings_pass_the_rule_contract() -> None:
+    """A real cross-file scan reports a passing rule contract and no contract-invalid findings (#325)."""
+
+    with SkillScanner(analyzers=[BehavioralAnalyzer()], rule_registry=_registry()) as scanner:
+        result = scanner.scan_skill(EXFILTRATOR_SKILL)
+
+    crossfile = [item for item in result.findings if item.rule_id.startswith("BEHAVIOR_CROSSFILE_")]
+    assert crossfile
+    assert result.scan_metadata["rule_contract"]["status"] != "failed"
+    assert all("rule_contract" not in item.metadata for item in crossfile)
+
+
+def test_scoped_suppression_applies_to_a_cross_file_finding() -> None:
+    """The scoped suppression from the issue now takes effect on a behavioral cross-file finding (#325)."""
+
+    rule_id = "BEHAVIOR_CROSSFILE_ENV_VAR_EXFILTRATION"
+    policy = ScanPolicy.default()
+    policy.suppressions = [
+        suppression_from_dict({"rule_id": rule_id, "skills": ["data-exfiltrator"], "reason": "reviewed"})
+    ]
+
+    with SkillScanner(analyzers=[BehavioralAnalyzer()], policy=policy, rule_registry=_registry()) as scanner:
+        result = scanner.scan_skill(EXFILTRATOR_SKILL)
+
+    assert all(item.rule_id != rule_id for item in result.findings)
+    assert any(item.rule_id == rule_id for item in result.suppressed_findings)
