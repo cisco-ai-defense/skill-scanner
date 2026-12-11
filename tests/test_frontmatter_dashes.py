@@ -130,3 +130,16 @@ def test_valid_flow_sequence_description_loads(loader: SkillLoader, tmp_path: Pa
     """The loader still gets a string description from a valid flow sequence."""
     skill = loader.load_skill(_write_skill(tmp_path, "[one: two, ---]"))
     assert skill.manifest.description == str([{"one": "two"}, "---"])
+
+
+@pytest.mark.parametrize("value", ["1:20", "2026-01-01 10:00:00"])
+def test_implicitly_typed_description_keeps_its_text(loader: SkillLoader, value: str, tmp_path: Path) -> None:
+    """A value YAML would read as a number or timestamp stays the written string."""
+    skill = loader.load_skill(_write_skill(tmp_path, value))
+    assert skill.manifest.description == value
+
+
+def test_implicitly_typed_name_keeps_its_text(loader: SkillLoader, tmp_path: Path) -> None:
+    """The same applies to name."""
+    skill = loader.load_skill(_write_skill(tmp_path, "Test description", name="1:20"))
+    assert skill.manifest.name == "1:20"
