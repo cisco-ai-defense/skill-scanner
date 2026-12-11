@@ -118,3 +118,15 @@ def test_invalid_plain_scalar_with_triple_dash_is_still_repaired() -> None:
     """Invalid plain scalars containing '---' and ':' are still quoted."""
     text = "---\nname: demo\ndescription: Format --- code: fast\n---\nbody\n"
     assert 'description: "Format --- code: fast"' in frontmatter_parse_input(text)
+
+
+def test_valid_flow_sequence_with_triple_dash_is_preserved() -> None:
+    """A valid flow sequence containing ':' and '---' stays a sequence."""
+    text = "---\nname: demo\ndescription: [one: two, ---]\n---\nbody\n"
+    assert "description: [one: two, ---]\n" in frontmatter_parse_input(text)
+
+
+def test_valid_flow_sequence_description_loads(loader: SkillLoader, tmp_path: Path) -> None:
+    """The loader still gets a string description from a valid flow sequence."""
+    skill = loader.load_skill(_write_skill(tmp_path, "[one: two, ---]"))
+    assert skill.manifest.description == str([{"one": "two"}, "---"])

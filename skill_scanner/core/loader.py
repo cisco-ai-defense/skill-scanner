@@ -62,14 +62,15 @@ _SCRIPT_MAGIC_MIN_CONFIDENCE = 0.85
 def _quote_frontmatter_scalar(match: re.Match[str]) -> str:
     """Quote a YAML scalar while preserving literal backslashes and quotes.
 
-    Lines that already parse to a string value (for example a plain scalar
-    followed by a ``#`` comment) are valid YAML and are left unchanged.
+    Lines that already parse as YAML (a plain scalar followed by a ``#``
+    comment, or a flow sequence or mapping) are left unchanged; only lines
+    that fail to parse are repaired.
     """
     try:
         parsed = yaml.safe_load(match.group(0))
     except yaml.YAMLError:
         parsed = None
-    if isinstance(parsed, dict) and isinstance(parsed.get(match.group(1)), str):
+    if isinstance(parsed, dict) and match.group(1) in parsed:
         return match.group(0)
     return f"{match.group(1)}: {json.dumps(match.group(2), ensure_ascii=False)}"
 
