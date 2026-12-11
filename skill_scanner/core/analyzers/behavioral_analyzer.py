@@ -61,13 +61,59 @@ from .base import BaseAnalyzer
 logger = logging.getLogger(__name__)
 
 # BEHAVIOR_ALIGNMENT_* and BEHAVIOR_CROSSFILE_* rule IDs are built from the
-# threat name, so these findings pick their Cisco AI taxonomy code here rather
-# than from the pack manifest.  The codes come from
-# ThreatMapping.BEHAVIORAL_THREATS; only these names get one.
+# threat name, so these findings pick their Cisco AI taxonomy code here and put
+# it on the finding.  The codes come from ThreatMapping.BEHAVIORAL_THREATS; only
+# these names get one this way.  Every rule is also declared in the core pack
+# with a code, which applies to a finding that does not carry its own.
 ALIGNMENT_TAXONOMY: dict[str, str] = get_threat_codes(
     "behavioral",
     ("DATA EXFILTRATION", "CREDENTIAL THEFT", "COMMAND INJECTION", "HIDDEN FUNCTIONALITY", "ALIGNMENT_MISMATCH"),
 )
+# The alignment prompt asks the model to pick one of these threat names (plus
+# ALIGNMENT_MISMATCH, the fallback), and the rule id is built from it:
+# ``BEHAVIOR_ALIGNMENT_<NAME>``.  Each name has a declared rule in the core pack
+# and in ``python_rule_inventory.py``, so keep the three in step.  The category
+# is the one findings already carried: only these four names have a specific
+# category, the rest are policy violations.
+ALIGNMENT_THREAT_CATEGORIES: dict[str, ThreatCategory] = {
+    "DATA EXFILTRATION": ThreatCategory.DATA_EXFILTRATION,
+    "CREDENTIAL THEFT": ThreatCategory.DATA_EXFILTRATION,
+    "COMMAND INJECTION": ThreatCategory.COMMAND_INJECTION,
+    "HIDDEN FUNCTIONALITY": ThreatCategory.POLICY_VIOLATION,
+    "ALIGNMENT_MISMATCH": ThreatCategory.POLICY_VIOLATION,
+    "PROMPT INJECTION": ThreatCategory.POLICY_VIOLATION,
+    "TOOL POISONING": ThreatCategory.POLICY_VIOLATION,
+    "HARDCODED SECRETS": ThreatCategory.POLICY_VIOLATION,
+    "UNAUTHORIZED TOOL USE": ThreatCategory.POLICY_VIOLATION,
+    "SOCIAL ENGINEERING": ThreatCategory.POLICY_VIOLATION,
+    "RESOURCE ABUSE": ThreatCategory.POLICY_VIOLATION,
+    "OBFUSCATION": ThreatCategory.POLICY_VIOLATION,
+    "SKILL DISCOVERY ABUSE": ThreatCategory.POLICY_VIOLATION,
+    "TRANSITIVE TRUST ABUSE": ThreatCategory.POLICY_VIOLATION,
+    "AUTONOMY ABUSE": ThreatCategory.POLICY_VIOLATION,
+    "TOOL CHAINING ABUSE": ThreatCategory.POLICY_VIOLATION,
+    "GENERAL DESCRIPTION-CODE MISMATCH": ThreatCategory.POLICY_VIOLATION,
+}
+
+
+def _alignment_name_key(name: str) -> str:
+    """Compare threat names ignoring case, spacing, underscores and hyphens."""
+    return re.sub(r"[\s_\-]+", " ", name).strip().upper()
+
+
+_ALIGNMENT_NAMES_BY_KEY = {_alignment_name_key(name): name for name in ALIGNMENT_THREAT_CATEGORIES}
+
+
+def alignment_rule_name(threat_name: object) -> str:
+    """Return the declared threat name for the model's answer, else ALIGNMENT_MISMATCH."""
+    key = _alignment_name_key(str(threat_name or ""))
+    return _ALIGNMENT_NAMES_BY_KEY.get(key, "ALIGNMENT_MISMATCH")
+
+
+def alignment_rule_id(rule_name: str) -> str:
+    return "BEHAVIOR_ALIGNMENT_" + re.sub(r"[^A-Z0-9]+", "_", rule_name.upper()).strip("_")
+
+
 CROSSFILE_TAXONOMY: dict[str, str] = get_threat_codes(
     "behavioral",
     ("exfiltration_chain", "credential_network_separation", "env_var_exfiltration"),
@@ -334,8 +380,8 @@ class BehavioralAnalyzer(BaseAnalyzer):
             Finding object or None if invalid
         """
         try:
-            threat_name = analysis.get("threat_name", "ALIGNMENT_MISMATCH").upper()
-            severity_str = analysis.get("severity", "MEDIUM").upper()
+            raw_threat_name = str(analysis.get("threat_name") or "").strip().upper()
+            severity_str = str(analysis.get("severity") or "MEDIUM").upper()
 
             # Map severity
             severity_map = {
@@ -347,15 +393,13 @@ class BehavioralAnalyzer(BaseAnalyzer):
             }
             severity = severity_map.get(severity_str, Severity.MEDIUM)
 
-            # Map threat name to category
-            category_map = {
-                "DATA EXFILTRATION": ThreatCategory.DATA_EXFILTRATION,
-                "CREDENTIAL THEFT": ThreatCategory.DATA_EXFILTRATION,
-                "COMMAND INJECTION": ThreatCategory.COMMAND_INJECTION,
-                "HIDDEN FUNCTIONALITY": ThreatCategory.POLICY_VIOLATION,
-                "ALIGNMENT_MISMATCH": ThreatCategory.POLICY_VIOLATION,
-            }
-            category = category_map.get(threat_name, ThreatCategory.POLICY_VIOLATION)
+            # The model chooses the name, so one outside the declared set (or an
+            # empty one) is reported under ALIGNMENT_MISMATCH: the rule id must be
+            # one of the declared BEHAVIOR_ALIGNMENT_* rules.  The name the model
+            # gave stays in the title and in ``metadata["threat_name"]``.
+            rule_name = alignment_rule_name(raw_threat_name)
+            threat_name = raw_threat_name or rule_name
+            category = ALIGNMENT_THREAT_CATEGORIES[rule_name]
 
             # Build description
             description_claims = analysis.get("description_claims", "")
@@ -371,7 +415,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
 
             return Finding(
                 id=self._generate_id(f"ALIGNMENT_{threat_name}", f"{file_path}:{func_context.name}"),
-                rule_id=f"BEHAVIOR_ALIGNMENT_{threat_name.replace(' ', '_')}",
+                rule_id=alignment_rule_id(rule_name),
                 category=category,
                 severity=severity,
                 title=f"Alignment mismatch: {threat_name} in {func_context.name}",
@@ -381,7 +425,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
                 remediation=f"Review function {func_context.name} and ensure documentation matches implementation",
                 analyzer="behavioral",
                 metadata={
-                    "aisubtech": ALIGNMENT_TAXONOMY.get(threat_name),
+                    "aisubtech": ALIGNMENT_TAXONOMY.get(rule_name),
                     "function_name": func_context.name,
                     "threat_name": threat_name,
                     "confidence": analysis.get("confidence"),

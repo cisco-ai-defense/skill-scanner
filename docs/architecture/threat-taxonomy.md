@@ -28,7 +28,7 @@ flowchart LR
 
 Each rule selects one code. The scanner resolves it against the active taxonomy just before results are returned, for every finding (including suppressed and cross-skill findings), and in this order:
 
-1. **Analyzer choice.** Analyzers that classify each finding themselves (LLM, meta, AI Defense, and the behavioral `BEHAVIOR_ALIGNMENT_*` / `BEHAVIOR_CROSSFILE_*` rules) put `aitech` / `aisubtech` on the finding. A sub-technique implies its parent technique; a sub-technique that does not belong to the chosen technique is dropped.
+1. **Analyzer choice.** Analyzers that classify each finding themselves (LLM, meta, AI Defense, and the behavioral `BEHAVIOR_ALIGNMENT_*` / `BEHAVIOR_CROSSFILE_*` rules) put `aitech` / `aisubtech` on the finding. An alignment finding whose threat name has no code of its own gets the one declared for its rule (step 3). A sub-technique implies its parent technique; a sub-technique that does not belong to the chosen technique is dropped.
 2. **Threat-mapping override.** A custom `--threat-mapping` file that sets `aitech` / `aisubtech` for a threat applies that code to findings of the matching analyzer and category (`yara_threats` covers the static analyzer). This is how an organization remaps bundled rules onto its own taxonomy.
 3. **Rule declaration.** The rule's `taxonomy` in its pack manifest.
 4. **Pack default.** The pack's `taxonomy_defaults` entry for the rule's category.
