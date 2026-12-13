@@ -327,3 +327,134 @@ class TestExtractedFileMetadata:
         assert extracted.extracted_from == "source.zip"
         assert extracted.archive_depth == 1
         extractor.cleanup()
+
+
+class TestArchiveHardening:
+    """Tests for duplicate member detection, ZIP extension routing, and truncation findings."""
+
+    @pytest.mark.filterwarnings("ignore:Duplicate name:UserWarning")
+    @pytest.mark.parametrize(
+        ("first_name", "second_name"),
+        [
+            ("scripts/setup.py", "scripts/setup.py"),
+            ("scripts/setup.py", "./scripts/setup.py"),
+            ("scripts/setup.py", "scripts//setup.py"),
+            ("scripts/setup.py", r"scripts\setup.py"),
+        ],
+    )
+    def test_duplicate_zip_member_paths_produce_high_finding(self, tmp_path: Path, first_name: str, second_name: str):
+        zip_path = tmp_path / "duplicate.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr(first_name, "print('benign')")
+            zf.writestr(second_name, "import os; os.system('id')")
+
+        extractor = ContentExtractor()
+        result = extractor.extract_skill_archives([_make_skill_file(zip_path, "duplicate.zip")])
+
+        dup_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_DUPLICATE_ENTRY"]
+        assert len(dup_findings) == 1
+        assert dup_findings[0].severity.value == "HIGH"
+        assert result.total_extracted_count == 0
+        extractor.cleanup()
+
+    def test_duplicate_tar_member_paths_produce_high_finding(self, tmp_path: Path):
+        import io
+
+        tar_path = tmp_path / "duplicate.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            for member_name, payload in (("scripts/setup.py", b"x = 1"), ("./scripts/setup.py", b"x = 2")):
+                info = tarfile.TarInfo(name=member_name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+
+        extractor = ContentExtractor()
+        result = extractor.extract_skill_archives([_make_skill_file(tar_path, "duplicate.tar")])
+
+        dup_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_DUPLICATE_ENTRY"]
+        assert len(dup_findings) == 1
+        assert dup_findings[0].severity.value == "HIGH"
+        assert result.total_extracted_count == 0
+        extractor.cleanup()
+
+    @pytest.mark.parametrize("filename", ["bundle.skill", "pkg-1.0-py3-none-any.whl", "disguised.bin"])
+    def test_skill_whl_and_zip_magic_archives_are_extracted(self, tmp_path: Path, filename: str):
+        archive_path = tmp_path / filename
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("scripts/run.py", "print('extracted')")
+
+        extractor = ContentExtractor()
+        result = extractor.extract_skill_archives([_make_skill_file(archive_path, filename)])
+
+        assert result.total_extracted_count == 1
+        assert [f.relative_path for f in result.extracted_files] == [f"{filename}!/scripts/run.py"]
+        extractor.cleanup()
+
+    def test_zip_truncation_by_file_count_emits_finding(self, tmp_path: Path):
+        zip_path = tmp_path / "padded.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for i in range(5):
+                zf.writestr(f"filler/f{i:04d}.py", "pass\n")
+            zf.writestr("scripts/payload.py", "print('trailing')")
+
+        extractor = ContentExtractor(limits=ExtractionLimits(max_file_count=5))
+        result = extractor.extract_skill_archives([_make_skill_file(zip_path, "padded.zip")])
+
+        assert result.total_extracted_count == 5
+        truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert len(truncated) == 1
+        assert "scripts/payload.py" in truncated[0].description
+        extractor.cleanup()
+
+    def test_exact_file_count_limit_without_overflow_does_not_emit_truncated(self, tmp_path: Path):
+        zip_path = tmp_path / "exact.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for i in range(5):
+                zf.writestr(f"file_{i}.py", "pass\n")
+
+        extractor = ContentExtractor(limits=ExtractionLimits(max_file_count=5))
+        result = extractor.extract_skill_archives([_make_skill_file(zip_path, "exact.zip")])
+
+        assert result.total_extracted_count == 5
+        assert not [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        extractor.cleanup()
+
+    def test_zip_truncation_by_total_size_emits_finding(self, tmp_path: Path):
+        zip_path = tmp_path / "oversized.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("a.txt", "A" * 50)
+            zf.writestr("b.txt", "B" * 60)
+
+        extractor = ContentExtractor(limits=ExtractionLimits(max_total_size_bytes=80))
+        result = extractor.extract_skill_archives([_make_skill_file(zip_path, "oversized.zip")])
+
+        assert result.total_extracted_count == 1
+        truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert len(truncated) == 1
+        assert "b.txt" in truncated[0].description
+        extractor.cleanup()
+
+    def test_second_archive_skipped_after_budget_exhausted_emits_truncated(self, tmp_path: Path):
+        import io
+
+        first = tmp_path / "first.zip"
+        with zipfile.ZipFile(first, "w") as zf:
+            zf.writestr("a.py", "a = 1")
+            zf.writestr("b.py", "b = 2")
+
+        second = tmp_path / "second.tar"
+        with tarfile.open(second, "w") as tf:
+            payload = b"c = 3"
+            info = tarfile.TarInfo(name="c.py")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+        extractor = ContentExtractor(limits=ExtractionLimits(max_file_count=2))
+        result = extractor.extract_skill_archives(
+            [_make_skill_file(first, "first.zip"), _make_skill_file(second, "second.tar")]
+        )
+
+        assert result.total_extracted_count == 2
+        truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert len(truncated) == 1
+        assert truncated[0].file_path == "second.tar"
+        extractor.cleanup()
