@@ -122,7 +122,8 @@ _META_CONTRACT_REPAIR_EXPECTATIONS = {
         "verdict_reasoning, and meta_delta."
     ),
     "META_CONTRACT_DELTA_CONSISTENCY": (
-        "meta_delta must satisfy its strict conditional: CHAIN needs a correlation and chain; FALSE_POSITIVE "
+        "meta_delta must satisfy its strict conditional: CHAIN needs a non-null chain and, with two or more "
+        "findings, a correlation (a single finding needs no correlation); FALSE_POSITIVE "
         "needs a false-positive entry; MISSED_THREAT needs a missed-threat entry; NONE needs all three arrays "
         "empty and every chain null."
     ),

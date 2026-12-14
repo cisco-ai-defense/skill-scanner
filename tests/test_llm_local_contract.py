@@ -1228,9 +1228,18 @@ def test_ollama_meta_request_passes_exact_json_schema(monkeypatch) -> None:
     assert request["drop_params"] is True
 
 
+def test_meta_delta_repair_instruction_allows_single_finding_chain() -> None:
+    # The one repair attempt must not demand a correlation a single finding cannot have (#328).
+    repair = MetaAnalyzer._build_contract_repair_prompt("user prompt", "META_CONTRACT_DELTA_CONSISTENCY")
+    normalized = " ".join(repair.split())
+
+    assert "CHAIN needs a non-null chain and, with two or more findings, a correlation" in normalized
+    assert "a single finding needs no correlation" in normalized
+
+
 def test_meta_contract_repair_policy_identity_is_bounded_and_frozen() -> None:
     assert meta_contract_repair_policy_identity() == {
         "version": 1,
         "max_attempts_per_batch": 1,
-        "instruction_set_sha256": "5f325cf951ce6e36997ba1257988099a5df62447db99f831d017fa6bcaaea4c7",
+        "instruction_set_sha256": "e79975f57a4f45ebaa4101fd7d4b1c0d88aa56b380c3909df2aa6c5470c0700c",
     }
