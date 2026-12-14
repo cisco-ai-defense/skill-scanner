@@ -651,6 +651,36 @@ class TestSecretsRuleQuality:
         conn_findings = [f for f in findings if f.rule_id == "SECRET_CONNECTION_STRING"]
         assert len(conn_findings) == 0
 
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "mongodb+srv://admin:Wq8zLr4tPmX2@cluster0.ab1cd.mongodb.net/app",
+            "postgresql+psycopg2://app:Wq8zLr4tPmX2@db.acme-internal.net:5432/app",
+            "postgresql+asyncpg://app:Wq8zLr4tPmX2@db.acme-internal.net:5432/app",
+            "mysql+mysqldb://app:Wq8zLr4tPmX2@db.acme-internal.net:3306/app",
+        ],
+    )
+    def test_connection_string_scheme_variants_flagged(self, tmp_path, uri):
+        """The SRV scheme and SQLAlchemy dialect+driver URLs carry the same embedded credentials."""
+        skill = _quick_skill(tmp_path, {"db.py": f'DATABASE_URL = "{uri}"\n'})
+        analyzer = StaticAnalyzer(use_yara=False)
+        findings = analyzer.analyze(skill)
+
+        conn_findings = [f for f in findings if f.rule_id == "SECRET_CONNECTION_STRING"]
+        assert len(conn_findings) == 1
+
+    def test_srv_connection_string_with_env_password_not_flagged(self, tmp_path):
+        """The env-var password exemption also applies to scheme variants."""
+        skill = _quick_skill(
+            tmp_path,
+            {"db.py": 'MONGO_URL = "mongodb+srv://app_user:$MONGO_PASSWORD@cluster0.ab1cd.mongodb.net/app"\n'},
+        )
+        analyzer = StaticAnalyzer(use_yara=False)
+        findings = analyzer.analyze(skill)
+
+        conn_findings = [f for f in findings if f.rule_id == "SECRET_CONNECTION_STRING"]
+        assert len(conn_findings) == 0
+
     def test_private_key_header_only_not_flagged(self, tmp_path):
         """Bare BEGIN PRIVATE KEY marker without key material should not be flagged."""
         skill = _quick_skill(
