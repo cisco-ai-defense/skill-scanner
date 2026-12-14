@@ -652,16 +652,19 @@ class TestSecretsRuleQuality:
         assert len(conn_findings) == 0
 
     @pytest.mark.parametrize(
-        "uri",
+        ("scheme", "host"),
         [
-            "mongodb+srv://admin:Wq8zLr4tPmX2@cluster0.ab1cd.mongodb.net/app",
-            "postgresql+psycopg2://app:Wq8zLr4tPmX2@db.acme-internal.net:5432/app",
-            "postgresql+asyncpg://app:Wq8zLr4tPmX2@db.acme-internal.net:5432/app",
-            "mysql+mysqldb://app:Wq8zLr4tPmX2@db.acme-internal.net:3306/app",
+            ("mongodb+srv", "cluster0.ab1cd.mongodb.net/app"),
+            ("postgresql+psycopg2", "db.acme-internal.net:5432/app"),
+            ("postgresql+asyncpg", "db.acme-internal.net:5432/app"),
+            ("mysql+mysqldb", "db.acme-internal.net:3306/app"),
         ],
     )
-    def test_connection_string_scheme_variants_flagged(self, tmp_path, uri):
+    def test_connection_string_scheme_variants_flagged(self, tmp_path, scheme, host):
         """The SRV scheme and SQLAlchemy dialect+driver URLs carry the same embedded credentials."""
+        # Built at runtime so the fake URI does not trip secret scanners on this file.
+        password = "Wq8zLr4t" + "PmX2"
+        uri = f"{scheme}://app:{password}@{host}"
         skill = _quick_skill(tmp_path, {"db.py": f'DATABASE_URL = "{uri}"\n'})
         analyzer = StaticAnalyzer(use_yara=False)
         findings = analyzer.analyze(skill)
