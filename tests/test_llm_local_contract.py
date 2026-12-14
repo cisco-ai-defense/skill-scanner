@@ -994,6 +994,78 @@ def test_meta_schema_and_parser_accept_chain_delta() -> None:
     assert len(result.correlations) == 1
 
 
+def test_meta_schema_and_parser_accept_single_finding_chain_without_correlation() -> None:
+    # A correlation must name two findings, so one finding's own multi-stage
+    # chain has to be expressible as CHAIN_VALIDATED with no correlation (#328).
+    analyzer = MetaAnalyzer(
+        model="ollama/test",
+        base_url="http://127.0.0.1:11434",
+    )
+    finding = _finding()
+    evidence_id = _meta_evidence_id(finding)
+    analyzer._allowed_evidence_ids = {evidence_id}
+    value = _valid_meta(0, evidence_id)
+    value["validated_findings"][0]["chain"] = ["download script", "execute", "persist via cron"]  # type: ignore[index]
+    assessment = value["overall_risk_assessment"]
+    assessment["meta_delta"] = "CHAIN_VALIDATED"  # type: ignore[index]
+    schema = _ollama_meta_response_format()["json_schema"]["schema"]
+
+    assert list(Draft202012Validator(schema).iter_errors(value)) == []
+    result = analyzer._parse_response(
+        json.dumps(value),
+        [finding],
+        original_indices=[0],
+        fallback_on_error=False,
+    )
+    assert result.overall_risk_assessment["meta_delta"] == "CHAIN_VALIDATED"
+    assert result.correlations == []
+
+
+def test_meta_schema_and_parser_reject_single_finding_chain_delta_without_chain() -> None:
+    analyzer = MetaAnalyzer(
+        model="ollama/test",
+        base_url="http://127.0.0.1:11434",
+    )
+    finding = _finding()
+    evidence_id = _meta_evidence_id(finding)
+    analyzer._allowed_evidence_ids = {evidence_id}
+    value = _valid_meta(0, evidence_id)
+    assessment = value["overall_risk_assessment"]
+    assessment["meta_delta"] = "CHAIN_VALIDATED"  # type: ignore[index]
+    schema = _ollama_meta_response_format()["json_schema"]["schema"]
+
+    assert list(Draft202012Validator(schema).iter_errors(value)) != []
+    with pytest.raises(MetaAnalysisParseError, match="requires a concrete correlation"):
+        analyzer._parse_response(
+            json.dumps(value),
+            [finding],
+            original_indices=[0],
+            fallback_on_error=False,
+        )
+
+
+def test_meta_schema_and_parser_still_require_correlation_for_multi_finding_chain() -> None:
+    analyzer = MetaAnalyzer(
+        model="ollama/test",
+        base_url="http://127.0.0.1:11434",
+    )
+    findings = [_finding(index=0), _finding(index=1)]
+    evidence_ids = [_meta_evidence_id(finding) for finding in findings]
+    analyzer._allowed_evidence_ids = set(evidence_ids)
+    value = _chain_meta(*evidence_ids)
+    value["correlations"] = []
+    schema = _ollama_meta_response_format()["json_schema"]["schema"]
+
+    assert list(Draft202012Validator(schema).iter_errors(value)) != []
+    with pytest.raises(MetaAnalysisParseError, match="requires a concrete correlation"):
+        analyzer._parse_response(
+            json.dumps(value),
+            findings,
+            original_indices=[0, 1],
+            fallback_on_error=False,
+        )
+
+
 def test_meta_contract_rejects_missing_required_assessment_fields() -> None:
     analyzer = MetaAnalyzer(
         model="ollama/test",

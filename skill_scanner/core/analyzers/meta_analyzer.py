@@ -494,7 +494,6 @@ def _ollama_meta_response_format() -> dict[str, Any]:
                         },
                         "then": {
                             "properties": {
-                                "correlations": {"minItems": 1},
                                 "validated_findings": {
                                     "contains": {
                                         "required": ["chain"],
@@ -502,7 +501,18 @@ def _ollama_meta_response_format() -> dict[str, Any]:
                                     },
                                     "minContains": 1,
                                 },
-                            }
+                            },
+                            # A correlation must name two findings, so a batch of one
+                            # finding cannot carry one; its chain stands on its own.
+                            "anyOf": [
+                                {"properties": {"correlations": {"minItems": 1}}},
+                                {
+                                    "properties": {
+                                        "validated_findings": {"maxItems": 1},
+                                        "false_positives": {"maxItems": 0},
+                                    }
+                                },
+                            ],
                         },
                     },
                     {
@@ -2014,7 +2024,7 @@ Return only compact JSON with exactly these seven top-level keys: `overall_risk_
 
 Missed-threat severity must be exactly `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `INFO`; `SAFE` is forbidden.
 
-The `meta_delta` and output arrays must agree. `CHAIN_VALIDATED` requires at least one correlation and at least one non-null validated `chain`. `FALSE_POSITIVE_SUPPRESSED` requires at least one `false_positives` entry. `MISSED_THREAT_NAMED` requires at least one `missed_threats` entry. `NONE_SUPPORTED` requires empty `correlations`, `false_positives`, and `missed_threats` arrays and JSON `null` for every validated `chain`. Never use `NONE_SUPPORTED` when any substantive delta is present.
+The `meta_delta` and output arrays must agree. `CHAIN_VALIDATED` requires at least one correlation and at least one non-null validated `chain`; when there is exactly one finding, its non-null `chain` alone is enough and `correlations` stays empty. `FALSE_POSITIVE_SUPPRESSED` requires at least one `false_positives` entry. `MISSED_THREAT_NAMED` requires at least one `missed_threats` entry. `NONE_SUPPORTED` requires empty `correlations`, `false_positives`, and `missed_threats` arrays and JSON `null` for every validated `chain`. Never use `NONE_SUPPORTED` when any substantive delta is present.
 
 Each recommendation, if any, must contain exactly `priority` (integer 1–3), `title`, `effort` (`LOW`, `MEDIUM`, or `HIGH`), `fix`, `affected_findings`, and `evidence_ids`. Return an empty array when no evidence-backed recommendation is needed."""
 
@@ -2552,7 +2562,10 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             self._validate_meta_evidence_ids(missed.get("evidence_ids"))
 
         has_chain = any(item.get("chain") is not None for item in value["validated_findings"])
-        if delta == "CHAIN_VALIDATED" and (not value["correlations"] or not has_chain):
+        # A correlation must name at least two findings, so a single-finding batch
+        # cannot satisfy it; that finding's own multi-stage chain is the delta.
+        needs_correlation = len(expected_indices) > 1
+        if delta == "CHAIN_VALIDATED" and ((needs_correlation and not value["correlations"]) or not has_chain):
             raise ValueError("CHAIN_VALIDATED requires a concrete correlation")
         if delta == "FALSE_POSITIVE_SUPPRESSED" and not value["false_positives"]:
             raise ValueError("FALSE_POSITIVE_SUPPRESSED requires a named false positive")
