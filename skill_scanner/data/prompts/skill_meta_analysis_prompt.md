@@ -91,7 +91,9 @@ the concrete meta-level delta, not echo the primary summary. Include
 The selected `meta_delta` and the output arrays must agree exactly:
 
 - `CHAIN_VALIDATED` requires at least one `correlations` entry and at least one
-  validated finding whose `chain` is a non-null 2–8-stage array.
+  validated finding whose `chain` is a non-null 2–8-stage array. When the batch
+  has exactly one finding, that finding's non-null `chain` alone is enough and
+  `correlations` stays empty.
 - `FALSE_POSITIVE_SUPPRESSED` requires at least one `false_positives` entry.
 - `MISSED_THREAT_NAMED` requires at least one `missed_threats` entry.
 - `NONE_SUPPORTED` requires empty `correlations`, `false_positives`, and

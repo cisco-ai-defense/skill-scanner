@@ -994,6 +994,78 @@ def test_meta_schema_and_parser_accept_chain_delta() -> None:
     assert len(result.correlations) == 1
 
 
+def test_meta_schema_and_parser_accept_single_finding_chain_without_correlation() -> None:
+    # A correlation must name two findings, so one finding's own multi-stage
+    # chain has to be expressible as CHAIN_VALIDATED with no correlation (#328).
+    analyzer = MetaAnalyzer(
+        model="ollama/test",
+        base_url="http://127.0.0.1:11434",
+    )
+    finding = _finding()
+    evidence_id = _meta_evidence_id(finding)
+    analyzer._allowed_evidence_ids = {evidence_id}
+    value = _valid_meta(0, evidence_id)
+    value["validated_findings"][0]["chain"] = ["download script", "execute", "persist via cron"]  # type: ignore[index]
+    assessment = value["overall_risk_assessment"]
+    assessment["meta_delta"] = "CHAIN_VALIDATED"  # type: ignore[index]
+    schema = _ollama_meta_response_format()["json_schema"]["schema"]
+
+    assert list(Draft202012Validator(schema).iter_errors(value)) == []
+    result = analyzer._parse_response(
+        json.dumps(value),
+        [finding],
+        original_indices=[0],
+        fallback_on_error=False,
+    )
+    assert result.overall_risk_assessment["meta_delta"] == "CHAIN_VALIDATED"
+    assert result.correlations == []
+
+
+def test_meta_schema_and_parser_reject_single_finding_chain_delta_without_chain() -> None:
+    analyzer = MetaAnalyzer(
+        model="ollama/test",
+        base_url="http://127.0.0.1:11434",
+    )
+    finding = _finding()
+    evidence_id = _meta_evidence_id(finding)
+    analyzer._allowed_evidence_ids = {evidence_id}
+    value = _valid_meta(0, evidence_id)
+    assessment = value["overall_risk_assessment"]
+    assessment["meta_delta"] = "CHAIN_VALIDATED"  # type: ignore[index]
+    schema = _ollama_meta_response_format()["json_schema"]["schema"]
+
+    assert list(Draft202012Validator(schema).iter_errors(value)) != []
+    with pytest.raises(MetaAnalysisParseError, match="requires a concrete correlation"):
+        analyzer._parse_response(
+            json.dumps(value),
+            [finding],
+            original_indices=[0],
+            fallback_on_error=False,
+        )
+
+
+def test_meta_schema_and_parser_still_require_correlation_for_multi_finding_chain() -> None:
+    analyzer = MetaAnalyzer(
+        model="ollama/test",
+        base_url="http://127.0.0.1:11434",
+    )
+    findings = [_finding(index=0), _finding(index=1)]
+    evidence_ids = [_meta_evidence_id(finding) for finding in findings]
+    analyzer._allowed_evidence_ids = set(evidence_ids)
+    value = _chain_meta(*evidence_ids)
+    value["correlations"] = []
+    schema = _ollama_meta_response_format()["json_schema"]["schema"]
+
+    assert list(Draft202012Validator(schema).iter_errors(value)) != []
+    with pytest.raises(MetaAnalysisParseError, match="requires a concrete correlation"):
+        analyzer._parse_response(
+            json.dumps(value),
+            findings,
+            original_indices=[0, 1],
+            fallback_on_error=False,
+        )
+
+
 def test_meta_contract_rejects_missing_required_assessment_fields() -> None:
     analyzer = MetaAnalyzer(
         model="ollama/test",
@@ -1071,7 +1143,7 @@ def test_ollama_meta_schema_is_closed_strict_and_frozen() -> None:
     }
     assert delta_rules[3]["then"]["properties"]["validated_findings"]["items"]["properties"]["chain"] == {"const": None}
     canonical = json.dumps(response_format, sort_keys=True, separators=(",", ":")).encode()
-    expected_sha256 = "d49aee837fef7937404cf7a73b9cebb7989ac1a7f519adffbd3fd8b0e7ea1a10"
+    expected_sha256 = "3aabb7685add64fb1c161fee6930207726eb73f7cd0d4a834553fd933a5b3e45"
     assert hashlib.sha256(canonical).hexdigest() == expected_sha256
     assert ollama_meta_response_schema_sha256() == expected_sha256
 
@@ -1115,10 +1187,10 @@ def test_meta_static_and_dynamic_prompts_freeze_exact_ollama_contract(tmp_path: 
         assert "`SAFE` is forbidden" in prompt
 
     assert hashlib.sha256(analyzer.system_prompt.encode()).hexdigest() == (
-        "d6a5e9a9c24a573cd3a7ca0eec71848b14ba6ab62b23c65ffb0a18b57305f4a5"
+        "5acdd73f4f4eb2924b82472af691f24cbdebaed1b1f5aff7df02fe1162b2fd68"
     )
     assert hashlib.sha256(user_prompt.encode()).hexdigest() == (
-        "1c89c265fbd9411093cfe3c61c2932988cbcf2d1ccad44c4f4c7d437dbbe8e78"
+        "ab1b9360bd268d39c0085d80c91f3cfb7f55e2fec199dc5d7f9b760d23514199"
     )
 
 
@@ -1132,7 +1204,7 @@ def test_ollama_meta_request_options_identity_is_frozen() -> None:
         max_retries=3,
     )
 
-    assert analyzer.request_options_sha256 == "9aae3bd8903f3ad47e7c97d77539c4277882883bcf2b6a200abbd3aca1952c8d"
+    assert analyzer.request_options_sha256 == "e7154351d02481cd7b3148b491ded2724946f48abe40dbe13415b427ac8af69a"
 
 
 def test_ollama_meta_request_passes_exact_json_schema(monkeypatch) -> None:
@@ -1156,9 +1228,18 @@ def test_ollama_meta_request_passes_exact_json_schema(monkeypatch) -> None:
     assert request["drop_params"] is True
 
 
+def test_meta_delta_repair_instruction_allows_single_finding_chain() -> None:
+    # The one repair attempt must not demand a correlation a single finding cannot have (#328).
+    repair = MetaAnalyzer._build_contract_repair_prompt("user prompt", "META_CONTRACT_DELTA_CONSISTENCY")
+    normalized = " ".join(repair.split())
+
+    assert "CHAIN needs a non-null chain and, with two or more findings, a correlation" in normalized
+    assert "a single finding needs no correlation" in normalized
+
+
 def test_meta_contract_repair_policy_identity_is_bounded_and_frozen() -> None:
     assert meta_contract_repair_policy_identity() == {
         "version": 1,
         "max_attempts_per_batch": 1,
-        "instruction_set_sha256": "5f325cf951ce6e36997ba1257988099a5df62447db99f831d017fa6bcaaea4c7",
+        "instruction_set_sha256": "e79975f57a4f45ebaa4101fd7d4b1c0d88aa56b380c3909df2aa6c5470c0700c",
     }
