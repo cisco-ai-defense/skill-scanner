@@ -658,6 +658,7 @@ class TestSecretsRuleQuality:
             ("postgresql+psycopg2", "db.acme-internal.net:5432/app"),
             ("postgresql+asyncpg", "db.acme-internal.net:5432/app"),
             ("mysql+mysqldb", "db.acme-internal.net:3306/app"),
+            ("postgresql+psycopg_async", "db.acme-internal.net:5432/app"),
         ],
     )
     def test_connection_string_scheme_variants_flagged(self, tmp_path, scheme, host):
@@ -677,6 +678,18 @@ class TestSecretsRuleQuality:
         skill = _quick_skill(
             tmp_path,
             {"db.py": 'MONGO_URL = "mongodb+srv://app_user:$MONGO_PASSWORD@cluster0.ab1cd.mongodb.net/app"\n'},
+        )
+        analyzer = StaticAnalyzer(use_yara=False)
+        findings = analyzer.analyze(skill)
+
+        conn_findings = [f for f in findings if f.rule_id == "SECRET_CONNECTION_STRING"]
+        assert len(conn_findings) == 0
+
+    def test_driver_name_with_underscore_env_password_not_flagged(self, tmp_path):
+        """The env-var password exemption also accepts driver names with an underscore."""
+        skill = _quick_skill(
+            tmp_path,
+            {"db.py": 'DATABASE_URL = "postgresql+psycopg_async://app:$DB_PASSWORD@db.acme-internal.net/app"\n'},
         )
         analyzer = StaticAnalyzer(use_yara=False)
         findings = analyzer.analyze(skill)
