@@ -18,8 +18,10 @@
 File utility functions.
 """
 
+import io
 import os
 import stat
+import tokenize
 from pathlib import Path
 
 
@@ -81,17 +83,41 @@ def resolve_path_within_root(
     return resolved_path
 
 
+def decode_python_source(raw: bytes) -> str:
+    """Decode Python source bytes honouring the PEP 263 encoding cookie.
+
+    A valid script such as ``# -*- coding: latin-1 -*-`` with a non-UTF-8
+    byte in a comment executes under CPython, so decoding it as strict
+    UTF-8 would silently drop it from analysis.  ``tokenize.detect_encoding``
+    applies the same rules as the interpreter (BOM handling, cookie on one
+    of the first two lines, UTF-8 default).  Raises
+    :class:`FileValidationError` for an unknown/mismatched declared
+    encoding or bytes that do not decode under it.
+    """
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+    except (SyntaxError, LookupError) as e:
+        raise FileValidationError(f"Invalid Python source encoding declaration: {e}") from e
+    try:
+        return raw.decode(encoding)
+    except (UnicodeDecodeError, LookupError) as e:
+        raise FileValidationError(f"Python source is not valid {encoding}: {e}") from e
+
+
 def read_text_strict(
     path: Path,
     *,
     max_size_bytes: int | None = None,
     root: str | Path | None = None,
+    python_source: bool = False,
 ) -> str:
-    """Read *path* as strict UTF-8 text, rejecting binary content.
+    """Read *path* as strict text, rejecting binary content.
 
     Raises :class:`FileValidationError` when the file is too large, contains
     NUL bytes, or is not valid UTF-8.  The ``utf-8-sig`` codec is used so that
-    a leading BOM is silently stripped.
+    a leading BOM is silently stripped.  With ``python_source=True`` the
+    PEP 263 encoding declaration is honoured instead (see
+    :func:`decode_python_source`), matching how CPython reads the file.
     """
     try:
         candidate = (
@@ -129,6 +155,11 @@ def read_text_strict(
         )
     if b"\x00" in raw:
         raise FileValidationError(f"{path.name} contains null bytes (binary content is not allowed): {path}")
+    if python_source:
+        try:
+            return decode_python_source(raw)
+        except FileValidationError as e:
+            raise FileValidationError(f"{path.name}: {path} ({e})") from e
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError as e:
@@ -148,7 +179,11 @@ def read_file_safe(file_path: Path, max_size_mb: int = 10) -> str | None:
     """
     try:
         max_bytes = max_size_mb * 1024 * 1024
-        return read_text_strict(file_path, max_size_bytes=max_bytes)
+        return read_text_strict(
+            file_path,
+            max_size_bytes=max_bytes,
+            python_source=file_path.suffix.lower() == ".py",
+        )
     except (FileValidationError, OSError, UnicodeDecodeError):
         return None
 

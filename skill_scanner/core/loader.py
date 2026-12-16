@@ -502,6 +502,7 @@ class SkillLoader:
                         resolved,
                         max_size_bytes=self.max_file_size_bytes,
                         root=skill_root,
+                        python_source=file_type == "python",
                     )
                 except (FileValidationError, OSError, UnicodeDecodeError):
                     # Treat as binary if can't read as text

@@ -24,6 +24,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ..utils.file_utils import FileValidationError, decode_python_source
+
 
 class Severity(str, Enum):
     """Severity levels for security findings."""
@@ -146,12 +148,20 @@ class SkillFile:
     archive_depth: int = 0
 
     def read_content(self) -> str:
-        """Read file content if not already loaded."""
+        """Read file content if not already loaded.
+
+        Python files are decoded honouring their PEP 263 encoding
+        declaration, so a valid latin-1 script is analysed instead of
+        silently reading as empty.  Other files must be UTF-8.
+        """
         if self.content is None and self.path.exists():
             try:
-                with open(self.path, encoding="utf-8") as f:
-                    self.content = f.read()
-            except (OSError, UnicodeDecodeError):
+                if self.file_type == "python" or self.path.suffix.lower() == ".py":
+                    self.content = decode_python_source(self.path.read_bytes())
+                else:
+                    with open(self.path, encoding="utf-8") as f:
+                        self.content = f.read()
+            except (OSError, UnicodeDecodeError, FileValidationError):
                 self.content = ""  # Binary or unreadable file
         return self.content or ""
 
