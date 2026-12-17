@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ from ..utils.file_utils import (
 )
 from ..utils.markdown import extract_markdown_links
 from .exceptions import SkillLoadError
-from .file_magic import detect_magic
+from .file_magic import detect_magic, get_extension_family
 from .models import Skill, SkillFile, SkillManifest
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,51 @@ _SCRIPT_MAGIC_TYPES = {
     "code/typescript": "typescript",
 }
 _SCRIPT_MAGIC_MIN_CONFIDENCE = 0.85
+_SHEBANG_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
+_SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:python\d*(?:\.\d+)?|pypy\d*)$"), "python"),
+    (re.compile(r"(?:sh|bash|dash|ksh|zsh)$"), "bash"),
+    (re.compile(r"(?:tsx|ts-node)$"), "typescript"),
+    (re.compile(r"(?:node|nodejs|bun|deno)$"), "javascript"),
+)
+_KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
+
+
+def _classify_shebang_line(first_line: str) -> str | None:
+    """Resolve a ``#!`` shebang line to a supported :class:`Skill` script type."""
+    if not first_line.startswith("#!"):
+        return None
+    try:
+        tokens = shlex.split(first_line[2:])
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+
+    interpreter = Path(tokens[0]).name.lower()
+    args = tokens[1:]
+    if interpreter == "env":
+        if args and args[0] in {"-S", "--split-string"}:
+            args = args[1:]
+        command = 0
+        while command < len(args) and (
+            args[command] in {"-i", "--ignore-environment"} or _SHEBANG_ENV_ASSIGNMENT_RE.match(args[command])
+        ):
+            command += 1
+        if command < len(args) and args[command] == "--":
+            command += 1
+        if command >= len(args) or args[command].startswith("-"):
+            return None
+        interpreter = Path(args[command]).name.lower()
+        args = args[command + 1 :]
+
+    if interpreter == "uv" and args[:2] == ["run", "--script"]:
+        return "python"
+
+    for pattern, script_type in _SHEBANG_SCRIPT_PATTERNS:
+        if pattern.fullmatch(interpreter):
+            return script_type
+    return None
 
 
 def _quote_frontmatter_scalar(match: re.Match[str]) -> str:
@@ -74,14 +120,43 @@ def frontmatter_parse_input(content: str) -> str:
     return content
 
 
-def _classify_extensionless_script(path: Path, file_type: str) -> str:
-    """Recognize extensionless source code so analyzers do not skip it.
+def _classify_extensionless_script(
+    path: Path,
+    file_type: str,
+    *,
+    content: str | None = None,
+) -> str:
+    """Recognize scripts lacking a standard code extension so analyzers do not skip them.
 
-    Extension-based classification remains authoritative when a suffix exists.
-    For extensionless files, only high-confidence Magika labels that map to a
-    script type supported by :class:`Skill` are accepted.
+    When ``get_file_type`` returns ``"other"``, an explicit ``#!`` shebang for a
+    supported script runtime takes precedence. Otherwise, recognized non-script
+    extensions (such as ``.json``, ``.yaml``, ``.txt``, or ``.conf``) remain
+    ``"other"``, while extensionless files and files with unrecognized suffixes
+    (such as ``.dat`` or ``.inc``) fall back to high-confidence Magika detection.
     """
-    if file_type != "other" or path.suffix:
+    if file_type != "other":
+        return file_type
+
+    if content is not None:
+        if not content:
+            return file_type
+        first_line = content.splitlines()[0]
+    else:
+        try:
+            with path.open("rb") as handle:
+                raw_line = handle.readline(512)
+            if not raw_line or b"\x00" in raw_line:
+                return file_type
+            first_line = raw_line.decode("utf-8-sig").rstrip("\r\n")
+        except (OSError, UnicodeDecodeError):
+            return file_type
+
+    shebang_type = _classify_shebang_line(first_line)
+    if shebang_type is not None:
+        return shebang_type
+
+    suffix = path.suffix.lower()
+    if suffix and (get_extension_family(suffix) is not None or suffix in _KNOWN_NON_SCRIPT_SUFFIXES):
         return file_type
 
     magic = detect_magic(path)
@@ -491,8 +566,6 @@ class SkillLoader:
             relative_path = str(resolved.relative_to(skill_root))
             file_type = get_file_type(resolved)
             size_bytes = resolved.stat().st_size
-            if size_bytes <= self.max_file_size_bytes:
-                file_type = _classify_extensionless_script(resolved, file_type)
 
             # Read content if not too large and not binary
             content = None
@@ -506,6 +579,9 @@ class SkillLoader:
                 except (FileValidationError, OSError, UnicodeDecodeError):
                     # Treat as binary if can't read as text
                     file_type = "binary"
+
+            if content is not None and file_type == "other":
+                file_type = _classify_extensionless_script(resolved, file_type, content=content)
 
             skill_file = SkillFile(
                 path=resolved,
