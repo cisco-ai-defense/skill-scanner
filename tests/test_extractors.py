@@ -340,6 +340,7 @@ class TestArchiveHardening:
             ("scripts/setup.py", "./scripts/setup.py"),
             ("scripts/setup.py", "scripts//setup.py"),
             ("scripts/setup.py", r"scripts\setup.py"),
+            ("Payload.bin", "payload.bin"),
         ],
     )
     def test_duplicate_zip_member_paths_produce_high_finding(self, tmp_path: Path, first_name: str, second_name: str):
@@ -457,4 +458,63 @@ class TestArchiveHardening:
         truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
         assert len(truncated) == 1
         assert truncated[0].file_path == "second.tar"
+        extractor.cleanup()
+
+    def test_empty_or_dir_only_archive_after_limit_does_not_emit_truncated(self, tmp_path: Path):
+        first = tmp_path / "first.zip"
+        with zipfile.ZipFile(first, "w") as zf:
+            zf.writestr("a.py", "a = 1")
+            zf.writestr("b.py", "b = 2")
+
+        empty_zip = tmp_path / "empty.zip"
+        with zipfile.ZipFile(empty_zip, "w") as zf:
+            zf.writestr("only_dir/", "")
+
+        extractor = ContentExtractor(limits=ExtractionLimits(max_file_count=2))
+        result = extractor.extract_skill_archives(
+            [_make_skill_file(first, "first.zip"), _make_skill_file(empty_zip, "empty.zip")]
+        )
+
+        assert result.total_extracted_count == 2
+        assert not [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        extractor.cleanup()
+
+    def test_zero_byte_member_at_exact_byte_limit_is_extracted(self, tmp_path: Path):
+        first = tmp_path / "first.zip"
+        with zipfile.ZipFile(first, "w") as zf:
+            zf.writestr("one.bin", "x")
+
+        second = tmp_path / "second.zip"
+        with zipfile.ZipFile(second, "w") as zf:
+            zf.writestr("empty.txt", "")
+
+        extractor = ContentExtractor(limits=ExtractionLimits(max_total_size_bytes=1))
+        result = extractor.extract_skill_archives(
+            [_make_skill_file(first, "first.zip"), _make_skill_file(second, "second.zip")]
+        )
+
+        assert result.total_extracted_count == 2
+        assert [f.relative_path for f in result.extracted_files] == [
+            "first.zip!/one.bin",
+            "second.zip!/empty.txt",
+        ]
+        assert not [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        extractor.cleanup()
+
+    def test_duplicate_tar_case_collision_produces_high_finding(self, tmp_path: Path):
+        import io
+
+        tar_path = tmp_path / "case_dup.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            for member_name, payload in (("Payload.bin", b"A"), ("payload.bin", b"B")):
+                info = tarfile.TarInfo(name=member_name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+
+        extractor = ContentExtractor()
+        result = extractor.extract_skill_archives([_make_skill_file(tar_path, "case_dup.tar")])
+
+        dup_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_DUPLICATE_ENTRY"]
+        assert len(dup_findings) == 1
+        assert result.total_extracted_count == 0
         extractor.cleanup()

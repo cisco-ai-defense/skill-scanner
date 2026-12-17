@@ -213,24 +213,6 @@ class ContentExtractor:
             )
             return
 
-        if result.total_extracted_count >= self.limits.max_file_count:
-            self._append_truncated_finding(
-                source_relative_path,
-                result,
-                f"extracted file count reached the {self.limits.max_file_count}-file safety limit",
-                key_suffix="max_file_count",
-            )
-            return
-
-        if result.total_extracted_size >= self.limits.max_total_size_bytes:
-            self._append_truncated_finding(
-                source_relative_path,
-                result,
-                f"extracted size reached the {self.limits.max_total_size_bytes:,}-byte safety limit",
-                key_suffix="max_total_size_bytes",
-            )
-            return
-
         if self._is_tar_archive(archive_path):
             self._extract_tar(archive_path, source_relative_path, result, depth)
         elif self._is_zip_archive(archive_path):
@@ -318,13 +300,13 @@ class ContentExtractor:
                         return
 
                     if not info.is_dir():
-                        normalized = self._normalise_nested_member_name(info.filename)
-                        if normalized in seen_member_paths:
+                        collision_key = self._member_collision_key(info.filename)
+                        if collision_key in seen_member_paths:
                             self._append_duplicate_entry_finding(
-                                source_relative_path, result, info.filename, normalized
+                                source_relative_path, result, info.filename, collision_key
                             )
                             return
-                        seen_member_paths.add(normalized)
+                        seen_member_paths.add(collision_key)
 
                 # Extract to temp dir
                 temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
@@ -671,13 +653,13 @@ class ContentExtractor:
                             return
 
                         if member.isfile():
-                            normalized = self._normalise_nested_member_name(member.name)
-                            if normalized in seen_member_paths:
+                            collision_key = self._member_collision_key(member.name)
+                            if collision_key in seen_member_paths:
                                 self._append_duplicate_entry_finding(
-                                    source_relative_path, result, member.name, normalized
+                                    source_relative_path, result, member.name, collision_key
                                 )
                                 return
-                            seen_member_paths.add(normalized)
+                            seen_member_paths.add(collision_key)
 
                     temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
                     self._temp_dirs.append(temp_dir)
@@ -1030,6 +1012,11 @@ class ContentExtractor:
     @staticmethod
     def _normalise_nested_member_name(name: str) -> str:
         return PurePosixPath(name.replace("\\", "/")).as_posix()
+
+    @classmethod
+    def _member_collision_key(cls, name: str) -> str:
+        """Return a normalized, case-folded member key for collision checks."""
+        return cls._normalise_nested_member_name(name).casefold()
 
     @staticmethod
     def _is_unsafe_nested_member_name(original: str, normalized: str) -> bool:
