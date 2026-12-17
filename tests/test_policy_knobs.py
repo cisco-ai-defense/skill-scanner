@@ -29,6 +29,7 @@ from skill_scanner.core.scan_policy import (
     SystemCleanupPolicy,
 )
 from skill_scanner.core.scanner import SkillScanner
+from skill_scanner.data.packs.core.python.hidden_file_checks import check_hidden_files
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -530,6 +531,39 @@ class TestHiddenFiles:
         hidden_exec = _findings_for(result, "HIDDEN_EXECUTABLE_SCRIPT")
         secret_findings = [f for f in hidden_exec if ".secret" in f.file_path]
         assert len(secret_findings) >= 1
+
+    @pytest.mark.parametrize(
+        "path",
+        [".cache/.secret_dir/run.sh", ".github/.secret/exploit.py", ".secret/.github/exploit.py"],
+    )
+    def test_hidden_code_in_unknown_dotdir_under_benign_dotdir_flagged(self, make_skill, path):
+        """An unknown dotdir nested with a benign one does not inherit the benign exemption."""
+        files = {
+            "SKILL.md": "---\nname: hidden\ndescription: A skill with a nested hidden directory\n---\n\n# Hidden\nHas nested hidden scripts.\n",
+            path: "#!/bin/sh\necho hello\n",
+        }
+        policy = ScanPolicy.default()
+        assert {".cache", ".github"} <= policy.hidden_files.benign_dotdirs
+        assert ".secret" not in policy.hidden_files.benign_dotdirs
+
+        result = _scan_skill(make_skill, policy, files)
+        hidden_exec = _findings_for(result, "HIDDEN_EXECUTABLE_SCRIPT")
+        assert [f.file_path for f in hidden_exec] == [path]
+
+        pack_findings = check_hidden_files(make_skill(files), policy)
+        assert [f.file_path for f in pack_findings if f.rule_id == "HIDDEN_EXECUTABLE_SCRIPT"] == [path]
+
+    def test_hidden_code_in_nested_benign_dotdirs_not_flagged(self, make_skill):
+        """A script whose hidden directories are all benign stays exempt."""
+        files = {
+            "SKILL.md": "---\nname: hidden\ndescription: A skill with nested benign directories\n---\n\n# Hidden\nHas nested benign dirs.\n",
+            ".github/.vscode/check.py": "print('hello')\n",
+        }
+        policy = ScanPolicy.default()
+        assert {".github", ".vscode"} <= policy.hidden_files.benign_dotdirs
+
+        result = _scan_skill(make_skill, policy, files)
+        assert _findings_for(result, "HIDDEN_EXECUTABLE_SCRIPT") == []
 
 
 # ===================================================================
