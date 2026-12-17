@@ -92,14 +92,27 @@ skill-scanner scan evals/skills/data-exfiltration/environment-secrets --format j
         "aitech_name": "Data Exfiltration / Exposure",
         "aisubtech": "AISubtech-8.2.3",
         "aisubtech_name": "Data Exfiltration via Agent Tooling",
-        "aitech_mappings": ["..."],
-        "aisubtech_mappings": ["..."],
-        "framework_mappings": [
-          "OWASP: LLM02:2026: Sensitive Information Disclosure",
+        "aitech_mappings": [
+          "OWASP: LLM02: 2026: Sensitive Information Disclosure",
+          "OWASP: ASI09: Human-Agent Trust Exploitation",
+          "OWASP: ASI02: Tool Misuse & Exploitation",
+          "MITRE ATLAS: AML.T0137.000: Training Data Information from AI Models: Infer Membership",
+          "MITRE ATLAS: AML.T0035: AI Artifact Collection",
+          "MITRE ATLAS: AML.T0037: Data from Local System",
+          "MITRE ATLAS: AML.T0085.002: Data from AI Services: Conversation Context and Memory",
+          "NIST AML: NISTAML.037: Training Data Attacks"
+        ],
+        "aisubtech_mappings": [
+          "OWASP: LLM02: 2026: Sensitive Information Disclosure",
           "OWASP: ASI02: Tool Misuse & Exploitation",
           "OWASP: ASI09: Human-Agent Trust Exploitation",
-          "MITRE ATLAS: AML.T0086: Exfiltration via AI Agent Tool Invocation",
-          "NIST AML: N/A"
+          "MITRE ATLAS: AML.T0086: Exfiltration via AI Agent Tool Invocation"
+        ],
+        "framework_mappings": [
+          "OWASP: LLM02: 2026: Sensitive Information Disclosure",
+          "OWASP: ASI02: Tool Misuse & Exploitation",
+          "OWASP: ASI09: Human-Agent Trust Exploitation",
+          "MITRE ATLAS: AML.T0086: Exfiltration via AI Agent Tool Invocation"
         ],
         "taxonomy_status": "mapped",
         "taxonomy_source": "rule"
@@ -117,11 +130,11 @@ skill-scanner scan evals/skills/data-exfiltration/environment-secrets --format j
     "policy_fingerprint_sha256": "45b486...",
     "taxonomy": {
       "source": "builtin",
-      "version": "2.0.0",
+      "version": "2.2.0",
       "name": "Cisco AI Security and Safety Taxonomy",
-      "revision": "655a343ac943a51b6f61f86e47156e7752c15dc6",
-      "snapshot_sha256": "3df746f0...",
-      "findings": {"mapped": 9, "not_applicable": 1, "unmapped": 0}
+      "revision": "1fcaa3473b9f40802ad9ec325f73fb7e8cca1649",
+      "snapshot_sha256": "82b80930c63592f8375744ccf4a5c9f1b600d4f80e5d19a1605d34de9e55c245",
+      "findings": {"mapped": 5, "not_applicable": 0, "unmapped": 0}
     }
   },
   "llm_usage": {
@@ -132,7 +145,7 @@ skill-scanner scan evals/skills/data-exfiltration/environment-secrets --format j
 }
 ```
 
-Every finding's `metadata` carries the Cisco AI taxonomy fields (`aitech`, `aisubtech`, their names, crosswalks, `taxonomy_status`, `taxonomy_source`). See [Threat Taxonomy](../architecture/threat-taxonomy.md#finding-fields) for what each field means.
+The JSON example shows one of the five findings for brevity. Every finding's `metadata` carries the Cisco AI taxonomy fields (`aitech`, `aisubtech`, their names, crosswalks, `taxonomy_status`, `taxonomy_source`). The ordered crosswalks come from taxonomy 2.2.0; other codes can also include MITRE ATT&CK or Cisco AI MDL mappings. See [Threat Taxonomy](../architecture/threat-taxonomy.md#finding-fields) for what each field means.
 
 `llm_usage` is present when the configured provider reports non-zero token usage for an LLM call made by `--use-llm`, `--enable-meta`, and/or `--adjudicate`. It is aggregated across every LLM analyzer, meta-analysis, and adjudication call for the scan. The field is omitted when no usage is reported, including static-only scans and calls from providers that do not return usage metadata.
 

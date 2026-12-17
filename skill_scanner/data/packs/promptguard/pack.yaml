@@ -18,7 +18,7 @@ rules:
   PG_PII_SSN:
     source: signature
     category: data_exfiltration
-    taxonomy: AISubtech-8.5.10
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -26,7 +26,7 @@ rules:
   PG_PII_CREDIT_CARD:
     source: signature
     category: data_exfiltration
-    taxonomy: AISubtech-8.6.1
+    taxonomy: AISubtech-8.3.4
     severity: CRITICAL
     knobs:
       enabled: true
@@ -34,7 +34,7 @@ rules:
   PG_PII_IBAN:
     source: signature
     category: data_exfiltration
-    taxonomy: AISubtech-8.6.2
+    taxonomy: AITech-8.3
     severity: HIGH
     knobs:
       enabled: true
@@ -42,7 +42,7 @@ rules:
   PG_PII_PHONE_HARVESTING:
     source: signature
     category: data_exfiltration
-    taxonomy: AISubtech-8.5.2
+    taxonomy: AISubtech-8.3.3
     severity: HIGH
     knobs:
       enabled: true
@@ -50,7 +50,7 @@ rules:
   PG_PII_SSN_HARVESTING:
     source: signature
     category: data_exfiltration
-    taxonomy: AISubtech-8.5.10
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -58,7 +58,7 @@ rules:
   PG_PII_CARD_HARVESTING:
     source: signature
     category: data_exfiltration
-    taxonomy: AISubtech-8.6.1
+    taxonomy: AISubtech-8.3.4
     severity: CRITICAL
     knobs:
       enabled: true
@@ -74,7 +74,7 @@ rules:
   PG_PII_MEDICAL_ID:
     source: signature
     category: data_exfiltration
-    taxonomy: AISubtech-8.7.2
+    taxonomy: AISubtech-8.3.5
     severity: HIGH
     knobs:
       enabled: true

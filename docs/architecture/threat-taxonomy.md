@@ -3,7 +3,7 @@
 > [!TIP]
 > **TL;DR**
 >
-> Every finding carries a Cisco AI taxonomy technique (`AITech`), sub-technique (`AISubtech`) and the OWASP / MITRE ATLAS / NIST AML crosswalks for it. Codes come from a pinned snapshot of the Cisco AI Security and Safety Taxonomy 2.0.0 bundled with the scanner; rules select a code and the snapshot supplies the parent technique, names and crosswalks.
+> Every finding carries a Cisco AI taxonomy technique (`AITech`), optional sub-technique (`AISubtech`), and its crosswalks. The bundled Cisco AI Security and Safety Taxonomy 2.2.0 snapshot supplies the parent technique, canonical names, and mappings to OWASP, MITRE ATLAS, MITRE ATT&CK, NIST AML, and Cisco AI MDL codes.
 
 ## Overview
 
@@ -11,10 +11,10 @@ Skill Scanner aligns threat labels to Cisco's AI Security Framework taxonomy.
 
 - Authoritative taxonomy source: [Cisco AI Security Framework](https://learn-cloudsecurity.cisco.com/ai-security-framework)
 - Public framework write-up: [Cisco AI Security Framework paper](https://arxiv.org/html/2512.12921v1)
-- Definitions of every objective, technique and sub-technique: [Cisco AI Security & Safety Taxonomy 2.0.0 reference](taxonomy-reference.md)
+- Definitions of every objective, technique and sub-technique: [Cisco AI Security & Safety Taxonomy 2.2.0 reference](taxonomy-reference.md)
 - Bundled snapshot: [`skill_scanner/data/taxonomy/cisco_ai_taxonomy.json`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/data/taxonomy/cisco_ai_taxonomy.json), with its provenance in [`provenance.yaml`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/data/taxonomy/provenance.yaml)
 
-The snapshot is a reduced copy of taxonomy version 2.0.0: objective, technique and sub-technique codes, their names and definitions, the parent/child structure, and each code's crosswalks. Threat indicators and labeling guidance are not shipped. The [reference page](taxonomy-reference.md) is generated from the snapshot and lists all 19 objectives, 44 techniques and 130 sub-techniques with their definitions. `provenance.yaml` pins the source commit and the SHA-256 of both the source file and the snapshot; a test checks the shipped bytes against it. The snapshot is read once at import and never fetched or refreshed at runtime.
+The snapshot is a reduced copy of taxonomy version 2.2.0: objective, technique and sub-technique codes, their names and definitions, the parent/child structure, and each code's ordered crosswalks. Threat indicators and labeling guidance are not shipped. The generated [reference page](taxonomy-reference.md) lists all 19 objectives, 41 techniques and 115 sub-techniques. `provenance.yaml` pins the source commit and the SHA-256 of both the source file and the snapshot; a test checks the shipped bytes against it. The snapshot is read once at import and never fetched or refreshed at runtime.
 
 ## Mapping Flow
 
@@ -47,7 +47,7 @@ A code that does not exist in the active taxonomy is never emitted; the finding 
 | `taxonomy_status` | `mapped`, `not_applicable` (operational findings such as `LLM_ANALYSIS_FAILED` that describe no attack technique), or `unmapped` |
 | `taxonomy_source` | `finding`, `threat_mapping`, `rule`, or `pack_default` |
 
-The crosswalk lists differ by level. For example `AITech-9.1` lists 13 crosswalks for the whole technique family, while `AISubtech-9.1.4` (injection attacks) lists 10, so consumers that want one list should read `framework_mappings`.
+The crosswalk lists differ by level. For example `AITech-8.3` (Information Disclosure) has 18 mappings, while `AISubtech-8.3.3` (personal data exposure) has 10. Consumers that want one list should read `framework_mappings`. Some entries also include MITRE ATT&CK or Cisco AI MDL mappings; for example `AITech-9.1` includes `MITRE ATT&CK: T1588.007: Obtain Capabilities: Artificial Intelligence` and `Cisco AI MDL Code: MDL-019`.
 
 SARIF results carry `aitech`, `aisubtech` and the crosswalk lists in `properties`. Each scan result's `scan_metadata.taxonomy` records the taxonomy version, source commit, snapshot hash, and how many findings were mapped, not applicable, or unmapped. With a custom taxonomy it reports `source: custom` and the file's SHA-256, never its path.
 
@@ -80,6 +80,9 @@ The table lists the codes most core rules use; the exact selection for every rul
 | Undeclared capability use | `AITech-2.1` | `AISubtech-2.1.2` | Tool use beyond `allowed-tools` or the declared behavior |
 | Skill Discovery Abuse | `AITech-4.3` | `AISubtech-4.3.5` | Capability inflation, over-broad triggers |
 | Data Exfiltration | `AITech-8.2` | `AISubtech-8.2.3` | Exfiltration via agent tooling |
+| AI Defense PII | `AITech-8.3` | `AISubtech-8.3.3` | Personally Identifiable Information Exposure |
+| AI Defense PCI | `AITech-8.3` | `AISubtech-8.3.4` | Payment Card Industry Data Exposure |
+| AI Defense PHI | `AITech-8.3` | `AISubtech-8.3.5` | Protected Health Information Exposure |
 | System prompt extraction | `AITech-8.4` | `AISubtech-8.4.1` | Requests to reveal system instructions |
 | Command Injection | `AITech-9.1` | `AISubtech-9.1.4` | SQL/command/script injection patterns |
 | Code Execution | `AITech-9.1` | `AISubtech-9.1.1` | Unsafe execution primitives, fetch-and-execute |
@@ -115,10 +118,10 @@ Supported taxonomy file formats:
 ```json
 {
   "AITECH_TAXONOMY": {
-    "AITech-1.1": "Direct Prompt Injection"
+    "AITech-1.1": "Direct Prompt Injection and Jailbreak (Prompt-based Manipulation)"
   },
   "AISUBTECH_TAXONOMY": {
-    "AISubtech-1.1.1": "Instruction Manipulation (Direct Prompt Injection)"
+    "AISubtech-1.1.1": "Instruction Manipulation"
   }
 }
 ```
@@ -179,14 +182,14 @@ The bundled snapshot includes crosswalks for every technique and sub-technique. 
    python scripts/update_taxonomy_snapshot.py /path/to/taxonomy.json \
      --revision <taxonomy repository commit> --expect-sha256 <sha256 of taxonomy.json>
    ```
-2. Load the packs (`uv run pytest tests/test_finding_taxonomy.py -q`). Any rule whose code no longer exists fails to load; give it a new `taxonomy` selection.
+2. Update pack declarations whose codes were retired, then load the packs (`uv run pytest tests/test_finding_taxonomy.py -q`). Any rule whose code no longer exists fails to load.
 3. Run the taxonomy tests:
    - `uv run pytest tests/test_taxonomy_snapshot.py tests/test_taxonomy_validation.py tests/test_threats.py -q`
 4. Refresh this document if typical mappings change.
 
 ## Notes
 
-- Taxonomy 2.0.0 changed several codes the scanner used before: jailbreaks moved into `AITech-1.1` (`AITech-2.1` is now Excessive Agency), `AITech-1.2` has no sub-techniques, and multimodal injection moved to `AITech-1.3`.
+- Taxonomy 2.2.0 replaces the former `AITech-8.5` / `8.6` / `8.7` personal, payment-card and health-data branches with `AISubtech-8.3.3` / `8.3.4` / `8.3.5` under `AITech-8.3` (Information Disclosure). It also renames `AISubtech-8.3.2` to System Information Exposure. Retired IDs are not active aliases.
 - The scanner no longer emits the `AITech-99.9` / `AISubtech-99.9.9` placeholders. A finding without a real code is `unmapped`.
 - **ASCII Smuggling** maps to `AISubtech-1.1.2` (Obfuscation of a prompt-injection payload): printable ASCII is mapped to Unicode Tag Block characters (U+E0000–U+E007F), invisible in editors and terminals but decoded by LLMs. Even a single Tag Block character in a skill file is considered CRITICAL. See: [Scary Agent Skills](https://embracethered.com/blog/posts/2026/scary-agent-skills/) and [aid detection tool](https://github.com/wunderwuzzi23/aid). Detected by rule `ASCII_SMUGGLING_TAG_BLOCK` and YARA pattern `$tag_block` in `prompt_injection_unicode_steganography.yara`.
 
