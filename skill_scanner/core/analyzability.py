@@ -105,6 +105,19 @@ _INERT_EXTENSIONS = {
     ".eot",
 }
 
+# Text-format entries above are inert only while their content really is that
+# format: `.svg` is XML text, so an opaque payload renamed to `.svg` must stay
+# unanalyzable instead of being trusted by its extension alone.
+_CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg"}
+
+
+def _inert_content_matches_format(sf: SkillFile) -> bool:
+    """True when a content-validated inert file holds its format's text."""
+    if sf.path.suffix.lower() == ".svg":
+        # XML documents start with '<' (possibly after a BOM or whitespace).
+        return sf.read_content().lstrip("\ufeff \t\r\n").startswith("<")
+    return True
+
 
 def _is_inert_embedded_ooxml_asset(sf: SkillFile) -> bool:
     """Recognize non-executable font resources by container role, not vendor."""
@@ -159,9 +172,13 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
             fa.analysis_methods = ["office_asset_role", "extension_validation"]
 
         elif ext in _INERT_EXTENSIONS:
-            # Inert files are "analyzable" (nothing executable to inspect).
-            fa.is_analyzable = True
-            fa.analysis_methods = ["magic_byte_check", "extension_validation"]
+            if ext in _CONTENT_VALIDATED_INERT_EXTENSIONS and not _inert_content_matches_format(sf):
+                fa.is_analyzable = False
+                fa.skip_reason = f"Binary file ({ext}) - content does not match the extension"
+            else:
+                # Inert files are "analyzable" (nothing executable to inspect).
+                fa.is_analyzable = True
+                fa.analysis_methods = ["magic_byte_check", "extension_validation"]
 
         elif sf.file_type in _ANALYZABLE_TYPES:
             content = sf.read_content()

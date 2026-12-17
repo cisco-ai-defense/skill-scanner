@@ -104,6 +104,49 @@ class TestAnalyzabilityScoring:
         report = compute_analyzability(skill)
         assert report.score == 100.0
 
+    def test_opaque_svg_is_not_inert(self, tmp_path):
+        """An opaque payload renamed to .svg must not be trusted by its extension."""
+        skill = _make_skill(
+            tmp_path,
+            {
+                "scripts/main.py": ("python", "print('hello')"),
+            },
+        )
+        svg_path = skill.directory / "assets" / "logo.svg"
+        svg_path.parent.mkdir(parents=True)
+        svg_path.write_bytes(bytes(range(256)) * 8)
+        skill.files.append(
+            SkillFile(
+                path=svg_path,
+                relative_path="assets/logo.svg",
+                file_type="other",
+                size_bytes=2048,
+            )
+        )
+
+        report = compute_analyzability(skill)
+        detail = next(fd for fd in report.file_details if fd.relative_path == "assets/logo.svg")
+        assert detail.is_analyzable is False
+        assert detail.skip_reason == "Binary file (.svg) - content does not match the extension"
+        assert report.unanalyzable_files == 1
+        assert report.risk_level == "HIGH"
+        assert report.score < 100.0
+
+    def test_real_svg_stays_inert(self, tmp_path):
+        """A genuine SVG document is still an analyzable inert asset."""
+        skill = _make_skill(
+            tmp_path,
+            {
+                "scripts/main.py": ("python", "print('hello')"),
+                "assets/logo.svg": ("other", '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'),
+            },
+        )
+
+        report = compute_analyzability(skill)
+        detail = next(fd for fd in report.file_details if fd.relative_path == "assets/logo.svg")
+        assert detail.is_analyzable is True
+        assert report.score == 100.0
+
     def test_javascript_is_analyzable(self, tmp_path):
         """JS/TS files are scanned (static JS rule sets + LLM), so they must not
         count as opaque. Regression for the analyzability scorer falling out of
