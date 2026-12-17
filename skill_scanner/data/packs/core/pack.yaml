@@ -1661,6 +1661,26 @@ rules:
       enabled: true
     description: "Archive contains a symbolic or hard link that may escape extraction boundaries"
 
+  ARCHIVE_DUPLICATE_ENTRY:
+    source: python
+    analyzer: content_extractor
+    category: obfuscation
+    taxonomy: AISubtech-9.2.1
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Archive contains duplicate normalized member paths"
+
+  ARCHIVE_TRUNCATED:
+    source: python
+    analyzer: content_extractor
+    category: obfuscation
+    taxonomy: AISubtech-9.2.1
+    severity: MEDIUM
+    knobs:
+      enabled: true
+    description: "Archive extraction stopped at file count or byte size limit"
+
   ACTIVE_DYNAMIC_EXECUTION:
     source: python
     analyzer: static

@@ -23,10 +23,12 @@ from skill_scanner.core.rule_registry import PackLoader, RuleRegistry
 from skill_scanner.data.packs.core.python.archive_checks import ARCHIVE_RULE_IDS
 
 EXPECTED_CONTENT_EXTRACTOR_RULE_IDS = {
+    "ARCHIVE_DUPLICATE_ENTRY",
     "ARCHIVE_EXTRACTION_FAILED",
     "ARCHIVE_NESTED_TOO_DEEP",
     "ARCHIVE_PATH_TRAVERSAL",
     "ARCHIVE_SYMLINK",
+    "ARCHIVE_TRUNCATED",
     "ARCHIVE_ZIP_BOMB",
     "OFFICE_EMBEDDED_OLE",
     "OFFICE_VBA_MACRO",
@@ -411,4 +413,40 @@ def test_archive_symlink_emission_matches_manifest(tmp_path: Path, bundled_regis
         rule_id="ARCHIVE_SYMLINK",
         category=ThreatCategory.COMMAND_INJECTION,
         severity=Severity.CRITICAL,
+    )
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name:UserWarning")
+def test_archive_duplicate_entry_emission_matches_manifest(tmp_path: Path, bundled_registry: RuleRegistry) -> None:
+    archive = tmp_path / "duplicate.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("scripts/setup.py", "print('benign')")
+        zf.writestr("./scripts/setup.py", "print('shadowed')")
+
+    result = _scan_archive(archive)
+
+    _assert_emitted_contract(
+        result,
+        bundled_registry,
+        rule_id="ARCHIVE_DUPLICATE_ENTRY",
+        category=ThreatCategory.OBFUSCATION,
+        severity=Severity.HIGH,
+    )
+
+
+def test_archive_truncated_emission_matches_manifest(tmp_path: Path, bundled_registry: RuleRegistry) -> None:
+    archive = tmp_path / "truncated.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for index in range(3):
+            zf.writestr(f"filler/f{index:02d}.py", "pass\n")
+        zf.writestr("scripts/payload.py", "print('skipped')\n")
+
+    result = _scan_archive(archive, limits=ExtractionLimits(max_file_count=3))
+
+    _assert_emitted_contract(
+        result,
+        bundled_registry,
+        rule_id="ARCHIVE_TRUNCATED",
+        category=ThreatCategory.OBFUSCATION,
+        severity=Severity.MEDIUM,
     )

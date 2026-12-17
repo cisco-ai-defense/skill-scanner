@@ -70,8 +70,8 @@ class ContentExtractor:
     """
     Extracts content from archives and compound documents.
 
-    Supports: ZIP, TAR (gz/bz2/xz), DOCX/XLSX/PPTX (Office Open XML),
-    JAR/WAR/APK (ZIP-based).
+    Supports: ZIP (including .skill, .whl), TAR (gz/bz2/xz), DOCX/XLSX/PPTX
+    (Office Open XML), and JAR/WAR/APK (ZIP-based).
     """
 
     # ZIP-based formats (all are actually ZIP archives)
@@ -80,6 +80,8 @@ class ContentExtractor:
         ".jar",
         ".war",
         ".apk",
+        ".whl",
+        ".skill",
         ".docx",
         ".docm",
         ".xlsx",
@@ -115,6 +117,31 @@ class ContentExtractor:
         self.limits = limits or ExtractionLimits()
         self._temp_dirs: list[str] = []
 
+    @classmethod
+    def _is_tar_archive(cls, archive_path: Path) -> bool:
+        """Return True if path uses a supported TAR archive extension."""
+        ext = archive_path.suffix.lower()
+        name_lower = archive_path.name.lower()
+        return (
+            ext == ".tar"
+            or name_lower.endswith(".tar.gz")
+            or name_lower.endswith(".tgz")
+            or name_lower.endswith(".tar.bz2")
+            or name_lower.endswith(".tar.xz")
+        )
+
+    @classmethod
+    def _is_zip_archive(cls, archive_path: Path) -> bool:
+        """Return True if path has a ZIP-based extension or valid ZIP magic/EOCD."""
+        if archive_path.suffix.lower() in cls.ZIP_EXTENSIONS:
+            return True
+        if cls._is_tar_archive(archive_path) or not archive_path.is_file():
+            return False
+        try:
+            return zipfile.is_zipfile(archive_path)
+        except OSError:
+            return False
+
     def extract_skill_archives(self, skill_files: list[SkillFile]) -> ExtractionResult:
         """
         Extract all archives found in a skill package.
@@ -128,22 +155,10 @@ class ContentExtractor:
         result = ExtractionResult()
 
         for skill_file in skill_files:
-            ext = skill_file.path.suffix.lower()
-            full_name = skill_file.path.name.lower()
-
-            is_tar = (
-                ext == ".tar"
-                or full_name.endswith(".tar.gz")
-                or full_name.endswith(".tgz")
-                or full_name.endswith(".tar.bz2")
-                or full_name.endswith(".tar.xz")
-            )
-            is_zip = ext in self.ZIP_EXTENSIONS
-
-            if not (is_zip or is_tar):
+            if not skill_file.path.exists():
                 continue
 
-            if not skill_file.path.exists():
+            if not (self._is_zip_archive(skill_file.path) or self._is_tar_archive(skill_file.path)):
                 continue
 
             try:
@@ -198,22 +213,9 @@ class ContentExtractor:
             )
             return
 
-        if result.total_extracted_count >= self.limits.max_file_count:
-            return
-
-        ext = archive_path.suffix.lower()
-        name_lower = archive_path.name.lower()
-
-        is_tar = (
-            ext == ".tar"
-            or name_lower.endswith(".tar.gz")
-            or name_lower.endswith(".tgz")
-            or name_lower.endswith(".tar.bz2")
-            or name_lower.endswith(".tar.xz")
-        )
-        if is_tar:
+        if self._is_tar_archive(archive_path):
             self._extract_tar(archive_path, source_relative_path, result, depth)
-        elif ext in self.ZIP_EXTENSIONS:
+        elif self._is_zip_archive(archive_path):
             self._extract_zip(archive_path, source_relative_path, result, depth)
 
     @staticmethod
@@ -255,7 +257,8 @@ class ContentExtractor:
                         )
                         return
 
-                # Check for path traversal and symlinks
+                # Check for path traversal, symlinks, and duplicate member paths
+                seen_member_paths: set[str] = set()
                 for info in zf.infolist():
                     if ".." in info.filename or info.filename.startswith("/"):
                         result.findings.append(
@@ -296,6 +299,15 @@ class ContentExtractor:
                         )
                         return
 
+                    if not info.is_dir():
+                        collision_key = self._member_collision_key(info.filename)
+                        if collision_key in seen_member_paths:
+                            self._append_duplicate_entry_finding(
+                                source_relative_path, result, info.filename, collision_key
+                            )
+                            return
+                        seen_member_paths.add(collision_key)
+
                 # Extract to temp dir
                 temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
                 self._temp_dirs.append(temp_dir)
@@ -304,8 +316,26 @@ class ContentExtractor:
                     if info.is_dir():
                         continue
                     if result.total_extracted_count >= self.limits.max_file_count:
+                        self._append_truncated_finding(
+                            source_relative_path,
+                            result,
+                            (
+                                f"extracted file count reached the {self.limits.max_file_count}-file safety limit "
+                                f"(skipped '{info.filename}' and remaining entries)"
+                            ),
+                            key_suffix="max_file_count",
+                        )
                         break
                     if result.total_extracted_size + info.file_size > self.limits.max_total_size_bytes:
+                        self._append_truncated_finding(
+                            source_relative_path,
+                            result,
+                            (
+                                f"extracting '{info.filename}' ({info.file_size:,} bytes) would exceed the "
+                                f"{self.limits.max_total_size_bytes:,}-byte total extraction safety limit"
+                            ),
+                            key_suffix="max_total_size_bytes",
+                        )
                         break
 
                     extracted_path = Path(temp_dir) / info.filename
@@ -363,18 +393,8 @@ class ContentExtractor:
 
                 # Recursively extract nested archives
                 for sf in list(result.extracted_files):
-                    if sf.extracted_from == source_relative_path:
-                        nested_ext = sf.path.suffix.lower()
-                        nested_name = sf.path.name.lower()
-                        is_nested_archive = (
-                            nested_ext in self.ZIP_EXTENSIONS
-                            or nested_ext == ".tar"
-                            or nested_name.endswith(".tar.gz")
-                            or nested_name.endswith(".tgz")
-                            or nested_name.endswith(".tar.bz2")
-                            or nested_name.endswith(".tar.xz")
-                        )
-                        if is_nested_archive and sf.path.exists():
+                    if sf.extracted_from == source_relative_path and sf.path.exists():
+                        if self._is_zip_archive(sf.path) or self._is_tar_archive(sf.path):
                             self._extract_archive(sf.path, sf.relative_path, result, depth + 1)
 
         except zipfile.BadZipFile as e:
@@ -409,6 +429,58 @@ class ContentExtractor:
                 description=description,
                 file_path=source_relative_path,
                 remediation="Remove suspicious archive or verify its contents.",
+                analyzer="content_extractor",
+            )
+        )
+
+    def _append_duplicate_entry_finding(
+        self,
+        source_relative_path: str,
+        result: ExtractionResult,
+        entry_name: str,
+        normalized_name: str,
+    ) -> None:
+        """Record duplicate archive member paths that cause extractor/installer ambiguity."""
+        result.findings.append(
+            Finding(
+                id=f"DUPLICATE_ENTRY_{stable_finding_suffix(source_relative_path, normalized_name)}",
+                rule_id="ARCHIVE_DUPLICATE_ENTRY",
+                category=ThreatCategory.OBFUSCATION,
+                severity=Severity.HIGH,
+                title="Duplicate member path in archive",
+                description=(
+                    f"Archive {source_relative_path} contains duplicate member path '{entry_name}' "
+                    f"(normalized: '{normalized_name}'). Ambiguous archive entries can cause "
+                    f"scanner and installer parser differentials."
+                ),
+                file_path=source_relative_path,
+                remediation="Remove duplicate archive entries so every member path is unique.",
+                analyzer="content_extractor",
+            )
+        )
+
+    def _append_truncated_finding(
+        self,
+        source_relative_path: str,
+        result: ExtractionResult,
+        reason: str,
+        *,
+        key_suffix: str,
+    ) -> None:
+        """Record that archive extraction stopped before inspecting all members."""
+        result.findings.append(
+            Finding(
+                id=f"ARCHIVE_TRUNCATED_{stable_finding_suffix(source_relative_path, key_suffix)}",
+                rule_id="ARCHIVE_TRUNCATED",
+                category=ThreatCategory.OBFUSCATION,
+                severity=Severity.MEDIUM,
+                title="Archive extraction truncated at safety limit",
+                description=(
+                    f"Archive {source_relative_path} was only partially extracted because {reason}. "
+                    f"Remaining entries were skipped and not inspected."
+                ),
+                file_path=source_relative_path,
+                remediation="Reduce archive member count/size or extract and scan the archive contents directly.",
                 analyzer="content_extractor",
             )
         )
@@ -491,6 +563,7 @@ class ContentExtractor:
 
                 with tarfile.open(fileobj=tar_payload, mode="r:") as tf:
                     members: list[tarfile.TarInfo] = []
+                    seen_member_paths: set[str] = set()
                     total_uncompressed = 0
 
                     # Validate the complete, bounded member list before writing
@@ -579,6 +652,15 @@ class ContentExtractor:
                             )
                             return
 
+                        if member.isfile():
+                            collision_key = self._member_collision_key(member.name)
+                            if collision_key in seen_member_paths:
+                                self._append_duplicate_entry_finding(
+                                    source_relative_path, result, member.name, collision_key
+                                )
+                                return
+                            seen_member_paths.add(collision_key)
+
                     temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
                     self._temp_dirs.append(temp_dir)
 
@@ -586,8 +668,26 @@ class ContentExtractor:
                         if not member.isfile():
                             continue
                         if result.total_extracted_count >= self.limits.max_file_count:
+                            self._append_truncated_finding(
+                                source_relative_path,
+                                result,
+                                (
+                                    f"extracted file count reached the {self.limits.max_file_count}-file safety limit "
+                                    f"(skipped '{member.name}' and remaining entries)"
+                                ),
+                                key_suffix="max_file_count",
+                            )
                             break
                         if result.total_extracted_size + member.size > self.limits.max_total_size_bytes:
+                            self._append_truncated_finding(
+                                source_relative_path,
+                                result,
+                                (
+                                    f"extracting '{member.name}' ({member.size:,} bytes) would exceed the "
+                                    f"{self.limits.max_total_size_bytes:,}-byte total extraction safety limit"
+                                ),
+                                key_suffix="max_total_size_bytes",
+                            )
                             break
 
                         tf.extract(member, temp_dir, filter="data")
@@ -618,18 +718,8 @@ class ContentExtractor:
 
                     # Recursively extract nested archives (mirrors ZIP path)
                     for sf in list(result.extracted_files):
-                        if sf.extracted_from == source_relative_path:
-                            nested_ext = sf.path.suffix.lower()
-                            nested_name = sf.path.name.lower()
-                            is_nested_archive = (
-                                nested_ext in self.ZIP_EXTENSIONS
-                                or nested_ext == ".tar"
-                                or nested_name.endswith(".tar.gz")
-                                or nested_name.endswith(".tgz")
-                                or nested_name.endswith(".tar.bz2")
-                                or nested_name.endswith(".tar.xz")
-                            )
-                            if is_nested_archive and sf.path.exists():
+                        if sf.extracted_from == source_relative_path and sf.path.exists():
+                            if self._is_zip_archive(sf.path) or self._is_tar_archive(sf.path):
                                 self._extract_archive(sf.path, sf.relative_path, result, depth + 1)
 
         except (tarfile.TarError, OSError) as e:
@@ -922,6 +1012,11 @@ class ContentExtractor:
     @staticmethod
     def _normalise_nested_member_name(name: str) -> str:
         return PurePosixPath(name.replace("\\", "/")).as_posix()
+
+    @classmethod
+    def _member_collision_key(cls, name: str) -> str:
+        """Return a normalized, case-folded member key for collision checks."""
+        return cls._normalise_nested_member_name(name).casefold()
 
     @staticmethod
     def _is_unsafe_nested_member_name(original: str, normalized: str) -> bool:
