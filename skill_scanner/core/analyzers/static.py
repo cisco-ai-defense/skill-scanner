@@ -4925,20 +4925,17 @@ class StaticAnalyzer(BaseAnalyzer):
             is_asset_file = (
                 (len(path_parts) > 1 and path_parts[0] in ASSET_DIRS)
                 or skill_file.relative_path.endswith((".template", ".tmpl", ".tpl"))
-                or (
-                    skill_file.file_type == "other"
-                    and skill_file.relative_path.endswith(
-                        (
-                            ".txt",
-                            ".json",
-                            ".yaml",
-                            ".yml",
-                            ".html",
-                            ".css",
-                            ".svg",
-                            ".xml",
-                            ".xsd",
-                        )
+                or skill_file.relative_path.lower().endswith(
+                    (
+                        ".txt",
+                        ".json",
+                        ".yaml",
+                        ".yml",
+                        ".html",
+                        ".css",
+                        ".svg",
+                        ".xml",
+                        ".xsd",
                     )
                 )
             )
