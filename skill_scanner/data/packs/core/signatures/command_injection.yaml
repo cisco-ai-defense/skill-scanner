@@ -5,7 +5,10 @@
   category: command_injection
   severity: CRITICAL
   patterns:
-    - "(?<!['\\\"])\\beval\\s*\\("
+    # Method calls such as ``compiler.eval(`` and definitions ``def eval(`` are not the builtin.
+    - "(?<!['\\\"])(?<!\\.)(?<!def )\\beval\\s*\\("
+    # ...but eval reached through a global object is still the builtin.
+    - "(?<!['\\\"])\\b(?:builtins|__builtins__|globalThis|window|global)\\.eval\\s*\\("
     - "(?<!['\\\"\\.])\\bexec\\s*\\("
     - "\\b__import__\\s*\\(\\s*(?:input\\s*\\(|request\\.|os\\.environ|sys\\.argv|argv|args\\[|user_)"
     - "(?<!re\\.)(?<!['\\\"])(?<!\\.)\\bcompile\\s*\\("  # compile() but not re.compile() or method calls
