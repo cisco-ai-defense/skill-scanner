@@ -191,10 +191,8 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
-def _load_policy(args: argparse.Namespace) -> ScanPolicy:
-    """Load scan policy from ``--policy`` flag or return the default."""
-    policy_value = getattr(args, "policy", None)
-
+def _load_policy_value(policy_value: str | None, args: argparse.Namespace) -> ScanPolicy:
+    """Load a scan policy from a preset name or YAML path, or return the default."""
     if policy_value:
         presets = ScanPolicy.preset_names()
         if policy_value.lower() in presets:
@@ -228,6 +226,11 @@ def _load_policy(args: argparse.Namespace) -> ScanPolicy:
         policy.finding_output.annotate_same_path_rule_cooccurrence = False
 
     return policy
+
+
+def _load_policy(args: argparse.Namespace) -> ScanPolicy:
+    """Load scan policy from ``--policy`` flag or return the default."""
+    return _load_policy_value(getattr(args, "policy", None), args)
 
 
 def _trusted_rule_pack_paths(args: argparse.Namespace) -> list[Path]:
@@ -1127,6 +1130,124 @@ def configure_policy_command(args: argparse.Namespace) -> int:
     )
 
 
+def policy_diff_command(args: argparse.Namespace) -> int:
+    """Handle the ``policy-diff`` command to compare findings across two policies."""
+    from ..core.policy_diff import (
+        diff_scan_results,
+        format_policy_diff_json,
+        format_policy_diff_summary,
+    )
+
+    target = Path(args.target)
+    if not target.exists():
+        print(
+            f"Error: Path does not exist: {_redact_status_message(str(target))}",
+            file=sys.stderr,
+        )
+        return 1
+    if not target.is_dir():
+        print(
+            f"Error: Target must be a directory: {_redact_status_message(str(target))}",
+            file=sys.stderr,
+        )
+        return 1
+
+    status = _make_status_printer(args)
+    try:
+        _configure_taxonomy_and_threat_mapping(args, status)
+    except Exception as e:
+        _print_cli_error("Error loading taxonomy configuration: ", e)
+        return 1
+
+    old_scanner: SkillScanner | None = None
+    new_scanner: SkillScanner | None = None
+    try:
+        old_policy = _load_policy_value(args.old_policy, args)
+        new_policy = _load_policy_value(args.new_policy, args)
+        old_analyzers = _build_analyzers(old_policy, args, status)
+        new_analyzers = _build_analyzers(new_policy, args, status)
+        old_scanner = _create_skill_scanner(old_analyzers, old_policy, args, status)
+        new_scanner = _create_skill_scanner(new_analyzers, new_policy, args, status)
+    except Exception as e:
+        if old_scanner is not None:
+            old_scanner.close()
+        if new_scanner is not None:
+            new_scanner.close()
+        _print_cli_error("Error configuring policy-diff scan: ", e)
+        return EXIT_CONFIGURATION_ERROR
+
+    lenient = getattr(args, "lenient", False)
+    skill_file = getattr(args, "skill_file", None)
+    manifest_name = skill_file or "SKILL.md"
+    is_single_skill = target.is_dir() and (target / manifest_name).is_file()
+
+    try:
+        skills_skipped: list[dict[str, str]] = []
+        if is_single_skill:
+            old_results = [old_scanner.scan_skill(target, lenient=lenient, skill_file=skill_file)]
+            new_results = [new_scanner.scan_skill(target, lenient=lenient, skill_file=skill_file)]
+        else:
+            old_report = old_scanner.scan_directory(
+                target,
+                recursive=args.recursive,
+                lenient=lenient,
+                skill_file=skill_file,
+            )
+            new_report = new_scanner.scan_directory(
+                target,
+                recursive=args.recursive,
+                lenient=lenient,
+                skill_file=skill_file,
+            )
+            if (
+                old_report.total_skills_scanned == 0
+                and new_report.total_skills_scanned == 0
+                and not old_report.skills_skipped
+                and not new_report.skills_skipped
+            ):
+                print("No skills found to scan.", file=sys.stderr)
+                return 1
+            old_results = old_report.scan_results
+            new_results = new_report.scan_results
+            seen_skipped: set[tuple[str, str]] = set()
+            for entry in [*old_report.skills_skipped, *new_report.skills_skipped]:
+                key = (entry.get("skill", ""), entry.get("reason", ""))
+                if key not in seen_skipped:
+                    seen_skipped.add(key)
+                    skills_skipped.append(entry)
+
+        diff = diff_scan_results(
+            old_results,
+            new_results,
+            old_policy=args.old_policy,
+            new_policy=args.new_policy,
+            fail_on_severity=getattr(args, "fail_on_severity", None),
+            skills_skipped=skills_skipped,
+        )
+
+        if args.format == "json":
+            output = format_policy_diff_json(diff, compact=getattr(args, "compact", False))
+        else:
+            output = format_policy_diff_summary(diff)
+
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(output)
+            print(f"Report saved to: {_redact_status_message(str(args.output))}")
+        else:
+            print(output)
+
+        if diff.has_loosened or diff.skills_skipped:
+            return 1
+        return 0
+    except Exception as e:
+        _print_cli_error("Error during policy diff: ", e)
+        return 1
+    finally:
+        old_scanner.close()
+        new_scanner.close()
+
+
 # ---------------------------------------------------------------------------
 # Summary formatters
 # ---------------------------------------------------------------------------
@@ -1414,6 +1535,7 @@ Examples:
   skill-scanner scan /path/to/skill --format markdown --format sarif --output-sarif report.sarif
   skill-scanner scan-all /path/to/skills --recursive
   skill-scanner generate-policy -o my_policy.yaml
+  skill-scanner policy-diff /path/to/skill --old-policy strict --new-policy balanced
   skill-scanner configure-policy
   skill-scanner list-analyzers
         """,
@@ -1471,6 +1593,70 @@ Examples:
     cp_p.add_argument("--output", "-o", default="scan_policy.yaml", help="Output file path")
     cp_p.add_argument("--input", "-i", default=None, help="Load existing policy YAML for editing")
 
+    # -- policy-diff -------------------------------------------------------
+    pd_p = subparsers.add_parser(
+        "policy-diff",
+        help="Compare scan findings for the same skill(s) under two policies",
+    )
+    pd_p.add_argument("target", help="Path to a skill directory or a directory containing skills")
+    pd_p.add_argument(
+        "--old-policy",
+        required=True,
+        metavar="PRESET_OR_PATH",
+        help=f"Baseline scan policy preset ({', '.join(ScanPolicy.preset_names())}) or YAML file path",
+    )
+    pd_p.add_argument(
+        "--new-policy",
+        required=True,
+        metavar="PRESET_OR_PATH",
+        help=f"Candidate scan policy preset ({', '.join(ScanPolicy.preset_names())}) or YAML file path",
+    )
+    pd_p.add_argument("--recursive", "-r", action="store_true", help="Recursively search for skills")
+    pd_p.add_argument(
+        "--fail-on-severity",
+        choices=["critical", "high", "medium", "low", "info"],
+        default=None,
+        metavar="LEVEL",
+        help="Highlight findings that drop below or rise to LEVEL (critical, high, medium, low, info)",
+    )
+    pd_p.add_argument(
+        "--format",
+        choices=["summary", "json"],
+        default="summary",
+        help="Output format (default: summary)",
+    )
+    pd_p.add_argument("--compact", action="store_true", help="Compact JSON output")
+    pd_p.add_argument("--output", "-o", help="Write report to this file path")
+    pd_p.add_argument("--lenient", action="store_true", help="Tolerate malformed SKILL.md frontmatter")
+    pd_p.add_argument(
+        "--skill-file",
+        default=None,
+        metavar="FILENAME",
+        help="Custom filename to look for instead of SKILL.md",
+    )
+    pd_p.add_argument("--custom-rules", default=None, help="Path to custom YARA rules directory")
+    pd_p.add_argument(
+        "--rule-packs",
+        nargs="+",
+        default=None,
+        metavar="PACK",
+        help="Additional rule packs to enable",
+    )
+    pd_p.add_argument(
+        "--trusted-rule-pack",
+        action="append",
+        metavar="PATH",
+        help="Path to an administrator-trusted schema-v2 rule pack; may be specified multiple times",
+    )
+    pd_p.add_argument(
+        "--cel-mode",
+        choices=["off", "shadow", "enforce"],
+        default=None,
+        help="Override CEL rule evaluation mode for both policies",
+    )
+    pd_p.add_argument("--use-behavioral", action="store_true", help="Enable behavioral dataflow analysis")
+    pd_p.add_argument("--verbose", action="store_true", help="Keep full finding metadata during scans")
+
     # -- interactive -------------------------------------------------------
     subparsers.add_parser("interactive", help="Launch the interactive scan wizard")
 
@@ -1507,6 +1693,7 @@ def main() -> int:
         "validate-rules": validate_rules_command,
         "generate-policy": generate_policy_command,
         "configure-policy": configure_policy_command,
+        "policy-diff": policy_diff_command,
     }
     handler = dispatch.get(args.command)
     if handler:
