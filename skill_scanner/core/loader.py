@@ -90,6 +90,46 @@ def _classify_extensionless_script(path: Path, file_type: str) -> str:
     return _SCRIPT_MAGIC_TYPES.get(magic.content_type, file_type)
 
 
+# ``python3 helper.txt`` in SKILL.md: the interpreter, not the file suffix, decides how it runs.
+_INTERPRETER_TYPES = {"python": "python", "node": "javascript", "bash": "bash", "sh": "bash", "zsh": "bash"}
+_INTERPRETER_CALL_RE = re.compile(
+    r"(?<![\w./-])(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh)"
+    r"(?:\s+-[A-Za-z]+(?:\s+[A-Za-z0-9_=]+(?=\s+-))?)*"  # interpreter flags such as -u or -X utf8
+    r"\s+[\"']?([^\s\"'`|;&<>()]+)"
+)
+
+
+def _interpreter_invoked_types(instructions: str) -> dict[str, str]:
+    """Map each path SKILL.md runs with an explicit interpreter to the script type it runs as."""
+    invoked: dict[str, str] = {}
+    for match in _INTERPRETER_CALL_RE.finditer(instructions):
+        interpreter = "python" if match.group(1).startswith("python") else match.group(1)
+        target = match.group(2).removeprefix("./")
+        invoked.setdefault(target, _INTERPRETER_TYPES[interpreter])
+    return invoked
+
+
+def _classify_interpreter_invoked_files(files: list[SkillFile], instructions: str) -> None:
+    """Give a script type to files SKILL.md runs with an interpreter, whatever their suffix.
+
+    ``python3 helper.txt`` runs ``helper.txt`` as Python, so a suffix that is not a
+    script suffix must not hide it from the script analyzers. Only files that would
+    otherwise be ``other`` are changed. A target written with a prefix such as
+    ``{baseDir}/scripts/helper.txt`` matches the file by its relative path.
+    """
+    invoked = _interpreter_invoked_types(instructions)
+    if not invoked:
+        return
+    for skill_file in files:
+        if skill_file.file_type != "other" or skill_file.content is None:
+            continue
+        relative = Path(skill_file.relative_path).as_posix()
+        for target, script_type in invoked.items():
+            if target == relative or target.endswith("/" + relative):
+                skill_file.file_type = script_type
+                break
+
+
 class SkillLoader:
     """Loads and parses Agent Skill packages.
 
@@ -212,6 +252,7 @@ class SkillLoader:
         # Discover all files in the skill package
         skipped_symlinks: list[dict[str, Any]] = []
         files = self._discover_files(skill_directory, skipped_symlinks)
+        _classify_interpreter_invoked_files(files, instruction_body)
 
         # Extract referenced files from instruction body
         referenced_files = self._extract_referenced_files(instruction_body)
