@@ -270,7 +270,13 @@ class ScanResult:
 
     @property
     def is_safe(self) -> bool:
-        """Check if skill passed all security checks."""
+        """Check if skill passed all security checks.
+
+        A scan where an analyzer failed is incomplete, so it is never reported
+        as safe.
+        """
+        if self.analyzers_failed:
+            return False
         return not any(f.severity in (Severity.CRITICAL, Severity.HIGH) for f in self.findings)
 
     @property
