@@ -1159,6 +1159,15 @@ def policy_diff_command(args: argparse.Namespace) -> int:
         _print_cli_error("Error loading taxonomy configuration: ", e)
         return 1
 
+    for option, value in (("--old-policy", args.old_policy), ("--new-policy", args.new_policy)):
+        if not value or not value.strip():
+            print(
+                f"Error: {option} must be a policy preset or YAML file path, not an empty value. "
+                f"Presets: {', '.join(ScanPolicy.preset_names())}",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIGURATION_ERROR
+
     old_scanner: SkillScanner | None = None
     new_scanner: SkillScanner | None = None
     try:
@@ -1179,7 +1188,10 @@ def policy_diff_command(args: argparse.Namespace) -> int:
     lenient = getattr(args, "lenient", False)
     skill_file = getattr(args, "skill_file", None)
     manifest_name = skill_file or "SKILL.md"
-    is_single_skill = target.is_dir() and (target / manifest_name).is_file()
+    has_manifest = target.is_dir() and (target / manifest_name).is_file()
+    # With --recursive, a skill directory may also contain nested skills, so
+    # discover every skill the way ``scan-all --recursive`` does.
+    is_single_skill = has_manifest and not args.recursive
 
     try:
         skills_skipped: list[dict[str, str]] = []
@@ -1205,16 +1217,33 @@ def policy_diff_command(args: argparse.Namespace) -> int:
                 and not old_report.skills_skipped
                 and not new_report.skills_skipped
             ):
-                print("No skills found to scan.", file=sys.stderr)
-                return 1
-            old_results = old_report.scan_results
-            new_results = new_report.scan_results
-            seen_skipped: set[tuple[str, str]] = set()
-            for entry in [*old_report.skills_skipped, *new_report.skills_skipped]:
-                key = (entry.get("skill", ""), entry.get("reason", ""))
-                if key not in seen_skipped:
-                    seen_skipped.add(key)
-                    skills_skipped.append(entry)
+                # Directory discovery only looks below the target, so a flat
+                # Markdown-only skill passed directly is missed.  ``scan
+                # --lenient`` still loads it through the loader's Markdown
+                # fallback; do the same when no child skill was found.
+                if (
+                    lenient
+                    and not skill_file
+                    and not has_manifest
+                    and any(
+                        item.suffix.lower() == ".md" and not item.is_symlink() and item.is_file()
+                        for item in target.iterdir()
+                    )
+                ):
+                    old_results = [old_scanner.scan_skill(target, lenient=True, skill_file=skill_file)]
+                    new_results = [new_scanner.scan_skill(target, lenient=True, skill_file=skill_file)]
+                else:
+                    print("No skills found to scan.", file=sys.stderr)
+                    return 1
+            else:
+                old_results = old_report.scan_results
+                new_results = new_report.scan_results
+                seen_skipped: set[tuple[str, str]] = set()
+                for entry in [*old_report.skills_skipped, *new_report.skills_skipped]:
+                    key = (entry.get("skill", ""), entry.get("reason", ""))
+                    if key not in seen_skipped:
+                        seen_skipped.add(key)
+                        skills_skipped.append(entry)
 
         diff = diff_scan_results(
             old_results,
