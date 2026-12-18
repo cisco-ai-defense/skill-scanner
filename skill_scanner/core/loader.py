@@ -53,7 +53,40 @@ _SCRIPT_MAGIC_TYPES = {
     "code/typescript": "typescript",
 }
 _SCRIPT_MAGIC_MIN_CONFIDENCE = 0.85
+_MAX_SHEBANG_CHARS = 512
 _SHEBANG_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
+_UV_RUN_VALUE_FLAGS = frozenset(
+    {
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "-p",
+        "--python",
+        "--index",
+        "--default-index",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "--env-file",
+        "--color",
+        "--config-file",
+        "--directory",
+        "--project",
+        "--cache-dir",
+        "--python-preference",
+        "--python-fetch",
+        "--exclude-newer",
+        "--fork-strategy",
+        "--index-strategy",
+        "--keyring-provider",
+        "--link-mode",
+        "--prerelease",
+        "--resolution",
+        "--torch-backend",
+    }
+)
 _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:python\d*(?:\.\d+)?|pypy\d*)$"), "python"),
     (re.compile(r"(?:sh|bash|dash|ksh|zsh)$"), "bash"),
@@ -63,9 +96,30 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
 
 
+def _is_uv_script_invocation(args: list[str]) -> bool:
+    """Return True when ``uv`` arguments represent a ``uv run ... (-s|--script)`` invocation."""
+    if not args or args[0] != "run":
+        return False
+    idx = 1
+    while idx < len(args):
+        token = args[idx]
+        if token == "--":
+            return False
+        if token in {"-s", "--script"} or token.startswith("--script="):
+            return True
+        if token in _UV_RUN_VALUE_FLAGS:
+            idx += 2
+            continue
+        if token.startswith("-"):
+            idx += 1
+            continue
+        return False
+    return False
+
+
 def _classify_shebang_line(first_line: str) -> str | None:
     """Resolve a ``#!`` shebang line to a supported :class:`Skill` script type."""
-    if not first_line.startswith("#!"):
+    if not first_line.startswith("#!") or len(first_line) > _MAX_SHEBANG_CHARS:
         return None
     try:
         tokens = shlex.split(first_line[2:])
@@ -91,7 +145,7 @@ def _classify_shebang_line(first_line: str) -> str | None:
         interpreter = Path(args[command]).name.lower()
         args = args[command + 1 :]
 
-    if interpreter == "uv" and args[:2] == ["run", "--script"]:
+    if interpreter == "uv" and _is_uv_script_invocation(args):
         return "python"
 
     for pattern, script_type in _SHEBANG_SCRIPT_PATTERNS:
@@ -140,11 +194,13 @@ def _classify_extensionless_script(
     if content is not None:
         if not content:
             return file_type
-        first_line = content.splitlines()[0]
+        prefix = content[: _MAX_SHEBANG_CHARS + 1]
+        nl = prefix.find("\n")
+        first_line = (prefix[:nl] if nl != -1 else prefix).rstrip("\r")
     else:
         try:
             with path.open("rb") as handle:
-                raw_line = handle.readline(512)
+                raw_line = handle.readline(_MAX_SHEBANG_CHARS + 2)
             if not raw_line or b"\x00" in raw_line:
                 return file_type
             first_line = raw_line.decode("utf-8-sig").rstrip("\r\n")
