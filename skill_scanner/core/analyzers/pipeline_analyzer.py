@@ -81,7 +81,9 @@ class PipelineChain:
 
 
 _SHELL_CODE_BLOCK_PATTERN = re.compile(
-    r"```(?:bash|sh|shell|zsh|powershell|pwsh|ps1)?[ \t]*\r?\n(.*?)```",
+    # CommonMark fenced code blocks use either backticks or tildes, so both fence
+    # styles are extracted. The closing fence must repeat the opening fence character.
+    r"(?P<fence>```|~~~)(?:bash|sh|shell|zsh|powershell|pwsh|ps1)?[ \t]*\r?\n(?P<body>.*?)(?P=fence)",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -335,7 +337,10 @@ class PipelineAnalyzer(BaseAnalyzer):
 
         for pattern in _PIPELINE_PATTERNS:
             for match in pattern.finditer(content):
-                raw = match.group(1) if match.lastindex else match.group(0)
+                if pattern is _SHELL_CODE_BLOCK_PATTERN:
+                    raw = match.group("body")
+                else:
+                    raw = match.group(1) if match.lastindex else match.group(0)
                 # Split into individual lines for multi-line blocks
                 for line_num, line in enumerate(raw.split("\n"), 1):
                     line = line.strip()
@@ -1710,7 +1715,7 @@ class PipelineAnalyzer(BaseAnalyzer):
 
         # Extract from SKILL.md instruction body
         for match in code_block_re.finditer(skill.instruction_body):
-            block = match.group(1)
+            block = match.group("body")
             line_num = skill.instruction_body[: match.start()].count("\n") + 1
             blocks.append(("SKILL.md", block, line_num))
 
@@ -1723,7 +1728,7 @@ class PipelineAnalyzer(BaseAnalyzer):
                 blocks.append((sf.relative_path, content, 1))
             elif sf.file_type == "markdown":
                 for match in code_block_re.finditer(content):
-                    block = match.group(1)
+                    block = match.group("body")
                     line_num = content[: match.start()].count("\n") + 1
                     blocks.append((sf.relative_path, block, line_num))
 
