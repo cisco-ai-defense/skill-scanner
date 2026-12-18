@@ -621,6 +621,43 @@ class TestReportHasFindingsAtOrAbove:
         assert _report_has_findings_at_or_above(report, "info") is False
 
 
+class TestFailGateAnalyzerFailures:
+    _FAILED = [{"analyzer": "llm_analyzer", "error": "HTTP 500"}]
+
+    def _result(self, analyzers_failed=None):
+        return ScanResult(
+            skill_name="note-formatter",
+            skill_directory="/tmp/note-formatter",
+            findings=[],
+            analyzers_failed=list(analyzers_failed or []),
+        )
+
+    def test_single_result_with_failed_analyzer_fails_gate(self):
+        from skill_scanner.cli.cli import _result_fails_gate
+
+        assert _result_fails_gate(self._result(self._FAILED), "high") is True
+
+    def test_single_clean_result_passes_gate(self):
+        from skill_scanner.cli.cli import _result_fails_gate
+
+        assert _result_fails_gate(self._result(), "high") is False
+
+    def test_report_with_failed_analyzer_fails_gate(self):
+        from skill_scanner.cli.cli import _report_fails_gate
+
+        report = Report()
+        report.add_scan_result(self._result())
+        report.add_scan_result(self._result(self._FAILED))
+        assert _report_fails_gate(report, "high") is True
+
+    def test_report_without_failures_passes_gate(self):
+        from skill_scanner.cli.cli import _report_fails_gate
+
+        report = Report()
+        report.add_scan_result(self._result())
+        assert _report_fails_gate(report, "high") is False
+
+
 class TestResolveFailSeverity:
     def test_fail_on_severity_takes_precedence(self):
         from types import SimpleNamespace
