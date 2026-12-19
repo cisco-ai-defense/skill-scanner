@@ -302,3 +302,19 @@ def test_frontmatter_only_skill_md_still_scans_the_description(tmp_path: Path) -
     by_rule = {f.rule_id: f for f in StaticAnalyzer().analyze(skill)}
     assert "YARA_prompt_injection_generic" in by_rule
     assert by_rule["ACTIVE_SENSITIVE_EXFILTRATION"].line_number == 3
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_lenient_comment_only_frontmatter_without_body_is_scanned(tmp_path: Path, newline: str) -> None:
+    # Comment-only YAML parses to empty metadata, so requiring metadata left the offset
+    # at 0 in lenient mode and the frontmatter comment was never scanned.
+    text = f"---\n# {PAYLOAD}\n---\n".replace("\n", newline)
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_bytes(text.encode("utf-8"))
+
+    skill = SkillLoader().load_skill(skill_dir, lenient=True)
+    assert skill.instruction_body_line_offset == 3
+    by_rule = {f.rule_id: f for f in StaticAnalyzer().analyze(skill)}
+    assert "YARA_prompt_injection_generic" in by_rule
+    assert by_rule["YARA_prompt_injection_generic"].line_number == 2

@@ -358,7 +358,7 @@ class SkillLoader:
         if body and trimmed_source.endswith(body):
             body_start = len(trimmed_source) - len(body)
             body_line_offset = trimmed_source.count("\n", 0, body_start)
-        elif not body and metadata and trimmed_source.lstrip().startswith("---"):
+        elif not body and trimmed_source.lstrip().startswith("---"):
             # A SKILL.md with frontmatter and no body: every line is frontmatter.
             body_line_offset = trimmed_source.count("\n") + 1
         else:
