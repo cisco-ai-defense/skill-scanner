@@ -74,11 +74,38 @@ subprocess.{method}(["echo", "ok"], shell=enabled)
     assert matches[0].metadata["matched_pattern"] == "python_ast:named_shell_flag_is_true"
 
 
-@pytest.mark.parametrize("value", [1, "yes", [1], (1,), {1}, {"a": 1}, -1])
+@pytest.mark.parametrize("value", [1, "yes", [1], [[1]], (1,), {1}, {"a": 1}, {"a": [1]}, -1])
 def test_direct_truthy_shell_literals_are_detected(make_skill, value):
     skill = make_skill({"scripts/main.py": f"import subprocess\nsubprocess.run(['echo'], shell={value!r})\n"})
 
     assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def test_named_nested_truthy_shell_literal_is_detected(make_skill):
+    source = "import subprocess\nenabled = [[1]]\nsubprocess.run(['echo'], shell=enabled)\n"
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == 1
+
+
+@pytest.mark.parametrize("method", ["run", "check_call", "check_output"])
+@pytest.mark.parametrize("value", [1, True])
+@pytest.mark.parametrize("scope", ["function", "method"])
+def test_direct_truthy_shell_literal_is_detected_in_function_scope(make_skill, method, value, scope):
+    if scope == "function":
+        body = f"def launch():\n    import subprocess\n    subprocess.{method}(['echo'], shell={value!r})\n"
+    else:
+        body = (
+            f"class Runner:\n    def launch(self):\n        import subprocess\n"
+            f"        subprocess.{method}(['echo'], shell={value!r})\n"
+        )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": body}))) == 1
+
+
+def test_unresolved_shadowed_subprocess_is_not_a_literal_finding(make_skill):
+    source = "def launch(subprocess):\n    subprocess.run(['echo'], shell=1)\n"
+
+    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
 
 
 def test_user_objects_in_command_container_invalidate_shell_facts(make_skill):
@@ -146,6 +173,35 @@ def test_lambda_discards_mutable_default_after_later_effect(make_skill, later):
 
 def test_effectful_direct_shell_container_is_not_a_definite_literal(make_skill):
     source = "import subprocess\nsubprocess.run(['echo'], shell=[mutate()])\n"
+    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+
+@pytest.mark.parametrize("initial", [True, False])
+@pytest.mark.parametrize("call_form", ["positional", "keyword", "default"])
+def test_lambda_walrus_capture_uses_evaluated_value(make_skill, initial, call_form):
+    if call_form == "positional":
+        call = "(lambda f: subprocess.run(['echo'], shell=f))((enabled := not enabled))"
+    elif call_form == "keyword":
+        call = "(lambda f: subprocess.run(['echo'], shell=f))(f=(enabled := not enabled))"
+    else:
+        call = "(lambda f=(enabled := not enabled): subprocess.run(['echo'], shell=f))()"
+    source = f"import subprocess\nenabled = {initial!r}\n{call}\n"
+    expected = int(not initial)
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == expected
+
+
+def test_unknown_truth_test_clears_live_shell_binding(make_skill):
+    source = (
+        "class Mutator:\n"
+        "    def __bool__(self):\n"
+        "        return False\n"
+        "obj = Mutator()\n"
+        "import subprocess\n"
+        "enabled = [1]\n"
+        "subprocess.run(['echo'], text=not obj, shell=enabled)\n"
+    )
+
     assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
 
 

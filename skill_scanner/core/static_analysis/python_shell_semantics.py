@@ -480,6 +480,30 @@ def _truth_binding(expression: ast.expr, bindings: dict[str, _TruthBinding]) -> 
     evaluated or treated as a guaranteed value.
     """
 
+    def resolve_literal(node: ast.expr, depth: int) -> _TruthBinding | None:
+        if depth > MAX_PYTHON_SHELL_SCOPE_DEPTH:
+            return None
+        if isinstance(node, ast.Constant):
+            value = node.value
+            if value is None or value is Ellipsis or type(value) in {bool, bytes, complex, float, int, str}:
+                return _TruthBinding(bool(value), type(value) is bool)
+            return None
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            if any(isinstance(element, ast.Starred) for element in node.elts):
+                return None
+            if isinstance(node, ast.Set) and not all(_has_inert_literal_hash(element) for element in node.elts):
+                return None
+            if any(resolve_literal(element, depth + 1) is None for element in node.elts):
+                return None
+            return _TruthBinding(bool(node.elts), False, isinstance(node, (ast.List, ast.Set)))
+        if isinstance(node, ast.Dict):
+            if not all(key is not None and _has_inert_literal_hash(key) for key in node.keys):
+                return None
+            if any(resolve_literal(value, depth + 1) is None for value in node.values):
+                return None
+            return _TruthBinding(bool(node.keys), False, True)
+        return None
+
     negated = False
     negation_nodes = 0
     while isinstance(expression, ast.UnaryOp) and isinstance(expression.op, ast.Not):
@@ -489,14 +513,7 @@ def _truth_binding(expression: ast.expr, bindings: dict[str, _TruthBinding]) -> 
             return None
         expression = expression.operand
 
-    result: _TruthBinding | None
-    if isinstance(expression, ast.Constant):
-        value = expression.value
-        if value is None or value is Ellipsis or type(value) in {bool, bytes, complex, float, int, str}:
-            result = _TruthBinding(bool(value), type(value) is bool)
-        else:
-            return None
-    elif isinstance(expression, ast.Name):
+    if isinstance(expression, ast.Name):
         result = bindings.get(expression.id)
     elif isinstance(expression, ast.UnaryOp) and isinstance(expression.op, (ast.UAdd, ast.USub)):
         numeric_operand = expression.operand
@@ -504,18 +521,8 @@ def _truth_binding(expression: ast.expr, bindings: dict[str, _TruthBinding]) -> 
             result = _TruthBinding(bool(numeric_operand.value), False)
         else:
             return None
-    elif isinstance(expression, (ast.List, ast.Tuple, ast.Set)):
-        if not all(isinstance(element, ast.Constant) for element in expression.elts):
-            return None
-        result = _TruthBinding(bool(expression.elts), False, not isinstance(expression, ast.Tuple))
-    elif isinstance(expression, ast.Dict):
-        if not all(key is not None and _has_inert_literal_hash(key) for key in expression.keys):
-            return None
-        if not all(isinstance(value, ast.Constant) for value in expression.values):
-            return None
-        result = _TruthBinding(bool(expression.keys), False, True)
     else:
-        return None
+        result = resolve_literal(expression, 0)
 
     if result is None:
         return None
@@ -2835,7 +2842,10 @@ class _StraightLineShellScanner:
         if isinstance(expression, ast.UnaryOp) and isinstance(expression.op, ast.Not):
             truth = self._known_truth(expression, state.bool_bindings)
             operand_is_safe = scan(expression.operand)
-            return truth is not None and operand_is_safe
+            if truth is None:
+                self._clear_expression_facts(state)
+                return False
+            return operand_is_safe
         if isinstance(expression, ast.UnaryOp) and isinstance(expression.op, (ast.UAdd, ast.USub)):
             if isinstance(expression.operand, ast.Constant) and type(expression.operand.value) in {
                 bool,
@@ -2876,10 +2886,16 @@ class _StraightLineShellScanner:
                 if not is_safe:
                     captures[value] = (None, None, effect_epoch)
                     return
-                captured_expression = value.value if isinstance(value, ast.NamedExpr) else value
+                if isinstance(value, ast.NamedExpr) and isinstance(value.target, ast.Name):
+                    captures[value] = (
+                        state.bool_bindings.get(value.target.id),
+                        state.identities.get(value.target.id),
+                        effect_epoch,
+                    )
+                    return
                 captures[value] = (
-                    _truth_binding(captured_expression, state.bool_bindings),
-                    self._resolve_identity(captured_expression, state.identities),
+                    _truth_binding(value, state.bool_bindings),
+                    self._resolve_identity(value, state.identities),
                     effect_epoch,
                 )
 
