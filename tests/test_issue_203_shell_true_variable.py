@@ -3,6 +3,9 @@
 
 """Regression tests for named ``shell=True`` propagation (issue #203)."""
 
+import json
+import os
+import subprocess
 import sys
 
 import pytest
@@ -49,6 +52,134 @@ result = subprocess.run(
     assert matches[0].metadata["matched_pattern"] == "python_ast:named_shell_flag_is_true"
     assert matches[0].metadata["signature_context"] == "code"
     assert matches[0].metadata["signature_polarity"] == "active"
+
+
+@pytest.mark.parametrize("method", ["run", "check_call", "check_output"])
+@pytest.mark.parametrize("value", [1, "yes", [1], (1,), {1}, {"a": 1}, -1])
+def test_truthy_shell_flag_is_detected_for_supported_subprocess_methods(make_skill, method, value):
+    skill = make_skill(
+        {
+            "scripts/main.py": f"""
+import subprocess
+
+enabled = {value!r}
+subprocess.{method}(["echo", "ok"], shell=enabled)
+"""
+        }
+    )
+
+    matches = _matches(StaticAnalyzer(use_yara=False), skill)
+
+    assert len(matches) == 1
+    assert matches[0].metadata["matched_pattern"] == "python_ast:named_shell_flag_is_true"
+
+
+@pytest.mark.parametrize("value", [1, "yes", [1], (1,), {1}, {"a": 1}, -1])
+def test_direct_truthy_shell_literals_are_detected(make_skill, value):
+    skill = make_skill({"scripts/main.py": f"import subprocess\nsubprocess.run(['echo'], shell={value!r})\n"})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def test_user_objects_in_command_container_invalidate_shell_facts(make_skill):
+    skill = make_skill(
+        {
+            "scripts/main.py": "import subprocess\nenabled = True\ncommand = [path_obj]\n"
+            "subprocess.run(command)\nsubprocess.run(['echo'], shell=enabled)\n"
+        }
+    )
+
+    assert not _matches(StaticAnalyzer(use_yara=False), skill)
+
+
+def test_truthy_non_boolean_is_not_a_true_match_singleton(make_skill):
+    skill = make_skill(
+        {
+            "scripts/main.py": "import subprocess\nenabled = 1\nmatch enabled:\n"
+            "    case True:\n        subprocess.run(['echo'], shell=enabled)\n    case _:\n        pass\n"
+        }
+    )
+
+    assert not _matches(StaticAnalyzer(use_yara=False), skill)
+
+
+@pytest.mark.parametrize(
+    ("initial", "later", "expected"),
+    [
+        ("[1]", "enabled.clear()", 0),
+        ("{1}", "enabled.clear()", 0),
+        ("{'a': 1}", "enabled.clear()", 0),
+        ("[1]", "(enabled := [])", 1),
+        ("1", "(enabled := 0)", 1),
+        ("[1]", "mutate()", 0),
+    ],
+)
+def test_captured_shell_value_respects_later_keyword_effects(make_skill, initial, later, expected):
+    source = f"import subprocess\nenabled = {initial}\nsubprocess.run(['echo'], shell=enabled, cwd={later})\n"
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == expected
+
+
+@pytest.mark.parametrize(
+    ("initial", "later", "expected"),
+    [("1", "0", 1), ("0", "1", 0)],
+)
+@pytest.mark.parametrize("parameter", ["default", "positional", "keyword"])
+def test_lambda_captures_values_before_later_rebinding(make_skill, initial, later, expected, parameter):
+    body = "subprocess.run(['echo'], shell=f)"
+    if parameter == "default":
+        call = f"(lambda f=enabled, g=0: {body})(g=(enabled := {later}))"
+    elif parameter == "positional":
+        call = f"(lambda f, g: {body})(enabled, (enabled := {later}))"
+    else:
+        call = f"(lambda f, g: {body})(f=enabled, g=(enabled := {later}))"
+    source = f"import subprocess\nenabled = {initial}\n{call}\n"
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == expected
+
+
+@pytest.mark.parametrize("later", ["enabled.clear()", "mutate()"])
+def test_lambda_discards_mutable_default_after_later_effect(make_skill, later):
+    source = (
+        f"import subprocess\nenabled = [1]\n(lambda f=enabled, g=0: subprocess.run(['echo'], shell=f))(g={later})\n"
+    )
+    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+
+def test_effectful_direct_shell_container_is_not_a_definite_literal(make_skill):
+    source = "import subprocess\nsubprocess.run(['echo'], shell=[mutate()])\n"
+    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+
+def test_cli_rejects_a_truthy_named_shell_flag(tmp_path):
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: shell-test\ndescription: A shell test.\n---\n# Shell test\n", encoding="utf-8"
+    )
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "main.py").write_text(
+        "import subprocess\nenabled = 1\nsubprocess.run(['echo'], shell=enabled)\n", encoding="utf-8"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "skill_scanner.cli.cli",
+            "scan",
+            str(tmp_path),
+            "--format",
+            "json",
+            "--fail-on-findings",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+    )
+
+    assert result.returncode == 1, result.stderr
+    report = json.loads(result.stdout)
+    assert report["is_safe"] is False
+    assert any(finding["rule_id"] == _RULE_ID and finding["severity"] == "HIGH" for finding in report["findings"])
 
 
 def test_named_flag_retains_literal_rule_identity(make_skill):
@@ -128,8 +259,7 @@ subprocess.run(command, shell=enabled)
     "body",
     [
         "enabled = False",
-        "enabled = 1",
-        'enabled = "True"',
+        "enabled = []",
         "enabled = None",
         "other = True",
         "enabled = True\nenabled = unknown",
