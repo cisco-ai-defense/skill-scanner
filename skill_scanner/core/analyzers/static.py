@@ -3998,17 +3998,41 @@ class StaticAnalyzer(BaseAnalyzer):
 
         return False
 
-    def _socket_call_can_contact_remote(self, node: ast.Call) -> bool:
+    @classmethod
+    def _socket_object_names(cls, tree: ast.AST) -> set[str]:
+        """Return local names bound to a ``socket.socket(...)`` instance."""
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                value, targets = node.value, node.targets
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+                value, targets = node.value, [node.target]
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if (
+                        isinstance(item.context_expr, ast.Call)
+                        and cls._attribute_path(item.context_expr.func) == "socket.socket"
+                        and isinstance(item.optional_vars, ast.Name)
+                    ):
+                        names.add(item.optional_vars.id)
+                continue
+            else:
+                continue
+            if isinstance(value, ast.Call) and cls._attribute_path(value.func) == "socket.socket":
+                names.update(target.id for target in targets if isinstance(target, ast.Name))
+        return names
+
+    @classmethod
+    def _socket_call_can_contact_remote(cls, node: ast.Call, socket_names: frozenset[str] = frozenset()) -> bool:
         """Classify one supported socket call using its own target argument."""
-        call_path = self._attribute_path(node.func)
-        if (
-            call_path is None
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "connect"
-            and isinstance(node.func.value, ast.Call)
-            and self._attribute_path(node.func.value.func) == "socket.socket"
-        ):
-            call_path = "socket.socket.connect"
+        call_path = cls._attribute_path(node.func)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex"}:
+            receiver = node.func.value
+            if (isinstance(receiver, ast.Call) and cls._attribute_path(receiver.func) == "socket.socket") or (
+                isinstance(receiver, ast.Name) and receiver.id in socket_names
+            ):
+                # ``socket.socket().connect(...)`` or ``s = socket.socket(); s.connect(...)``
+                call_path = "socket.socket.connect"
 
         target_apis = {
             "socket.connect",
@@ -4028,9 +4052,10 @@ class StaticAnalyzer(BaseAnalyzer):
             return False
 
         target = node.args[0] if node.args else None
-        return not self._socket_target_is_local(target)
+        return not cls._socket_target_is_local(target)
 
-    def _content_uses_external_socket_api(self, content: str) -> bool:
+    @classmethod
+    def _content_uses_external_socket_api(cls, content: str) -> bool:
         """Return whether any individual socket call can contact a remote host."""
         try:
             tree = ast.parse(content)
@@ -4044,7 +4069,12 @@ class StaticAnalyzer(BaseAnalyzer):
                 or re.search(r"socket\.socket\s*\([^)]*\)\.connect\s*\(", content)
             )
 
-        return any(self._socket_call_can_contact_remote(node) for node in ast.walk(tree) if isinstance(node, ast.Call))
+        socket_names = frozenset(cls._socket_object_names(tree))
+        return any(
+            cls._socket_call_can_contact_remote(node, socket_names)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+        )
 
     @staticmethod
     def _decode_obfuscated_unicode_with_provenance(text: str) -> _DecodedUnicodeText:
