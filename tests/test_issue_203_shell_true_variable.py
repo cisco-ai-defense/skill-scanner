@@ -74,7 +74,10 @@ subprocess.{method}(["echo", "ok"], shell=enabled)
     assert matches[0].metadata["matched_pattern"] == "python_ast:named_shell_flag_is_true"
 
 
-@pytest.mark.parametrize("value", [1, "yes", [1], [[1]], (1,), {1}, {"a": 1}, {"a": [1]}, -1])
+@pytest.mark.parametrize(
+    "value",
+    [1, "yes", [1], [[1]], [-1], (1,), (-1,), {1}, {-1}, {"a": 1}, {"a": [1]}, {"a": -1}, -1],
+)
 def test_direct_truthy_shell_literals_are_detected(make_skill, value):
     skill = make_skill({"scripts/main.py": f"import subprocess\nsubprocess.run(['echo'], shell={value!r})\n"})
 
@@ -83,6 +86,13 @@ def test_direct_truthy_shell_literals_are_detected(make_skill, value):
 
 def test_named_nested_truthy_shell_literal_is_detected(make_skill):
     source = "import subprocess\nenabled = [[1]]\nsubprocess.run(['echo'], shell=enabled)\n"
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == 1
+
+
+@pytest.mark.parametrize("value", ["[-1]", "(-1,)", "{-1}", "{'a': -1}"])
+def test_named_signed_nested_truthy_shell_literal_is_detected(make_skill, value):
+    source = f"import subprocess\nenabled = {value}\nsubprocess.run(['echo'], shell=enabled)\n"
 
     assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == 1
 

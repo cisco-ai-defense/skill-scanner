@@ -488,6 +488,11 @@ def _truth_binding(expression: ast.expr, bindings: dict[str, _TruthBinding]) -> 
             if value is None or value is Ellipsis or type(value) in {bool, bytes, complex, float, int, str}:
                 return _TruthBinding(bool(value), type(value) is bool)
             return None
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            operand = node.operand
+            if isinstance(operand, ast.Constant) and type(operand.value) in {bool, complex, float, int}:
+                return _TruthBinding(bool(operand.value), False)
+            return None
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             if any(isinstance(element, ast.Starred) for element in node.elts):
                 return None
@@ -759,14 +764,21 @@ def _literal_base64_decode_completes(expression: ast.expr, state: _DynamicExecSt
 def _has_inert_literal_hash(expression: ast.expr) -> bool:
     """Return whether hashing this literal cannot dispatch user code."""
 
-    return isinstance(expression, ast.Constant) and type(expression.value) in (
-        bool,
-        bytes,
-        complex,
-        float,
-        int,
-        str,
-        type(None),
+    if isinstance(expression, ast.Constant):
+        return type(expression.value) in (
+            bool,
+            bytes,
+            complex,
+            float,
+            int,
+            str,
+            type(None),
+        )
+    return (
+        isinstance(expression, ast.UnaryOp)
+        and isinstance(expression.op, (ast.UAdd, ast.USub))
+        and isinstance(expression.operand, ast.Constant)
+        and type(expression.operand.value) in {bool, complex, float, int}
     )
 
 
