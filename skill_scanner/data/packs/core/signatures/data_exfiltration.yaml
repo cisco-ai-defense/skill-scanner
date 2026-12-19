@@ -39,6 +39,8 @@
   patterns:
     - "socket\\.socket\\s*\\([^)]*\\)\\.connect\\s*\\(\\s*(?![\\(\\[]\\s*['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"])"
     - "socket\\.create_connection\\s*\\(\\s*(?![\\(\\[]\\s*['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"])"
+    # Socket bound to a variable first: s = socket.socket(); s.connect(("host", 80))
+    - "\\b[A-Za-z_]\\w*\\.connect(?:_ex)?\\s*\\(\\s*[\\(\\[]\\s*(?!['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"])"
     # Resolver APIs issue external DNS lookups without an explicit socket connect.
     - "socket\\.getaddrinfo\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"
     - "socket\\.gethostbyname_ex\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"

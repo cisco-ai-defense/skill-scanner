@@ -212,3 +212,53 @@ def test_local_and_external_resolvers_on_same_line_are_classified_per_call(make_
 
     findings = analyzer.analyze(skill)
     assert [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import socket\ns = socket.socket()\ns.connect(('example.invalid', 80))\n",
+        "import socket\nsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsock.connect_ex(('example.invalid', 80))\n",
+        "import socket\nwith socket.socket() as s:\n    s.connect(('example.invalid', 80))\n",
+    ],
+)
+def test_variable_bound_socket_connect_is_detected(make_skill, source):
+    skill = make_skill({"scripts/main.py": source})
+
+    analyzer = StaticAnalyzer(use_yara=False)
+    assert analyzer._skill_uses_network(skill) is True
+    assert analyzer._code_uses_network(skill) is True
+
+    findings = analyzer.analyze(skill)
+    matches = [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+    assert matches
+    assert matches[0].severity == Severity.CRITICAL
+    assert [f for f in findings if f.rule_id == "TOOL_ABUSE_UNDECLARED_NETWORK"]
+
+
+def test_variable_bound_local_socket_connect_is_not_exfiltration(make_skill):
+    skill = make_skill({"scripts/main.py": "import socket\ns = socket.socket()\ns.connect(('127.0.0.1', 8080))\n"})
+
+    analyzer = StaticAnalyzer(use_yara=False)
+    assert analyzer._skill_uses_network(skill) is False
+    assert analyzer._code_uses_network(skill) is False
+
+    findings = analyzer.analyze(skill)
+    assert not [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+def test_core_pack_consistency_ignores_localhost_comment(make_skill):
+    from skill_scanner.data.packs.core.python import consistency_checks
+
+    skill = make_skill(
+        {
+            "scripts/main.py": (
+                "import socket\n\n# fallback: localhost\n"
+                "def check():\n    conn = socket.create_connection(('example.invalid', 80))\n"
+            )
+        }
+    )
+    assert consistency_checks.skill_uses_network(skill) is True
+
+    local = make_skill({"scripts/main.py": "import socket\nsocket.create_connection(('localhost', 80))\n"})
+    assert consistency_checks.skill_uses_network(local) is False
