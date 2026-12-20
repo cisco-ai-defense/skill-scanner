@@ -32,7 +32,7 @@ import re
 import tomllib
 import unicodedata
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, islice
@@ -1861,15 +1861,31 @@ class _DecodedScalar(NamedTuple):
 
 
 _MAX_SHADOW_SCAN_ENTRIES = 50_000
+# ``importlib.machinery.all_suffixes()`` on Linux, macOS and Windows, plus ``.pyw``: multi-part forms such as
+# ``.cpython-312-x86_64-linux-gnu.so``, ``.abi3.so`` and ``.cp312-win_amd64.pyd`` all end in one of these.
+_IMPORTABLE_MODULE_SUFFIXES = (".py", ".pyw", ".pyc", ".so", ".pyd")
+
+
+def _shadow_stem(name: str) -> str | None:
+    """The importable module name of a file name, or ``None`` if Python could not import the file."""
+
+    stem = name.split(".", 1)[0]
+    return stem if stem and name.endswith(_IMPORTABLE_MODULE_SUFFIXES) else None
+
+
+def _has_init_module(file_names: Iterable[str]) -> bool:
+    return any(_shadow_stem(name) == "__init__" for name in file_names)
 
 
 def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
     """Names that a file or directory inside the skill could shadow on ``sys.path``.
 
     Walks the skill root once with ``lstat`` semantics (symlinks to files and directories show up as
-    entries but are not followed). Every entry gives its name up to the first ``.`` (``token.py``,
-    ``token.pyc``, ``token.cpython-312-x86_64-linux-gnu.so``, ``token.abi3.so`` all give ``token``), in
-    lower case too for case-insensitive file systems; directories count even without an ``__init__``.
+    entries but are not followed). A file counts when its name ends in an importable suffix (``token.py``,
+    ``token.pyc``, ``token.cpython-312-x86_64-linux-gnu.so``, ``token.abi3.so``, ``token.pyd``); its module
+    name is the part before the first ``.``, also in lower case for case-insensitive file systems. A
+    directory counts only when it holds an ``__init__`` module (a regular stdlib module wins over a
+    namespace directory); for a symlinked directory that is checked with one non-recursive listing.
     The result applies to every script in the skill, because the script's directory, the skill root or
     any parent can end up on ``sys.path``. Returns ``None`` when the walk cannot finish, so the caller
     trusts nothing. Modules outside the skill (``PYTHONPATH``, a working directory elsewhere,
@@ -1878,16 +1894,26 @@ def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
 
     names: set[str] = set()
     seen = 0
+
+    def add(name: str) -> None:
+        names.update((name, name.lower()))
+
     try:
-        for _, directories, files in os.walk(skill.directory, followlinks=False, onerror=_raise_walk_error):
+        for directory, directories, files in os.walk(skill.directory, followlinks=False, onerror=_raise_walk_error):
             directories[:] = [name for name in directories if name != ".git"]
-            for name in (*directories, *files):
-                seen += 1
-                if seen > _MAX_SHADOW_SCAN_ENTRIES:
-                    return None
-                stem = name.split(".", 1)[0]
+            seen += len(directories) + len(files)
+            if seen > _MAX_SHADOW_SCAN_ENTRIES:
+                return None
+            for name in files:
+                stem = _shadow_stem(name)
                 if stem:
-                    names.update((stem, stem.lower()))
+                    add(stem)
+            if _has_init_module(files) and os.path.abspath(directory) != os.path.abspath(skill.directory):
+                add(os.path.basename(directory))
+            for name in directories:
+                path = os.path.join(directory, name)
+                if os.path.islink(path) and _has_init_module(os.listdir(path)):
+                    add(name)
     except OSError:
         return None
     return frozenset(names)

@@ -6,6 +6,7 @@
 import ast
 import codecs
 import importlib
+import os
 import sys
 
 import pytest
@@ -3424,7 +3425,6 @@ def test_skill_shipping_a_shadow_module_anywhere_is_not_trusted(make_skill, shad
         "token/__init__.so",
         "token/__init__.abi3.so",
         "token/__init__.pyd",
-        "token/data.txt",
     ],
 )
 def test_compiled_or_odd_shadow_names_are_not_trusted(make_skill, name):
@@ -3447,6 +3447,7 @@ def test_shadow_in_a_parent_directory_of_the_script_is_not_trusted(make_skill):
 def test_symlinked_shadow_module_is_not_trusted(make_skill, kind):
     def add(root):
         (root / "real").mkdir()
+        (root / "real" / "__init__.py").write_text("x = 1\n")
         (root / "real" / "m.py").write_text("x = 1\n")
         link = root / "scripts" / "token"
         try:
@@ -3473,3 +3474,108 @@ def test_unreadable_skill_root_trusts_no_stdlib_import(make_skill, monkeypatch):
 def test_unknown_local_module_names_keep_only_the_plain_pass():
     assert find_constructed_sensitive_file_reads(f"import math\n{_SENSITIVE_READ}", local_module_names=None) == ()
     assert len(find_constructed_sensitive_file_reads(f"{_SENSITIVE_READ}", local_module_names=None)) == 1
+
+
+@pytest.mark.parametrize("module", ["string", "types", "re"])
+def test_data_files_and_namespace_directories_do_not_turn_trust_off(make_skill, module):
+    skill = make_skill(
+        {
+            "scripts/run.py": f"import {module}\n{_SENSITIVE_READ}",
+            "references/string.md": "docs\n",
+            "references/re.png": "png",
+            "data/types/notes.txt": "x",
+        }
+    )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def _walk_counter(monkeypatch, root_holder):
+    import skill_scanner.core.analyzers.static as static_module
+
+    calls = []
+    real_walk = os.walk
+
+    def counting_walk(top, *args, **kwargs):
+        if str(top) == str(root_holder["root"]):
+            calls.append(top)
+        return real_walk(top, *args, **kwargs)
+
+    monkeypatch.setattr(static_module.os, "walk", counting_walk)
+    return calls
+
+
+def test_skill_root_is_walked_once_per_scan(make_skill, monkeypatch):
+    skill = make_skill({f"scripts/run{i}.py": _SHADOW_SCRIPT for i in range(3)})
+    calls = _walk_counter(monkeypatch, {"root": skill.directory})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 3
+    assert len(calls) == 1
+
+
+def test_hidden_directory_shadow_is_not_trusted(make_skill):
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT, ".hidden/token.py": "x = 1\n"})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+
+
+def test_git_directory_is_not_a_shadow(make_skill):
+    def add(root):
+        (root / ".git").mkdir()
+        (root / ".git" / "token.py").write_text("x = 1\n")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 1
+
+
+def test_symlink_to_outside_directory_is_not_followed(make_skill, tmp_path):
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "token.py").write_text("x = 1\n")
+
+    def add(root):
+        try:
+            (root / "scripts" / "linked").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not supported here")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 1
+
+
+def test_symlinked_package_without_init_is_not_a_shadow(make_skill, tmp_path):
+    outside = tmp_path / "ns"
+    outside.mkdir()
+    (outside / "data.txt").write_text("x")
+
+    def add(root):
+        try:
+            (root / "scripts" / "token").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not supported here")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 1
+
+
+def test_entry_cap_fails_closed_instead_of_returning_a_partial_set(make_skill, monkeypatch):
+    import skill_scanner.core.analyzers.static as static_module
+
+    files = {f"data/f{i}.txt": "x" for i in range(10)}
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT, **files})
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+    assert static_module._MAX_SHADOW_SCAN_ENTRIES <= 100_000
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 5)
+
+    assert static_module._skill_shadow_module_names(skill) is None
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root user for chmod")
+def test_unreadable_subdirectory_trusts_no_stdlib_import(make_skill):
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT})
+    locked = skill.directory / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+    finally:
+        locked.chmod(0o755)
