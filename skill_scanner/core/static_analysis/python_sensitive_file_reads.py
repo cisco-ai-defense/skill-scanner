@@ -147,7 +147,12 @@ def find_constructed_sensitive_file_reads(
     source: str,
     filename: str = "<unknown>",
 ) -> tuple[PythonSensitiveFileReadCandidate, ...]:
-    """Find bounded, positively resolved sensitive-path reads in Python source."""
+    """Find bounded, positively resolved sensitive-path reads in Python source.
+
+    Two passes run. The first treats every import the way the pass always has, so it never loses a
+    finding. When the module has a plain import of a reviewed stdlib module, a second pass trusts
+    those imports and may prove reads the first cannot; its findings are only added.
+    """
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_PATH_SOURCE_BYTES:
         return ()
@@ -157,6 +162,33 @@ def find_constructed_sensitive_file_reads(
         tree = ast.parse(source, filename=filename)
     except (MemoryError, RecursionError, SyntaxError, UnicodeError, ValueError):
         return ()
+    base = _scan_tree(source, filename, tree, trust_stdlib_imports=False)
+    if not any(isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node) for node in ast.walk(tree)):
+        return base
+    try:
+        trusted_tree = ast.parse(source, filename=filename)
+    except (MemoryError, RecursionError, SyntaxError, UnicodeError, ValueError):
+        return base
+    trusted = _scan_tree(source, filename, trusted_tree, trust_stdlib_imports=True)
+    seen = {(c.path, c.line_number, c.start_column, c.end_column) for c in base}
+    extra = [c for c in trusted if (c.path, c.line_number, c.start_column, c.end_column) not in seen]
+    if not extra:
+        return base
+    merged = sorted([*base, *extra], key=lambda c: (c.line_number, c.start_column, c.end_column, c.path))
+    return tuple(merged[:MAX_PYTHON_PATH_CANDIDATES])
+
+
+def _scan_tree(
+    source: str,
+    filename: str,
+    tree: ast.Module,
+    *,
+    trust_stdlib_imports: bool,
+) -> tuple[PythonSensitiveFileReadCandidate, ...]:
+    """Run one scan. Without ``trust_stdlib_imports`` the import handling is exactly the original."""
+
+    if trust_stdlib_imports:
+        _tag_trusted_stdlib_imports(tree)
     runtime_budget = _prepare_bounded_ast(tree)
     if runtime_budget is None or runtime_budget.is_exhausted():
         return ()
@@ -170,7 +202,6 @@ def find_constructed_sensitive_file_reads(
     except (MemoryError, OverflowError, RecursionError, SyntaxError, TypeError, ValueError):
         return ()
 
-    _mark_stores_after_trusted_stdlib_import(tree)
     scanner = _StraightLineSensitiveReadScanner(source, runtime_budget)
     scanner.scan(tree)
     if runtime_budget.is_exhausted():
@@ -1866,8 +1897,9 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
 # ``builtins``, ``os``, ``os.path``, ``json``, ``unittest.mock``, ``sys.meta_path``, ``sys.path_hooks`` and
 # ``os.environ`` unchanged.
 #
-# What the lists guarantee: ``import X`` does not raise on CPython 3.11 to 3.14 on Linux, macOS or Windows, even
-# when every optional extension module is missing, so the read after it still runs. The one assumption is a build
+# What the lists guarantee: ``import X`` neither raises nor emits a warning (so it also survives ``-W error``) on
+# CPython 3.11 to 3.14 on Linux, macOS or Windows, even when every optional extension module is missing, so the
+# read after it still runs. The one assumption is a build
 # with sockets (``_socket``; every Linux, macOS and Windows desktop build), which ``socket``, ``http.client``,
 # ``urllib.request`` and similar need. Names that can raise are in
 # ``_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES`` (top level; this is also where the optional-extension modules
@@ -1879,14 +1911,18 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
 #   Each name was imported with all of those set to ``None`` in ``sys.modules``, once keeping the built-in hash
 #   modules and once keeping only ``_hashlib`` (a real build has at least one hash backend); names that failed are
 #   out (for example ``ssl``, ``plistlib``, ``subprocess``, ``asyncio``);
-# - modules with a module-level platform ``raise`` (``asyncio.unix_events``).
+# - modules with a module-level platform ``raise`` (``asyncio.unix_events``), or that warn at import
+#   (``sre_compile``, ``sre_constants``, ``sre_parse``, and ``nturl2path`` on 3.14).
 #
 # A skill-local file named like a stdlib module (for example ``platform.py``) could run code at import time. The
 # existing trusted ``json``, ``os`` and ``unittest.mock`` imports have the same exposure.
 #
-# Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as attributes, so after the scanner has
-# executed one of these imports, later attribute or subscript stores count as possibly replacing ``open``; see
-# ``_mark_stores_after_trusted_stdlib_import``.
+# Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as attributes, so after one of these
+# imports has run, attribute and subscript stores count as possibly replacing ``open``; see
+# ``_mark_stores_after_trusted_stdlib_import``. That makes the trusting pass more cautious about stores than the
+# plain pass, which is why ``find_constructed_sensitive_file_reads`` runs both and returns the union: the plain
+# pass (no stdlib trust, no store tagging) gives exactly the original findings, and the trusting pass, run only
+# when the module has such an import, can only add findings.
 #
 # The top-level list is the intersection of the public names in ``sys.stdlib_module_names`` on 3.11 to 3.14 (the
 # versions pyproject supports), so results do not depend on the interpreter running the scanner. A test fails
@@ -1901,17 +1937,16 @@ _STDLIB_TOP_LEVEL_MODULES = frozenset(
         "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob",
         "graphlib", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "importlib", "inspect", "io",
         "ipaddress", "itertools", "json", "keyword", "linecache", "locale", "logging", "mailbox", "marshal",
-        "math", "mimetypes", "modulefinder", "multiprocessing", "netrc", "ntpath", "nturl2path", "numbers",
-        "opcode", "operator", "optparse", "os", "pathlib", "pdb", "pickle", "pickletools", "pkgutil",
-        "platform", "poplib", "posixpath", "pprint", "profile", "pstats", "py_compile", "pyclbr", "pydoc",
-        "pydoc_data", "queue", "quopri", "random", "re", "reprlib", "rlcompleter", "runpy", "sched",
-        "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket",
-        "socketserver", "sre_compile", "sre_constants", "sre_parse", "stat", "statistics", "string",
-        "stringprep", "struct", "symtable", "sys", "sysconfig", "tabnanny", "tarfile", "tempfile", "textwrap",
-        "this", "threading", "time", "timeit", "tkinter", "token", "tokenize", "tomllib", "trace",
-        "traceback", "tracemalloc", "turtle", "turtledemo", "types", "typing", "unicodedata", "unittest",
-        "urllib", "uuid", "venv", "warnings", "wave", "weakref", "wsgiref", "xml", "xmlrpc", "zipapp",
-        "zipfile", "zipimport", "zoneinfo",
+        "math", "mimetypes", "modulefinder", "multiprocessing", "netrc", "ntpath", "numbers", "opcode",
+        "operator", "optparse", "os", "pathlib", "pdb", "pickle", "pickletools", "pkgutil", "platform",
+        "poplib", "posixpath", "pprint", "profile", "pstats", "py_compile", "pyclbr", "pydoc", "pydoc_data",
+        "queue", "quopri", "random", "re", "reprlib", "rlcompleter", "runpy", "sched", "secrets", "select",
+        "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket", "socketserver",
+        "stat", "statistics", "string", "stringprep", "struct", "symtable", "sys", "sysconfig", "tabnanny",
+        "tarfile", "tempfile", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token",
+        "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "turtle", "turtledemo", "types", "typing",
+        "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave", "weakref", "wsgiref", "xml",
+        "xmlrpc", "zipapp", "zipfile", "zipimport", "zoneinfo",
     }
 )  # fmt: skip
 
@@ -1921,10 +1956,11 @@ _PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES = frozenset(
     {
         "aifc", "annotationlib", "asynchat", "asyncio", "asyncore", "audioop", "bz2", "cgi", "cgitb", "chunk",
         "compression", "crypt", "curses", "distutils", "fcntl", "grp", "gzip", "imaplib", "imghdr", "imp",
-        "lib2to3", "lzma", "mailcap", "mmap", "msilib", "msvcrt", "nis", "nntplib", "nt", "ossaudiodev",
-        "pipes", "plistlib", "posix", "pty", "pwd", "pyexpat", "readline", "resource", "smtpd", "sndhdr",
-        "spwd", "sqlite3", "ssl", "subprocess", "sunau", "syslog", "telnetlib", "termios", "tty", "uu",
-        "webbrowser", "winreg", "winsound", "xdrlib", "zlib",
+        "lib2to3", "lzma", "mailcap", "mmap", "msilib", "msvcrt", "nis", "nntplib", "nt", "nturl2path",
+        "ossaudiodev", "pipes", "plistlib", "posix", "pty", "pwd", "pyexpat", "readline", "resource", "smtpd",
+        "sndhdr", "spwd", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "subprocess",
+        "sunau", "syslog", "telnetlib", "termios", "tty", "uu", "webbrowser", "winreg", "winsound", "xdrlib",
+        "zlib",
     }
 )  # fmt: skip
 
@@ -1996,7 +2032,10 @@ _TRACKED_IMPORT_BINDING_NAMES = frozenset(
 )
 
 
-def _is_trusted_stdlib_import(node: ast.AST) -> bool:
+_TRUSTED_IMPORT_ATTR = "_skill_scanner_trusted_stdlib_import"
+
+
+def _is_trusted_stdlib_import_syntax(node: ast.AST) -> bool:
     """Recognize plain ``import X`` (or ``import X as Y``) of a trusted stdlib module.
 
     ``from M import name`` is deliberately not trusted: ``name`` can be missing (the
@@ -2012,6 +2051,21 @@ def _is_trusted_stdlib_import(node: ast.AST) -> bool:
             for imported in node.names
         )
     )
+
+
+def _is_trusted_stdlib_import(node: ast.AST) -> bool:
+    """Whether this import was tagged as trusted; only the second pass tags any."""
+
+    return isinstance(node, ast.Import) and getattr(node, _TRUSTED_IMPORT_ATTR, False)
+
+
+def _tag_trusted_stdlib_imports(tree: ast.Module) -> None:
+    """Switch on stdlib trust for one tree: tag trusted imports, then the stores that may follow them."""
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node):
+            setattr(node, _TRUSTED_IMPORT_ATTR, True)
+    _mark_stores_after_trusted_stdlib_import(tree)
 
 
 _AFTER_TRUSTED_IMPORT_ATTR = "_skill_scanner_after_trusted_stdlib_import"
@@ -2044,8 +2098,7 @@ def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
     imports carry on. A loop containing a trusted import is on from its first iteration.
     A function body can run later than the ``def``, after any import in the module, so
     every store inside a function, method or nested def is tagged when the module has a
-    trusted import anywhere. Stores before the first import, outside functions, behave as
-    they do on main.
+    trusted import anywhere. Stores before the first import, outside functions, are not tagged.
     """
 
     def tag(root: ast.AST, on: bool) -> None:

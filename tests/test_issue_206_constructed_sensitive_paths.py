@@ -3187,11 +3187,16 @@ open(path).read()
 
 
 def test_reviewed_stdlib_import_keeps_runtime_budget_trust_but_sys_and_importlib_clear_it():
-    trusted = sensitive_reads._prepare_bounded_ast(ast.parse("import math\nimport re as r\nimport urllib.request\n"))
+    def prepare(source):
+        tree = ast.parse(source)
+        sensitive_reads._tag_trusted_stdlib_imports(tree)
+        return sensitive_reads._prepare_bounded_ast(tree)
+
+    trusted = prepare("import math\nimport re as r\nimport urllib.request\n")
     assert trusted is not None
     assert trusted.patch_import_cache_trusted and trusted.json_import_cache_trusted
     for line in ("import sys", "import importlib"):
-        budget = sensitive_reads._prepare_bounded_ast(ast.parse(f"import math\n{line}\n"))
+        budget = prepare(f"import math\n{line}\n")
         assert budget is not None
         assert not budget.json_import_cache_trusted
         assert not budget.patch_import_cache_trusted
@@ -3244,27 +3249,6 @@ def test_plain_attribute_load_from_trusted_stdlib_import_still_reports(prefix):
     assert len(find_constructed_sensitive_file_reads(source)) == 1
 
 
-def test_attribute_store_without_newly_trusted_import_behaves_as_before():
-    source = f"import os\na = 1\na.y = 1\n{_SENSITIVE_READ}"
-
-    assert len(find_constructed_sensitive_file_reads(source)) == 1
-
-
-_PRE_IMPORT_STORE_CASES = [
-    # An import that has not executed yet must not turn earlier stores into hard stops.
-    "import os\nos.environ['A'] = '1'\ndef helper():\n    import re\n{read}",
-    "class A: pass\nA.x = 1\n{read}import math\n",
-    "import json\nd = {{}}\nd['k'] = 1\n{read}try:\n    import re\nexcept ImportError:\n    pass\n",
-]
-
-
-@pytest.mark.parametrize("template", _PRE_IMPORT_STORE_CASES)
-def test_store_before_any_executed_trusted_import_still_reports(template):
-    source = template.format(read=_SENSITIVE_READ)
-
-    assert len(find_constructed_sensitive_file_reads(source)) == 1
-
-
 @pytest.mark.parametrize(
     "source",
     [
@@ -3295,12 +3279,6 @@ def test_store_in_function_body_with_later_trusted_import_stays_unreported(sourc
     assert find_constructed_sensitive_file_reads(source) == ()
 
 
-def test_store_in_function_body_without_any_trusted_import_still_reports():
-    source = "def f():\n    obj.x = 1\n    path = '/etc/' + 'passwd'\n    return open(path)\n"
-
-    assert len(find_constructed_sensitive_file_reads(source)) == 1
-
-
 @pytest.mark.parametrize(
     "prefix",
     [
@@ -3308,6 +3286,8 @@ def test_store_in_function_body_without_any_trusted_import_still_reports():
         "try:\n    pass\nexcept Exception:\n    import re\nd = {}\nd['k'] = 1",
         "try:\n    pass\nfinally:\n    import re\nd = {}\nd['k'] = 1",
         "d = {}\nfor d['k'] in []:\n    import math",
+        "if c:\n    pass\nelse:\n    import math\nd = {}\nd['k'] = 1",
+        "try:\n    import math\nexcept [0 for x.y in []]:\n    pass",
         "import math\nmatch d:\n    case _ if [0 for x.y in []]:\n        pass",
     ],
 )
@@ -3326,3 +3306,38 @@ def test_pathologically_deep_tree_fails_closed_when_tagging_stores():
 
     store = next(n for n in ast.walk(tree) if isinstance(n, ast.Attribute))
     assert sensitive_reads._store_may_follow_trusted_import(store)
+
+
+_READ_IN_FUNCTION = "def g():\n    {store}\n    p = '/etc/' + 'passwd'\n    return open(p).read()\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # A trusted import elsewhere must never hide a read that the plain pass reports.
+        _READ_IN_FUNCTION.format(store="d = {}; d['a'] = 1") + "def h():\n    import math\n",
+        _READ_IN_FUNCTION.format(store="o.a = 1") + "def h():\n    import math\n",
+        "class C:\n    def m(self):\n        self.n = 1\n        p = '/etc/' + 'passwd'\n        return open(p).read()\n"
+        "def h():\n    import urllib.request\n",
+        "import os\n" + _READ_IN_FUNCTION.format(store="d = {}; d['a'] = 1") + "def h():\n    import math\n",
+        "import os\nos.environ['A'] = '1'\ndef helper():\n    import re\n" + _SENSITIVE_READ,
+        "class A: pass\nA.x = 1\n" + _SENSITIVE_READ + "import math\n",
+        "import json\nd = {}\nd['k'] = 1\n" + _SENSITIVE_READ + "try:\n    import re\nexcept ImportError:\n    pass\n",
+    ],
+)  # fmt: skip
+def test_trusted_import_elsewhere_never_hides_a_read_the_plain_pass_reports(source):
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+def test_result_is_the_plain_pass_findings_plus_trusted_ones_without_duplicates():
+    # The first read is found by both passes, the second only once ``import math`` is trusted.
+    source = "p = '/etc/' + 'passwd'\nopen(p)\nimport math\nq = '/etc/' + 'passwd'\nopen(q)\n"
+    result = find_constructed_sensitive_file_reads(source)
+
+    assert [(c.path, c.line_number) for c in result] == [("/etc/passwd", 2), ("/etc/passwd", 5)]
+
+
+@pytest.mark.parametrize("module", ["sre_compile", "sre_constants", "sre_parse", "nturl2path"])
+def test_stdlib_module_that_warns_on_import_stays_unreported(module):
+    # A DeprecationWarning is an exception under ``-W error``, so the read may never run.
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
