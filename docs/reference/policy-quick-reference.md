@@ -136,7 +136,7 @@ Each section below documents every field, its type, default, and what it affects
 | max_reference_depth | int | 5 | LAZY_LOAD_DEEP_NESTING |
 | max_name_length | int | 64 | MANIFEST_INVALID_NAME |
 | max_description_length | int | 1024 | MANIFEST_DESCRIPTION_TOO_LONG |
-| min_description_length | int | 20 | SOCIAL_ENG_VAGUE_DESCRIPTION |
+| min_description_length | int | 20 | SOCIAL_ENG_VAGUE_DESCRIPTION (East Asian wide letters such as CJK, kana and Hangul count as 3) |
 
 </details>
 

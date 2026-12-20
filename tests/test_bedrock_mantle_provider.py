@@ -25,9 +25,11 @@ adapter and gets its own client.
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -106,6 +108,67 @@ class TestCredentialsAndEndpoint:
     def test_base_url_follows_the_configured_region(self) -> None:
         config = ProviderConfig(model=MANTLE_MODEL, aws_region="eu-west-1")
         assert config.base_url == default_bedrock_mantle_base_url("eu-west-1")
+
+    def test_default_region_is_used_for_endpoint_and_signature(self, monkeypatch) -> None:
+        monkeypatch.delenv("AWS_REGION", raising=False)
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+        config = ProviderConfig(model=MANTLE_MODEL)
+        handler = _handler(config)
+        assert config.base_url == default_bedrock_mantle_base_url("eu-west-1")
+
+        with (
+            patch("botocore.session.Session") as session_type,
+            patch("botocore.auth.SigV4Auth") as signer_type,
+            patch("urllib.request.urlopen") as urlopen,
+        ):
+            session_type.return_value.get_credentials.return_value.get_frozen_credentials.return_value.token = None
+            urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(_payload()).encode()
+            handler._post_bedrock_mantle(b"{}")
+
+        request = urlopen.call_args.args[0]
+        signed = signer_type.return_value.add_auth.call_args.args[0]
+        assert request.full_url == signed.url == handler._bedrock_mantle_endpoint()
+        assert "bedrock-mantle.eu-west-1.api.aws" in request.full_url
+        assert signer_type.call_args.args[2] == "eu-west-1"
+
+    def test_base_url_uses_boto3_profile_region(self, monkeypatch, tmp_path) -> None:
+        pytest.importorskip("boto3")
+        config_file = tmp_path / "config"
+        config_file.write_text("[profile test-bedrock]\nregion = ap-southeast-2\n")
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+        monkeypatch.delenv("AWS_REGION", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+
+        config = ProviderConfig(model=MANTLE_MODEL, aws_profile="test-bedrock")
+
+        assert config.aws_region == "ap-southeast-2"
+        assert config.base_url == default_bedrock_mantle_base_url("ap-southeast-2")
+
+    def test_bad_profile_region_warns_without_exception_text(self, monkeypatch, caplog) -> None:
+        boto3 = pytest.importorskip("boto3")
+        monkeypatch.delenv("AWS_REGION", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+        with (
+            patch.object(boto3, "Session", side_effect=ValueError("private-profile-detail")),
+            caplog.at_level("WARNING", logger="skill_scanner.core.analyzers.llm_provider_config"),
+        ):
+            config = ProviderConfig(model=MANTLE_MODEL, aws_profile="bad-profile")
+
+        assert config.aws_region == "us-east-1"
+        assert config.base_url == default_bedrock_mantle_base_url("us-east-1")
+        assert "ValueError" in caplog.text and "using us-east-1" in caplog.text
+        assert "private-profile-detail" not in caplog.text
+
+    def test_region_assignment_updates_derived_url_only(self) -> None:
+        derived = _config()
+        custom = ProviderConfig(model=MANTLE_MODEL, base_url="https://example.invalid/openai/v1")
+
+        derived.aws_region = "ap-south-1"
+        custom.aws_region = "ap-south-1"
+
+        assert derived.base_url == default_bedrock_mantle_base_url("ap-south-1")
+        assert custom.base_url == "https://example.invalid/openai/v1"
 
     def test_explicit_base_url_is_preserved(self) -> None:
         config = ProviderConfig(model=MANTLE_MODEL, base_url="https://example.invalid/openai/v1")
@@ -199,6 +262,57 @@ class TestResponseHandling:
 
 
 class TestDispatch:
+    @pytest.mark.asyncio
+    async def test_mantle_retries_http_503(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+        monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        handler = _handler(max_retries=1, rate_limit_delay=0)
+        content = '{"overall_assessment":"safe","findings":[]}'
+        unavailable = HTTPError(
+            handler._bedrock_mantle_endpoint(), 503, "Service Unavailable", {}, BytesIO(b"unavailable")
+        )
+        success = BytesIO(json.dumps(_payload(content)).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=[unavailable, success]) as post:
+            result = await handler.make_request([{"role": "user", "content": "hi"}], context="ctx")
+
+        assert [call.args[0].get_method() for call in post.call_args_list] == ["POST", "POST"]
+        assert result == content
+
+    @pytest.mark.asyncio
+    async def test_mantle_retries_transient_error_after_json_fallback(self) -> None:
+        handler = _handler(max_retries=1, rate_limit_delay=0)
+        schema_error = RuntimeError("Missing required parameter: 'response_format.json_schema'")
+        unavailable = HTTPError(handler._bedrock_mantle_endpoint(), 502, "Bad Gateway", {}, BytesIO(b""))
+
+        with patch.object(handler, "_post_bedrock_mantle", side_effect=[schema_error, unavailable, _payload()]) as post:
+            result = await handler._make_bedrock_mantle_request([{"role": "user", "content": "hi"}], context="ctx")
+
+        assert result == '{"overall_assessment":"safe","findings":[]}'
+        assert post.call_count == 3
+        assert [json.loads(call.args[0])["response_format"]["type"] for call in post.call_args_list] == [
+            "json_schema",
+            "json_object",
+            "json_object",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_mantle_exhausted_retry_does_not_log_provider_error_text(self, caplog) -> None:
+        handler = _handler(max_retries=0)
+        error = HTTPError(
+            handler._bedrock_mantle_endpoint(), 502, "Bad Gateway: api_key=PRIVATE_LOG_TOKEN", {}, BytesIO(b"")
+        )
+
+        with patch.object(handler, "_post_bedrock_mantle", side_effect=error):
+            with pytest.raises(HTTPError):
+                await handler._make_bedrock_mantle_request([{"role": "user", "content": "hi"}], context="ctx")
+
+        assert "PRIVATE_LOG_TOKEN" not in caplog.text
+        assert "HTTPError" in caplog.text
+
     @pytest.mark.asyncio
     async def test_mantle_config_uses_the_signed_client(self) -> None:
         handler = _handler()

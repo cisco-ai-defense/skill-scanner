@@ -158,6 +158,24 @@ class TestScanPolicyCustomisation:
         assert "LAZY_LOAD_DEEP_NESTING" in policy.disabled_rules
         assert "ARCHIVE_FILE_DETECTED" in policy.disabled_rules
 
+    @pytest.mark.parametrize(
+        "value",
+        ["LAZY_LOAD_DEEP_NESTING", "LAZY_LOAD_DEEP_NESTING, ARCHIVE_FILE_DETECTED", "{LAZY_LOAD_DEEP_NESTING: true}"],
+    )
+    def test_disabled_rules_that_is_not_a_list_is_rejected(self, tmp_path, value):
+        # set("RULE") is a set of characters, so a scalar would disable nothing.
+        policy_file = tmp_path / "scalar.yaml"
+        policy_file.write_text(f"disabled_rules: {value}\n")
+        with pytest.raises(ValueError, match="'disabled_rules' must be a list of rule IDs"):
+            ScanPolicy.from_yaml(policy_file)
+
+    @pytest.mark.parametrize("entry", ["123", "[LAZY_LOAD_DEEP_NESTING]", '"  "'])
+    def test_disabled_rules_entry_that_is_not_a_rule_id_is_rejected(self, tmp_path, entry):
+        policy_file = tmp_path / "entry.yaml"
+        policy_file.write_text(f"disabled_rules:\n  - ARCHIVE_FILE_DETECTED\n  - {entry}\n")
+        with pytest.raises(ValueError, match="'disabled_rules' entries must be non-empty rule ID strings"):
+            ScanPolicy.from_yaml(policy_file)
+
     def test_severity_overrides(self, tmp_path):
         """An org that promotes BINARY_FILE_DETECTED back to MEDIUM."""
         policy_file = tmp_path / "strict.yaml"
@@ -172,6 +190,88 @@ class TestScanPolicyCustomisation:
         policy = ScanPolicy.from_yaml(policy_file)
         assert policy.get_severity_override("BINARY_FILE_DETECTED") == "MEDIUM"
         assert policy.get_severity_override("NONEXISTENT") is None
+
+    def test_severity_override_value_is_case_insensitive(self, tmp_path):
+        policy_file = tmp_path / "lower.yaml"
+        policy_file.write_text(
+            textwrap.dedent("""\
+            severity_overrides:
+              - rule_id: BINARY_FILE_DETECTED
+                severity: " medium "
+        """)
+        )
+        policy = ScanPolicy.from_yaml(policy_file)
+        assert policy.get_severity_override("BINARY_FILE_DETECTED") == "MEDIUM"
+
+    @pytest.mark.parametrize("severity", ["HIHG", "3", "SAFE"])
+    def test_unknown_severity_override_is_rejected(self, tmp_path, severity):
+        policy_file = tmp_path / "typo.yaml"
+        policy_file.write_text(
+            textwrap.dedent(f"""\
+            severity_overrides:
+              - rule_id: BINARY_FILE_DETECTED
+                severity: {severity}
+        """)
+        )
+        with pytest.raises(ValueError, match="'severity' must be one of"):
+            ScanPolicy.from_yaml(policy_file)
+
+    def test_non_string_severity_override_is_rejected(self, tmp_path):
+        policy_file = tmp_path / "list.yaml"
+        policy_file.write_text(
+            textwrap.dedent("""\
+            severity_overrides:
+              - rule_id: BINARY_FILE_DETECTED
+                severity: [HIGH]
+        """)
+        )
+        with pytest.raises(ValueError, match="'severity' must be one of"):
+            ScanPolicy.from_yaml(policy_file)
+
+    @pytest.mark.parametrize("rule_id", ['""', "'   '"])
+    def test_empty_severity_override_rule_id_is_rejected(self, tmp_path, rule_id):
+        policy_file = tmp_path / "empty_rule_id.yaml"
+        policy_file.write_text(
+            textwrap.dedent(f"""\
+            severity_overrides:
+              - rule_id: {rule_id}
+                severity: HIGH
+        """)
+        )
+        with pytest.raises(ValueError, match="'rule_id' must not be empty"):
+            ScanPolicy.from_yaml(policy_file)
+
+    @pytest.mark.parametrize("rule_id", ["[BINARY_FILE_DETECTED]", "123", "true"])
+    def test_non_string_severity_override_rule_id_is_rejected(self, tmp_path, rule_id):
+        policy_file = tmp_path / "rule_id.yaml"
+        policy_file.write_text(
+            textwrap.dedent(f"""\
+            severity_overrides:
+              - rule_id: {rule_id}
+                severity: HIGH
+        """)
+        )
+        with pytest.raises(ValueError, match="'rule_id' must be a string"):
+            ScanPolicy.from_yaml(policy_file)
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "- BINARY_FILE_DETECTED",
+            "- severity: HIGH",
+            "- rule_id: BINARY_FILE_DETECTED\n                severity: HIGH\n                level: HIGH",
+        ],
+    )
+    def test_malformed_severity_override_entry_is_rejected(self, tmp_path, entry):
+        policy_file = tmp_path / "malformed.yaml"
+        policy_file.write_text(
+            textwrap.dedent(f"""\
+            severity_overrides:
+              {entry}
+        """)
+        )
+        with pytest.raises(ValueError, match="severity_overrides entr"):
+            ScanPolicy.from_yaml(policy_file)
 
     def test_scoped_suppressions(self, tmp_path):
         policy_file = tmp_path / "scoped.yaml"

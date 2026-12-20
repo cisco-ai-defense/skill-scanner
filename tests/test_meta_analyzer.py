@@ -919,6 +919,133 @@ class TestMetaDropParams:
         assert kwargs.get("drop_params") is True
 
 
+class TestBedrockStructuredOutput:
+    """Bedrock Meta requests carry a sanitized JSON schema; other providers are unchanged."""
+
+    @staticmethod
+    def _response():
+        r = MagicMock()
+        r.choices = [MagicMock()]
+        r.choices[0].message.content = '{"validated_findings": [], "false_positives": []}'
+        return r
+
+    @pytest.mark.asyncio
+    async def test_bedrock_request_sends_sanitized_schema(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer, _ollama_meta_response_format
+
+        analyzer = MetaAnalyzer(model="bedrock/us.anthropic.claude-haiku-5-5", aws_region="us-east-1")
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.return_value = self._response()
+            await analyzer._make_llm_request("system prompt", "user prompt")
+
+        fmt = mock_acompletion.call_args.kwargs["response_format"]
+        assert fmt["type"] == "json_schema"
+        schema = fmt["json_schema"]["schema"]
+        assert set(schema["properties"]) == {
+            "overall_risk_assessment",
+            "correlations",
+            "recommendations",
+            "false_positives",
+            "validated_findings",
+            "missed_threats",
+            "priority_order",
+        }
+
+        unsupported = {
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "minimum",
+            "maximum",
+            "multipleOf",
+            "minLength",
+            "maxLength",
+            "allOf",
+            "if",
+            "then",
+            "contains",
+            "minContains",
+        }
+
+        def check_subset(value):
+            if isinstance(value, dict):
+                assert not unsupported.intersection(value)
+                if value.get("type") == "object":
+                    assert value.get("additionalProperties") is False
+                for child in value.values():
+                    check_subset(child)
+            elif isinstance(value, list):
+                for child in value:
+                    check_subset(child)
+
+        check_subset(schema)
+        assert "allOf" in _ollama_meta_response_format()["json_schema"]["schema"]
+
+    def test_bedrock_schema_rejects_unknown_nested_keyword(self):
+        from skill_scanner.core.analyzers.meta_analyzer import (
+            _bedrock_meta_schema_subset,
+            _ollama_meta_response_format,
+        )
+
+        schema = _ollama_meta_response_format()["json_schema"]["schema"]
+        schema["properties"]["overall_risk_assessment"]["properties"]["summary"]["exclusiveMaximum"] = 1
+        with pytest.raises(ValueError, match="exclusiveMaximum"):
+            _bedrock_meta_schema_subset(schema)
+
+    @pytest.mark.asyncio
+    async def test_non_bedrock_request_has_no_response_format(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="gpt-5-nano", api_key="test-key")
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.return_value = self._response()
+            await analyzer._make_llm_request("system prompt", "user prompt")
+
+        assert "response_format" not in mock_acompletion.call_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_bedrock_schema_rejection_falls_back_to_unconstrained(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="bedrock/us.anthropic.claude-haiku-5-5", aws_region="us-east-1", max_retries=1)
+        rejected = RuntimeError("BedrockException: output_config.format.schema is not supported")
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.side_effect = [rejected, self._response(), self._response()]
+            content = await analyzer._make_llm_request("system prompt", "user prompt")
+            second_content = await analyzer._make_llm_request("system prompt", "next batch")
+
+        assert "validated_findings" in content
+        assert "validated_findings" in second_content
+        assert mock_acompletion.call_count == 3
+        assert "response_format" in mock_acompletion.call_args_list[0].kwargs
+        assert "response_format" not in mock_acompletion.call_args_list[1].kwargs
+        assert "response_format" not in mock_acompletion.call_args_list[2].kwargs
+
+    @pytest.mark.asyncio
+    async def test_schema_fallback_does_not_spend_transient_retry_budget(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="bedrock/us.anthropic.claude-haiku-5-5", aws_region="us-east-1", max_retries=2)
+        rejected = RuntimeError("BedrockException: output_config.format.schema is not supported")
+        transient = RuntimeError("connection timeout")
+        with (
+            patch("skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock) as completion,
+            patch("skill_scanner.core.analyzers.meta_analyzer.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            completion.side_effect = [rejected, transient, self._response()]
+            content = await analyzer._make_llm_request("system prompt", "user prompt")
+
+        assert "validated_findings" in content
+        assert completion.call_count == 3
+        sleep.assert_awaited_once_with(1.0)
+
+
 class TestMergeMetaAnalyzerUsage:
     """merge_meta_analyzer_usage() folds MetaAnalyzer spend into a ScanResult.
 

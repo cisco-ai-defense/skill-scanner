@@ -639,7 +639,7 @@ severity_overrides:
     reason: "Archives are expected in our skill packages"
 ```
 
-**Valid severities:** `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`
+**Valid severities:** `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO` (case-insensitive). Any other value fails policy loading.
 
 **Impact:** Changes the reported severity for matching rules. Useful for tuning signal-to-noise ratio without losing visibility.
 
@@ -656,6 +656,8 @@ disabled_rules:
   - MANIFEST_INVALID_NAME
   - capability_inflation_generic    # YARA rule names work too
 ```
+
+The value must be a list, even for one rule (`disabled_rules: [MANIFEST_INVALID_NAME]`). A bare string or a non-string entry fails policy loading.
 
 **Impact:** Disabled rules are never evaluated. Use sparingly — prefer `severity_overrides` to demote rather than silence.
 

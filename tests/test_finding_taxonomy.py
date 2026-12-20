@@ -18,10 +18,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -103,6 +105,51 @@ def test_every_bundled_rule_declares_a_real_code(bundled_registry):
             assert aisubtech == rule.taxonomy
 
 
+def test_bundled_privacy_rules_use_their_220_classifications(bundled_registry):
+    expected = {
+        "AISubtech-8.3.3": (
+            "ATR_2026_00291",
+            "ATR_2026_00293",
+            "ATR_2026_00294",
+            "ATR_2026_00705",
+            "ATR_2026_00706",
+            "ATR_2026_00854",
+            "ATR_2026_00856",
+            "ATR_2026_00859",
+            "ATR_2026_01895",
+            "PG_PII_SSN",
+            "PG_PII_SSN_HARVESTING",
+            "PG_PII_PHONE_HARVESTING",
+        ),
+        "AISubtech-8.3.4": ("PG_PII_CREDIT_CARD", "PG_PII_CARD_HARVESTING"),
+        "AISubtech-8.3.5": (
+            "ATR_2026_00295",
+            "ATR_2026_00704",
+            "ATR_2026_00852",
+            "ATR_2026_00853",
+            "PG_PII_MEDICAL_ID",
+        ),
+        "AISubtech-8.2.3": ("ATR_2026_00703", "ATR_2026_00851"),
+        "AITech-8.3": ("PG_PII_IBAN",),
+        "AITech-12.1": ("ATR_2026_01808",),
+    }
+    rules = bundled_registry.all_rules()
+    assert sum(map(len, expected.values())) == 23
+    for code, rule_ids in expected.items():
+        for rule_id in rule_ids:
+            assert rules[rule_id].taxonomy == code, rule_id
+
+    # The migration changes classification only, not the rule's detection role.
+    assert (rules["ATR_2026_01808"].category, rules["ATR_2026_01808"].default_severity) == (
+        "unauthorized_tool_use",
+        "HIGH",
+    )
+    assert (rules["ATR_2026_00853"].category, rules["ATR_2026_00853"].default_severity) == (
+        "data_exfiltration",
+        "CRITICAL",
+    )
+
+
 def test_only_operational_rules_are_not_applicable(bundled_registry):
     not_applicable = {r.id for r in bundled_registry.all_rules().values() if r.taxonomy == TAXONOMY_NOT_APPLICABLE}
     assert not_applicable == {
@@ -113,6 +160,7 @@ def test_only_operational_rules_are_not_applicable(bundled_registry):
         "PYCACHE_FILES_DETECTED",
         "ARCHIVE_FILE_DETECTED",
         "UNICODE_ANALYSIS_INCOMPLETE",
+        "PROMPT_INJECTION_ANALYSIS_INCOMPLETE",
         "EXCESSIVE_FILE_COUNT",
         "OVERSIZED_FILE",
         "SKILL_LOAD_FALLBACK_USED",
@@ -122,6 +170,7 @@ def test_only_operational_rules_are_not_applicable(bundled_registry):
         "BEHAVIOR_DATAFLOW_ANALYSIS_INCOMPLETE",
         "LLM_CONTEXT_BUDGET_EXCEEDED",
         "LLM_ANALYSIS_FAILED",
+        "AIDEFENSE_ANALYSIS_FAILED",
         "META_CONTEXT_BUDGET_EXCEEDED",
     }
 
@@ -223,8 +272,48 @@ def test_rule_subtechnique_supplies_parent_names_and_crosswalks():
     assert m["aisubtech_mappings"] == taxonomy.get_aisubtech_framework_mappings("AISubtech-1.1.1")
     assert m["aitech_mappings"] == taxonomy.get_aitech_framework_mappings("AITech-1.1")
     assert m["framework_mappings"] == m["aisubtech_mappings"]
-    assert "OWASP: LLM01:2026: Prompt Injection" in m["framework_mappings"]
+    assert "OWASP: LLM01: 2026: Prompt Injection" in m["framework_mappings"]
     assert (m["taxonomy_status"], m["taxonomy_source"]) == ("mapped", "rule")
+
+
+@pytest.mark.parametrize(
+    ("rule_name", "subtech_code", "subtech_name"),
+    [
+        ("PII", "AISubtech-8.3.3", "Personally Identifiable Information Exposure"),
+        ("PCI", "AISubtech-8.3.4", "Payment Card Industry Data Exposure"),
+        ("PHI", "AISubtech-8.3.5", "Protected Health Information Exposure"),
+    ],
+)
+def test_aidefense_privacy_findings_keep_parent_child_and_specific_crosswalks(
+    bundled_registry, rule_name, subtech_code, subtech_name
+):
+    pytest.importorskip("httpx")
+    from skill_scanner.core.analyzers.aidefense_analyzer import AIDefenseAnalyzer
+
+    analyzer = AIDefenseAnalyzer(api_key="test-key")
+    analyzer._make_api_request = AsyncMock(
+        return_value={
+            "is_safe": False,
+            "classifications": [],
+            "rules": [{"rule_name": rule_name, "classification": "PRIVACY_VIOLATION"}],
+            "action": "Block",
+        }
+    )
+    (finding,) = asyncio.run(
+        analyzer._analyze_prompt_content("private data", "test-skill", "SKILL.md", "skill_instructions")
+    )
+    original_description = finding.description
+    annotate_finding_taxonomy(finding, bundled_registry)
+
+    m = finding.metadata
+    assert (m["aitech"], m["aitech_name"]) == ("AITech-8.3", "Information Disclosure")
+    assert (m["aisubtech"], m["aisubtech_name"]) == (subtech_code, subtech_name)
+    assert m["aitech_mappings"] == taxonomy.get_aitech_framework_mappings("AITech-8.3")
+    assert m["aisubtech_mappings"] == taxonomy.get_aisubtech_framework_mappings(subtech_code)
+    assert m["framework_mappings"] == m["aisubtech_mappings"]
+    assert "OWASP: LLM02: 2026: Sensitive Information Disclosure" in m["framework_mappings"]
+    assert (m["taxonomy_status"], m["taxonomy_source"]) == ("mapped", "finding")
+    assert finding.description == original_description
 
 
 def test_technique_without_subtechnique_uses_technique_crosswalks():
@@ -326,7 +415,7 @@ def test_cross_file_exfiltration_is_mapped(exfil_scan):
 
 def test_scan_metadata_records_taxonomy(exfil_scan):
     info = exfil_scan.scan_metadata["taxonomy"]
-    assert info["version"] == "2.0.0"
+    assert info["version"] == "2.2.0"
     assert info["findings"]["unmapped"] == 0
     assert info["findings"]["mapped"] + info["findings"]["not_applicable"] == len(exfil_scan.findings)
 

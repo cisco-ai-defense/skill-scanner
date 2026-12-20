@@ -51,6 +51,7 @@ import yaml
 
 from ..utils.file_utils import FileValidationError, read_text_strict
 from .cel.models import CelMode
+from .models import Severity
 from .suppressions import SuppressionRule, suppression_from_dict
 
 logger = logging.getLogger(__name__)
@@ -233,7 +234,8 @@ class FileLimitsPolicy:
     max_name_length: int = 64
     # Max description length
     max_description_length: int = 1024
-    # Min description length (below → SOCIAL_ENG_MISLEADING_DESC)
+    # Min description length (below → SOCIAL_ENG_VAGUE_DESCRIPTION); East Asian wide
+    # letters (CJK ideographs, kana, Hangul) count as 3
     min_description_length: int = 20
     # Maximum binary file size (bytes) for YARA scanning
     max_yara_scan_file_size_bytes: int = 52_428_800  # 50 MB
@@ -469,6 +471,60 @@ class SeverityOverride:
     severity: str  # CRITICAL / HIGH / MEDIUM / LOW / INFO
     reason: str = ""
 
+    def __post_init__(self) -> None:
+        # Severity values are upper-case; accept ``high`` the way scoped
+        # suppressions already do instead of silently ignoring the override.
+        if isinstance(self.severity, str):
+            self.severity = self.severity.strip().upper()
+
+
+# SAFE is a "no findings" sentinel, not a finding severity (same rule as scoped suppressions).
+_VALID_OVERRIDE_SEVERITIES = frozenset(level.value for level in Severity if level is not Severity.SAFE)
+
+
+def _severity_override_from_dict(entry: dict[str, Any]) -> SeverityOverride:
+    """Build a :class:`SeverityOverride` from a policy entry, rejecting unknown severities.
+
+    The scanner skips an override whose severity is not a valid level, so a typo
+    in a policy file would otherwise leave the rule at its default severity with
+    only a log warning.
+    """
+    if not isinstance(entry, dict):
+        raise ValueError(f"severity_overrides entries must be mappings, got {entry!r}")
+    try:
+        override = SeverityOverride(**entry)
+    except TypeError as exc:
+        # Missing or unexpected keys; report them as a policy error, not a crash.
+        raise ValueError(f"Invalid severity_overrides entry {entry!r}: {exc}") from exc
+    if not isinstance(override.rule_id, str):
+        # A list or number never equals a finding's rule id, so the override would be a silent no-op.
+        raise ValueError(f"severity_overrides entry: 'rule_id' must be a string, got {override.rule_id!r}")
+    if not override.rule_id.strip():
+        # Every finding has a nonempty rule id, so an empty one can never match.
+        raise ValueError("severity_overrides entry: 'rule_id' must not be empty")
+    if not isinstance(override.severity, str) or override.severity not in _VALID_OVERRIDE_SEVERITIES:
+        raise ValueError(
+            f"severity_overrides entry for {override.rule_id!r}: 'severity' must be one of "
+            f"{', '.join(sorted(_VALID_OVERRIDE_SEVERITIES))}, got {entry.get('severity')!r}"
+        )
+    return override
+
+
+def _disabled_rules_from_value(value: Any) -> set[str]:
+    """Validate ``disabled_rules`` as a list of rule IDs.
+
+    ``set()`` over a bare string yields its characters, so ``disabled_rules:
+    SOME_RULE`` would otherwise load cleanly and disable nothing.
+    """
+    if value is None:
+        return set()
+    if not isinstance(value, list):
+        raise ValueError(f"'disabled_rules' must be a list of rule IDs, got {value!r}")
+    for rule_id in value:
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValueError(f"'disabled_rules' entries must be non-empty rule ID strings, got {rule_id!r}")
+    return {rule_id.strip() for rule_id in value}
+
 
 # ---------------------------------------------------------------------------
 # The top-level policy object
@@ -680,7 +736,7 @@ class ScanPolicy:
         la = d.get("llm_analysis") or {}
         fo = d.get("finding_output") or {}
 
-        severity_overrides = [SeverityOverride(**ovr) for ovr in d.get("severity_overrides") or []]
+        severity_overrides = [_severity_override_from_dict(ovr) for ovr in d.get("severity_overrides") or []]
         suppressions = [suppression_from_dict(entry) for entry in d.get("suppressions") or []]
 
         cel_mode_value = cel_policy.get("mode", "off")
@@ -836,7 +892,7 @@ class ScanPolicy:
                 attach_policy_fingerprint=fo.get("attach_policy_fingerprint", True),
             ),
             severity_overrides=severity_overrides,
-            disabled_rules=set(d.get("disabled_rules") or []),
+            disabled_rules=_disabled_rules_from_value(d.get("disabled_rules")),
             suppressions=suppressions,
         )
 
