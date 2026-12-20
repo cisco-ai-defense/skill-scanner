@@ -3206,6 +3206,17 @@ _TRUSTED_IMPORT_STORES = [
     "import gzip\n(b := gzip.builtins)\nb.open = len",
     "import gzip\nfor gzip.builtins.open in [len]:\n    pass",
     "import gzip\nmath = 1\nclass C:\n    gzip.builtins.open = len",
+    "import gzip\na, b = gzip, 1\na.builtins.open = len",
+    "import gzip\nb, _ = gzip.builtins, 1\nb.open = len",
+    "import gzip\n*b, = [gzip.builtins]\nb[0].open = len",
+    "import gzip\nclass C:\n    m = gzip\nC.m.builtins.open = len",
+    "import gzip\nL = [gzip]\nL[0].builtins.open = len",
+    "import gzip\nfor x.y in [1]:\n    pass",
+    "import gzip\nwith open('/dev/null') as x.y:\n    pass",
+    "import gzip\n[0 for x.y in [1]]",
+    "import gzip\n(a, [b.c, *d.e]) = (1, [2], 3)",
+    "import gzip\nd = {}\ndel d['k']",
+    "import gzip\nobj = object()\nobj.attr = 1",
 ]
 
 
@@ -3267,5 +3278,11 @@ with p('builtins.open'):
 @pytest.mark.parametrize("prefix", ["import math\nx = math.pi", "import math\nimport re as r\ny = r.IGNORECASE"])
 def test_plain_attribute_load_from_trusted_stdlib_import_still_reports(prefix):
     source = f"{prefix}\n{_SENSITIVE_READ}"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+def test_attribute_store_without_newly_trusted_import_behaves_as_before():
+    source = f"import os\na = 1\na.y = 1\n{_SENSITIVE_READ}"
 
     assert len(find_constructed_sensitive_file_reads(source)) == 1

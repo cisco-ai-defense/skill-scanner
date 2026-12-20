@@ -115,8 +115,8 @@ class _RuntimeProvenanceBudget:
     json_import_cache_trusted: bool = True
     patch_import_cache_trusted: bool = True
     exhausted: bool = False
-    # Local names bound (directly or through aliases) to a trusted stdlib import.
-    stdlib_module_names: set[str] = field(default_factory=set)
+    # Set when the module has an import that is trusted only as a stdlib import.
+    stdlib_imports_trusted: bool = False
 
     def visit(self) -> bool:
         if self.remaining <= 0:
@@ -197,7 +197,6 @@ def _prepare_bounded_ast(tree: ast.AST) -> _RuntimeProvenanceBudget | None:
         annotations_are_deferred,
     )
     alias_edges: dict[str, list[str]] = {}
-    stdlib_derived_edges: list[tuple[frozenset[str], tuple[str, ...]]] = []
     os_path_alias_edges: list[tuple[str, str]] = []
     possible_json_modules: set[str] = set()
     edge_count = 0
@@ -222,26 +221,7 @@ def _prepare_bounded_ast(tree: ast.AST) -> _RuntimeProvenanceBudget | None:
             # stdlib patch factory before a delayed scope imports it.
             budget.patch_import_cache_trusted = False
         if isinstance(node, (ast.Import, ast.ImportFrom)) and _is_trusted_stdlib_import(node):
-            budget.stdlib_module_names.update(
-                _bound_import_name(imported) if isinstance(node, ast.Import) else imported.asname or imported.name
-                for imported in node.names
-            )
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-            # ``b = gzip.builtins`` makes ``b`` another way to reach a re-exported module.
-            assigned = node.targets if isinstance(node, ast.Assign) else [node.target]
-            target_names = tuple(target.id for target in assigned if isinstance(target, ast.Name))
-            loaded: set[str] = set()
-            value_nodes = [node.value]
-            while value_nodes and target_names:
-                value_node = value_nodes.pop()
-                if not budget.visit():
-                    return budget
-                if isinstance(value_node, ast.Name):
-                    loaded.add(value_node.id)
-                value_nodes.extend(ast.iter_child_nodes(value_node))
-            if loaded and target_names:
-                stdlib_derived_edges.append((frozenset(loaded), target_names))
-                edge_count += len(target_names)
+            budget.stdlib_imports_trusted = True
         if isinstance(node, ast.Import):
             for imported in node.names:
                 local_name = _bound_import_name(imported)
@@ -329,19 +309,6 @@ def _prepare_bounded_ast(tree: ast.AST) -> _RuntimeProvenanceBudget | None:
             budget.exhausted = True
             return budget
         pending.extend(ast.iter_child_nodes(node))
-
-    changed = bool(budget.stdlib_module_names)
-    while changed:
-        changed = False
-        for loaded_names, target_names in stdlib_derived_edges:
-            if not budget.visit():
-                return budget
-            if loaded_names & budget.stdlib_module_names and not set(target_names) <= budget.stdlib_module_names:
-                budget.stdlib_module_names.update(target_names)
-                changed = True
-        if len(budget.stdlib_module_names) > MAX_PYTHON_PATH_BINDINGS:
-            budget.exhausted = True
-            return budget
 
     pending_names = list(budget.possible_helpers)
     for source_name in pending_names:
@@ -1910,8 +1877,8 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
 # result can only be a false positive, never a hidden finding.
 #
 # Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as
-# attributes, so a store or delete through a name bound by such an import
-# (``gzip.builtins.open = len``) is treated as replacing ``open``; see
+# attributes, so once a module has one, any attribute or subscript store or
+# delete counts as possibly replacing ``open``; see
 # ``_is_store_through_stdlib_module``.
 #
 # Frozen union of the public names in ``sys.stdlib_module_names`` on CPython
@@ -2033,33 +2000,20 @@ def _is_trusted_stdlib_import(node: ast.AST) -> bool:
     )
 
 
-def _chain_root_name(node: ast.AST) -> str | None:
-    """Return the root name of an attribute/subscript/call chain, if any."""
-
-    current = node
-    while True:
-        if isinstance(current, (ast.Attribute, ast.Subscript)):
-            current = current.value
-        elif isinstance(current, ast.Call):
-            current = current.func
-        else:
-            break
-    return current.id if isinstance(current, ast.Name) else None
-
-
 def _is_store_through_stdlib_module(node: ast.AST) -> bool:
-    """Recognize ``mod.x.y = v``, ``mod.x[k] = v`` and ``del mod.x.y`` for a trusted stdlib import name.
+    """Recognize any attribute or subscript store/delete in a module with a trusted stdlib import.
 
-    Trusted modules re-export ``builtins`` and friends, so such a store can replace
-    ``open`` without naming ``builtins`` in the source.
+    Trusted modules re-export ``builtins`` and friends, so ``gzip.builtins.open = len``
+    replaces ``open`` without naming ``builtins``. Aliases (``a, b = gzip, 1``,
+    class attributes, containers) cannot be tracked completely, so once such an import
+    is present every attribute or subscript store or delete counts as a possible
+    replacement. Modules without one behave as before.
     """
 
     if not isinstance(node, (ast.Attribute, ast.Subscript)) or not isinstance(node.ctx, (ast.Store, ast.Del)):
         return False
     budget = getattr(node, _RUNTIME_BUDGET_ATTR, None)
-    if not isinstance(budget, _RuntimeProvenanceBudget) or not budget.stdlib_module_names:
-        return False
-    return _chain_root_name(node) in budget.stdlib_module_names
+    return isinstance(budget, _RuntimeProvenanceBudget) and budget.stdlib_imports_trusted
 
 
 def _is_reviewed_static_import(node: ast.AST) -> bool:
