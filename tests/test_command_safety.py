@@ -414,6 +414,9 @@ class TestRedirectTargetSafety:
         assert parse_command(r'echo x\ #y > "/etc/shadow"').redirect_targets == ["/etc/shadow"]
         assert parse_command(r'echo x\\ # > "/etc/shadow"').redirect_targets == []
         assert parse_command('echo ok; [[ "$path" > "/etc/shadow" ]]').redirect_targets == []
+        assert parse_command('if [[ "$path" > "/etc/shadow" ]]; then echo ok; fi').redirect_targets == []
+        assert parse_command('echo [[ x > "/etc/SHADOW"').redirect_targets == ["/etc/SHADOW"]
+        assert parse_command('echo if [[ x > "/etc/SHADOW"').redirect_targets == ["/etc/SHADOW"]
         assert parse_command('[[ "$path" > "/etc/shadow" ]] && echo x > "/etc/shadow"').redirect_targets == [
             "/etc/shadow"
         ]
@@ -448,6 +451,8 @@ class TestRedirectTargetSafety:
             'echo ok > /tmp/a > "/etc/SHADOW"',
             r'echo x\ #y > "/etc/SHADOW"',
             '[[ "$path" > "/etc/shadow" ]] && echo x > "/etc/SHADOW"',
+            'echo [[ x > "/etc/SHADOW"',
+            'echo if [[ x > "/etc/SHADOW"',
             r"""echo $'it\'s ok' > "/etc/SHADOW" """,
         ],
     )
@@ -470,6 +475,8 @@ class TestRedirectTargetSafety:
             r'echo x\\ # > "/etc/shadow"',
             r"echo ok > \"/etc/shadow\"",
             'echo ok; [[ "$path" > "/etc/shadow" ]]',
+            'echo ok; if [[ "$path" > "/etc/shadow" ]]; then true; fi',
+            'echo ok; ! [[ "$path" > "/etc/shadow" ]]',
         ],
     )
     def test_benign_redirects_stay_safe(self, cmd):
@@ -486,6 +493,7 @@ class TestRedirectTargetSafety:
             'cat payload > "/etc/SHADOW"',
             "echo updating > $'\\U0000002f/etc/SHADOW'",
             r'echo x\ #y > "/etc/SHADOW"',
+            'echo [[ x > "/etc/SHADOW"',
         ],
     )
     def test_quoted_redirect_not_suppressed_end_to_end(self, tmp_path, script_line):

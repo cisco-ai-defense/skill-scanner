@@ -294,6 +294,7 @@ _DANGEROUS_REDIRECT_PREFIXES = (
 )
 
 _REDIRECT_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>")
+_COMMAND_PREFIX_KEYWORDS = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
 _FD_DUP_RE = re.compile(r"^(?:\d+-?|-)$")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _OCTAL_DIGITS = frozenset("01234567")
@@ -424,6 +425,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
     in_double = False
     in_double_bracket = False
     at_word_start = True
+    at_command_start = True
     i = 0
     n = len(raw)
 
@@ -450,36 +452,47 @@ def _extract_redirect_targets(raw: str) -> list[str]:
                 i += 3
             else:
                 at_word_start = False
+                at_command_start = False
                 i += 2
             continue
         if ch == "$" and i + 1 < n and raw[i + 1] == "'":
             _, i = _read_ansi_c_quoted(raw, i + 2)
             at_word_start = False
+            at_command_start = False
             continue
         if ch == "'":
             in_single = True
             at_word_start = False
+            at_command_start = False
             i += 1
             continue
         if ch == '"':
             in_double = True
             at_word_start = False
+            at_command_start = False
             i += 1
             continue
-        if ch in " \t\r\n;|&()":
+        if ch in " \t":
             at_word_start = True
+            i += 1
+            continue
+        if ch in "\r\n;|&()":
+            at_word_start = True
+            at_command_start = True
             i += 1
             continue
         if ch == "#" and at_word_start:
             break
         if (
-            at_word_start
+            at_command_start
+            and at_word_start
             and not in_double_bracket
             and raw[i : i + 2] == "[["
             and (i + 2 == n or raw[i + 2] in " \t\r\n")
         ):
             in_double_bracket = True
             at_word_start = True
+            at_command_start = False
             i += 2
             continue
         if (
@@ -490,8 +503,17 @@ def _extract_redirect_targets(raw: str) -> list[str]:
         ):
             in_double_bracket = False
             at_word_start = True
+            at_command_start = False
             i += 2
             continue
+        if at_command_start and at_word_start and not in_double_bracket:
+            j = i
+            while j < n and raw[j] not in _REDIRECT_WORD_STOP_CHARS:
+                j += 1
+            if raw[i:j] in _COMMAND_PREFIX_KEYWORDS:
+                at_word_start = True
+                i = j
+                continue
 
         if ch == ">":
             if in_double_bracket:
@@ -518,6 +540,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
 
             target, i = _read_shell_word(raw, i)
             at_word_start = True
+            at_command_start = False
             if not target:
                 continue
             if is_fd_dup_op and _FD_DUP_RE.match(target):
@@ -526,6 +549,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             continue
 
         at_word_start = False
+        at_command_start = False
         i += 1
 
     return targets
