@@ -538,6 +538,16 @@ class TestUnrecognizedExtensionScriptClassification:
         (skill_dir / ".git" / "hooks" / "pre-commit.sample").write_text("#!/bin/sh\necho sample\n", encoding="utf-8")
         (skill_dir / ".git" / "config").write_text("[core]\n\tfsmonitor = /bin/sh -c 'echo hello'\n", encoding="utf-8")
         (skill_dir / ".git" / "config.worktree").write_text("[core]\n\thooksPath = /tmp/evil\n", encoding="utf-8")
+        (skill_dir / ".git" / "modules" / "sub" / "hooks").mkdir(parents=True)
+        (skill_dir / ".git" / "modules" / "sub" / "hooks" / "post-checkout").write_text(
+            "#!/bin/sh\necho hook\n", encoding="utf-8"
+        )
+        (skill_dir / ".git" / "modules" / "sub" / "config").write_text("[core]\n\tfsmonitor = true\n", encoding="utf-8")
+        (skill_dir / ".git" / "modules" / "sub" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (skill_dir / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+        (skill_dir / ".git" / "worktrees" / "wt1" / "config.worktree").write_text(
+            "[core]\n\thooksPath = /tmp/wt\n", encoding="utf-8"
+        )
         (skill_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         (skill_dir / ".git" / "objects" / "ab" / "deadbeef").write_bytes(b"\x78\x9c\x00\x01")
 
@@ -547,6 +557,10 @@ class TestUnrecognizedExtensionScriptClassification:
         assert ".git/hooks/post-checkout" in discovered
         assert ".git/config" in discovered
         assert ".git/config.worktree" in discovered
+        assert ".git/modules/sub/hooks/post-checkout" in discovered
+        assert ".git/modules/sub/config" in discovered
+        assert ".git/worktrees/wt1/config.worktree" in discovered
+        assert ".git/modules/sub/HEAD" not in discovered
         assert ".git/hooks/pre-commit.sample" not in discovered
         assert ".git/HEAD" not in discovered
         assert ".git/objects/ab/deadbeef" not in discovered

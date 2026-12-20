@@ -108,6 +108,9 @@ def _is_skippable_git_path(rel_parts: tuple[str, ...]) -> bool:
         return False
     git_idx = max(i for i, part in enumerate(parents) if part == ".git")
     inside = rel_parts[git_idx + 1 :]
+    while len(inside) >= 3 and inside[0] in {"modules", "worktrees"}:
+        # Unwrap submodule (.git/modules/<sub>/...) and worktree (.git/worktrees/<id>/...) dirs.
+        inside = inside[2:]
     if inside in {("config",), ("config.worktree",)}:
         return False
     if len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
