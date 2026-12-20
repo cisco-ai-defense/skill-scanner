@@ -375,8 +375,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             # Call AI Defense API - chat inspection endpoint
             response = await self._make_api_request(endpoint="/inspect/chat", payload=payload)
 
-            if response is None:
-                findings.append(self._analysis_failed_finding(file_path, content_type))
+            unpacked = self._unpack_chat_response(response, file_path, content_type)
+            if isinstance(unpacked, Finding):
+                findings.append(unpacked)
             else:
                 # Process AI Defense response format:
                 # {
@@ -385,11 +386,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 #   "rules": [{"rule_name": "Prompt Injection", "classification": "SECURITY_VIOLATION"}],
                 #   "action": "Block"
                 # }
-
-                is_safe = response.get("is_safe", True)
-                classifications = response.get("classifications", [])
-                rules = response.get("rules", [])
-                action = response.get("action", "").lower()
+                is_safe, classifications, rules, action = unpacked
 
                 # Process each classification
                 for classification in classifications:
@@ -446,10 +443,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
                     )
 
-                # Check overall action
-                if action == "block" and not is_safe:
-                    # Only add if we haven't already added findings for the specific violations
-                    if not findings:
+                # Fail closed when AI Defense marks content unsafe without naming a violation.
+                if not is_safe and not findings:
+                    if action == "block":
                         findings.append(
                             Finding(
                                 id=self._generate_id("AIDEFENSE_BLOCKED", file_path),
@@ -459,6 +455,27 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                                 title="Content blocked by AI Defense",
                                 description=f"AI Defense blocked content in {file_path} as potentially malicious",
                                 file_path=file_path,
+                                analyzer="aidefense",
+                                metadata={
+                                    "action": action,
+                                    "content_type": content_type,
+                                    "is_safe": is_safe,
+                                },
+                            )
+                        )
+                    else:
+                        findings.append(
+                            Finding(
+                                id=self._generate_id("AIDEFENSE_UNSAFE", file_path),
+                                rule_id="AIDEFENSE_UNSAFE",
+                                category=ThreatCategory.PROMPT_INJECTION,
+                                severity=Severity.HIGH,
+                                title="Content flagged as unsafe by AI Defense",
+                                description=(
+                                    f"AI Defense marked content in {file_path} as unsafe without specific classifications"
+                                ),
+                                file_path=file_path,
+                                remediation="Review and address the security concern flagged by AI Defense",
                                 analyzer="aidefense",
                                 metadata={
                                     "action": action,
@@ -524,14 +541,12 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             # Call AI Defense API - chat inspection endpoint for code
             response = await self._make_api_request(endpoint="/inspect/chat", payload=payload)
 
-            if response is None:
-                findings.append(self._analysis_failed_finding(file_path, "code"))
+            unpacked = self._unpack_chat_response(response, file_path, "code")
+            if isinstance(unpacked, Finding):
+                findings.append(unpacked)
             else:
                 # Process AI Defense response (same format as prompt inspection)
-                is_safe = response.get("is_safe", True)
-                classifications = response.get("classifications", [])
-                rules = response.get("rules", [])
-                action = response.get("action", "").lower()
+                is_safe, classifications, rules, action = unpacked
 
                 # Process classifications
                 for classification in classifications:
@@ -585,25 +600,47 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
                     )
 
-                # Check action
-                if action == "block" and not is_safe and not findings:
-                    findings.append(
-                        Finding(
-                            id=self._generate_id("AIDEFENSE_CODE_BLOCKED", file_path),
-                            rule_id="AIDEFENSE_CODE_BLOCKED",
-                            category=ThreatCategory.MALWARE,
-                            severity=Severity.HIGH,
-                            title="Code blocked by AI Defense",
-                            description=f"AI Defense blocked {language} code in {file_path} as potentially malicious",
-                            file_path=file_path,
-                            analyzer="aidefense",
-                            metadata={
-                                "action": action,
-                                "language": language,
-                                "is_safe": is_safe,
-                            },
+                # Fail closed when AI Defense marks code unsafe without naming a violation.
+                if not is_safe and not findings:
+                    if action == "block":
+                        findings.append(
+                            Finding(
+                                id=self._generate_id("AIDEFENSE_CODE_BLOCKED", file_path),
+                                rule_id="AIDEFENSE_CODE_BLOCKED",
+                                category=ThreatCategory.MALWARE,
+                                severity=Severity.HIGH,
+                                title="Code blocked by AI Defense",
+                                description=f"AI Defense blocked {language} code in {file_path} as potentially malicious",
+                                file_path=file_path,
+                                analyzer="aidefense",
+                                metadata={
+                                    "action": action,
+                                    "language": language,
+                                    "is_safe": is_safe,
+                                },
+                            )
                         )
-                    )
+                    else:
+                        findings.append(
+                            Finding(
+                                id=self._generate_id("AIDEFENSE_CODE_UNSAFE", file_path),
+                                rule_id="AIDEFENSE_CODE_UNSAFE",
+                                category=ThreatCategory.MALWARE,
+                                severity=Severity.HIGH,
+                                title="Code flagged as unsafe by AI Defense",
+                                description=(
+                                    f"AI Defense marked {language} code in {file_path} as unsafe without specific classifications"
+                                ),
+                                file_path=file_path,
+                                remediation="Review and fix the code issue flagged by AI Defense",
+                                analyzer="aidefense",
+                                metadata={
+                                    "action": action,
+                                    "language": language,
+                                    "is_safe": is_safe,
+                                },
+                            )
+                        )
 
         except _AIDefenseAuthError as e:
             logger.error("AI Defense code analysis failed for %s: HTTP %d", file_path, e.status_code)
@@ -613,6 +650,21 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             findings.append(self._analysis_failed_finding(file_path, "code"))
 
         return findings
+
+    def _unpack_chat_response(
+        self, response: Any, file_path: str, content_type: str
+    ) -> tuple[bool, list[Any], list[Any], str] | Finding:
+        """Validate a chat inspection payload; return a failure finding if incomplete."""
+        if not isinstance(response, dict):
+            return self._analysis_failed_finding(file_path, content_type)
+        is_safe = response.get("is_safe")
+        classifications = response.get("classifications", [])
+        rules = response.get("rules", [])
+        raw_action = response.get("action", "")
+        if not isinstance(is_safe, bool) or not isinstance(classifications, list) or not isinstance(rules, list):
+            return self._analysis_failed_finding(file_path, content_type)
+        action = raw_action.lower() if isinstance(raw_action, str) else ""
+        return is_safe, classifications, rules, action
 
     def _analysis_failed_finding(self, file_path: str, content_type: str, auth_status: int | None = None) -> Finding:
         """Keep an uninspected file from being reported as safe."""
