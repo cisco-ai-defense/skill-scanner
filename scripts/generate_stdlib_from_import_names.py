@@ -18,8 +18,10 @@
 """Generate ``_stdlib_from_import_names.py``: names that ``from M import name`` can always import.
 
 For each trusted standard-library module ``M`` (see ``python_sensitive_file_reads``), the table lists the
-public names that exist on CPython 3.11, 3.12, 3.13 and 3.14, with and without the optional C extensions
-(``_ssl``, ``zlib`` and so on), so ``from M import name`` cannot raise ``ImportError`` on any of them.
+public names that exist on CPython 3.11, 3.12, 3.13 and 3.14, on both the oldest and the newest patch
+release of each, with and without the optional C extensions (``_ssl``, ``zlib`` and so on), so
+``from M import name`` cannot raise ``ImportError`` on any of them. Patch releases do add names (for example
+``email.errors.HeaderWriteError`` arrived in a 3.11 security release), so the newest patch alone is not enough.
 
 A name is kept when it is a real attribute of the module (``vars(module)``, so nothing comes from a module
 ``__getattr__``), public (no leading underscore), and neither a module nor ``open``. Modules that are not
@@ -32,7 +34,8 @@ Run from the repository root:
 
     uv run python scripts/generate_stdlib_from_import_names.py
 
-It starts ``uv run --python X`` for each interpreter, so all four must be installable.
+It starts ``uv run --python X`` for each interpreter in ``VERSIONS``, so all of them must be installable.
+3.11.1 is the oldest 3.11 that uv can install; bump the newest patches when new ones ship.
 """
 
 from __future__ import annotations
@@ -44,7 +47,8 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-VERSIONS = ("3.11", "3.12", "3.13", "3.14")
+# Oldest and newest patch release of each supported minor version.
+VERSIONS = ("3.11.1", "3.11.18", "3.12.0", "3.12.16", "3.13.0", "3.13.18", "3.14.0", "3.14.10")
 OUTPUT = (
     Path(__file__).resolve().parent.parent
     / "skill_scanner"

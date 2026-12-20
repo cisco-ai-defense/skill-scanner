@@ -197,13 +197,13 @@ STDLIB_FROM_IMPORT_NAMES: dict[str, frozenset[str]] = {
     "email.errors": frozenset(
         """
         BoundaryError CharsetError CloseBoundaryNotFoundDefect FirstHeaderLineIsContinuationDefect
-        HeaderDefect HeaderMissingRequiredValue HeaderParseError HeaderWriteError
-        InvalidBase64CharactersDefect InvalidBase64LengthDefect InvalidBase64PaddingDefect InvalidDateDefect
-        InvalidHeaderDefect InvalidMultipartContentTransferEncodingDefect MalformedHeaderDefect
-        MessageDefect MessageError MessageParseError MisplacedEnvelopeHeaderDefect
-        MissingHeaderBodySeparatorDefect MultipartConversionError MultipartInvariantViolationDefect
-        NoBoundaryInMultipartDefect NonASCIILocalPartDefect NonPrintableDefect ObsoleteHeaderDefect
-        StartBoundaryNotFoundDefect UndecodableBytesDefect
+        HeaderDefect HeaderMissingRequiredValue HeaderParseError InvalidBase64CharactersDefect
+        InvalidBase64LengthDefect InvalidBase64PaddingDefect InvalidDateDefect InvalidHeaderDefect
+        InvalidMultipartContentTransferEncodingDefect MalformedHeaderDefect MessageDefect MessageError
+        MessageParseError MisplacedEnvelopeHeaderDefect MissingHeaderBodySeparatorDefect
+        MultipartConversionError MultipartInvariantViolationDefect NoBoundaryInMultipartDefect
+        NonASCIILocalPartDefect NonPrintableDefect ObsoleteHeaderDefect StartBoundaryNotFoundDefect
+        UndecodableBytesDefect
         """.split()
     ),
     "email.feedparser": frozenset(
@@ -214,8 +214,7 @@ STDLIB_FROM_IMPORT_NAMES: dict[str, frozenset[str]] = {
     ),
     "email.generator": frozenset(
         """
-        BytesGenerator BytesIO DecodedGenerator Generator HeaderWriteError NEWLINE_WITHOUT_FWSP
-        NEWLINE_WITHOUT_FWSP_BYTES NL NLCRE StringIO UNDERSCORE deepcopy fcre
+        BytesGenerator BytesIO DecodedGenerator Generator NL NLCRE StringIO UNDERSCORE deepcopy fcre
         """.split()
     ),
     "email.header": frozenset(
@@ -305,15 +304,15 @@ STDLIB_FROM_IMPORT_NAMES: dict[str, frozenset[str]] = {
         COMMASPACE CRLF EMPTYSTRING TICK UEMPTYSTRING collapse_rfc2231_value decode_params decode_rfc2231
         encode_rfc2231 escapesre format_datetime formataddr formatdate getaddresses localtime make_msgid
         mktime_tz parseaddr parsedate parsedate_to_datetime parsedate_tz quote rfc2231_continuation
-        specialsre supports_strict_parsing unquote
+        specialsre unquote
         """.split()
     ),
     "enum": frozenset(
         """
         CONFORM CONTINUOUS DynamicClassAttribute EJECT Enum EnumCheck EnumMeta EnumType Flag FlagBoundary
         IntEnum IntFlag KEEP MappingProxyType NAMED_FLAGS ReprEnum STRICT StrEnum UNIQUE auto bin
-        global_enum global_enum_repr global_flag_repr global_str member nonmember pickle_by_enum_name
-        pickle_by_global_name property show_flag_values unique verify
+        global_enum global_enum_repr global_flag_repr global_str member nonmember property show_flag_values
+        unique verify
         """.split()
     ),
     "filecmp": frozenset(
@@ -393,9 +392,8 @@ STDLIB_FROM_IMPORT_NAMES: dict[str, frozenset[str]] = {
     ),
     "html.parser": frozenset(
         """
-        HTMLParser attrfind_tolerant charref commentclose endendtag endtagfind endtagopen entityref
-        incomplete interesting_normal locatestarttagend_tolerant piclose starttagopen tagfind_tolerant
-        unescape
+        HTMLParser attrfind_tolerant charref commentclose endendtag endtagfind entityref incomplete
+        interesting_normal locatestarttagend_tolerant piclose starttagopen tagfind_tolerant unescape
         """.split()
     ),
     "http": frozenset(
