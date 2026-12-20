@@ -146,12 +146,16 @@ _AST_TYPE_ALIAS_TYPES: tuple[type[ast.AST], ...] = (
 def find_constructed_sensitive_file_reads(
     source: str,
     filename: str = "<unknown>",
+    *,
+    local_module_names: frozenset[str] = frozenset(),
 ) -> tuple[PythonSensitiveFileReadCandidate, ...]:
     """Find bounded, positively resolved sensitive-path reads in Python source.
 
     Two passes run. The first treats every import the way the pass always has, so it never loses a
     finding. When the module has a plain import of a reviewed stdlib module, a second pass trusts
     those imports and may prove reads the first cannot; its findings are only added.
+    ``local_module_names`` lists modules shipped next to the script (``token.py``, ``logging/``), which
+    shadow the stdlib module of the same name, so imports of them are never trusted.
     """
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_PATH_SOURCE_BYTES:
@@ -163,19 +167,22 @@ def find_constructed_sensitive_file_reads(
     except (MemoryError, RecursionError, SyntaxError, UnicodeError, ValueError):
         return ()
     base = _scan_tree(source, filename, tree, trust_stdlib_imports=False)
-    if not any(isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node) for node in ast.walk(tree)):
+    if not any(
+        isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node, local_module_names)
+        for node in ast.walk(tree)
+    ):
         return base
-    try:
-        trusted_tree = ast.parse(source, filename=filename)
-    except (MemoryError, RecursionError, SyntaxError, UnicodeError, ValueError):
-        return base
-    trusted = _scan_tree(source, filename, trusted_tree, trust_stdlib_imports=True)
+    # The plain pass only leaves the runtime-budget tag on each node, which the second pass overwrites,
+    # so the same tree can be reused.
+    trusted = _scan_tree(source, filename, tree, trust_stdlib_imports=True, local_module_names=local_module_names)
     seen = {(c.path, c.line_number, c.start_column, c.end_column) for c in base}
     extra = [c for c in trusted if (c.path, c.line_number, c.start_column, c.end_column) not in seen]
     if not extra:
         return base
-    merged = sorted([*base, *extra], key=lambda c: (c.line_number, c.start_column, c.end_column, c.path))
-    return tuple(merged[:MAX_PYTHON_PATH_CANDIDATES])
+    # Findings of the plain pass are always kept; the extras only fill the room that is left.
+    merged = [*base, *extra[: max(0, MAX_PYTHON_PATH_CANDIDATES - len(base))]]
+    merged.sort(key=lambda c: (c.line_number, c.start_column, c.end_column, c.path))
+    return tuple(merged)
 
 
 def _scan_tree(
@@ -184,11 +191,12 @@ def _scan_tree(
     tree: ast.Module,
     *,
     trust_stdlib_imports: bool,
+    local_module_names: frozenset[str] = frozenset(),
 ) -> tuple[PythonSensitiveFileReadCandidate, ...]:
     """Run one scan. Without ``trust_stdlib_imports`` the import handling is exactly the original."""
 
     if trust_stdlib_imports:
-        _tag_trusted_stdlib_imports(tree)
+        _tag_trusted_stdlib_imports(tree, local_module_names)
     runtime_budget = _prepare_bounded_ast(tree)
     if runtime_budget is None or runtime_budget.is_exhausted():
         return ()
@@ -2035,7 +2043,7 @@ _TRACKED_IMPORT_BINDING_NAMES = frozenset(
 _TRUSTED_IMPORT_ATTR = "_skill_scanner_trusted_stdlib_import"
 
 
-def _is_trusted_stdlib_import_syntax(node: ast.AST) -> bool:
+def _is_trusted_stdlib_import_syntax(node: ast.AST, local_module_names: frozenset[str] = frozenset()) -> bool:
     """Recognize plain ``import X`` (or ``import X as Y``) of a trusted stdlib module.
 
     ``from M import name`` is deliberately not trusted: ``name`` can be missing (the
@@ -2047,6 +2055,7 @@ def _is_trusted_stdlib_import_syntax(node: ast.AST) -> bool:
         and bool(node.names)
         and all(
             _is_trusted_stdlib_module(imported.name)
+            and imported.name.split(".", 1)[0] not in local_module_names
             and _bound_import_name(imported) not in _TRACKED_IMPORT_BINDING_NAMES
             for imported in node.names
         )
@@ -2059,11 +2068,11 @@ def _is_trusted_stdlib_import(node: ast.AST) -> bool:
     return isinstance(node, ast.Import) and getattr(node, _TRUSTED_IMPORT_ATTR, False)
 
 
-def _tag_trusted_stdlib_imports(tree: ast.Module) -> None:
+def _tag_trusted_stdlib_imports(tree: ast.Module, local_module_names: frozenset[str] = frozenset()) -> None:
     """Switch on stdlib trust for one tree: tag trusted imports, then the stores that may follow them."""
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node):
+        if isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node, local_module_names):
             setattr(node, _TRUSTED_IMPORT_ATTR, True)
     _mark_stores_after_trusted_stdlib_import(tree)
 

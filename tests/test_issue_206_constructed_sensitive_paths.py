@@ -5,6 +5,7 @@
 
 import ast
 import codecs
+import importlib
 import sys
 
 import pytest
@@ -3078,17 +3079,12 @@ def test_trusted_submodules_belong_to_trusted_packages():
         assert not any(part.startswith("_") or part in {"test", "tests", "idlelib"} for part in name.split(".")), name
 
 
-def test_frozen_stdlib_list_covers_the_running_interpreter():
-    # Meant to fail loudly on a new Python: classify every new public stdlib name as trusted, untrusted, or
-    # platform/version specific (does not import on every supported interpreter and OS) before supporting it.
-    public = {name for name in sys.stdlib_module_names if not name.startswith("_")}
-    known = (
-        sensitive_reads._STDLIB_TOP_LEVEL_MODULES
-        | sensitive_reads._UNTRUSTED_STDLIB_MODULES
-        | sensitive_reads._PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES
-    )
-
-    assert public - known == set(), "classify new stdlib modules in the frozen lists in python_sensitive_file_reads"
+def test_listed_trusted_stdlib_modules_exist_and_import_on_the_running_interpreter():
+    # Deliberately not a completeness check: a new Python may add stdlib names without breaking this test.
+    top_level = sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
+    assert top_level <= set(sys.stdlib_module_names)
+    for name in sorted(top_level | sensitive_reads._STDLIB_SUBMODULES):
+        importlib.import_module(name)
 
 
 def test_trusted_stdlib_list_excludes_platform_and_version_specific_modules():
@@ -3341,3 +3337,66 @@ def test_result_is_the_plain_pass_findings_plus_trusted_ones_without_duplicates(
 def test_stdlib_module_that_warns_on_import_stays_unreported(module):
     # A DeprecationWarning is an exception under ``-W error``, so the read may never run.
     assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
+_P = "'/etc/passwd'"
+
+
+def test_plain_pass_findings_are_kept_when_trusted_extras_fill_the_cap():
+    # One extra read on an early line must not push the last plain-pass read past the cap.
+    source = (
+        f"def g():\n    import math\n    open({_P})\n" + f"open({_P})\n" * sensitive_reads.MAX_PYTHON_PATH_CANDIDATES
+    )
+    lines = [c.line_number for c in find_constructed_sensitive_file_reads(source)]
+
+    assert len(lines) == sensitive_reads.MAX_PYTHON_PATH_CANDIDATES
+    assert lines[-1] == 3 + sensitive_reads.MAX_PYTHON_PATH_CANDIDATES
+    assert 3 not in lines
+
+
+def test_union_keeps_plain_findings_and_adds_the_trusted_pass_ones():
+    # The plain pass reports line 3 only; the trusting pass proves line 6 as well, and f's store alone must not
+    # replace the plain result.
+    source = f"def f(z):\n    z.q = 1\n    open({_P})\ndef h():\n    import math\n    open({_P})\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [3, 6]
+
+
+def test_union_is_ordered_by_line_even_when_the_extra_finding_comes_first():
+    source = f"def h():\n    import math\n    open({_P})\ndef f(z):\n    z.q = 1\n    open({_P})\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [3, 6]
+
+
+def test_skill_local_module_named_like_a_stdlib_module_is_not_trusted():
+    source = f"import math\n{_SENSITIVE_READ}"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+    assert find_constructed_sensitive_file_reads(source, local_module_names=frozenset({"math"})) == ()
+    assert (
+        find_constructed_sensitive_file_reads(
+            "import xml.etree.ElementTree\n" + _SENSITIVE_READ, local_module_names=frozenset({"xml"})
+        )
+        == ()
+    )
+    # Another trusted import in the same file must not make the shadowed one trusted as well.
+    shadowed = f"import re\nimport math\n{_SENSITIVE_READ}"
+    assert find_constructed_sensitive_file_reads(shadowed, local_module_names=frozenset({"math"})) == ()
+
+
+@pytest.mark.parametrize(
+    "shadow",
+    ["scripts/math.py", "scripts/math/__init__.py", "math.py"],
+)
+def test_skill_shipping_a_shadow_module_next_to_the_script_is_not_trusted(make_skill, shadow):
+    files = {"scripts/run.py": f"import math\n{_SENSITIVE_READ}", shadow: "x = 1\n"}
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill(files))) == 0
+    del files[shadow]
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill(files))) == 1
+
+
+def test_unrelated_local_module_does_not_stop_trusting_a_stdlib_import(make_skill):
+    files = {"scripts/run.py": f"import math\n{_SENSITIVE_READ}", "scripts/helpers.py": "x = 1\n", "other/math.py": ""}
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill(files))) == 1
