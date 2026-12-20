@@ -127,7 +127,7 @@ json.dump(result, open(out_path, "w"))
 """
 
 
-def _trusted_modules() -> list[str]:
+def _stdlib_modules_to_measure() -> list[str]:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from skill_scanner.core.static_analysis import python_sensitive_file_reads as reads
 
@@ -198,7 +198,7 @@ def _measure(modules: list[str], work: Path) -> dict[str, set[str]]:
 
 
 def main() -> None:
-    modules = _trusted_modules()
+    modules = _stdlib_modules_to_measure()
     with tempfile.TemporaryDirectory() as directory:
         table = _measure(modules, Path(directory))
     lines = [
