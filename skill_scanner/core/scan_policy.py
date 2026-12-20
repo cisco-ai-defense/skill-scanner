@@ -510,6 +510,22 @@ def _severity_override_from_dict(entry: dict[str, Any]) -> SeverityOverride:
     return override
 
 
+def _disabled_rules_from_value(value: Any) -> set[str]:
+    """Validate ``disabled_rules`` as a list of rule IDs.
+
+    ``set()`` over a bare string yields its characters, so ``disabled_rules:
+    SOME_RULE`` would otherwise load cleanly and disable nothing.
+    """
+    if value is None:
+        return set()
+    if not isinstance(value, list):
+        raise ValueError(f"'disabled_rules' must be a list of rule IDs, got {value!r}")
+    for rule_id in value:
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValueError(f"'disabled_rules' entries must be non-empty rule ID strings, got {rule_id!r}")
+    return {rule_id.strip() for rule_id in value}
+
+
 # ---------------------------------------------------------------------------
 # The top-level policy object
 # ---------------------------------------------------------------------------
@@ -876,7 +892,7 @@ class ScanPolicy:
                 attach_policy_fingerprint=fo.get("attach_policy_fingerprint", True),
             ),
             severity_overrides=severity_overrides,
-            disabled_rules=set(d.get("disabled_rules") or []),
+            disabled_rules=_disabled_rules_from_value(d.get("disabled_rules")),
             suppressions=suppressions,
         )
 
