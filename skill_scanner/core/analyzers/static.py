@@ -1889,7 +1889,8 @@ def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
     ``token.pyc``, ``token.cpython-312-x86_64-linux-gnu.so``, ``token.abi3.so``, ``token.pyd``); its module
     name is the part before the first ``.``. A directory counts only when it holds an ``__init__`` module (a
     regular stdlib module wins over a namespace directory); for a symlinked directory that is checked with
-    one non-recursive listing, and the skill root itself counts when it holds one. All names are lower case,
+    one non-recursive listing that stops at the first ``__init__`` module and is cached by real path, and the
+    skill root itself counts when it holds one. Every listed entry counts toward the entry budget. All names are lower case,
     so case-insensitive file systems are covered. The result applies to every script in the skill, because
     the script's directory, the skill root or any parent can end up on ``sys.path``.
 
@@ -1902,6 +1903,28 @@ def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
 
     names: set[str] = set()
     seen = 0
+    package_by_real_path: dict[str, bool] = {}
+
+    def links_to_package(path: str) -> bool:
+        """Whether a symlinked directory holds an ``__init__`` module; raises ``_ShadowBudgetError`` when over budget."""
+
+        nonlocal seen
+        real_path = os.path.realpath(path)
+        known = package_by_real_path.get(real_path)
+        if known is not None:
+            return known
+        found = False
+        with os.scandir(path) as listing:
+            for entry in listing:
+                seen += 1
+                if seen > _MAX_SHADOW_SCAN_ENTRIES:
+                    raise _ShadowBudgetError
+                if _shadow_stem(entry.name) == "__init__":
+                    found = True
+                    break
+        package_by_real_path[real_path] = found
+        return found
+
     try:
         for directory, directories, files in os.walk(skill.directory, followlinks=False, onerror=_raise_walk_error):
             directories[:] = [name for name in directories if name != ".git"]
@@ -1916,13 +1939,17 @@ def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
                 names.add(os.path.basename(os.path.abspath(directory)).lower())
             for name in directories:
                 path = os.path.join(directory, name)
-                if os.path.islink(path) and _has_init_module(os.listdir(path)):
+                if os.path.islink(path) and links_to_package(path):
                     names.add(name.lower())
-    except OSError:
+    except (OSError, _ShadowBudgetError):
         return None
     if not names.isdisjoint(ALL_STDLIB_MODULE_NAMES_LOWER):
         return None
     return frozenset(names)
+
+
+class _ShadowBudgetError(Exception):
+    """The skill holds more entries than the shadow walk is willing to list."""
 
 
 def _raise_walk_error(error: OSError) -> None:

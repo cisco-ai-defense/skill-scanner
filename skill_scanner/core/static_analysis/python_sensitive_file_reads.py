@@ -33,6 +33,8 @@ import re
 import sys
 from dataclasses import dataclass, field
 
+from ._stdlib_from_import_names import STDLIB_FROM_IMPORT_NAMES
+
 MAX_PYTHON_PATH_SOURCE_BYTES = 1024 * 1024
 MAX_PYTHON_PATH_AST_NODES = 50_000
 MAX_PYTHON_PATH_BINDINGS = 4_096
@@ -70,6 +72,7 @@ _REVIEWED_TEXT_CODECS = frozenset(
 )
 # Built-in error handlers; open() never calls a handler until decoding, and none of these run user code.
 _REVIEWED_ERROR_HANDLERS = frozenset({"strict", "ignore", "replace", "surrogateescape", "backslashreplace"})
+_OPEN_POSITIONAL_PARAMETERS = ("file", "mode", "buffering", "encoding", "errors", "newline", "closefd")
 _OPEN_KEYWORDS = frozenset({"buffering", "closefd", "encoding", "errors", "file", "mode", "newline", "opener"})
 _ENV_FILE_RE = re.compile(r"^\.env(?:\.[A-Za-z0-9_-]+)?$")
 
@@ -169,8 +172,7 @@ def find_constructed_sensitive_file_reads(
         return ()
     base = _scan_tree(source, filename, tree, trust_stdlib_imports=False)
     if local_module_names is None or not any(
-        isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node, local_module_names)
-        for node in ast.walk(tree)
+        _is_trusted_stdlib_import_syntax(node, local_module_names) for node in ast.walk(tree)
     ):
         return base
     # The plain pass only leaves the runtime-budget tag on each node, which the second pass overwrites,
@@ -2084,19 +2086,57 @@ _TRUSTED_IMPORT_ATTR = "_skill_scanner_trusted_stdlib_import"
 
 
 def _is_trusted_stdlib_import_syntax(node: ast.AST, local_module_names: frozenset[str] = frozenset()) -> bool:
-    """Recognize plain ``import X`` (or ``import X as Y``) of a trusted stdlib module.
+    """Recognize ``import X``, ``import X as Y`` and ``from M import a`` of trusted stdlib modules."""
 
-    ``from M import name`` is deliberately not trusted: ``name`` can be missing (the
-    import raises) or a re-exported ``builtins``, ``os`` or ``io``.
+    if isinstance(node, ast.Import):
+        return _is_trusted_plain_import_syntax(node, local_module_names)
+    if isinstance(node, ast.ImportFrom):
+        return _is_trusted_from_import_syntax(node, local_module_names)
+    return False
+
+
+# Imports the plain pass already reviews by name; the same imports may sit next to trusted ones in one statement.
+_PLAIN_REVIEWED_IMPORT_NAMES = frozenset({"builtins", "json", "os", "os.path"})
+
+
+def _is_trusted_plain_import_syntax(node: ast.Import, local_module_names: frozenset[str]) -> bool:
+    """Plain ``import`` whose names are trusted stdlib modules or imports the plain pass reviews.
+
+    ``import os, json, re`` counts, so the statement gives the same facts as the three separate ones. At
+    least one name must be a trusted stdlib module; a statement of reviewed names only is the plain pass's.
     """
 
-    return (
-        isinstance(node, ast.Import)
-        and bool(node.names)
-        and all(
+    trusted_names = 0
+    for imported in node.names:
+        if imported.name in _PLAIN_REVIEWED_IMPORT_NAMES:
+            continue
+        if not (
             _is_trusted_stdlib_module(imported.name)
             and imported.name.split(".", 1)[0].lower() not in local_module_names
             and _bound_import_name(imported) not in _TRACKED_IMPORT_BINDING_NAMES
+        ):
+            return False
+        trusted_names += 1
+    return trusted_names > 0
+
+
+def _is_trusted_from_import_syntax(node: ast.ImportFrom, local_module_names: frozenset[str]) -> bool:
+    """``from M import a, b as c`` where M is trusted and every name is known to exist on CPython 3.11 to 3.14.
+
+    Star imports and relative imports stay untrusted. The name table holds only public attributes that are
+    neither modules nor ``open``, so no imported object is ``builtins``, ``os`` or a built-in ``open``, and
+    no bound name may be one that the scan tracks.
+    """
+
+    if node.level != 0 or not node.module or not node.names:
+        return False
+    known = STDLIB_FROM_IMPORT_NAMES.get(node.module)
+    return (
+        known is not None
+        and _is_trusted_stdlib_module(node.module)
+        and node.module.split(".", 1)[0].lower() not in local_module_names
+        and all(
+            imported.name in known and (imported.asname or imported.name) not in _TRACKED_IMPORT_BINDING_NAMES
             for imported in node.names
         )
     )
@@ -2105,14 +2145,14 @@ def _is_trusted_stdlib_import_syntax(node: ast.AST, local_module_names: frozense
 def _is_trusted_stdlib_import(node: ast.AST) -> bool:
     """Whether this import was tagged as trusted; only the second pass tags any."""
 
-    return isinstance(node, ast.Import) and getattr(node, _TRUSTED_IMPORT_ATTR, False)
+    return isinstance(node, (ast.Import, ast.ImportFrom)) and getattr(node, _TRUSTED_IMPORT_ATTR, False)
 
 
 def _tag_trusted_stdlib_imports(tree: ast.Module, local_module_names: frozenset[str] = frozenset()) -> None:
     """Switch on stdlib trust for one tree: tag trusted imports, then the stores that may follow them."""
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node, local_module_names):
+        if _is_trusted_stdlib_import_syntax(node, local_module_names):
             setattr(node, _TRUSTED_IMPORT_ATTR, True)
     _mark_stores_after_trusted_stdlib_import(tree)
 
@@ -2165,11 +2205,7 @@ def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
                     tag(item, on)
 
     def has_trusted_import(statements: list[ast.stmt]) -> bool:
-        return any(
-            isinstance(node, ast.Import) and _is_trusted_stdlib_import(node)
-            for statement in statements
-            for node in ast.walk(statement)
-        )
+        return any(_is_trusted_stdlib_import(node) for statement in statements for node in ast.walk(statement))
 
     anywhere = has_trusted_import(tree.body)
 
@@ -2179,7 +2215,7 @@ def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
         return on
 
     def visit(statement: ast.stmt, on: bool) -> bool:
-        if isinstance(statement, ast.Import):
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
             return on or _is_trusted_stdlib_import(statement)
         tag_header(statement, on)
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -3783,6 +3819,9 @@ class _StraightLineSensitiveReadScanner:
                     return False
                 pending.extend(current.elts)
                 continue
+            if self._literal_int(current) is not None:
+                # ``-1`` is a unary operation on an int literal; it runs no user code.
+                continue
             if self._exact_string(current, bindings, os_available) is not None:
                 continue
             return False
@@ -4800,7 +4839,11 @@ class _StraightLineSensitiveReadScanner:
     ) -> str | None:
         """Resolve a call whose arguments cannot dispatch user code."""
 
-        if not open_available or len(call.args) > 2 or any(isinstance(argument, ast.Starred) for argument in call.args):
+        if (
+            not open_available
+            or len(call.args) > len(_OPEN_POSITIONAL_PARAMETERS)
+            or any(isinstance(argument, ast.Starred) for argument in call.args)
+        ):
             return None
         if any(keyword.arg is None or keyword.arg not in _OPEN_KEYWORDS for keyword in call.keywords):
             return None
@@ -4809,25 +4852,25 @@ class _StraightLineSensitiveReadScanner:
             return None
         if any(keyword.arg == "opener" for keyword in call.keywords):
             return None
-        file_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "file"]
-        mode_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "mode"]
-        closefd_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "closefd"]
-        if closefd_keywords and not (
-            isinstance(closefd_keywords[0], ast.Constant) and closefd_keywords[0].value is True
-        ):
-            return None
-        if (call.args and file_keywords) or (len(call.args) >= 2 and mode_keywords):
+        # ``open(file, mode, buffering, encoding, errors, newline, closefd, opener)`` (``opener`` is never allowed): a keyword for a position
+        # that is already filled raises ``TypeError``, so it is never a read.
+        if any(name in _OPEN_POSITIONAL_PARAMETERS[: len(call.args)] for name in keyword_names):
             return None
         if any(not self._expression_is_inert(argument, bindings, os_available) for argument in call.args):
             return None
         if any(not self._expression_is_inert(keyword.value, bindings, os_available) for keyword in call.keywords):
             return None
 
-        path_node = call.args[0] if call.args else (file_keywords[0] if file_keywords else None)
-        mode_node = call.args[1] if len(call.args) >= 2 else (mode_keywords[0] if mode_keywords else None)
-        path = self._exact_string(path_node, bindings, os_available)
+        params: dict[str, ast.AST] = dict(zip(_OPEN_POSITIONAL_PARAMETERS, call.args, strict=False))
+        params.update({keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None})
+        closefd_node = params.get("closefd")
+        if closefd_node is not None and not (isinstance(closefd_node, ast.Constant) and closefd_node.value is True):
+            return None
+
+        path = self._exact_string(params.get("file"), bindings, os_available)
         if path is None or "\x00" in path:
             return None
+        mode_node = params.get("mode")
         if mode_node is not None:
             mode = self._exact_string(mode_node, bindings, os_available)
             if mode not in _READ_ONLY_MODES:
@@ -4835,28 +4878,27 @@ class _StraightLineSensitiveReadScanner:
         else:
             mode = "r"
 
-        keyword_values = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None}
-        buffering_node = keyword_values.get("buffering")
+        buffering_node = params.get("buffering")
         if buffering_node is not None:
             buffering = self._literal_int(buffering_node)
             if buffering is None or not -1 <= buffering <= _MAX_C_INT:
                 return None
             if buffering == 0 and "b" not in mode:
                 return None
-        encoding_node = keyword_values.get("encoding")
+        encoding_node = params.get("encoding")
         if encoding_node is not None and not _is_none_constant(encoding_node):
             if not _is_reviewed_text_codec(encoding_node):
                 return None
-        errors_node = keyword_values.get("errors")
+        errors_node = params.get("errors")
         if errors_node is not None and not _is_none_constant(errors_node):
             if not _is_reviewed_error_handler(errors_node):
                 return None
-        newline_node = keyword_values.get("newline")
+        newline_node = params.get("newline")
         if newline_node is not None and not (
             isinstance(newline_node, ast.Constant) and newline_node.value in {None, "", "\n", "\r", "\r\n"}
         ):
             return None
-        if "b" in mode and any(name in keyword_values for name in ("encoding", "errors", "newline")):
+        if "b" in mode and any(name in params for name in ("encoding", "errors", "newline")):
             return None
         return _normalize_path(path)
 
