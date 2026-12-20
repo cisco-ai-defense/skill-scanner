@@ -101,6 +101,20 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
 
 
+def _is_skippable_git_path(rel_parts: tuple[str, ...]) -> bool:
+    """Skip internal .git metadata while keeping executable hooks and config."""
+    parents = rel_parts[:-1]
+    if ".git" not in parents:
+        return False
+    git_idx = max(i for i, part in enumerate(parents) if part == ".git")
+    inside = rel_parts[git_idx + 1 :]
+    if inside in {("config",), ("config.worktree",)}:
+        return False
+    if len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
+        return False
+    return True
+
+
 def _is_uv_script_invocation(args: list[str]) -> bool:
     """Return True when ``uv`` arguments represent a ``uv run ... (-s|--script)`` invocation."""
     if not args or args[0] != "run":
@@ -631,14 +645,14 @@ class SkillLoader:
             except (FileValidationError, OSError, ValueError):
                 continue
 
-            # Skip .git/ directory only (version control metadata, not an attack vector).
-            # All other hidden files and __pycache__ are now discovered so they can be
-            # flagged and scanned by downstream analyzers.
+            # Skip internal .git/ metadata (objects, refs, index, logs, hook samples),
+            # but still discover active .git/hooks/* and .git/config* because they can
+            # execute commands (e.g. post-checkout hooks or core.fsmonitor).
             #
             # Important: Skills may live under hidden parent directories like `.claude/skills/`.
-            # We only want to skip .git *inside* the skill package, not its parents.
+            # We only examine `.git` segments *inside* the skill package, not its parents.
             rel_parts = path.relative_to(skill_directory).parts
-            if ".git" in rel_parts[:-1]:
+            if _is_skippable_git_path(rel_parts):
                 continue
 
             relative_path = str(resolved.relative_to(skill_root))
