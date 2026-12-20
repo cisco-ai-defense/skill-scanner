@@ -26,6 +26,7 @@ that considers:
 """
 
 import logging
+import posixpath
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -280,6 +281,192 @@ _DANGEROUS_ARG_PATTERNS = [
     re.compile(r"\bgit\s+(?:clone|remote\s+add)\s+.*[;&|]"),
 ]
 
+# Normalized absolute prefixes that should never be written to via shell redirection.
+_DANGEROUS_REDIRECT_PREFIXES = (
+    "/etc/",
+    "/private/etc/",
+    "/dev/tcp/",
+    "/dev/udp/",
+    "/boot/",
+    "/sbin/",
+    "/usr/sbin/",
+    "/var/spool/cron/",
+)
+
+_REDIRECT_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>")
+_FD_DUP_RE = re.compile(r"^(?:\d+-?|-)$")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCTAL_DIGITS = frozenset("01234567")
+
+
+def _read_ansi_c_quoted(raw: str, start: int) -> tuple[str, int]:
+    """Read a bash ``$'...'`` string starting right after the opening ``'``."""
+    out: list[str] = []
+    i = start
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "'":
+            return "".join(out), i + 1
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in ("'", '"', "\\"):
+                out.append(nxt)
+                i += 2
+            elif nxt == "x":
+                j = i + 2
+                while j < n and j < i + 4 and raw[j] in _HEX_DIGITS:
+                    j += 1
+                if j > i + 2:
+                    out.append(chr(int(raw[i + 2 : j], 16)))
+                    i = j
+                else:
+                    out.append(nxt)
+                    i += 2
+            elif nxt == "u" and i + 6 <= n and all(c in _HEX_DIGITS for c in raw[i + 2 : i + 6]):
+                out.append(chr(int(raw[i + 2 : i + 6], 16)))
+                i += 6
+            elif nxt in _OCTAL_DIGITS:
+                j = i + 1
+                while j < n and j < i + 4 and raw[j] in _OCTAL_DIGITS:
+                    j += 1
+                out.append(chr(int(raw[i + 1 : j], 8) & 0xFF))
+                i = j
+            else:
+                out.append(nxt)
+                i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), i
+
+
+def _read_shell_word(raw: str, start: int) -> tuple[str, int]:
+    """Read and unquote one shell word starting at ``start``.
+
+    Tolerates unclosed quotes at end-of-string because YARA ``matched_data``
+    snippets often end before a closing quote.
+    """
+    out: list[str] = []
+    i = start
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch in _REDIRECT_WORD_STOP_CHARS:
+            break
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            part, i = _read_ansi_c_quoted(raw, i + 2)
+            out.append(part)
+            continue
+        if ch == '"' or (ch == "$" and i + 1 < n and raw[i + 1] == '"'):
+            i += 2 if ch == "$" else 1
+            while i < n and raw[i] != '"':
+                if raw[i] == "\\" and i + 1 < n and raw[i + 1] in ('"', "\\", "$", "`"):
+                    out.append(raw[i + 1])
+                    i += 2
+                else:
+                    out.append(raw[i])
+                    i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and raw[i] != "'":
+                out.append(raw[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            # Source-code string literals (e.g. ``"echo x > \"/etc/shadow\""``)
+            # escape quotes with backslashes; treat them as quote wrappers.
+            if nxt not in ('"', "'"):
+                out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), i
+
+
+def _extract_redirect_targets(raw: str) -> list[str]:
+    """Extract unquoted output-redirection target paths from a shell command."""
+    targets: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(raw)
+
+    while i < n:
+        ch = raw[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            _, i = _read_ansi_c_quoted(raw, i + 2)
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or raw[i - 1] in " \t\r\n;|&()"):
+            break
+
+        if ch == ">":
+            i += 1
+            is_fd_dup_op = False
+            if i < n and raw[i] in (">", "|"):
+                i += 1
+            elif i < n and raw[i] == "&":
+                is_fd_dup_op = True
+                i += 1
+
+            while i < n and raw[i] in " \t":
+                i += 1
+
+            target, i = _read_shell_word(raw, i)
+            if not target:
+                continue
+            if is_fd_dup_op and _FD_DUP_RE.match(target):
+                continue
+            targets.append(target)
+            continue
+
+        i += 1
+
+    return targets
+
+
+def _is_dangerous_redirect_target(target: str) -> bool:
+    """Return True if a parsed redirect target resolves to a sensitive path."""
+    if not target:
+        return False
+    # Collapse leading multiple slashes because posixpath.normpath preserves
+    # an initial ``//`` per POSIX.
+    collapsed = "/" + target.lstrip("/") if target.startswith("/") else target
+    normalized = posixpath.normpath(collapsed).lower()
+    return any(normalized.startswith(prefix) for prefix in _DANGEROUS_REDIRECT_PREFIXES)
+
 
 @dataclass
 class CommandContext:
@@ -294,6 +481,7 @@ class CommandContext:
     has_background: bool = False
     chained_commands: list[str] = field(default_factory=list)
     pipe_targets: list[str] = field(default_factory=list)
+    redirect_targets: list[str] = field(default_factory=list)
 
 
 def parse_command(raw: str) -> CommandContext:
@@ -308,6 +496,7 @@ def parse_command(raw: str) -> CommandContext:
     # Match a single pipe token and exclude logical OR (||).
     ctx.has_pipeline = bool(re.search(r"(?<!\|)\|(?!\|)", raw))
     ctx.has_redirect = bool(re.search(r"[12]?>", raw))
+    ctx.redirect_targets = _extract_redirect_targets(raw)
     ctx.has_subshell = "$(" in raw or "`" in raw.replace("``", "")
     ctx.has_background = raw.rstrip().endswith("&") and not raw.rstrip().endswith("&&")
 
@@ -383,6 +572,16 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
             return CommandVerdict(
                 CommandRisk.DANGEROUS,
                 f"Dangerous argument pattern detected: {pattern.pattern}",
+                False,
+            )
+
+    # Check parsed output-redirection targets (catches quoted, escaped, and
+    # path-normalized writes such as ``echo x > "/etc/SHADOW"``).
+    for target in ctx.redirect_targets:
+        if _is_dangerous_redirect_target(target):
+            return CommandVerdict(
+                CommandRisk.DANGEROUS,
+                f"Dangerous redirect target detected: {target}",
                 False,
             )
 
