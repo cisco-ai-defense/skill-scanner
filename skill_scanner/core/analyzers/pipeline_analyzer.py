@@ -647,6 +647,64 @@ class PipelineAnalyzer(BaseAnalyzer):
         """Match one parsed URL against exact/subdomain installer endpoints."""
         return url_matches_known_installer(raw_url, self.policy.pipeline.known_installer_domains)
 
+    @classmethod
+    def _is_instructional_url_token(cls, token: str, *, allow_schemeless: bool) -> bool:
+        """Return whether a shell token is a scheme-prefixed or scheme-less URL."""
+        unquoted = token
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+            unquoted = token[1:-1]
+        lower = unquoted.lower()
+        if lower.startswith(("http://", "https://", "ftp://")):
+            return True
+        if not allow_schemeless or not unquoted:
+            return False
+        if unquoted.startswith(("/", "./", "../", "~", "$", "#", "-")):
+            return False
+        if any(ch.isspace() for ch in unquoted):
+            return False
+        if "/" not in unquoted and re.search(r":\d+(?:[?#]|$)", unquoted) is None:
+            return False
+        return cls._parse_http_endpoint(f"http://{unquoted}") is not None
+
+    def _strip_urls_for_instructional_check(self, chain: PipelineChain) -> str:
+        """Remove URLs while preserving shell-separated comments and prose."""
+        token_re = re.compile(r"""(?:[^\s;|&<>()`'"]|'[^']*'|"[^"]*")+|[;|&<>()`]+""")
+        kept: list[str] = []
+        for node in chain.nodes:
+            is_download = TaintType.NETWORK_DATA in node.output_taints
+            prev = ""
+            in_comment = False
+            for match in token_re.finditer(node.raw):
+                token = match.group(0)
+                if not in_comment and token[0] in ";&<>()`" and token[0] not in {"'", '"'}:
+                    kept.append(token)
+                    prev = ""
+                    continue
+                if not in_comment and token.startswith("#"):
+                    in_comment = True
+                if in_comment:
+                    kept.append(token)
+                    continue
+                if "=" in token and not token.startswith(("'", '"')):
+                    opt, value = token.split("=", 1)
+                    if opt.lower() in {"--url", "-uri"} and self._is_instructional_url_token(
+                        value, allow_schemeless=is_download
+                    ):
+                        prev = token
+                        continue
+                allow_schemeless = is_download and (
+                    prev == ""
+                    or not prev.startswith("-")
+                    or prev.lower() in {"--url", "-uri"}
+                    or self._option_allows_positional_url(node.command, prev)
+                )
+                if self._is_instructional_url_token(token, allow_schemeless=allow_schemeless):
+                    prev = token
+                    continue
+                kept.append(token)
+                prev = token
+        return " ".join(kept).lower()
+
     def _is_instructional_skillmd_pipeline(self, chain: PipelineChain) -> bool:
         """Heuristic for installation examples embedded in SKILL.md."""
         if Path(chain.source_file).name != "SKILL.md":
@@ -655,9 +713,9 @@ class PipelineAnalyzer(BaseAnalyzer):
         has_execution_sink = any(TaintType.CODE_EXECUTION in self._sink_taints(node.command) for node in chain.nodes)
         if not has_remote_source or not has_execution_sink:
             return False
-        # Ignore URL text (e.g. /install.ps1 or ?setup=1) so untrusted endpoints
-        # cannot self-demote fetch-and-execute pipelines via path/query keywords.
-        raw = re.sub(r"\b(?:https?|ftp)://\S+", "", chain.raw.lower())
+        # Ignore URL text (e.g. /install.ps1, ?setup=1, or scheme-less host/install.ps1)
+        # while preserving non-URL instructional text and comments after shell boundaries.
+        raw = self._strip_urls_for_instructional_check(chain)
         instructional_markers = (
             "install",
             "setup",
