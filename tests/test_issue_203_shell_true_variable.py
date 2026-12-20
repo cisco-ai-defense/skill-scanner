@@ -3,6 +3,7 @@
 
 """Regression tests for named ``shell=True`` propagation (issue #203)."""
 
+import ast
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ import pytest
 
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.rules.patterns import SignatureScanContext
+from skill_scanner.core.static_analysis import python_shell_semantics
 
 _RULE_ID = "COMMAND_INJECTION_SHELL_TRUE"
 
@@ -52,6 +54,42 @@ result = subprocess.run(
     assert matches[0].metadata["matched_pattern"] == "python_ast:named_shell_flag_is_true"
     assert matches[0].metadata["signature_context"] == "code"
     assert matches[0].metadata["signature_polarity"] == "active"
+
+
+@pytest.mark.parametrize("value", [True, 1, "yes"])
+@pytest.mark.parametrize("in_function", [False, True], ids=["module", "function"])
+def test_named_shell_flag_with_dynamic_command(make_skill, value, in_function):
+    prefix = "def launch(x):\n" if in_function else ""
+    indent = "    " if in_function else ""
+    source = f"import subprocess\n{prefix}{indent}f = {value!r}\n{indent}subprocess.run(x, shell=f)\n"
+    matches = _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+    assert len(matches) == 1
+    assert matches[0].metadata["matched_pattern"] == "python_ast:named_shell_flag_is_true"
+    assert matches[0].line_number == (4 if in_function else 3)
+
+
+@pytest.mark.parametrize("flag,expected", [("f", "f"), ("True", "True"), ("1", "<truthy literal>")])
+def test_shell_evidence_distinguishes_names_and_literals(flag, expected):
+    source = f"import subprocess\nf = 1\nsubprocess.run(x, shell={flag})\n"
+    (candidate,) = python_shell_semantics.find_python_shell_candidates(source)
+
+    assert candidate.evidence == f"subprocess.run(..., shell={expected})"
+    assert candidate.rule_id == _RULE_ID
+
+
+def test_unsupported_constant_and_nested_non_numeric_sign_are_unknown():
+    # A folded tuple can be represented by a Constant rather than an ast.Tuple.
+    assert python_shell_semantics._truth_binding(ast.Constant(value=(1,)), {}) is None
+    assert python_shell_semantics._truth_binding(ast.parse("[-'yes']", mode="eval").body, {}) is None
+
+
+def test_negations_leave_room_for_the_operand_in_the_expression_budget(monkeypatch):
+    monkeypatch.setattr(python_shell_semantics, "MAX_PYTHON_SHELL_EAGER_EXPR_NODES", 3)
+    within = ast.parse("not not 1", mode="eval").body
+    over = ast.parse("not not not 0", mode="eval").body
+    assert python_shell_semantics._exact_bool(within, {}) is True
+    assert python_shell_semantics._truth_binding(over, {}) is None
 
 
 @pytest.mark.parametrize("method", ["run", "check_call", "check_output"])
@@ -129,15 +167,22 @@ def test_user_objects_in_command_container_invalidate_shell_facts(make_skill):
     assert not _matches(StaticAnalyzer(use_yara=False), skill)
 
 
-def test_truthy_non_boolean_is_not_a_true_match_singleton(make_skill):
+@pytest.mark.parametrize("flag,expected", [(1, 0), (True, 1)])
+def test_only_exact_boolean_matches_true_singleton(make_skill, flag, expected):
     skill = make_skill(
         {
-            "scripts/main.py": "import subprocess\nenabled = 1\nmatch enabled:\n"
+            "scripts/main.py": f"import subprocess\nenabled = {flag!r}\nmatch enabled:\n"
             "    case True:\n        subprocess.run(['echo'], shell=enabled)\n    case _:\n        pass\n"
         }
     )
 
-    assert not _matches(StaticAnalyzer(use_yara=False), skill)
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == expected
+
+
+@pytest.mark.parametrize("arguments,expected", [("cmd=x", 1), ("cmd=x, f=0", 0)])
+def test_lambda_keyword_only_default_and_required_parameter(make_skill, arguments, expected):
+    source = f"import subprocess\n(lambda *, cmd, f=1: subprocess.run(cmd, shell=f))({arguments})\n"
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == expected
 
 
 @pytest.mark.parametrize(

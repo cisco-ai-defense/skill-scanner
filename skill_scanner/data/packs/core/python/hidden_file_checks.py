@@ -69,8 +69,10 @@ def check_hidden_files(skill: Skill, policy: ScanPolicy) -> list[Finding]:
             if filename.lower() in benign_dotfiles:
                 continue
 
-            hidden_parts = [p for p in parts if p.startswith(".") and p != "."]
-            if any(p.lower() in benign_dotdirs for p in hidden_parts):
+            # Every hidden directory on the path must be benign: .cache/.secret/run.sh
+            # is not exempt just because .cache is.
+            hidden_dirs = [p for p in parts[:-1] if p.startswith(".") and p != "."]
+            if hidden_dirs and all(p.lower() in benign_dotdirs for p in hidden_dirs):
                 continue
 
             if ext in CODE_EXTENSIONS or skill_file.file_type in {

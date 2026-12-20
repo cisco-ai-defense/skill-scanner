@@ -17,8 +17,8 @@
 """Conservative positive evidence for reviewed Python execution sinks.
 
 The signature pack already detects literal ``shell=True``, ``os.system``, and
-``exec`` spelling. This module supplements those patterns with exact named
-boolean flags, import-resolved ``os.system`` aliases, and the issue-#204
+``exec`` spelling. This module supplements those patterns with known truthy
+shell flags, import-resolved ``os.system`` aliases, and the issue-#204
 literal-join construction of ``builtins.exec``. It never executes source and
 shares hard resource limits across outer and embedded syntax trees.
 """
@@ -89,7 +89,7 @@ class _InertAbruptExit(Enum):
 
 @dataclass(frozen=True, slots=True)
 class PythonShellBoolCandidate:
-    """A syntactic subprocess call whose named shell flag is exactly true."""
+    """A syntactic subprocess call whose named shell flag is known to be truthy."""
 
     line_number: int
     start_column: int
@@ -368,7 +368,10 @@ class _DynamicExecPlainTargetBinding:
 def find_python_shell_candidates(source: str) -> tuple[PythonShellCandidate, ...]:
     """Find bounded positive evidence for reviewed execution sinks.
 
-    Literal values remain the regex signature's responsibility.  Invalid,
+    Named shell flags are tracked in straight-line code at module level and
+    inside functions. A delayed function does not inherit module-level facts:
+    the binding may change before the function runs. Direct truthy literals
+    require a resolved subprocess callable. Invalid,
     binary-like, oversized, or structurally complex input simply produces no
     additional candidates.
     """
