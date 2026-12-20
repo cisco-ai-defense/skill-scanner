@@ -417,6 +417,14 @@ class TestRedirectTargetSafety:
         assert parse_command('if [[ "$path" > "/etc/shadow" ]]; then echo ok; fi').redirect_targets == []
         assert parse_command('echo [[ x > "/etc/SHADOW"').redirect_targets == ["/etc/SHADOW"]
         assert parse_command('echo if [[ x > "/etc/SHADOW"').redirect_targets == ["/etc/SHADOW"]
+        assert parse_command('echo $((1)) [[ x > "/etc/shadow"').redirect_targets == ["/etc/shadow"]
+        assert parse_command('echo $(true) [[ x > "/etc/shadow"').redirect_targets == ["/etc/shadow"]
+        assert parse_command('echo time [[ x > "/etc/shadow"').redirect_targets == ["/etc/shadow"]
+        assert parse_command('echo function check { [[ x > "/etc/shadow"').redirect_targets == ["/etc/shadow"]
+        assert parse_command('echo ok; time [[ "$path" > "/etc/shadow" ]]').redirect_targets == []
+        assert parse_command('echo ok; time -p [[ "$path" > "/etc/shadow" ]]').redirect_targets == []
+        assert parse_command('echo ok; function check { [[ "$path" > "/etc/shadow" ]]; }').redirect_targets == []
+        assert parse_command('echo ok; check() { [[ "$path" > "/etc/shadow" ]]; }').redirect_targets == []
         assert parse_command('[[ "$path" > "/etc/shadow" ]] && echo x > "/etc/shadow"').redirect_targets == [
             "/etc/shadow"
         ]
@@ -453,6 +461,11 @@ class TestRedirectTargetSafety:
             '[[ "$path" > "/etc/shadow" ]] && echo x > "/etc/SHADOW"',
             'echo [[ x > "/etc/SHADOW"',
             'echo if [[ x > "/etc/SHADOW"',
+            'echo $((1)) [[ x > "/etc/shadow"',
+            'echo $(true) [[ x > "/etc/shadow"',
+            'echo $(echo hi > "/etc/shadow")',
+            'echo time [[ x > "/etc/shadow"',
+            'echo function check [[ x > "/etc/shadow"',
             r"""echo $'it\'s ok' > "/etc/SHADOW" """,
         ],
     )
@@ -477,6 +490,10 @@ class TestRedirectTargetSafety:
             'echo ok; [[ "$path" > "/etc/shadow" ]]',
             'echo ok; if [[ "$path" > "/etc/shadow" ]]; then true; fi',
             'echo ok; ! [[ "$path" > "/etc/shadow" ]]',
+            'echo ok; time [[ "$path" > "/etc/shadow" ]]',
+            'echo ok; time -p [[ "$path" > "/etc/shadow" ]]',
+            'echo ok; function check { [[ "$path" > "/etc/shadow" ]]; }',
+            'echo ok; check() { [[ "$path" > "/etc/shadow" ]]; }',
         ],
     )
     def test_benign_redirects_stay_safe(self, cmd):

@@ -294,7 +294,7 @@ _DANGEROUS_REDIRECT_PREFIXES = (
 )
 
 _REDIRECT_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>")
-_COMMAND_PREFIX_KEYWORDS = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
+_COMMAND_PREFIX_KEYWORDS = frozenset({"if", "elif", "while", "until", "then", "do", "else", "time", "!", "{"})
 _FD_DUP_RE = re.compile(r"^(?:\d+-?|-)$")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _OCTAL_DIGITS = frozenset("01234567")
@@ -460,6 +460,16 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             at_word_start = False
             at_command_start = False
             continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+            if i + 2 < n and raw[i + 2] == "(":
+                at_word_start = False
+                at_command_start = False
+                i += 3
+            else:
+                at_word_start = True
+                at_command_start = True
+                i += 2
+            continue
         if ch == "'":
             in_single = True
             at_word_start = False
@@ -476,9 +486,20 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             at_word_start = True
             i += 1
             continue
-        if ch in "\r\n;|&()":
+        if ch in "\r\n;|&":
             at_word_start = True
             at_command_start = True
+            i += 1
+            continue
+        if ch == "(":
+            at_word_start = True
+            # Plain ``(`` starts a subshell (command position) only when already
+            # at command position; otherwise it is not a command separator.
+            i += 1
+            continue
+        if ch == ")":
+            at_word_start = True
+            at_command_start = False
             i += 1
             continue
         if ch == "#" and at_word_start:
@@ -510,9 +531,38 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             j = i
             while j < n and raw[j] not in _REDIRECT_WORD_STOP_CHARS:
                 j += 1
-            if raw[i:j] in _COMMAND_PREFIX_KEYWORDS:
+            word = raw[i:j]
+            if word in _COMMAND_PREFIX_KEYWORDS:
                 at_word_start = True
                 i = j
+                if word == "time":
+                    k = i
+                    while k < n and raw[k] in " \t":
+                        k += 1
+                    if raw[k : k + 2] == "-p" and (k + 2 == n or raw[k + 2] in _REDIRECT_WORD_STOP_CHARS):
+                        i = k + 2
+                continue
+            if word == "function":
+                # Skip ``function <name> [()]`` so the following ``{`` or ``(``
+                # starts command position for the function body.
+                k = j
+                while k < n and raw[k] in " \t":
+                    k += 1
+                name_start = k
+                while k < n and raw[k] not in _REDIRECT_WORD_STOP_CHARS:
+                    k += 1
+                if k > name_start:
+                    while k < n and raw[k] in " \t":
+                        k += 1
+                    if raw[k : k + 2] == "()":
+                        k += 2
+                    at_word_start = True
+                    i = k
+                    continue
+            if word and raw[j : j + 2] == "()":
+                # POSIX ``name() { ... }`` function declaration.
+                at_word_start = True
+                i = j + 2
                 continue
 
         if ch == ">":
