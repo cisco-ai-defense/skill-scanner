@@ -655,7 +655,9 @@ class PipelineAnalyzer(BaseAnalyzer):
         has_execution_sink = any(TaintType.CODE_EXECUTION in self._sink_taints(node.command) for node in chain.nodes)
         if not has_remote_source or not has_execution_sink:
             return False
-        raw = chain.raw.lower()
+        # Ignore URL text (e.g. /install.ps1 or ?setup=1) so untrusted endpoints
+        # cannot self-demote fetch-and-execute pipelines via path/query keywords.
+        raw = re.sub(r"\b(?:https?|ftp)://\S+", "", chain.raw.lower())
         instructional_markers = (
             "install",
             "setup",
