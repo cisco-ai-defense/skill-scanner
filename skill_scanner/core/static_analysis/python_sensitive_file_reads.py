@@ -1860,54 +1860,58 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
     )
 
 
-# Reviewed standard-library imports: every top-level stdlib module in
-# ``_STDLIB_TOP_LEVEL_MODULES`` that is not in ``_UNTRUSTED_STDLIB_MODULES``.
-# Importing one runs only CPython's own stdlib code. Measured on CPython 3.11,
-# 3.12, 3.13 and 3.14, importing each trusted module in a fresh interpreter left
-# ``builtins``, ``os``, ``os.path``, ``json``, ``unittest.mock``,
-# ``sys.meta_path``, ``sys.path_hooks`` and ``os.environ`` unchanged.
+# Reviewed standard-library imports: the modules in ``_STDLIB_TOP_LEVEL_MODULES`` that are not in
+# ``_UNTRUSTED_STDLIB_MODULES``, plus the dotted names in ``_STDLIB_SUBMODULES``. Importing one runs only
+# CPython's own stdlib code. Measured on CPython 3.11 to 3.14, importing each in a fresh interpreter left
+# ``builtins``, ``os``, ``os.path``, ``json``, ``unittest.mock``, ``sys.meta_path``, ``sys.path_hooks`` and
+# ``os.environ`` unchanged.
 #
-# An import that raises at runtime means the read never runs, so the list holds
-# only modules that import on every supported interpreter and OS.
+# What the lists guarantee: ``import X`` does not raise on CPython 3.11 to 3.14 on Linux, macOS or Windows, even
+# when every optional extension module is missing, so the read after it still runs. The one assumption is a build
+# with sockets (``_socket``; every Linux, macOS and Windows desktop build), which ``socket``, ``http.client``,
+# ``urllib.request`` and similar need. Names that can raise are in
+# ``_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES`` (top level; this is also where the optional-extension modules
+# that are public stdlib names live) or left out of ``_STDLIB_SUBMODULES``:
+# - removed or added between 3.11 and 3.14, Windows-only or Unix-only modules;
+# - modules that need an optional extension: every module declared with ``PY_STDLIB_MOD`` (conditionally built)
+#   or passed to ``PY_STDLIB_MOD_SET_NA`` (disabled per platform) in ``configure.ac`` on the 3.11 to 3.14
+#   branches, except the test modules (``_test*``, ``xxlimited``, ``xxlimited_35``, ``xxsubtype``) and ``_socket``.
+#   Each name was imported with all of those set to ``None`` in ``sys.modules``, once keeping the built-in hash
+#   modules and once keeping only ``_hashlib`` (a real build has at least one hash backend); names that failed are
+#   out (for example ``ssl``, ``plistlib``, ``subprocess``, ``asyncio``);
+# - modules with a module-level platform ``raise`` (``asyncio.unix_events``).
 #
-# A skill-local file named like a stdlib module (for example ``platform.py``)
-# could run code at import time. The existing trusted ``json``, ``os`` and
-# ``unittest.mock`` imports have the same exposure.
+# A skill-local file named like a stdlib module (for example ``platform.py``) could run code at import time. The
+# existing trusted ``json``, ``os`` and ``unittest.mock`` imports have the same exposure.
 #
-# Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as
-# attributes, so once the scanner has executed one of these imports, any later
-# attribute or subscript store or delete counts as possibly replacing ``open``;
-# see ``_mark_stores_after_trusted_stdlib_import``. Stores that run before the
-# first trusted import behave as they did before this list existed.
+# Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as attributes, so after the scanner has
+# executed one of these imports, later attribute or subscript stores count as possibly replacing ``open``; see
+# ``_mark_stores_after_trusted_stdlib_import``.
 #
-# The list is the intersection of the public names in ``sys.stdlib_module_names``
-# on CPython 3.11, 3.12, 3.13 and 3.14 (the versions pyproject supports), minus
-# the Windows-only, Unix-only and optional-extension modules, so results do not depend on the
-# interpreter running the scanner. Modules removed or added across those versions
-# and platform-specific modules are named in
-# ``_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES``. A test fails when a newer
-# interpreter adds a public name that is in none of the lists.
+# The top-level list is the intersection of the public names in ``sys.stdlib_module_names`` on 3.11 to 3.14 (the
+# versions pyproject supports), so results do not depend on the interpreter running the scanner. A test fails
+# when a newer interpreter adds a public name that is in none of the lists.
 _STDLIB_TOP_LEVEL_MODULES = frozenset(
     {
-        "abc", "antigravity", "argparse", "array", "ast", "asyncio", "atexit", "base64", "bdb", "binascii",
-        "bisect", "builtins", "cProfile", "calendar", "cmath", "cmd", "code", "codecs", "codeop",
-        "collections", "colorsys", "compileall", "concurrent", "configparser", "contextlib", "contextvars",
-        "copy", "copyreg", "csv", "ctypes", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
-        "doctest", "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "filecmp", "fileinput",
-        "fnmatch", "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext",
-        "glob", "graphlib", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "importlib",
-        "inspect", "io", "ipaddress", "itertools", "json", "keyword", "linecache", "locale", "logging",
-        "mailbox", "marshal", "math", "mimetypes", "modulefinder", "multiprocessing", "netrc", "ntpath",
-        "nturl2path", "numbers", "opcode", "operator", "optparse", "os", "pathlib", "pdb", "pickle",
-        "pickletools", "pkgutil", "platform", "poplib", "posixpath", "pprint", "profile", "pstats",
-        "py_compile", "pyclbr", "pydoc", "pydoc_data", "queue", "quopri", "random", "re", "reprlib",
-        "rlcompleter", "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil",
-        "signal", "site", "smtplib", "socket", "socketserver", "sre_compile", "sre_constants", "sre_parse",
-        "stat", "statistics", "string", "stringprep", "struct", "subprocess", "symtable", "sys", "sysconfig",
-        "tabnanny", "tarfile", "tempfile", "textwrap", "this", "threading", "time", "timeit", "tkinter",
-        "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "turtle", "turtledemo", "types",
-        "typing", "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave", "weakref",
-        "webbrowser", "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport", "zoneinfo",
+        "abc", "antigravity", "argparse", "array", "ast", "atexit", "base64", "bdb", "binascii", "bisect",
+        "builtins", "cProfile", "calendar", "cmath", "cmd", "code", "codecs", "codeop", "collections",
+        "colorsys", "compileall", "concurrent", "configparser", "contextlib", "contextvars", "copy",
+        "copyreg", "csv", "ctypes", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis", "doctest",
+        "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "filecmp", "fileinput", "fnmatch",
+        "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob",
+        "graphlib", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "importlib", "inspect", "io",
+        "ipaddress", "itertools", "json", "keyword", "linecache", "locale", "logging", "mailbox", "marshal",
+        "math", "mimetypes", "modulefinder", "multiprocessing", "netrc", "ntpath", "nturl2path", "numbers",
+        "opcode", "operator", "optparse", "os", "pathlib", "pdb", "pickle", "pickletools", "pkgutil",
+        "platform", "poplib", "posixpath", "pprint", "profile", "pstats", "py_compile", "pyclbr", "pydoc",
+        "pydoc_data", "queue", "quopri", "random", "re", "reprlib", "rlcompleter", "runpy", "sched",
+        "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket",
+        "socketserver", "sre_compile", "sre_constants", "sre_parse", "stat", "statistics", "string",
+        "stringprep", "struct", "symtable", "sys", "sysconfig", "tabnanny", "tarfile", "tempfile", "textwrap",
+        "this", "threading", "time", "timeit", "tkinter", "token", "tokenize", "tomllib", "trace",
+        "traceback", "tracemalloc", "turtle", "turtledemo", "types", "typing", "unicodedata", "unittest",
+        "urllib", "uuid", "venv", "warnings", "wave", "weakref", "wsgiref", "xml", "xmlrpc", "zipapp",
+        "zipfile", "zipimport", "zoneinfo",
     }
 )  # fmt: skip
 
@@ -1915,58 +1919,37 @@ _STDLIB_TOP_LEVEL_MODULES = frozenset(
 # on some supported interpreter or OS (removed or added between 3.11 and 3.14, Windows-only, or Unix-only).
 _PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES = frozenset(
     {
-        "aifc", "annotationlib", "asynchat", "asyncore", "audioop", "bz2", "cgi", "cgitb", "chunk",
-        "compression", "crypt", "curses", "distutils", "fcntl", "grp", "gzip", "imghdr", "imp", "lib2to3",
-        "lzma", "mailcap", "mmap", "msilib", "msvcrt", "nis", "nntplib", "nt", "ossaudiodev", "pipes",
-        "plistlib", "posix", "pty", "pwd", "pyexpat", "readline", "resource", "smtpd", "sndhdr", "spwd",
-        "sqlite3", "ssl", "sunau", "syslog", "telnetlib", "termios", "tty", "uu", "winreg", "winsound",
-        "xdrlib", "zlib",
+        "aifc", "annotationlib", "asynchat", "asyncio", "asyncore", "audioop", "bz2", "cgi", "cgitb", "chunk",
+        "compression", "crypt", "curses", "distutils", "fcntl", "grp", "gzip", "imaplib", "imghdr", "imp",
+        "lib2to3", "lzma", "mailcap", "mmap", "msilib", "msvcrt", "nis", "nntplib", "nt", "ossaudiodev",
+        "pipes", "plistlib", "posix", "pty", "pwd", "pyexpat", "readline", "resource", "smtpd", "sndhdr",
+        "spwd", "sqlite3", "ssl", "subprocess", "sunau", "syslog", "telnetlib", "termios", "tty", "uu",
+        "webbrowser", "winreg", "winsound", "xdrlib", "zlib",
     }
 )  # fmt: skip
 
-# Real stdlib submodules that ``import a.b.c`` may trust: the public submodules of the trusted packages (no
-# underscore, ``test``, ``tests``, ``idlelib`` or ``__main__`` part) found by ``pkgutil.walk_packages`` on CPython
-# 3.11, 3.12, 3.13 and 3.14, intersected across the four, keeping only those that import cleanly on all four on
-# Linux even when every optional extension module is missing. A dotted name outside this set (``math.nope``)
-# raises, so it stays untrusted. ``collections.abc`` is added by hand: 3.14 does not list it but imports it on
-# all four.
-#
-# Optional extension modules: every module declared with ``PY_STDLIB_MOD`` (conditionally built, not
-# ``PY_STDLIB_MOD_SIMPLE``) in ``configure.ac`` on the CPython 3.11, 3.12, 3.13 and 3.14 branches, minus the test
-# modules and macOS-only ``_scproxy``: ``_blake2 _bz2 _crypt _ctypes _curses _curses_panel _dbm _decimal
-# _elementtree _gdbm _hashlib _hmac _lzma _md5 _multiprocessing _posixshmem _sha1 _sha2 _sha256 _sha3 _sha512
-# _sqlite3 _ssl _tkinter _uuid _zstd fcntl grp mmap nis ossaudiodev pwd pyexpat readline resource spwd syslog
-# termios zlib``. ``_socket`` is the only such module left out: ``socket`` imports it unconditionally and every
-# supported desktop build has it. Each name was imported in a fresh interpreter with all of those set to
-# ``None`` in ``sys.modules``, in two runs: one keeping the built-in hash modules and one keeping only
-# ``_hashlib``, since a real build has at least one hash backend. Names that failed are left out, which also
-# covers ``plistlib``, ``xmlrpc.*`` and ``multiprocessing.synchronize`` (needing ``pyexpat`` or ``_multiprocessing``).
+# Real stdlib submodules that ``import a.b.c`` may trust: the public submodules (no underscore, ``test``,
+# ``tests`` or ``idlelib`` part) of the trusted packages found by ``pkgutil.walk_packages`` on 3.11 to 3.14,
+# intersected across the four, minus the names dropped by the rules above. A dotted name outside this set
+# (``math.nope``) raises, so it stays untrusted. ``collections.abc`` is added by hand: 3.14 does not list it but
+# imports it on all four.
 _STDLIB_SUBMODULES = frozenset(
     {
-        "collections.abc", "asyncio.base_events", "asyncio.base_futures", "asyncio.base_subprocess",
-        "asyncio.base_tasks", "asyncio.constants", "asyncio.coroutines", "asyncio.events",
-        "asyncio.exceptions", "asyncio.format_helpers", "asyncio.futures", "asyncio.locks", "asyncio.log",
-        "asyncio.mixins", "asyncio.proactor_events", "asyncio.protocols", "asyncio.queues", "asyncio.runners",
-        "asyncio.selector_events", "asyncio.sslproto", "asyncio.staggered", "asyncio.streams",
-        "asyncio.subprocess", "asyncio.taskgroups", "asyncio.tasks", "asyncio.threads", "asyncio.timeouts",
-        "asyncio.transports", "asyncio.trsock", "asyncio.unix_events", "concurrent.futures",
-        "concurrent.futures.thread", "dbm.dumb", "email.base64mime", "email.charset", "email.contentmanager",
-        "email.encoders", "email.errors", "email.feedparser", "email.generator", "email.header",
-        "email.headerregistry", "email.iterators", "email.message", "email.mime", "email.mime.application",
-        "email.mime.audio", "email.mime.base", "email.mime.image", "email.mime.message",
-        "email.mime.multipart", "email.mime.nonmultipart", "email.mime.text", "email.parser", "email.policy",
-        "email.quoprimime", "email.utils", "html.entities", "html.parser", "http.client", "http.cookiejar",
-        "http.cookies", "http.server", "logging.config", "logging.handlers", "multiprocessing.context",
-        "multiprocessing.dummy", "multiprocessing.dummy.connection", "multiprocessing.popen_fork",
-        "multiprocessing.popen_spawn_posix", "multiprocessing.process", "multiprocessing.reduction",
-        "multiprocessing.resource_sharer", "multiprocessing.spawn", "multiprocessing.util",
-        "pydoc_data.topics", "urllib.error", "urllib.parse", "urllib.request", "urllib.response",
-        "urllib.robotparser", "wsgiref.handlers", "wsgiref.headers", "wsgiref.simple_server", "wsgiref.types",
-        "wsgiref.util", "wsgiref.validate", "xml.dom", "xml.dom.NodeFilter", "xml.dom.domreg",
-        "xml.dom.minicompat", "xml.dom.minidom", "xml.dom.pulldom", "xml.dom.xmlbuilder", "xml.etree",
-        "xml.etree.ElementInclude", "xml.etree.ElementPath", "xml.etree.ElementTree",
-        "xml.etree.cElementTree", "xml.parsers", "xml.sax", "xml.sax.handler", "xml.sax.saxutils",
-        "xml.sax.xmlreader",
+        "collections.abc", "concurrent.futures", "concurrent.futures.thread", "dbm.dumb", "email.base64mime",
+        "email.charset", "email.contentmanager", "email.encoders", "email.errors", "email.feedparser",
+        "email.generator", "email.header", "email.headerregistry", "email.iterators", "email.message",
+        "email.mime", "email.mime.application", "email.mime.audio", "email.mime.base", "email.mime.image",
+        "email.mime.message", "email.mime.multipart", "email.mime.nonmultipart", "email.mime.text",
+        "email.parser", "email.policy", "email.quoprimime", "email.utils", "html.entities", "html.parser",
+        "http.client", "http.cookiejar", "http.cookies", "http.server", "logging.config", "logging.handlers",
+        "multiprocessing.context", "multiprocessing.dummy", "multiprocessing.dummy.connection",
+        "multiprocessing.process", "multiprocessing.reduction", "pydoc_data.topics", "urllib.error",
+        "urllib.parse", "urllib.request", "urllib.response", "urllib.robotparser", "wsgiref.handlers",
+        "wsgiref.headers", "wsgiref.simple_server", "wsgiref.types", "wsgiref.util", "wsgiref.validate",
+        "xml.dom", "xml.dom.NodeFilter", "xml.dom.domreg", "xml.dom.minicompat", "xml.dom.minidom",
+        "xml.dom.pulldom", "xml.dom.xmlbuilder", "xml.etree", "xml.etree.ElementInclude",
+        "xml.etree.ElementPath", "xml.etree.ElementTree", "xml.etree.cElementTree", "xml.parsers", "xml.sax",
+        "xml.sax.handler", "xml.sax.saxutils", "xml.sax.xmlreader",
     }
 )  # fmt: skip
 

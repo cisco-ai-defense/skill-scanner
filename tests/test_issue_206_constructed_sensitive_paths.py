@@ -196,6 +196,8 @@ def test_open_accepts_builtin_text_encoding_and_error_handlers(options):
         "encoding=b'utf-8'",
         "encoding='utf-8'.upper()",
         "errors='custom'",
+        "errors='xmlcharrefreplace'",
+        "errors='namereplace'",
         "errors=handler",
         "errors=1",
         "encoding='utf-8', errors='custom'",
@@ -3115,6 +3117,18 @@ def test_import_needing_an_optional_c_extension_stays_unreported(module):
     assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
 
 
+# The "stays unreported" tests below mostly pass on main too, because main treats every import it does not model
+# as clearing its facts. They guard reviewed design decisions: what the trusted lists must never contain.
+_MUST_STAY_UNTRUSTED = [
+    "gc", "io", "codecs", "sys", "importlib", "pkgutil", "runpy", "site", "ctypes", "unittest", "pdb", "tkinter",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("module", [*_MUST_STAY_UNTRUSTED, "subprocess", "asyncio", "asyncio.unix_events"])
+def test_named_untrusted_or_platform_stdlib_module_stays_unreported(module):
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
 @pytest.mark.parametrize("module", sorted(sensitive_reads._UNTRUSTED_STDLIB_MODULES - {"builtins", "os", "json"}))
 def test_untrusted_stdlib_module_stays_unreported(module):
     assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
@@ -3285,3 +3299,30 @@ def test_store_in_function_body_without_any_trusted_import_still_reports():
     source = "def f():\n    obj.x = 1\n    path = '/etc/' + 'passwd'\n    return open(path)\n"
 
     assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        # Each trusted import sits only in the part of the statement that the case names.
+        "try:\n    pass\nexcept Exception:\n    import re\nd = {}\nd['k'] = 1",
+        "try:\n    pass\nfinally:\n    import re\nd = {}\nd['k'] = 1",
+        "d = {}\nfor d['k'] in []:\n    import math",
+        "import math\nmatch d:\n    case _ if [0 for x.y in []]:\n        pass",
+    ],
+)
+def test_store_after_trusted_import_in_each_part_of_compound_statements_stays_unreported(prefix):
+    assert find_constructed_sensitive_file_reads(f"{prefix}\n{_SENSITIVE_READ}") == ()
+
+
+def test_pathologically_deep_tree_fails_closed_when_tagging_stores():
+    tree = ast.parse("x.y = 1\n")
+    node = tree.body[0]
+    for _ in range(sys.getrecursionlimit() * 3):
+        node = ast.If(test=ast.Constant(value=True), body=[node], orelse=[])
+    tree.body[0] = node
+
+    sensitive_reads._mark_stores_after_trusted_stdlib_import(tree)
+
+    store = next(n for n in ast.walk(tree) if isinstance(n, ast.Attribute))
+    assert sensitive_reads._store_may_follow_trusted_import(store)
