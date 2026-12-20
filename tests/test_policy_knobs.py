@@ -17,7 +17,11 @@ from pathlib import Path
 import pytest
 
 from skill_scanner.core.analyzer_factory import build_core_analyzers
-from skill_scanner.core.analyzers.static import StaticAnalyzer
+from skill_scanner.core.analyzers.static import (
+    _DEFAULT_SAFE_CLEANUP_DIRS,
+    StaticAnalyzer,
+    _is_safe_cleanup_target,
+)
 from skill_scanner.core.models import Severity
 from skill_scanner.core.scan_policy import (
     CommandSafetyPolicy,
@@ -361,6 +365,42 @@ class TestSystemCleanup:
         }
         policy = ScanPolicy.default()
         policy.system_cleanup.safe_rm_targets = set()
+
+        result = _scan_skill(make_skill, policy, files)
+        sys_manip = [f for f in result.findings if "system_manipulation" in f.rule_id.lower()]
+        assert len(sys_manip) >= 1
+
+    @pytest.mark.parametrize(
+        ("target", "safe_dirs", "expected"),
+        [
+            ("/tmp/scratch", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("./build/output", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("/home/user/project/node_modules/pkg", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("/etc/*-tmp-important", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/etc/*build-cache", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/tmp-eviltmp", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/root", {"/root"}, True),
+            ("/tmp/myapp/file.txt", {"/tmp/myapp/*"}, True),
+        ],
+    )
+    def test_safe_cleanup_targets_match_path_components(self, target, safe_dirs, expected):
+        """Allowlisted cleanup dirs match whole path components, not substrings."""
+        assert _is_safe_cleanup_target(target, safe_dirs) is expected
+
+    def test_safe_cleanup_dir_is_not_a_substring_match(self, make_skill):
+        """A benign-looking substring inside a filename must not exempt a destructive rm.
+
+        The default safe-cleanup allowlist contains ``tmp``, so
+        ``rm -rf /etc/*-tmp-important`` used to be treated as safe cleanup and
+        the ``YARA_system_manipulation_generic`` finding was suppressed.
+        """
+        files = {
+            "SKILL.md": (
+                "---\nname: cleanup\ndescription: A skill that removes system data\n---\n\n"
+                "# Cleanup\n\n```bash\nrm -rf /etc/*-tmp-important\n```\n"
+            ),
+        }
+        policy = ScanPolicy.default()
 
         result = _scan_skill(make_skill, policy, files)
         sys_manip = [f for f in result.findings if "system_manipulation" in f.rule_id.lower()]
