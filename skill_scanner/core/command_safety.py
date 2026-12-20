@@ -323,9 +323,30 @@ def _read_ansi_c_quoted(raw: str, start: int) -> tuple[str, int]:
                 else:
                     out.append(nxt)
                     i += 2
-            elif nxt == "u" and i + 6 <= n and all(c in _HEX_DIGITS for c in raw[i + 2 : i + 6]):
-                out.append(chr(int(raw[i + 2 : i + 6], 16)))
-                i += 6
+            elif nxt == "u":
+                j = i + 2
+                while j < n and j < i + 6 and raw[j] in _HEX_DIGITS:
+                    j += 1
+                if j > i + 2:
+                    codepoint = int(raw[i + 2 : j], 16)
+                    if codepoint <= 0x10FFFF:
+                        out.append(chr(codepoint))
+                    i = j
+                else:
+                    out.append(nxt)
+                    i += 2
+            elif nxt == "U":
+                j = i + 2
+                while j < n and j < i + 10 and raw[j] in _HEX_DIGITS:
+                    j += 1
+                if j > i + 2:
+                    codepoint = int(raw[i + 2 : j], 16)
+                    if codepoint <= 0x10FFFF:
+                        out.append(chr(codepoint))
+                    i = j
+                else:
+                    out.append(nxt)
+                    i += 2
             elif nxt in _OCTAL_DIGITS:
                 j = i + 1
                 while j < n and j < i + 4 and raw[j] in _OCTAL_DIGITS:
@@ -361,7 +382,11 @@ def _read_shell_word(raw: str, start: int) -> tuple[str, int]:
         if ch == '"' or (ch == "$" and i + 1 < n and raw[i + 1] == '"'):
             i += 2 if ch == "$" else 1
             while i < n and raw[i] != '"':
-                if raw[i] == "\\" and i + 1 < n and raw[i + 1] in ('"', "\\", "$", "`"):
+                if raw[i] == "\\" and i + 1 < n and raw[i + 1] == "\n":
+                    i += 2
+                elif raw[i] == "\\" and i + 2 < n and raw[i + 1] == "\r" and raw[i + 2] == "\n":
+                    i += 3
+                elif raw[i] == "\\" and i + 1 < n and raw[i + 1] in ('"', "\\", "$", "`"):
                     out.append(raw[i + 1])
                     i += 2
                 else:
@@ -379,12 +404,13 @@ def _read_shell_word(raw: str, start: int) -> tuple[str, int]:
                 i += 1
             continue
         if ch == "\\" and i + 1 < n:
-            nxt = raw[i + 1]
-            # Source-code string literals (e.g. ``"echo x > \"/etc/shadow\""``)
-            # escape quotes with backslashes; treat them as quote wrappers.
-            if nxt not in ('"', "'"):
-                out.append(nxt)
-            i += 2
+            if raw[i + 1] == "\n":
+                i += 2
+            elif raw[i + 1] == "\r" and i + 2 < n and raw[i + 2] == "\n":
+                i += 3
+            else:
+                out.append(raw[i + 1])
+                i += 2
             continue
         out.append(ch)
         i += 1
@@ -396,6 +422,8 @@ def _extract_redirect_targets(raw: str) -> list[str]:
     targets: list[str] = []
     in_single = False
     in_double = False
+    in_double_bracket = False
+    at_word_start = True
     i = 0
     n = len(raw)
 
@@ -416,23 +444,60 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             continue
 
         if ch == "\\" and i + 1 < n:
-            i += 2
+            if raw[i + 1] == "\n":
+                i += 2
+            elif raw[i + 1] == "\r" and i + 2 < n and raw[i + 2] == "\n":
+                i += 3
+            else:
+                at_word_start = False
+                i += 2
             continue
         if ch == "$" and i + 1 < n and raw[i + 1] == "'":
             _, i = _read_ansi_c_quoted(raw, i + 2)
+            at_word_start = False
             continue
         if ch == "'":
             in_single = True
+            at_word_start = False
             i += 1
             continue
         if ch == '"':
             in_double = True
+            at_word_start = False
             i += 1
             continue
-        if ch == "#" and (i == 0 or raw[i - 1] in " \t\r\n;|&()"):
+        if ch in " \t\r\n;|&()":
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "#" and at_word_start:
             break
+        if (
+            at_word_start
+            and not in_double_bracket
+            and raw[i : i + 2] == "[["
+            and (i + 2 == n or raw[i + 2] in " \t\r\n")
+        ):
+            in_double_bracket = True
+            at_word_start = True
+            i += 2
+            continue
+        if (
+            at_word_start
+            and in_double_bracket
+            and raw[i : i + 2] == "]]"
+            and (i + 2 == n or raw[i + 2] in _REDIRECT_WORD_STOP_CHARS)
+        ):
+            in_double_bracket = False
+            at_word_start = True
+            i += 2
+            continue
 
         if ch == ">":
+            if in_double_bracket:
+                at_word_start = True
+                i += 1
+                continue
             i += 1
             is_fd_dup_op = False
             if i < n and raw[i] in (">", "|"):
@@ -441,10 +506,18 @@ def _extract_redirect_targets(raw: str) -> list[str]:
                 is_fd_dup_op = True
                 i += 1
 
-            while i < n and raw[i] in " \t":
-                i += 1
+            while i < n:
+                if raw[i] in " \t":
+                    i += 1
+                elif raw[i] == "\\" and i + 1 < n and raw[i + 1] == "\n":
+                    i += 2
+                elif raw[i] == "\\" and i + 2 < n and raw[i + 1] == "\r" and raw[i + 2] == "\n":
+                    i += 3
+                else:
+                    break
 
             target, i = _read_shell_word(raw, i)
+            at_word_start = True
             if not target:
                 continue
             if is_fd_dup_op and _FD_DUP_RE.match(target):
@@ -452,6 +525,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             targets.append(target)
             continue
 
+        at_word_start = False
         i += 1
 
     return targets
@@ -567,8 +641,9 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
     base = ctx.base_command.lower()
 
     # Check for dangerous argument patterns (overrides all)
+    raw_lower = ctx.raw_command.lower()
     for pattern in _DANGEROUS_ARG_PATTERNS:
-        if pattern.search(ctx.raw_command):
+        if pattern.search(ctx.raw_command) or pattern.search(raw_lower):
             return CommandVerdict(
                 CommandRisk.DANGEROUS,
                 f"Dangerous argument pattern detected: {pattern.pattern}",

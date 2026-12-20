@@ -6217,23 +6217,25 @@ class StaticAnalyzer(BaseAnalyzer):
                 continue
 
             if rule_name == "code_execution_generic":
-                line_content = string_match.get("line_content", "").lower()
-                matched_data = string_match.get("matched_data", "").lower()
+                raw_line = string_match.get("line_content", "")
+                raw_matched = string_match.get("matched_data", "")
 
-                # Use context-aware command safety evaluation
-                # Try to extract a command from the matched content
-                cmd_to_eval = matched_data.strip() or line_content.strip()
+                # Use context-aware command safety evaluation (preserve case for
+                # shell escapes such as ANSI-C ``\U`` before normalization).
+                cmd_to_eval = raw_matched.strip() or raw_line.strip()
                 verdict = evaluate_command(cmd_to_eval, policy=self.policy)
                 if verdict.should_suppress_yara:
                     continue
 
             if rule_name == "system_manipulation_generic":
-                line_content = string_match.get("line_content", "").lower()
-                matched_data = string_match.get("matched_data", "").lower()
+                raw_line = string_match.get("line_content", "")
+                raw_matched = string_match.get("matched_data", "")
+                line_content = raw_line.lower()
+                matched_data = raw_matched.lower()
 
                 # Reuse context-aware command safety policy for benign
                 # maintenance/admin commands that are non-executable in context.
-                cmd_to_eval = matched_data.strip() or line_content.strip()
+                cmd_to_eval = raw_matched.strip() or raw_line.strip()
                 verdict = evaluate_command(cmd_to_eval, policy=self.policy)
                 if verdict.should_suppress_yara:
                     continue
