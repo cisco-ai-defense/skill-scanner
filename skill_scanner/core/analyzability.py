@@ -29,6 +29,7 @@ confidently say it's safe.
 
 from __future__ import annotations
 
+import codecs
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -111,11 +112,34 @@ _INERT_EXTENSIONS = {
 _CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg"}
 
 
+# Only this much of a content-validated file is read, so a huge file cannot
+# slow the scan down or use a lot of memory.
+_CONTENT_CHECK_PREFIX_BYTES = 4096
+
+
+def _read_text_prefix(sf: SkillFile) -> str:
+    """Decode the start of a file, honouring a UTF-8 or UTF-16 byte order mark."""
+    if sf.content is not None:
+        return sf.content[:_CONTENT_CHECK_PREFIX_BYTES]
+    try:
+        with open(sf.path, "rb") as f:
+            raw = f.read(_CONTENT_CHECK_PREFIX_BYTES)
+    except OSError:
+        return ""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    return raw.decode(encoding, errors="ignore")
+
+
 def _inert_content_matches_format(sf: SkillFile) -> bool:
     """True when a content-validated inert file holds its format's text."""
     if sf.path.suffix.lower() == ".svg":
-        # XML documents start with '<' (possibly after a BOM or whitespace).
-        return sf.read_content().lstrip("\ufeff \t\r\n").startswith("<")
+        # An SVG document starts with markup (an XML declaration, comment,
+        # doctype or the root element) and contains an <svg element.
+        text = _read_text_prefix(sf).lstrip("\ufeff \t\r\n")
+        return text.startswith("<") and "<svg" in text.lower()
     return True
 
 

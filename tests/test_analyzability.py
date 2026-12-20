@@ -147,6 +147,50 @@ class TestAnalyzabilityScoring:
         assert detail.is_analyzable is True
         assert report.score == 100.0
 
+    def _add_svg(self, skill, data: bytes):
+        svg_path = skill.directory / "assets" / "logo.svg"
+        svg_path.parent.mkdir(parents=True, exist_ok=True)
+        svg_path.write_bytes(data)
+        skill.files.append(
+            SkillFile(path=svg_path, relative_path="assets/logo.svg", file_type="other", size_bytes=len(data))
+        )
+
+    def _svg_detail(self, skill):
+        report = compute_analyzability(skill)
+        return next(fd for fd in report.file_details if fd.relative_path == "assets/logo.svg")
+
+    def test_utf16_svg_stays_inert(self, tmp_path):
+        """A real UTF-16 SVG (with a byte order mark) is still an inert asset."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'.encode("utf-16"))
+        assert self._svg_detail(skill).is_analyzable is True
+
+    def test_svg_with_xml_declaration_stays_inert(self, tmp_path):
+        """An SVG that opens with an XML declaration and a comment is still inert."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, b'<?xml version="1.0"?>\n<!-- logo -->\n<svg xmlns="http://www.w3.org/2000/svg"/>')
+        assert self._svg_detail(skill).is_analyzable is True
+
+    def test_angle_bracket_then_binary_is_not_inert(self, tmp_path):
+        """A '<' followed by opaque bytes is not an SVG document."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, b"<" + bytes(range(256)) * 8)
+        assert self._svg_detail(skill).is_analyzable is False
+
+    def test_large_svg_reads_only_a_prefix(self, tmp_path, monkeypatch):
+        """Validating an SVG never reads the whole file."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, b'<svg xmlns="http://www.w3.org/2000/svg">' + b"<rect/>" * 200_000 + b"</svg>")
+        read_content = SkillFile.read_content
+
+        def guarded_read_content(sf):
+            if sf.relative_path == "assets/logo.svg":
+                pytest.fail("read the whole .svg file")
+            return read_content(sf)
+
+        monkeypatch.setattr(SkillFile, "read_content", guarded_read_content)
+        assert self._svg_detail(skill).is_analyzable is True
+
     def test_javascript_is_analyzable(self, tmp_path):
         """JS/TS files are scanned (static JS rule sets + LLM), so they must not
         count as opaque. Regression for the analyzability scorer falling out of
