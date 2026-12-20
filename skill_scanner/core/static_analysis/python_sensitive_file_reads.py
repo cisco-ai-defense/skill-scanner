@@ -115,6 +115,8 @@ class _RuntimeProvenanceBudget:
     json_import_cache_trusted: bool = True
     patch_import_cache_trusted: bool = True
     exhausted: bool = False
+    # Local names bound (directly or through aliases) to a trusted stdlib import.
+    stdlib_module_names: set[str] = field(default_factory=set)
 
     def visit(self) -> bool:
         if self.remaining <= 0:
@@ -195,6 +197,7 @@ def _prepare_bounded_ast(tree: ast.AST) -> _RuntimeProvenanceBudget | None:
         annotations_are_deferred,
     )
     alias_edges: dict[str, list[str]] = {}
+    stdlib_derived_edges: list[tuple[frozenset[str], tuple[str, ...]]] = []
     os_path_alias_edges: list[tuple[str, str]] = []
     possible_json_modules: set[str] = set()
     edge_count = 0
@@ -218,6 +221,27 @@ def _prepare_bounded_ast(tree: ast.AST) -> _RuntimeProvenanceBudget | None:
             # An arbitrary import can run module code that replaces the cached
             # stdlib patch factory before a delayed scope imports it.
             budget.patch_import_cache_trusted = False
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and _is_trusted_stdlib_import(node):
+            budget.stdlib_module_names.update(
+                _bound_import_name(imported) if isinstance(node, ast.Import) else imported.asname or imported.name
+                for imported in node.names
+            )
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            # ``b = gzip.builtins`` makes ``b`` another way to reach a re-exported module.
+            assigned = node.targets if isinstance(node, ast.Assign) else [node.target]
+            target_names = tuple(target.id for target in assigned if isinstance(target, ast.Name))
+            loaded: set[str] = set()
+            value_nodes = [node.value]
+            while value_nodes and target_names:
+                value_node = value_nodes.pop()
+                if not budget.visit():
+                    return budget
+                if isinstance(value_node, ast.Name):
+                    loaded.add(value_node.id)
+                value_nodes.extend(ast.iter_child_nodes(value_node))
+            if loaded and target_names:
+                stdlib_derived_edges.append((frozenset(loaded), target_names))
+                edge_count += len(target_names)
         if isinstance(node, ast.Import):
             for imported in node.names:
                 local_name = _bound_import_name(imported)
@@ -305,6 +329,19 @@ def _prepare_bounded_ast(tree: ast.AST) -> _RuntimeProvenanceBudget | None:
             budget.exhausted = True
             return budget
         pending.extend(ast.iter_child_nodes(node))
+
+    changed = bool(budget.stdlib_module_names)
+    while changed:
+        changed = False
+        for loaded_names, target_names in stdlib_derived_edges:
+            if not budget.visit():
+                return budget
+            if loaded_names & budget.stdlib_module_names and not set(target_names) <= budget.stdlib_module_names:
+                budget.stdlib_module_names.update(target_names)
+                changed = True
+        if len(budget.stdlib_module_names) > MAX_PYTHON_PATH_BINDINGS:
+            budget.exhausted = True
+            return budget
 
     pending_names = list(budget.possible_helpers)
     for source_name in pending_names:
@@ -983,6 +1020,8 @@ def _target_may_replace_runtime_open(
 ) -> bool:
     if not _visit_runtime_node(target):
         return True
+    if _is_store_through_stdlib_module(target):
+        return True
     if (
         isinstance(target, ast.Attribute)
         and target.attr == "open"
@@ -1075,6 +1114,8 @@ def _node_may_replace_runtime_open(
     while pending:
         node = pending.pop()
         if not _visit_runtime_node(node):
+            return True
+        if _is_store_through_stdlib_module(node):
             return True
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             # Definitions do not execute their bodies at the definition site.
@@ -1855,18 +1896,57 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
     )
 
 
-# Reviewed standard-library imports: every top-level stdlib module not listed
-# below. Importing one of them runs only CPython's own stdlib code. Measured on
-# CPython 3.10 and 3.13, importing each module in a fresh interpreter leaves
-# ``builtins``, ``os``, ``os.path``, ``json`` and ``unittest.mock`` untouched
-# (and does not change ``sys.meta_path``, ``sys.path_hooks`` or ``os.environ``).
+# Reviewed standard-library imports: every top-level stdlib module below that is
+# not in ``_UNTRUSTED_STDLIB_MODULES``. Importing one runs only CPython's own
+# stdlib code. Measured on CPython 3.11, 3.12, 3.13 and 3.14, importing each
+# trusted module in a fresh interpreter left ``builtins``, ``os``, ``os.path``,
+# ``json``, ``unittest.mock``, ``sys.meta_path``, ``sys.path_hooks`` and
+# ``os.environ`` unchanged.
 #
 # Trusting an import here can only keep facts alive, so it can make the scanner
-# report more, never less: every other use of ``_is_reviewed_static_import`` is
-# "reviewed means do not give up". A skill-local ``csv.py`` that shadows the
-# stdlib module could at worst cause a false positive, never hide a read that
-# the untrusted-import path would have reported.
-_STDLIB_TOP_LEVEL_MODULES = frozenset(getattr(sys, "stdlib_module_names", ()))
+# report more, never less. A skill-local file named like a stdlib module (for
+# example ``platform.py``) could run code at import time. The existing trusted
+# ``json``, ``os`` and ``unittest.mock`` imports have the same exposure, and the
+# result can only be a false positive, never a hidden finding.
+#
+# Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as
+# attributes, so a store or delete through a name bound by such an import
+# (``gzip.builtins.open = len``) is treated as replacing ``open``; see
+# ``_is_store_through_stdlib_module``.
+#
+# Frozen union of the public names in ``sys.stdlib_module_names`` on CPython
+# 3.11, 3.12, 3.13 and 3.14 (the versions pyproject supports), so results do not
+# depend on the interpreter running the scanner. A test fails when a newer
+# interpreter adds a public name that is missing here.
+_STDLIB_TOP_LEVEL_MODULES = frozenset(
+    {
+        "abc", "aifc", "annotationlib", "antigravity", "argparse", "array", "ast", "asynchat", "asyncio",
+        "asyncore", "atexit", "audioop", "base64", "bdb", "binascii", "bisect", "builtins", "bz2",
+        "cProfile", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop",
+        "collections", "colorsys", "compileall", "compression", "concurrent", "configparser", "contextlib",
+        "contextvars", "copy", "copyreg", "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime",
+        "dbm", "decimal", "difflib", "dis", "distutils", "doctest", "email", "encodings", "ensurepip",
+        "enum", "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "fractions", "ftplib",
+        "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip",
+        "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "imghdr", "imp", "importlib",
+        "inspect", "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache", "locale",
+        "logging", "lzma", "mailbox", "mailcap", "marshal", "math", "mimetypes", "mmap", "modulefinder",
+        "msilib", "msvcrt", "multiprocessing", "netrc", "nis", "nntplib", "nt", "ntpath", "nturl2path",
+        "numbers", "opcode", "operator", "optparse", "os", "ossaudiodev", "pathlib", "pdb", "pickle",
+        "pickletools", "pipes", "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint",
+        "profile", "pstats", "pty", "pwd", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat",
+        "queue", "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter", "runpy",
+        "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtpd",
+        "smtplib", "sndhdr", "socket", "socketserver", "spwd", "sqlite3", "sre_compile", "sre_constants",
+        "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct", "subprocess", "sunau",
+        "symtable", "sys", "sysconfig", "syslog", "tabnanny", "tarfile", "telnetlib", "tempfile", "termios",
+        "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize", "tomllib",
+        "trace", "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing",
+        "unicodedata", "unittest", "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref",
+        "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile",
+        "zipimport", "zlib", "zoneinfo",
+    }
+)  # fmt: skip
 
 # Top-level modules that stay untrusted even though they are standard library.
 _UNTRUSTED_STDLIB_MODULES = frozenset(
@@ -1911,8 +1991,28 @@ _TRACKED_IMPORT_BINDING_NAMES = frozenset(
 )
 
 
-def _is_side_effect_free_stdlib_import(node: ast.AST) -> bool:
-    """Recognize imports of the explicit side-effect-free stdlib allowlist."""
+def _imported_name_is_unsafe(name: str) -> bool:
+    """Return whether ``from M import name`` could hand back an unreviewed identity.
+
+    Trusted stdlib modules re-export ``builtins``, ``os``, ``io``, ``sys`` and
+    similar modules as plain attributes, so the imported name itself matters,
+    not only the local name it is bound to.
+    """
+
+    return (
+        name == "*"
+        or name.startswith("_")
+        or name in _TRACKED_IMPORT_BINDING_NAMES
+        or name in _UNTRUSTED_STDLIB_MODULES
+    )
+
+
+def _is_trusted_stdlib_import(node: ast.AST) -> bool:
+    """Recognize imports of trusted stdlib modules.
+
+    The trusted set is every public stdlib module except the denylist in
+    ``_UNTRUSTED_STDLIB_MODULES``.
+    """
 
     if isinstance(node, ast.Import):
         return bool(node.names) and all(
@@ -1926,10 +2026,40 @@ def _is_side_effect_free_stdlib_import(node: ast.AST) -> bool:
         and _is_trusted_stdlib_module(node.module)
         and bool(node.names)
         and all(
-            imported.name != "*" and (imported.asname or imported.name) not in _TRACKED_IMPORT_BINDING_NAMES
+            not _imported_name_is_unsafe(imported.name)
+            and (imported.asname or imported.name) not in _TRACKED_IMPORT_BINDING_NAMES
             for imported in node.names
         )
     )
+
+
+def _chain_root_name(node: ast.AST) -> str | None:
+    """Return the root name of an attribute/subscript/call chain, if any."""
+
+    current = node
+    while True:
+        if isinstance(current, (ast.Attribute, ast.Subscript)):
+            current = current.value
+        elif isinstance(current, ast.Call):
+            current = current.func
+        else:
+            break
+    return current.id if isinstance(current, ast.Name) else None
+
+
+def _is_store_through_stdlib_module(node: ast.AST) -> bool:
+    """Recognize ``mod.x.y = v``, ``mod.x[k] = v`` and ``del mod.x.y`` for a trusted stdlib import name.
+
+    Trusted modules re-export ``builtins`` and friends, so such a store can replace
+    ``open`` without naming ``builtins`` in the source.
+    """
+
+    if not isinstance(node, (ast.Attribute, ast.Subscript)) or not isinstance(node.ctx, (ast.Store, ast.Del)):
+        return False
+    budget = getattr(node, _RUNTIME_BUDGET_ATTR, None)
+    if not isinstance(budget, _RuntimeProvenanceBudget) or not budget.stdlib_module_names:
+        return False
+    return _chain_root_name(node) in budget.stdlib_module_names
 
 
 def _is_reviewed_static_import(node: ast.AST) -> bool:
@@ -1938,7 +2068,7 @@ def _is_reviewed_static_import(node: ast.AST) -> bool:
     return (
         _is_reviewed_patch_import(node)
         or (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "__future__")
-        or _is_side_effect_free_stdlib_import(node)
+        or _is_trusted_stdlib_import(node)
         or (
             isinstance(node, ast.Import)
             and bool(node.names)
@@ -2747,7 +2877,9 @@ class _StraightLineSensitiveReadScanner:
                         local_name = imported.asname or imported.name
                         bindings.pop(local_name, None)
                         reviewed_json_modules.discard(local_name)
-                        if not (statement.module == "unittest.mock" and imported.name == "patch"):
+                        if not (
+                            statement.level == 0 and statement.module == "unittest.mock" and imported.name == "patch"
+                        ):
                             patch_factory_names.discard(local_name)
                         if local_name == "os":
                             os_available = False

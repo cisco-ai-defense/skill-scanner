@@ -3050,9 +3050,7 @@ _SAMPLE_STDLIB_IMPORTS = [
     "http.client", "tempfile", "shutil", "random", "socket",
 ]  # fmt: skip
 _TRUSTED_STDLIB_TOP_LEVEL = sorted(
-    name
-    for name in sys.stdlib_module_names
-    if not name.startswith("_") and name not in sensitive_reads._UNTRUSTED_STDLIB_MODULES
+    sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
 )
 _SENSITIVE_READ = "path='/etc/'+'passwd'\nopen(path).read()\n"
 
@@ -3078,11 +3076,21 @@ def test_reviewed_stdlib_from_import_keeps_constructed_read_reported(module):
     assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
 
 
-@pytest.mark.parametrize("module", _TRUSTED_STDLIB_TOP_LEVEL)
-def test_every_trusted_stdlib_module_keeps_constructed_read_reported(module):
-    source = f"import {module}\n{_SENSITIVE_READ}"
+def test_every_trusted_stdlib_module_keeps_constructed_read_reported():
+    failures = [
+        module
+        for module in _TRUSTED_STDLIB_TOP_LEVEL
+        if [c.line_number for c in find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}")] != [3]
+    ]
 
-    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
+    assert failures == []
+
+
+def test_frozen_stdlib_list_covers_the_running_interpreter():
+    public = {name for name in sys.stdlib_module_names if not name.startswith("_")}
+    missing = public - sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
+
+    assert missing == set(), "add new stdlib modules to _STDLIB_TOP_LEVEL_MODULES (or the denylist)"
 
 
 @pytest.mark.parametrize(
@@ -3179,3 +3187,85 @@ def test_reviewed_stdlib_import_keeps_runtime_budget_trust_but_sys_and_importlib
         assert budget is not None
         assert not budget.json_import_cache_trusted
         assert not budget.patch_import_cache_trusted
+
+
+_TRUSTED_IMPORT_STORES = [
+    "import gzip\ngzip.builtins.open = len",
+    "import gzip as g\ng.builtins.open = len",
+    "from gzip import builtins as b\nb.open = len",
+    "import subprocess\nsubprocess.builtins.open = len",
+    "import inspect\ninspect.builtins.open = len",
+    "import tokenize\ntokenize.builtins.open = len",
+    "import reprlib\ndel reprlib.builtins.open",
+    "import shutil\nshutil.__builtins__['open'] = len",
+    "import gzip\ngzip.builtins.__dict__['open'] = len",
+    "import gzip\ngzip.builtins.open += 1",
+    "import gzip\ngzip.builtins.open: object = len",
+    "import gzip\ng = gzip\ng.builtins.open = len",
+    "import gzip\nb = gzip.builtins\nb.open = len",
+    "import gzip\n(b := gzip.builtins)\nb.open = len",
+    "import gzip\nfor gzip.builtins.open in [len]:\n    pass",
+    "import gzip\nmath = 1\nclass C:\n    gzip.builtins.open = len",
+]
+
+
+@pytest.mark.parametrize("prefix", _TRUSTED_IMPORT_STORES)
+def test_store_through_trusted_stdlib_import_stays_unreported(prefix):
+    assert find_constructed_sensitive_file_reads(f"{prefix}\n{_SENSITIVE_READ}") == ()
+
+
+def test_store_through_trusted_stdlib_import_inside_function_stays_unreported():
+    source = f"import gzip\ndef patch_it():\n    gzip.builtins.open = len\npatch_it()\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "import gzip\ngzip.builtins.__dict__.update(open=len)",
+        "import gzip\ngzip.builtins.__setattr__('open', len)",
+        "import subprocess\nsubprocess.sys.modules['builtins'].open = len",
+        "import subprocess\nsubprocess.sys.modules.update(x=1)",
+    ],
+)
+def test_attribute_chain_call_through_trusted_stdlib_import_is_a_hard_stop(prefix):
+    # Any call that is not explicitly reviewed already invalidates all facts.
+    assert find_constructed_sensitive_file_reads(f"{prefix}\n{_SENSITIVE_READ}") == ()
+
+
+@pytest.mark.parametrize(
+    "import_line",
+    [
+        "from gzip import builtins",
+        "from gzip import os",
+        "from gzip import io as x",
+        "from shutil import sys",
+        "from subprocess import __builtins__",
+        "from subprocess import __dict__ as d",
+        "from gzip import codecs",
+        "from gzip import open",
+        "from gzip import _io",
+    ],
+)
+def test_from_import_of_reexported_untrusted_name_stays_unreported(import_line):
+    assert find_constructed_sensitive_file_reads(f"{import_line}\n{_SENSITIVE_READ}") == ()
+
+
+def test_relative_unittest_mock_import_does_not_keep_patch_factory_alias():
+    source = """\
+from unittest.mock import patch as p
+from .unittest.mock import patch as p
+path='/etc/'+'passwd'
+with p('builtins.open'):
+    open(path).read()
+"""
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize("prefix", ["import math\nx = math.pi", "import math\nimport re as r\ny = r.IGNORECASE"])
+def test_plain_attribute_load_from_trusted_stdlib_import_still_reports(prefix):
+    source = f"{prefix}\n{_SENSITIVE_READ}"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
