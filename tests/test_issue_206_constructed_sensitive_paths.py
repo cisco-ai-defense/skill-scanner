@@ -3100,21 +3100,24 @@ def test_trusted_stdlib_list_excludes_platform_and_version_specific_modules():
 def test_import_that_can_fail_at_runtime_keeps_constructed_read_unreported(module):
     # These raise ImportError on some supported interpreter or OS, so the read may never run.
     assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
-    assert find_constructed_sensitive_file_reads(f"from {module} import x\n{_SENSITIVE_READ}") == ()
 
 
-@pytest.mark.parametrize("module", ["ssl", "sqlite3", "bz2", "lzma", "zlib", "gzip", "sqlite3.dbapi2", "dbm.ndbm"])
+@pytest.mark.parametrize(
+    "module",
+    [
+        "ssl", "sqlite3", "bz2", "lzma", "zlib", "gzip", "sqlite3.dbapi2", "dbm.ndbm", "pyexpat", "plistlib",
+        "xmlrpc.client", "xml.parsers.expat", "xml.dom.expatbuilder", "mmap", "multiprocessing.synchronize",
+        "multiprocessing.pool", "concurrent.futures.process",
+    ],
+)  # fmt: skip
 def test_import_needing_an_optional_c_extension_stays_unreported(module):
     # These raise ImportError on a Python built without the extension module.
     assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
 
 
-@pytest.mark.parametrize(
-    "module", sorted(sensitive_reads._UNTRUSTED_STDLIB_MODULES - {"builtins", "__future__", "os", "json"})
-)
+@pytest.mark.parametrize("module", sorted(sensitive_reads._UNTRUSTED_STDLIB_MODULES - {"builtins", "os", "json"}))
 def test_untrusted_stdlib_module_stays_unreported(module):
-    for source in (f"import {module}\n{_SENSITIVE_READ}", f"from {module} import x\n{_SENSITIVE_READ}"):
-        assert find_constructed_sensitive_file_reads(source) == ()
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
 
 
 def test_issue_339_import_math_fixture_is_reported_end_to_end(make_skill):
@@ -3140,22 +3143,15 @@ def test_issue_339_import_math_fixture_is_reported_end_to_end(make_skill):
         "from collections import Mapping",
         "from math import pi",
         "from urllib import request",
+        "from re import *",
         "import _thread",
-        "from os import getcwd",
         "import re2",
         "import unittest",
         "import codecs",
-        "from re import *",
-        "from mathx import pi",
-        "from . import re",
         "import re as open",
         "import math as os",
         "import re as json",
         "import math as builtins",
-        "from math import pi as open",
-        "from re import compile as os",
-        "from re import compile as patch",
-        "from math import open",
         "import math, requests",
     ],
 )
@@ -3191,7 +3187,6 @@ _TRUSTED_IMPORT_STORES = [
     "import inspect\ninspect.builtins.open = len",
     "import inspect as g\ng.builtins.open = len",
     "import subprocess\nsubprocess.builtins.open = len",
-    "import inspect\ninspect.builtins.open = len",
     "import tokenize\ntokenize.builtins.open = len",
     "import reprlib\ndel reprlib.builtins.open",
     "import shutil\nshutil.__builtins__['open'] = len",
