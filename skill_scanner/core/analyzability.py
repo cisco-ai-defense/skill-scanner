@@ -119,7 +119,9 @@ _CONTENT_CHECK_PREFIX_BYTES = 4096
 
 def _read_text_prefix(sf: SkillFile) -> str:
     """Decode the start of a file, honouring a UTF-8 or UTF-16 byte order mark."""
-    if sf.content is not None:
+    # read_content() leaves "" for text it could not decode as UTF-8 (UTF-16 included),
+    # so only non-empty loaded content is trusted; otherwise read the bytes again.
+    if sf.content:
         return sf.content[:_CONTENT_CHECK_PREFIX_BYTES]
     try:
         with open(sf.path, "rb") as f:

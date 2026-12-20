@@ -165,6 +165,13 @@ class TestAnalyzabilityScoring:
         self._add_svg(skill, '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'.encode("utf-16"))
         assert self._svg_detail(skill).is_analyzable is True
 
+    def test_utf16_svg_stays_inert_after_an_analyzer_read_it(self, tmp_path):
+        """Analyzers run first; read_content() then leaves "" for UTF-16, which must not count as the content."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'.encode("utf-16"))
+        skill.files[-1].read_content()
+        assert self._svg_detail(skill).is_analyzable is True
+
     def test_svg_with_xml_declaration_stays_inert(self, tmp_path):
         """An SVG that opens with an XML declaration and a comment is still inert."""
         skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
