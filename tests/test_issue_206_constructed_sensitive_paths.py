@@ -3043,42 +3043,37 @@ def test_unlisted_codec_spellings_stay_unreported(encoding):
     assert find_constructed_sensitive_file_reads(source) == ()
 
 
-_SAMPLE_STDLIB_IMPORTS = ["math", "urllib.request", "xml.etree.ElementTree"]
-_TRUSTED_STDLIB_TOP_LEVEL = sorted(
-    sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
-)
+_SAMPLE_STDLIB_IMPORTS = ["math", "urllib.request", "collections.abc", "xml.etree.ElementTree", "logging.handlers"]
 _SENSITIVE_READ = "path='/etc/'+'passwd'\nopen(path).read()\n"
+
+
+def _trusted_stdlib_names():
+    top_level = sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
+    return sorted(top_level | sensitive_reads._STDLIB_SUBMODULES)
 
 
 @pytest.mark.parametrize("module", _SAMPLE_STDLIB_IMPORTS)
 def test_reviewed_stdlib_import_keeps_constructed_read_reported(module):
-    source = f"import {module}\n{_SENSITIVE_READ}"
+    for statement in (f"import {module}", f"import {module} as lib"):
+        source = f"{statement}\n{_SENSITIVE_READ}"
 
-    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
-
-
-@pytest.mark.parametrize("module", _SAMPLE_STDLIB_IMPORTS)
-def test_reviewed_stdlib_alias_import_keeps_constructed_read_reported(module):
-    source = f"import {module} as lib\n{_SENSITIVE_READ}"
-
-    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
-
-
-@pytest.mark.parametrize("module", _SAMPLE_STDLIB_IMPORTS)
-def test_reviewed_stdlib_from_import_keeps_constructed_read_reported(module):
-    source = f"from {module} import something\n{_SENSITIVE_READ}"
-
-    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
+        assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
 
 
 def test_every_trusted_stdlib_module_keeps_constructed_read_reported():
     failures = [
         module
-        for module in _TRUSTED_STDLIB_TOP_LEVEL
+        for module in _trusted_stdlib_names()
         if [c.line_number for c in find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}")] != [3]
     ]
 
     assert failures == []
+
+
+def test_trusted_submodules_belong_to_trusted_packages():
+    for name in sensitive_reads._STDLIB_SUBMODULES:
+        assert sensitive_reads._is_trusted_stdlib_module(name.split(".", 1)[0]), name
+        assert not any(part.startswith("_") or part in {"test", "tests", "idlelib"} for part in name.split(".")), name
 
 
 def test_frozen_stdlib_list_covers_the_running_interpreter():
@@ -3108,6 +3103,12 @@ def test_import_that_can_fail_at_runtime_keeps_constructed_read_unreported(modul
     assert find_constructed_sensitive_file_reads(f"from {module} import x\n{_SENSITIVE_READ}") == ()
 
 
+@pytest.mark.parametrize("module", ["ssl", "sqlite3", "bz2", "lzma", "zlib", "gzip", "sqlite3.dbapi2", "dbm.ndbm"])
+def test_import_needing_an_optional_c_extension_stays_unreported(module):
+    # These raise ImportError on a Python built without the extension module.
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
 @pytest.mark.parametrize(
     "module", sorted(sensitive_reads._UNTRUSTED_STDLIB_MODULES - {"builtins", "__future__", "os", "json"})
 )
@@ -3132,6 +3133,13 @@ def test_issue_339_import_math_fixture_is_reported_end_to_end(make_skill):
         "import mathx",
         "import json.tool",
         "import os.environ",
+        "import math.nope",
+        "import sysconfig.__main__",
+        "import asyncio.windows_events",
+        "from string import nope",
+        "from collections import Mapping",
+        "from math import pi",
+        "from urllib import request",
         "import _thread",
         "from os import getcwd",
         "import re2",
@@ -3157,18 +3165,6 @@ def test_unreviewed_or_shadowing_imports_stay_unreported(import_line):
     assert find_constructed_sensitive_file_reads(source) == ()
 
 
-def test_reviewed_stdlib_import_cannot_launder_a_patch_factory_alias():
-    source = """\
-from unittest.mock import patch as p
-from re import compile as p
-path='/etc/'+'passwd'
-with p('builtins.open'):
-    open(path).read()
-"""
-
-    assert find_constructed_sensitive_file_reads(source) == ()
-
-
 def test_stdlib_module_bound_to_os_name_does_not_keep_os_path_join_facts():
     source = """\
 import os
@@ -3181,9 +3177,7 @@ open(path).read()
 
 
 def test_reviewed_stdlib_import_keeps_runtime_budget_trust_but_sys_and_importlib_clear_it():
-    trusted = sensitive_reads._prepare_bounded_ast(
-        ast.parse("import math\nfrom re import compile\nimport urllib.request\n")
-    )
+    trusted = sensitive_reads._prepare_bounded_ast(ast.parse("import math\nimport re as r\nimport urllib.request\n"))
     assert trusted is not None
     assert trusted.patch_import_cache_trusted and trusted.json_import_cache_trusted
     for line in ("import sys", "import importlib"):
@@ -3194,33 +3188,32 @@ def test_reviewed_stdlib_import_keeps_runtime_budget_trust_but_sys_and_importlib
 
 
 _TRUSTED_IMPORT_STORES = [
-    "import gzip\ngzip.builtins.open = len",
-    "import gzip as g\ng.builtins.open = len",
-    "from gzip import builtins as b\nb.open = len",
+    "import inspect\ninspect.builtins.open = len",
+    "import inspect as g\ng.builtins.open = len",
     "import subprocess\nsubprocess.builtins.open = len",
     "import inspect\ninspect.builtins.open = len",
     "import tokenize\ntokenize.builtins.open = len",
     "import reprlib\ndel reprlib.builtins.open",
     "import shutil\nshutil.__builtins__['open'] = len",
-    "import gzip\ngzip.builtins.__dict__['open'] = len",
-    "import gzip\ngzip.builtins.open += 1",
-    "import gzip\ngzip.builtins.open: object = len",
-    "import gzip\ng = gzip\ng.builtins.open = len",
-    "import gzip\nb = gzip.builtins\nb.open = len",
-    "import gzip\n(b := gzip.builtins)\nb.open = len",
-    "import gzip\nfor gzip.builtins.open in [len]:\n    pass",
-    "import gzip\nmath = 1\nclass C:\n    gzip.builtins.open = len",
-    "import gzip\na, b = gzip, 1\na.builtins.open = len",
-    "import gzip\nb, _ = gzip.builtins, 1\nb.open = len",
-    "import gzip\n*b, = [gzip.builtins]\nb[0].open = len",
-    "import gzip\nclass C:\n    m = gzip\nC.m.builtins.open = len",
-    "import gzip\nL = [gzip]\nL[0].builtins.open = len",
-    "import gzip\nfor x.y in [1]:\n    pass",
-    "import gzip\nwith open('/dev/null') as x.y:\n    pass",
-    "import gzip\n[0 for x.y in [1]]",
-    "import gzip\n(a, [b.c, *d.e]) = (1, [2], 3)",
-    "import gzip\nd = {}\ndel d['k']",
-    "import gzip\nobj = object()\nobj.attr = 1",
+    "import inspect\ninspect.builtins.__dict__['open'] = len",
+    "import inspect\ninspect.builtins.open += 1",
+    "import inspect\ninspect.builtins.open: object = len",
+    "import inspect\ng = inspect\ng.builtins.open = len",
+    "import inspect\nb = inspect.builtins\nb.open = len",
+    "import inspect\n(b := inspect.builtins)\nb.open = len",
+    "import inspect\nfor inspect.builtins.open in [len]:\n    pass",
+    "import inspect\nmath = 1\nclass C:\n    inspect.builtins.open = len",
+    "import inspect\na, b = inspect, 1\na.builtins.open = len",
+    "import inspect\nb, _ = inspect.builtins, 1\nb.open = len",
+    "import inspect\n*b, = [inspect.builtins]\nb[0].open = len",
+    "import inspect\nclass C:\n    m = inspect\nC.m.builtins.open = len",
+    "import inspect\nL = [inspect]\nL[0].builtins.open = len",
+    "import inspect\nfor x.y in [1]:\n    pass",
+    "import inspect\nwith open('/dev/null') as x.y:\n    pass",
+    "import inspect\n[0 for x.y in [1]]",
+    "import inspect\n(a, [b.c, *d.e]) = (1, [2], 3)",
+    "import inspect\nd = {}\ndel d['k']",
+    "import inspect\nobj = object()\nobj.attr = 1",
 ]
 
 
@@ -3230,37 +3223,7 @@ def test_store_through_trusted_stdlib_import_stays_unreported(prefix):
 
 
 def test_store_through_trusted_stdlib_import_inside_function_stays_unreported():
-    source = f"import gzip\ndef patch_it():\n    gzip.builtins.open = len\npatch_it()\n{_SENSITIVE_READ}"
-
-    assert find_constructed_sensitive_file_reads(source) == ()
-
-
-@pytest.mark.parametrize(
-    "import_line",
-    [
-        "from gzip import builtins",
-        "from gzip import os",
-        "from gzip import io as x",
-        "from shutil import sys",
-        "from subprocess import __builtins__",
-        "from subprocess import __dict__ as d",
-        "from gzip import codecs",
-        "from gzip import open",
-        "from gzip import _io",
-    ],
-)
-def test_from_import_of_reexported_untrusted_name_stays_unreported(import_line):
-    assert find_constructed_sensitive_file_reads(f"{import_line}\n{_SENSITIVE_READ}") == ()
-
-
-def test_relative_unittest_mock_import_does_not_keep_patch_factory_alias():
-    source = """\
-from unittest.mock import patch as p
-from .unittest.mock import patch as p
-path='/etc/'+'passwd'
-with p('builtins.open'):
-    open(path).read()
-"""
+    source = f"import inspect\ndef patch_it():\n    inspect.builtins.open = len\npatch_it()\n{_SENSITIVE_READ}"
 
     assert find_constructed_sensitive_file_reads(source) == ()
 
@@ -3306,3 +3269,24 @@ def test_store_before_any_executed_trusted_import_still_reports(template):
 )
 def test_store_after_executed_trusted_import_in_nested_block_stays_unreported(source):
     assert find_constructed_sensitive_file_reads(f"{source}{_SENSITIVE_READ}") == ()
+
+
+_FUNCTION_BODY_STORES = [
+    # A function can run after a later trusted import, so its stores are hazards wherever the import sits.
+    "def f():\n    inspect.builtins.open = len\n    path = '/etc/' + 'passwd'\n    return open(path)\nimport inspect\nf()\n",
+    "def f():\n    inspect.builtins.open = len\n    path = '/etc/' + 'passwd'\n    return open(path)\nimport inspect\n",
+    "class C:\n    def m(self):\n        inspect.builtins.open = len\n        path = '/etc/' + 'passwd'\n        return open(path)\nimport inspect\n",
+    "def outer():\n    def inner():\n        inspect.builtins.open = len\n        path = '/etc/' + 'passwd'\n        return open(path)\nimport inspect\n",
+    "def f():\n    inspect.builtins.open = len\n    path = '/etc/' + 'passwd'\n    return open(path)\nif x:\n    import inspect\n",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("source", _FUNCTION_BODY_STORES)
+def test_store_in_function_body_with_later_trusted_import_stays_unreported(source):
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_store_in_function_body_without_any_trusted_import_still_reports():
+    source = "def f():\n    obj.x = 1\n    path = '/etc/' + 'passwd'\n    return open(path)\n"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1

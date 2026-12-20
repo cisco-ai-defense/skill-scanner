@@ -984,7 +984,7 @@ def _target_may_replace_runtime_open(
 ) -> bool:
     if not _visit_runtime_node(target):
         return True
-    if _is_store_through_stdlib_module(target):
+    if _store_may_follow_trusted_import(target):
         return True
     if (
         isinstance(target, ast.Attribute)
@@ -1079,7 +1079,7 @@ def _node_may_replace_runtime_open(
         node = pending.pop()
         if not _visit_runtime_node(node):
             return True
-        if _is_store_through_stdlib_module(node):
+        if _store_may_follow_trusted_import(node):
             return True
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             # Definitions do not execute their bodies at the definition site.
@@ -1890,25 +1890,25 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
 _STDLIB_TOP_LEVEL_MODULES = frozenset(
     {
         "abc", "antigravity", "argparse", "array", "ast", "asyncio", "atexit", "base64", "bdb", "binascii",
-        "bisect", "builtins", "bz2", "cProfile", "calendar", "cmath", "cmd", "code", "codecs", "codeop",
+        "bisect", "builtins", "cProfile", "calendar", "cmath", "cmd", "code", "codecs", "codeop",
         "collections", "colorsys", "compileall", "concurrent", "configparser", "contextlib", "contextvars",
         "copy", "copyreg", "csv", "ctypes", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
         "doctest", "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "filecmp", "fileinput",
         "fnmatch", "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext",
-        "glob", "graphlib", "gzip", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib",
-        "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword", "linecache", "locale",
-        "logging", "lzma", "mailbox", "marshal", "math", "mimetypes", "mmap", "modulefinder",
-        "multiprocessing", "netrc", "ntpath", "nturl2path", "numbers", "opcode", "operator", "optparse", "os",
-        "pathlib", "pdb", "pickle", "pickletools", "pkgutil", "platform", "plistlib", "poplib", "posixpath",
-        "pprint", "profile", "pstats", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue",
-        "quopri", "random", "re", "reprlib", "rlcompleter", "runpy", "sched", "secrets", "select",
-        "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket", "socketserver",
-        "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "stat", "statistics", "string",
-        "stringprep", "struct", "subprocess", "symtable", "sys", "sysconfig", "tabnanny", "tarfile",
-        "tempfile", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize",
-        "tomllib", "trace", "traceback", "tracemalloc", "turtle", "turtledemo", "types", "typing",
-        "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave", "weakref", "webbrowser",
-        "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo",
+        "glob", "graphlib", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "importlib",
+        "inspect", "io", "ipaddress", "itertools", "json", "keyword", "linecache", "locale", "logging",
+        "mailbox", "marshal", "math", "mimetypes", "mmap", "modulefinder", "multiprocessing", "netrc",
+        "ntpath", "nturl2path", "numbers", "opcode", "operator", "optparse", "os", "pathlib", "pdb", "pickle",
+        "pickletools", "pkgutil", "platform", "plistlib", "poplib", "posixpath", "pprint", "profile",
+        "pstats", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue", "quopri", "random", "re",
+        "reprlib", "rlcompleter", "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex",
+        "shutil", "signal", "site", "smtplib", "socket", "socketserver", "sre_compile", "sre_constants",
+        "sre_parse", "stat", "statistics", "string", "stringprep", "struct", "subprocess", "symtable", "sys",
+        "sysconfig", "tabnanny", "tarfile", "tempfile", "textwrap", "this", "threading", "time", "timeit",
+        "tkinter", "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "turtle",
+        "turtledemo", "types", "typing", "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings",
+        "wave", "weakref", "webbrowser", "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport",
+        "zoneinfo",
     }
 )  # fmt: skip
 
@@ -1916,17 +1916,55 @@ _STDLIB_TOP_LEVEL_MODULES = frozenset(
 # on some supported interpreter or OS (removed or added between 3.11 and 3.14, Windows-only, or Unix-only).
 _PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES = frozenset(
     {
-        "aifc", "annotationlib", "asynchat", "asyncore", "audioop", "cgi", "cgitb", "chunk", "compression",
-        "crypt", "curses", "distutils", "fcntl", "grp", "imghdr", "imp", "lib2to3", "mailcap", "msilib",
-        "msvcrt", "nis", "nntplib", "nt", "ossaudiodev", "pipes", "posix", "pty", "pwd", "readline",
-        "resource", "smtpd", "sndhdr", "spwd", "sunau", "syslog", "telnetlib", "termios", "tty", "uu",
-        "winreg", "winsound", "xdrlib",
+        "aifc", "annotationlib", "asynchat", "asyncore", "audioop", "bz2", "cgi", "cgitb", "chunk",
+        "compression", "crypt", "curses", "distutils", "fcntl", "grp", "gzip", "imghdr", "imp", "lib2to3",
+        "lzma", "mailcap", "msilib", "msvcrt", "nis", "nntplib", "nt", "ossaudiodev", "pipes", "posix", "pty",
+        "pwd", "readline", "resource", "smtpd", "sndhdr", "spwd", "sqlite3", "ssl", "sunau", "syslog",
+        "telnetlib", "termios", "tty", "uu", "winreg", "winsound", "xdrlib", "zlib",
     }
 )  # fmt: skip
 
-# Top-level modules that stay untrusted even though they are standard library. Some of these are not in
-# ``_STDLIB_TOP_LEVEL_MODULES`` at all; they stay here because ``_imported_name_is_unsafe`` also uses this set to
-# reject ``from M import name`` when ``name`` is a re-exported untrusted module (``from gzip import io``).
+# Real stdlib submodules that ``import a.b.c`` may trust: the public submodules of the trusted packages (no
+# underscore, ``test``, ``tests``, ``idlelib`` or ``__main__`` part) found by ``pkgutil.walk_packages`` on CPython
+# 3.11, 3.12, 3.13 and 3.14, intersected across the four, keeping only those that import cleanly on all of them
+# on Linux, also with ``_ssl``, ``_sqlite3``, ``_bz2``, ``_lzma``, ``zlib``, ``_ctypes``, ``_curses``, ``_dbm``,
+# ``_gdbm``, ``readline`` and ``_tkinter`` blocked. A dotted name outside this set (``math.nope``) raises, so it
+# stays untrusted. ``collections.abc`` is added by hand: 3.14 does not list it but imports it on all four.
+_STDLIB_SUBMODULES = frozenset(
+    {
+        "collections.abc", "asyncio.base_events", "asyncio.base_futures", "asyncio.base_subprocess", "asyncio.base_tasks",
+        "asyncio.constants", "asyncio.coroutines", "asyncio.events", "asyncio.exceptions",
+        "asyncio.format_helpers", "asyncio.futures", "asyncio.locks", "asyncio.log", "asyncio.mixins",
+        "asyncio.proactor_events", "asyncio.protocols", "asyncio.queues", "asyncio.runners",
+        "asyncio.selector_events", "asyncio.sslproto", "asyncio.staggered", "asyncio.streams",
+        "asyncio.subprocess", "asyncio.taskgroups", "asyncio.tasks", "asyncio.threads", "asyncio.timeouts",
+        "asyncio.transports", "asyncio.trsock", "asyncio.unix_events", "concurrent.futures",
+        "concurrent.futures.process", "concurrent.futures.thread", "dbm.dumb", "email.base64mime",
+        "email.charset", "email.contentmanager", "email.encoders", "email.errors", "email.feedparser",
+        "email.generator", "email.header", "email.headerregistry", "email.iterators", "email.message",
+        "email.mime", "email.mime.application", "email.mime.audio", "email.mime.base", "email.mime.image",
+        "email.mime.message", "email.mime.multipart", "email.mime.nonmultipart", "email.mime.text",
+        "email.parser", "email.policy", "email.quoprimime", "email.utils", "html.entities", "html.parser",
+        "http.client", "http.cookiejar", "http.cookies", "http.server", "logging.config", "logging.handlers",
+        "multiprocessing.connection", "multiprocessing.context", "multiprocessing.dummy",
+        "multiprocessing.dummy.connection", "multiprocessing.forkserver", "multiprocessing.heap",
+        "multiprocessing.managers", "multiprocessing.pool", "multiprocessing.popen_fork",
+        "multiprocessing.popen_forkserver", "multiprocessing.popen_spawn_posix", "multiprocessing.process",
+        "multiprocessing.queues", "multiprocessing.reduction", "multiprocessing.resource_sharer",
+        "multiprocessing.resource_tracker", "multiprocessing.shared_memory", "multiprocessing.spawn",
+        "multiprocessing.synchronize", "multiprocessing.util", "pydoc_data.topics", "urllib.error",
+        "urllib.parse", "urllib.request", "urllib.response", "urllib.robotparser", "wsgiref.handlers",
+        "wsgiref.headers", "wsgiref.simple_server", "wsgiref.types", "wsgiref.util", "wsgiref.validate",
+        "xml.dom", "xml.dom.NodeFilter", "xml.dom.domreg", "xml.dom.expatbuilder", "xml.dom.minicompat",
+        "xml.dom.minidom", "xml.dom.pulldom", "xml.dom.xmlbuilder", "xml.etree", "xml.etree.ElementInclude",
+        "xml.etree.ElementPath", "xml.etree.ElementTree", "xml.etree.cElementTree", "xml.parsers",
+        "xml.parsers.expat", "xml.sax", "xml.sax.expatreader", "xml.sax.handler", "xml.sax.saxutils",
+        "xml.sax.xmlreader", "xmlrpc.client", "xmlrpc.server",
+    }
+)  # fmt: skip
+
+# Top-level modules that stay untrusted even though they are standard library. Entries that are not in
+# ``_STDLIB_TOP_LEVEL_MODULES`` are kept as documentation of what was reviewed and rejected.
 _UNTRUSTED_STDLIB_MODULES = frozenset(
     {
         # Modeled separately above, or tracked identities that the scanner
@@ -1950,12 +1988,18 @@ _UNTRUSTED_STDLIB_MODULES = frozenset(
 
 
 def _is_trusted_stdlib_module(dotted_name: str | None) -> bool:
-    """Return whether a dotted module name is a trusted stdlib import."""
+    """Return whether a dotted module name is a trusted stdlib import.
+
+    A dotted name must be a real stdlib submodule in ``_STDLIB_SUBMODULES``, because
+    ``import math.nope`` raises and then no read runs.
+    """
 
     if not dotted_name:
         return False
     top_level = dotted_name.split(".", 1)[0]
-    return top_level in _STDLIB_TOP_LEVEL_MODULES and top_level not in _UNTRUSTED_STDLIB_MODULES
+    if top_level not in _STDLIB_TOP_LEVEL_MODULES or top_level in _UNTRUSTED_STDLIB_MODULES:
+        return False
+    return top_level == dotted_name or dotted_name in _STDLIB_SUBMODULES
 
 
 # Names whose rebinding by an import must keep the conservative path: they are
@@ -1965,43 +2009,19 @@ _TRACKED_IMPORT_BINDING_NAMES = frozenset(
 )
 
 
-def _imported_name_is_unsafe(name: str) -> bool:
-    """Return whether ``from M import name`` could hand back an unreviewed identity.
-
-    Trusted stdlib modules re-export ``builtins``, ``os``, ``io``, ``sys`` and
-    similar modules as plain attributes, so the imported name itself matters,
-    not only the local name it is bound to.
-    """
-
-    return (
-        name == "*"
-        or name.startswith("_")
-        or name in _TRACKED_IMPORT_BINDING_NAMES
-        or name in _UNTRUSTED_STDLIB_MODULES
-    )
-
-
 def _is_trusted_stdlib_import(node: ast.AST) -> bool:
-    """Recognize imports of trusted stdlib modules.
+    """Recognize plain ``import X`` (or ``import X as Y``) of a trusted stdlib module.
 
-    The trusted set is every public stdlib module except the denylist in
-    ``_UNTRUSTED_STDLIB_MODULES``.
+    ``from M import name`` is deliberately not trusted: ``name`` can be missing (the
+    import raises) or a re-exported ``builtins``, ``os`` or ``io``.
     """
 
-    if isinstance(node, ast.Import):
-        return bool(node.names) and all(
-            _is_trusted_stdlib_module(imported.name)
-            and _bound_import_name(imported) not in _TRACKED_IMPORT_BINDING_NAMES
-            for imported in node.names
-        )
     return (
-        isinstance(node, ast.ImportFrom)
-        and node.level == 0
-        and _is_trusted_stdlib_module(node.module)
+        isinstance(node, ast.Import)
         and bool(node.names)
         and all(
-            not _imported_name_is_unsafe(imported.name)
-            and (imported.asname or imported.name) not in _TRACKED_IMPORT_BINDING_NAMES
+            _is_trusted_stdlib_module(imported.name)
+            and _bound_import_name(imported) not in _TRACKED_IMPORT_BINDING_NAMES
             for imported in node.names
         )
     )
@@ -2010,16 +2030,15 @@ def _is_trusted_stdlib_import(node: ast.AST) -> bool:
 _AFTER_TRUSTED_IMPORT_ATTR = "_skill_scanner_after_trusted_stdlib_import"
 
 
-def _is_store_through_stdlib_module(node: ast.AST) -> bool:
-    """Recognize an attribute or subscript store/delete that runs after a trusted stdlib import.
+def _store_may_follow_trusted_import(node: ast.AST) -> bool:
+    """Recognize an attribute or subscript store/delete that may run after a trusted stdlib import.
 
     Trusted modules re-export ``builtins`` and friends, so ``gzip.builtins.open = len``
-    replaces ``open`` without naming ``builtins``. Aliases (``a, b = gzip, 1``,
-    class attributes, containers) cannot be tracked completely, so once a trusted
-    stdlib import statement has executed, every later attribute or subscript store or
-    delete counts as a possible replacement. Stores that run before the first such
-    import, and stores in a function that is only defined there, are tagged by
-    ``_mark_stores_after_trusted_stdlib_import`` and behave as without trusted imports.
+    replaces ``open`` without naming ``builtins``. Aliases (``a, b = gzip, 1``, class
+    attributes, containers) cannot be tracked completely, so every store or delete
+    tagged by ``_mark_stores_after_trusted_stdlib_import`` counts as a possible
+    replacement. Implicit dunder calls (``__class_getitem__`` and similar) are not
+    modelled; ``import builtins`` has the same limit on main.
     """
 
     return (
@@ -2030,15 +2049,16 @@ def _is_store_through_stdlib_module(node: ast.AST) -> bool:
 
 
 def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
-    """Tag attribute and subscript stores that execute after a trusted stdlib import.
+    """Tag attribute and subscript stores that may run after a trusted stdlib import.
 
-    Walks statements in execution order. The state turns on at a trusted import
-    statement, wherever it sits in an ``if``, ``try``, ``with`` or loop body, and a
-    branch that ran it stays on afterwards. A function body is entered with the state
-    at its ``def`` and its imports do not leak out, because defining a function runs
-    none of it and calls are already hard stops. A class body runs at definition, so
-    its imports carry on. A loop containing a trusted import is on from its first
-    iteration, since a store can run again after the import.
+    Module-level code is walked in execution order. The state turns on at a trusted
+    import statement, wherever it sits in an ``if``, ``try``, ``with`` or loop body, and
+    a branch that ran it stays on afterwards. A class body runs at definition, so its
+    imports carry on. A loop containing a trusted import is on from its first iteration.
+    A function body can run later than the ``def``, after any import in the module, so
+    every store inside a function, method or nested def is tagged when the module has a
+    trusted import anywhere. Stores before the first import, outside functions, behave as
+    they do on main.
     """
 
     def tag(root: ast.AST, on: bool) -> None:
@@ -2057,10 +2077,12 @@ def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
 
     def has_trusted_import(statements: list[ast.stmt]) -> bool:
         return any(
-            isinstance(node, (ast.Import, ast.ImportFrom)) and _is_trusted_stdlib_import(node)
+            isinstance(node, ast.Import) and _is_trusted_stdlib_import(node)
             for statement in statements
             for node in ast.walk(statement)
         )
+
+    anywhere = has_trusted_import(tree.body)
 
     def visit_body(body: list[ast.stmt], on: bool) -> bool:
         for statement in body:
@@ -2068,11 +2090,11 @@ def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
         return on
 
     def visit(statement: ast.stmt, on: bool) -> bool:
-        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+        if isinstance(statement, ast.Import):
             return on or _is_trusted_stdlib_import(statement)
         tag_header(statement, on)
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            visit_body(statement.body, on)
+            visit_body(statement.body, anywhere)
             return on
         if isinstance(statement, ast.ClassDef):
             return visit_body(statement.body, on)
@@ -2881,7 +2903,6 @@ class _StraightLineSensitiveReadScanner:
                 for imported in statement.names:
                     local_name = _bound_import_name(imported)
                     bindings.pop(local_name, None)
-                    patch_factory_names.discard(local_name)
                     reviewed_json_modules.discard(local_name)
                     if reviewed_json_import and imported.name == "json":
                         reviewed_json_modules.add(local_name)
@@ -2925,10 +2946,6 @@ class _StraightLineSensitiveReadScanner:
                         local_name = imported.asname or imported.name
                         bindings.pop(local_name, None)
                         reviewed_json_modules.discard(local_name)
-                        if not (
-                            statement.level == 0 and statement.module == "unittest.mock" and imported.name == "patch"
-                        ):
-                            patch_factory_names.discard(local_name)
                         if local_name == "os":
                             os_available = False
                         if (
