@@ -349,13 +349,18 @@ class SkillLoader:
             else:
                 raise SkillLoadError(f"Failed to parse YAML frontmatter: {e}")
 
-        # python-frontmatter strips outer whitespace from ``post.content``.
-        # Recover where that exact terminal body begins in the physical source
-        # without reparsing frontmatter or changing the normalized body.
-        trimmed_source = raw_content.rstrip()
+        # python-frontmatter strips outer whitespace from ``post.content`` and
+        # turns CRLF line endings into LF. Recover where that exact terminal body
+        # begins in the physical source without reparsing frontmatter or changing
+        # the normalized body. Each CRLF still counts as one ``\n``, so line
+        # numbers stay physical for files saved with Windows line endings.
+        trimmed_source = raw_content.replace("\r\n", "\n").rstrip()
         if body and trimmed_source.endswith(body):
             body_start = len(trimmed_source) - len(body)
-            body_line_offset = raw_content.count("\n", 0, body_start)
+            body_line_offset = trimmed_source.count("\n", 0, body_start)
+        elif not body and trimmed_source.lstrip().startswith("---"):
+            # A SKILL.md with frontmatter and no body: every line is frontmatter.
+            body_line_offset = trimmed_source.count("\n") + 1
         else:
             # Lenient/malformed inputs can lack a reliable one-file mapping.
             body_line_offset = 0
