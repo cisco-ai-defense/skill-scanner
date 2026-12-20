@@ -385,6 +385,7 @@ _MAGIC_SIGNATURES: list[tuple[int, bytes, MagicMatch]] = [
     # Python bytecode
     (0, b"\xa7\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.11)")),
     (0, b"\xcb\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.12)")),
+    (0, b"\xef\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.13 dev build)")),
     (0, b"\xf3\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.13)")),
     (0, b"+\x0e\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.14)")),
     # Fonts

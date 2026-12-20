@@ -224,6 +224,7 @@ class TestDetectMagicFromBytes:
         [
             (b"\xa7\r\r\n", "3.11"),
             (b"\xcb\r\r\n", "3.12"),
+            (b"\xef\r\r\n", "3.13 dev build"),
             (b"\xf3\r\r\n", "3.13"),
             (b"+\x0e\r\n", "3.14"),
         ],
