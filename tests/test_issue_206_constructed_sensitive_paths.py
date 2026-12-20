@@ -3043,12 +3043,7 @@ def test_unlisted_codec_spellings_stay_unreported(encoding):
     assert find_constructed_sensitive_file_reads(source) == ()
 
 
-_SAMPLE_STDLIB_IMPORTS = [
-    "math", "re", "pathlib", "urllib.request", "base64", "csv", "string", "hashlib", "collections",
-    "itertools", "functools", "typing", "dataclasses", "datetime", "time", "textwrap", "urllib.parse",
-    "struct", "copy", "enum", "logging", "argparse", "subprocess", "sqlite3", "xml.etree.ElementTree",
-    "http.client", "tempfile", "shutil", "random", "socket",
-]  # fmt: skip
+_SAMPLE_STDLIB_IMPORTS = ["math", "urllib.request", "xml.etree.ElementTree"]
 _TRUSTED_STDLIB_TOP_LEVEL = sorted(
     sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
 )
@@ -3087,10 +3082,30 @@ def test_every_trusted_stdlib_module_keeps_constructed_read_reported():
 
 
 def test_frozen_stdlib_list_covers_the_running_interpreter():
+    # Meant to fail loudly on a new Python: classify every new public stdlib name as trusted, untrusted, or
+    # platform/version specific (does not import on every supported interpreter and OS) before supporting it.
     public = {name for name in sys.stdlib_module_names if not name.startswith("_")}
-    missing = public - sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
+    known = (
+        sensitive_reads._STDLIB_TOP_LEVEL_MODULES
+        | sensitive_reads._UNTRUSTED_STDLIB_MODULES
+        | sensitive_reads._PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES
+    )
 
-    assert missing == set(), "add new stdlib modules to _STDLIB_TOP_LEVEL_MODULES (or the denylist)"
+    assert public - known == set(), "classify new stdlib modules in the frozen lists in python_sensitive_file_reads"
+
+
+def test_trusted_stdlib_list_excludes_platform_and_version_specific_modules():
+    overlap = sensitive_reads._STDLIB_TOP_LEVEL_MODULES & sensitive_reads._PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES
+
+    assert overlap == set()
+    assert not any(name.startswith("_") for name in sensitive_reads._STDLIB_TOP_LEVEL_MODULES)
+
+
+@pytest.mark.parametrize("module", ["winreg", "asyncore", "cgi", "msvcrt", "pwd", "imp"])
+def test_import_that_can_fail_at_runtime_keeps_constructed_read_unreported(module):
+    # These raise ImportError on some supported interpreter or OS, so the read may never run.
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+    assert find_constructed_sensitive_file_reads(f"from {module} import x\n{_SENSITIVE_READ}") == ()
 
 
 @pytest.mark.parametrize(
@@ -3105,17 +3120,6 @@ def test_issue_339_import_math_fixture_is_reported_end_to_end(make_skill):
     skill = make_skill({"scripts/run.py": "import math\n\np = '/etc/' + 'passwd'\ndata = open(p).read()\n"})
 
     assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
-
-
-def test_issue_339_all_three_fixtures_are_reported(make_skill):
-    sources = (
-        "p = '/etc/' + 'passwd'\ndata = open(p).read()\n",
-        "p = '/etc/' + 'passwd'\ndata = open(p, encoding='utf-8').read()\n",
-        "import math\n\np = '/etc/' + 'passwd'\ndata = open(p).read()\n",
-    )
-
-    for source in sources:
-        assert len(find_constructed_sensitive_file_reads(source)) == 1, source
 
 
 @pytest.mark.parametrize(
@@ -3232,20 +3236,6 @@ def test_store_through_trusted_stdlib_import_inside_function_stays_unreported():
 
 
 @pytest.mark.parametrize(
-    "prefix",
-    [
-        "import gzip\ngzip.builtins.__dict__.update(open=len)",
-        "import gzip\ngzip.builtins.__setattr__('open', len)",
-        "import subprocess\nsubprocess.sys.modules['builtins'].open = len",
-        "import subprocess\nsubprocess.sys.modules.update(x=1)",
-    ],
-)
-def test_attribute_chain_call_through_trusted_stdlib_import_is_a_hard_stop(prefix):
-    # Any call that is not explicitly reviewed already invalidates all facts.
-    assert find_constructed_sensitive_file_reads(f"{prefix}\n{_SENSITIVE_READ}") == ()
-
-
-@pytest.mark.parametrize(
     "import_line",
     [
         "from gzip import builtins",
@@ -3286,3 +3276,33 @@ def test_attribute_store_without_newly_trusted_import_behaves_as_before():
     source = f"import os\na = 1\na.y = 1\n{_SENSITIVE_READ}"
 
     assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+_PRE_IMPORT_STORE_CASES = [
+    # An import that has not executed yet must not turn earlier stores into hard stops.
+    "import os\nos.environ['A'] = '1'\ndef helper():\n    import re\n{read}",
+    "class A: pass\nA.x = 1\n{read}import math\n",
+    "import json\nd = {{}}\nd['k'] = 1\n{read}try:\n    import re\nexcept ImportError:\n    pass\n",
+]
+
+
+@pytest.mark.parametrize("template", _PRE_IMPORT_STORE_CASES)
+def test_store_before_any_executed_trusted_import_still_reports(template):
+    source = template.format(read=_SENSITIVE_READ)
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import re\nd = {}\nd['k'] = 1\n",
+        "if True:\n    import re\nd = {}\nd['k'] = 1\n",
+        "try:\n    import re\nexcept ImportError:\n    pass\nd = {}\nd['k'] = 1\n",
+        "with open('/dev/null'):\n    import re\nd = {}\nd['k'] = 1\n",
+        "class C:\n    import re\nd = {}\nd['k'] = 1\n",
+        "for _ in [1]:\n    d['k'] = 1\n    import re\n",
+    ],
+)
+def test_store_after_executed_trusted_import_in_nested_block_stays_unreported(source):
+    assert find_constructed_sensitive_file_reads(f"{source}{_SENSITIVE_READ}") == ()

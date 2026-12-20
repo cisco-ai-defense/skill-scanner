@@ -115,8 +115,6 @@ class _RuntimeProvenanceBudget:
     json_import_cache_trusted: bool = True
     patch_import_cache_trusted: bool = True
     exhausted: bool = False
-    # Set when the module has an import that is trusted only as a stdlib import.
-    stdlib_imports_trusted: bool = False
 
     def visit(self) -> bool:
         if self.remaining <= 0:
@@ -172,6 +170,7 @@ def find_constructed_sensitive_file_reads(
     except (MemoryError, OverflowError, RecursionError, SyntaxError, TypeError, ValueError):
         return ()
 
+    _mark_stores_after_trusted_stdlib_import(tree)
     scanner = _StraightLineSensitiveReadScanner(source, runtime_budget)
     scanner.scan(tree)
     if runtime_budget.is_exhausted():
@@ -220,8 +219,6 @@ def _prepare_bounded_ast(tree: ast.AST) -> _RuntimeProvenanceBudget | None:
             # An arbitrary import can run module code that replaces the cached
             # stdlib patch factory before a delayed scope imports it.
             budget.patch_import_cache_trusted = False
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and _is_trusted_stdlib_import(node):
-            budget.stdlib_imports_trusted = True
         if isinstance(node, ast.Import):
             for imported in node.names:
                 local_name = _bound_import_name(imported)
@@ -1863,59 +1860,73 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
     )
 
 
-# Reviewed standard-library imports: every top-level stdlib module below that is
-# not in ``_UNTRUSTED_STDLIB_MODULES``. Importing one runs only CPython's own
-# stdlib code. Measured on CPython 3.11, 3.12, 3.13 and 3.14, importing each
-# trusted module in a fresh interpreter left ``builtins``, ``os``, ``os.path``,
-# ``json``, ``unittest.mock``, ``sys.meta_path``, ``sys.path_hooks`` and
-# ``os.environ`` unchanged.
+# Reviewed standard-library imports: every top-level stdlib module in
+# ``_STDLIB_TOP_LEVEL_MODULES`` that is not in ``_UNTRUSTED_STDLIB_MODULES``.
+# Importing one runs only CPython's own stdlib code. Measured on CPython 3.11,
+# 3.12, 3.13 and 3.14, importing each trusted module in a fresh interpreter left
+# ``builtins``, ``os``, ``os.path``, ``json``, ``unittest.mock``,
+# ``sys.meta_path``, ``sys.path_hooks`` and ``os.environ`` unchanged.
 #
-# Trusting an import here can only keep facts alive, so it can make the scanner
-# report more, never less. A skill-local file named like a stdlib module (for
-# example ``platform.py``) could run code at import time. The existing trusted
-# ``json``, ``os`` and ``unittest.mock`` imports have the same exposure, and the
-# result can only be a false positive, never a hidden finding.
+# An import that raises at runtime means the read never runs, so the list holds
+# only modules that import on every supported interpreter and OS.
+#
+# A skill-local file named like a stdlib module (for example ``platform.py``)
+# could run code at import time. The existing trusted ``json``, ``os`` and
+# ``unittest.mock`` imports have the same exposure.
 #
 # Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as
-# attributes, so once a module has one, any attribute or subscript store or
-# delete counts as possibly replacing ``open``; see
-# ``_is_store_through_stdlib_module``.
+# attributes, so once the scanner has executed one of these imports, any later
+# attribute or subscript store or delete counts as possibly replacing ``open``;
+# see ``_mark_stores_after_trusted_stdlib_import``. Stores that run before the
+# first trusted import behave as they did before this list existed.
 #
-# Frozen union of the public names in ``sys.stdlib_module_names`` on CPython
-# 3.11, 3.12, 3.13 and 3.14 (the versions pyproject supports), so results do not
-# depend on the interpreter running the scanner. A test fails when a newer
-# interpreter adds a public name that is missing here.
+# The list is the intersection of the public names in ``sys.stdlib_module_names``
+# on CPython 3.11, 3.12, 3.13 and 3.14 (the versions pyproject supports), minus
+# the Windows-only and Unix-only modules, so results do not depend on the
+# interpreter running the scanner. Modules removed or added across those versions
+# and platform-specific modules are named in
+# ``_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES``. A test fails when a newer
+# interpreter adds a public name that is in none of the lists.
 _STDLIB_TOP_LEVEL_MODULES = frozenset(
     {
-        "abc", "aifc", "annotationlib", "antigravity", "argparse", "array", "ast", "asynchat", "asyncio",
-        "asyncore", "atexit", "audioop", "base64", "bdb", "binascii", "bisect", "builtins", "bz2",
-        "cProfile", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop",
-        "collections", "colorsys", "compileall", "compression", "concurrent", "configparser", "contextlib",
-        "contextvars", "copy", "copyreg", "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime",
-        "dbm", "decimal", "difflib", "dis", "distutils", "doctest", "email", "encodings", "ensurepip",
-        "enum", "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "fractions", "ftplib",
-        "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip",
-        "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "imghdr", "imp", "importlib",
-        "inspect", "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache", "locale",
-        "logging", "lzma", "mailbox", "mailcap", "marshal", "math", "mimetypes", "mmap", "modulefinder",
-        "msilib", "msvcrt", "multiprocessing", "netrc", "nis", "nntplib", "nt", "ntpath", "nturl2path",
-        "numbers", "opcode", "operator", "optparse", "os", "ossaudiodev", "pathlib", "pdb", "pickle",
-        "pickletools", "pipes", "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint",
-        "profile", "pstats", "pty", "pwd", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat",
-        "queue", "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter", "runpy",
-        "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtpd",
-        "smtplib", "sndhdr", "socket", "socketserver", "spwd", "sqlite3", "sre_compile", "sre_constants",
-        "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct", "subprocess", "sunau",
-        "symtable", "sys", "sysconfig", "syslog", "tabnanny", "tarfile", "telnetlib", "tempfile", "termios",
-        "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize", "tomllib",
-        "trace", "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing",
-        "unicodedata", "unittest", "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref",
-        "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile",
-        "zipimport", "zlib", "zoneinfo",
+        "abc", "antigravity", "argparse", "array", "ast", "asyncio", "atexit", "base64", "bdb", "binascii",
+        "bisect", "builtins", "bz2", "cProfile", "calendar", "cmath", "cmd", "code", "codecs", "codeop",
+        "collections", "colorsys", "compileall", "concurrent", "configparser", "contextlib", "contextvars",
+        "copy", "copyreg", "csv", "ctypes", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
+        "doctest", "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "filecmp", "fileinput",
+        "fnmatch", "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext",
+        "glob", "graphlib", "gzip", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib",
+        "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword", "linecache", "locale",
+        "logging", "lzma", "mailbox", "marshal", "math", "mimetypes", "mmap", "modulefinder",
+        "multiprocessing", "netrc", "ntpath", "nturl2path", "numbers", "opcode", "operator", "optparse", "os",
+        "pathlib", "pdb", "pickle", "pickletools", "pkgutil", "platform", "plistlib", "poplib", "posixpath",
+        "pprint", "profile", "pstats", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue",
+        "quopri", "random", "re", "reprlib", "rlcompleter", "runpy", "sched", "secrets", "select",
+        "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket", "socketserver",
+        "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "stat", "statistics", "string",
+        "stringprep", "struct", "subprocess", "symtable", "sys", "sysconfig", "tabnanny", "tarfile",
+        "tempfile", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize",
+        "tomllib", "trace", "traceback", "tracemalloc", "turtle", "turtledemo", "types", "typing",
+        "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave", "weakref", "webbrowser",
+        "wsgiref", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo",
     }
 )  # fmt: skip
 
-# Top-level modules that stay untrusted even though they are standard library.
+# Public stdlib names that are deliberately absent from the frozen list because importing them can raise
+# on some supported interpreter or OS (removed or added between 3.11 and 3.14, Windows-only, or Unix-only).
+_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES = frozenset(
+    {
+        "aifc", "annotationlib", "asynchat", "asyncore", "audioop", "cgi", "cgitb", "chunk", "compression",
+        "crypt", "curses", "distutils", "fcntl", "grp", "imghdr", "imp", "lib2to3", "mailcap", "msilib",
+        "msvcrt", "nis", "nntplib", "nt", "ossaudiodev", "pipes", "posix", "pty", "pwd", "readline",
+        "resource", "smtpd", "sndhdr", "spwd", "sunau", "syslog", "telnetlib", "termios", "tty", "uu",
+        "winreg", "winsound", "xdrlib",
+    }
+)  # fmt: skip
+
+# Top-level modules that stay untrusted even though they are standard library. Some of these are not in
+# ``_STDLIB_TOP_LEVEL_MODULES`` at all; they stay here because ``_imported_name_is_unsafe`` also uses this set to
+# reject ``from M import name`` when ``name`` is a re-exported untrusted module (``from gzip import io``).
 _UNTRUSTED_STDLIB_MODULES = frozenset(
     {
         # Modeled separately above, or tracked identities that the scanner
@@ -1944,11 +1955,7 @@ def _is_trusted_stdlib_module(dotted_name: str | None) -> bool:
     if not dotted_name:
         return False
     top_level = dotted_name.split(".", 1)[0]
-    return (
-        top_level in _STDLIB_TOP_LEVEL_MODULES
-        and top_level not in _UNTRUSTED_STDLIB_MODULES
-        and not top_level.startswith("_")
-    )
+    return top_level in _STDLIB_TOP_LEVEL_MODULES and top_level not in _UNTRUSTED_STDLIB_MODULES
 
 
 # Names whose rebinding by an import must keep the conservative path: they are
@@ -2000,20 +2007,107 @@ def _is_trusted_stdlib_import(node: ast.AST) -> bool:
     )
 
 
+_AFTER_TRUSTED_IMPORT_ATTR = "_skill_scanner_after_trusted_stdlib_import"
+
+
 def _is_store_through_stdlib_module(node: ast.AST) -> bool:
-    """Recognize any attribute or subscript store/delete in a module with a trusted stdlib import.
+    """Recognize an attribute or subscript store/delete that runs after a trusted stdlib import.
 
     Trusted modules re-export ``builtins`` and friends, so ``gzip.builtins.open = len``
     replaces ``open`` without naming ``builtins``. Aliases (``a, b = gzip, 1``,
-    class attributes, containers) cannot be tracked completely, so once such an import
-    is present every attribute or subscript store or delete counts as a possible
-    replacement. Modules without one behave as before.
+    class attributes, containers) cannot be tracked completely, so once a trusted
+    stdlib import statement has executed, every later attribute or subscript store or
+    delete counts as a possible replacement. Stores that run before the first such
+    import, and stores in a function that is only defined there, are tagged by
+    ``_mark_stores_after_trusted_stdlib_import`` and behave as without trusted imports.
     """
 
-    if not isinstance(node, (ast.Attribute, ast.Subscript)) or not isinstance(node.ctx, (ast.Store, ast.Del)):
-        return False
-    budget = getattr(node, _RUNTIME_BUDGET_ATTR, None)
-    return isinstance(budget, _RuntimeProvenanceBudget) and budget.stdlib_imports_trusted
+    return (
+        isinstance(node, (ast.Attribute, ast.Subscript))
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+        and getattr(node, _AFTER_TRUSTED_IMPORT_ATTR, False)
+    )
+
+
+def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
+    """Tag attribute and subscript stores that execute after a trusted stdlib import.
+
+    Walks statements in execution order. The state turns on at a trusted import
+    statement, wherever it sits in an ``if``, ``try``, ``with`` or loop body, and a
+    branch that ran it stays on afterwards. A function body is entered with the state
+    at its ``def`` and its imports do not leak out, because defining a function runs
+    none of it and calls are already hard stops. A class body runs at definition, so
+    its imports carry on. A loop containing a trusted import is on from its first
+    iteration, since a store can run again after the import.
+    """
+
+    def tag(root: ast.AST, on: bool) -> None:
+        if not on:
+            return
+        for node in ast.walk(root):
+            if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                setattr(node, _AFTER_TRUSTED_IMPORT_ATTR, True)
+
+    def tag_header(statement: ast.stmt, on: bool) -> None:
+        # Everything evaluated at the statement itself, not its nested statement lists.
+        for _, value in ast.iter_fields(statement):
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, ast.AST) and not isinstance(item, (ast.stmt, ast.excepthandler, ast.match_case)):
+                    tag(item, on)
+
+    def has_trusted_import(statements: list[ast.stmt]) -> bool:
+        return any(
+            isinstance(node, (ast.Import, ast.ImportFrom)) and _is_trusted_stdlib_import(node)
+            for statement in statements
+            for node in ast.walk(statement)
+        )
+
+    def visit_body(body: list[ast.stmt], on: bool) -> bool:
+        for statement in body:
+            on = visit(statement, on)
+        return on
+
+    def visit(statement: ast.stmt, on: bool) -> bool:
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            return on or _is_trusted_stdlib_import(statement)
+        tag_header(statement, on)
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit_body(statement.body, on)
+            return on
+        if isinstance(statement, ast.ClassDef):
+            return visit_body(statement.body, on)
+        if isinstance(statement, ast.If):
+            return visit_body(statement.body, on) | visit_body(statement.orelse, on)
+        if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+            loop_on = on or has_trusted_import([*statement.body, *statement.orelse])
+            if loop_on and not on:
+                tag_header(statement, True)
+            return visit_body(statement.orelse, visit_body(statement.body, loop_on))
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            return visit_body(statement.body, on)
+        if isinstance(statement, (ast.Try, ast.TryStar)):
+            after_body = visit_body(statement.body, on)
+            result = visit_body(statement.orelse, after_body)
+            for handler in statement.handlers:
+                if handler.type is not None:
+                    tag(handler.type, after_body)
+                result |= visit_body(handler.body, after_body)
+            return visit_body(statement.finalbody, result or after_body)
+        if isinstance(statement, ast.Match):
+            result = on
+            for case in statement.cases:
+                tag(case.pattern, on)
+                if case.guard is not None:
+                    tag(case.guard, on)
+                result |= visit_body(case.body, on)
+            return result
+        return on
+
+    try:
+        visit_body(tree.body, False)
+    except RecursionError:
+        # Pathologically nested source: fail closed, as if a trusted import ran first.
+        tag(tree, True)
 
 
 def _is_reviewed_static_import(node: ast.AST) -> bool:
