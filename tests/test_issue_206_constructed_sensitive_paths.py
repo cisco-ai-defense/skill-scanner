@@ -4,6 +4,7 @@
 """Regression coverage for constructed sensitive paths (issue #206)."""
 
 import ast
+import codecs
 import sys
 
 import pytest
@@ -147,6 +148,62 @@ def test_filename_open_accepts_explicit_true_closefd():
 )
 def test_open_requires_valid_non_dispatching_optional_arguments(options):
     source = f"path='/etc/'+'passwd'\nopen(path, {options})\n"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "encoding='utf-8'",
+        "encoding='UTF-8'",
+        "encoding='utf8'",
+        "encoding='utf_8'",
+        "encoding='utf-8-sig'",
+        "encoding='ascii'",
+        "encoding='latin-1'",
+        "encoding='iso-8859-1'",
+        "errors='ignore'",
+        "errors='strict'",
+        "errors='replace'",
+        "errors='surrogateescape'",
+        "errors='backslashreplace'",
+        "encoding='utf-8', errors='ignore'",
+        "errors='ignore', encoding='utf-8'",
+        "'r', encoding='utf-8'",
+        "mode='rt', encoding='utf-8'",
+        "encoding=None",
+        "errors=None",
+        "encoding=None, errors=None",
+    ],
+)
+def test_open_accepts_builtin_text_encoding_and_error_handlers(options):
+    source = f"path='/etc/'+'passwd'\nopen(path, {options}).read()\n"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "mode='rb', errors='ignore'",
+        "'rb', encoding='utf-8'",
+        "mode='rb', encoding=None",
+        "encoding='definitely-not-a-codec'",
+        "encoding='cp1252'",
+        "encoding=codec",
+        "encoding=1",
+        "encoding=b'utf-8'",
+        "encoding='utf-8'.upper()",
+        "errors='custom'",
+        "errors=handler",
+        "errors=1",
+        "encoding='utf-8', errors='custom'",
+        "encoding='definitely-not-a-codec', errors='ignore'",
+    ],
+)
+def test_open_rejects_unproven_text_encoding_and_error_handlers(options):
+    source = f"path='/etc/'+'passwd'\nopen(path, {options}).read()\n"
 
     assert find_constructed_sensitive_file_reads(source) == ()
 
@@ -2969,3 +3026,18 @@ def test_nonempty_literal_truth_allows_guaranteed_boolean_operand(container):
     source = f"path='/etc/'+'passwd'\nresult={container} and open(path)\n"
 
     assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+@pytest.mark.parametrize("encoding", sorted(sensitive_reads._REVIEWED_TEXT_CODECS))
+def test_every_reviewed_codec_spelling_is_built_in_and_reported(encoding):
+    assert codecs.lookup(encoding).name in {"utf-8", "utf-8-sig", "ascii", "iso8859-1"}
+    source = f"path='/etc/'+'passwd'\nopen(path, encoding={encoding.upper()!r})\n"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+@pytest.mark.parametrize("encoding", ["u8", "utf", "cp65001", "l1", "utf‑8", "utf-8\x00"])
+def test_unlisted_codec_spellings_stay_unreported(encoding):
+    source = f"path='/etc/'+'passwd'\nopen(path, encoding={encoding!r})\n"
+
+    assert find_constructed_sensitive_file_reads(source) == ()

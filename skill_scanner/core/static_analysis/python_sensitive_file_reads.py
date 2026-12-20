@@ -47,8 +47,52 @@ MAX_PYTHON_PATH_RUNTIME_PROVENANCE_WORK = 250_000
 _MAX_C_INT = (1 << 31) - 1
 
 _READ_ONLY_MODES = frozenset({"r", "rb", "br", "rt", "tr"})
+# Spellings of always-built-in codecs, matched exactly after lowercasing, so scanning never
+# calls codecs.lookup on the skill's text; anything else stays unreviewed.
+_REVIEWED_TEXT_CODECS = frozenset(
+    {
+        "utf-8",
+        "utf8",
+        "utf_8",
+        "utf-8-sig",
+        "utf_8_sig",
+        "ascii",
+        "us-ascii",
+        "us_ascii",
+        "latin-1",
+        "latin1",
+        "latin_1",
+        "iso-8859-1",
+        "iso8859-1",
+        "iso_8859_1",
+        "iso8859_1",
+    }
+)
+# Built-in error handlers; open() never calls a handler until decoding, and none of these run user code.
+_REVIEWED_ERROR_HANDLERS = frozenset({"strict", "ignore", "replace", "surrogateescape", "backslashreplace"})
 _OPEN_KEYWORDS = frozenset({"buffering", "closefd", "encoding", "errors", "file", "mode", "newline", "opener"})
 _ENV_FILE_RE = re.compile(r"^\.env(?:\.[A-Za-z0-9_-]+)?$")
+
+
+def _is_none_constant(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _is_reviewed_text_codec(node: ast.AST) -> bool:
+    """Accept a str constant naming one of the reviewed built-in codecs."""
+
+    return (
+        isinstance(node, ast.Constant)
+        and type(node.value) is str
+        and node.value.isascii()
+        and node.value.lower() in _REVIEWED_TEXT_CODECS
+    )
+
+
+def _is_reviewed_error_handler(node: ast.AST) -> bool:
+    """Accept a str constant naming one of the reviewed built-in error handlers."""
+
+    return isinstance(node, ast.Constant) and type(node.value) is str and node.value in _REVIEWED_ERROR_HANDLERS
 
 
 @dataclass(frozen=True, slots=True)
@@ -4432,9 +4476,13 @@ class _StraightLineSensitiveReadScanner:
                 return None
             if buffering == 0 and "b" not in mode:
                 return None
-        for keyword_name in ("encoding", "errors"):
-            value_node = keyword_values.get(keyword_name)
-            if value_node is not None and not (isinstance(value_node, ast.Constant) and value_node.value is None):
+        encoding_node = keyword_values.get("encoding")
+        if encoding_node is not None and not _is_none_constant(encoding_node):
+            if not _is_reviewed_text_codec(encoding_node):
+                return None
+        errors_node = keyword_values.get("errors")
+        if errors_node is not None and not _is_none_constant(errors_node):
+            if not _is_reviewed_error_handler(errors_node):
                 return None
         newline_node = keyword_values.get("newline")
         if newline_node is not None and not (
