@@ -293,7 +293,7 @@ result = scanner.scan_skill("/path/to/skill")
 print(f"Findings: {len(result.findings)}")
 print(f"Max severity: {result.max_severity}")
 
-# Note: is_safe indicates no HIGH/CRITICAL findings were detected.
+# Note: is_safe indicates every analyzer ran and no HIGH/CRITICAL findings were detected.
 # It does not guarantee the skill is free of all risk.
 if not result.is_safe:
     print("Issues detected -- review findings before deployment")

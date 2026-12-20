@@ -231,6 +231,16 @@ class TestScanResultModel:
         )
         assert not result.is_safe
 
+    def test_is_safe_false_when_an_analyzer_failed(self):
+        result = ScanResult(
+            skill_name="incomplete-skill",
+            skill_directory="/tmp/incomplete-skill",
+            findings=[_mk_finding("1", Severity.INFO, ThreatCategory.POLICY_VIOLATION)],
+            analyzers_failed=[{"analyzer": "llm_analyzer", "error": "HTTP 500"}],
+        )
+        assert not result.is_safe
+        assert result.to_dict()["is_safe"] is False
+
     def test_max_severity_uses_priority_order(self):
         result = ScanResult(
             skill_name="mixed-skill",
