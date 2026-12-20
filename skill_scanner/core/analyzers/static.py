@@ -72,7 +72,10 @@ from ...core.rules.yara_behavior_context import classify_yara_behavior_context
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
 from ...core.static_analysis.comment_stripping import comment_stripped_lines
-from ...core.static_analysis.python_sensitive_file_reads import find_constructed_sensitive_file_reads
+from ...core.static_analysis.python_sensitive_file_reads import (
+    ALL_STDLIB_MODULE_NAMES_LOWER,
+    find_constructed_sensitive_file_reads,
+)
 from ...core.static_analysis.python_shell_semantics import (
     PythonShellLiteralCandidate,
     find_python_shell_candidates,
@@ -1867,10 +1870,11 @@ _IMPORTABLE_MODULE_SUFFIXES = (".py", ".pyw", ".pyc", ".so", ".pyd")
 
 
 def _shadow_stem(name: str) -> str | None:
-    """The importable module name of a file name, or ``None`` if Python could not import the file."""
+    """The lower-case importable module name of a file name, or ``None`` if Python could not import the file."""
 
-    stem = name.split(".", 1)[0]
-    return stem if stem and name.endswith(_IMPORTABLE_MODULE_SUFFIXES) else None
+    lowered = name.lower()
+    stem = lowered.split(".", 1)[0]
+    return stem if stem and lowered.endswith(_IMPORTABLE_MODULE_SUFFIXES) else None
 
 
 def _has_init_module(file_names: Iterable[str]) -> bool:
@@ -1878,26 +1882,26 @@ def _has_init_module(file_names: Iterable[str]) -> bool:
 
 
 def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
-    """Names that a file or directory inside the skill could shadow on ``sys.path``.
+    """Names that a file or directory inside the skill could shadow on ``sys.path``, or ``None`` to trust nothing.
 
     Walks the skill root once with ``lstat`` semantics (symlinks to files and directories show up as
     entries but are not followed). A file counts when its name ends in an importable suffix (``token.py``,
     ``token.pyc``, ``token.cpython-312-x86_64-linux-gnu.so``, ``token.abi3.so``, ``token.pyd``); its module
-    name is the part before the first ``.``, also in lower case for case-insensitive file systems. A
-    directory counts only when it holds an ``__init__`` module (a regular stdlib module wins over a
-    namespace directory); for a symlinked directory that is checked with one non-recursive listing.
-    The result applies to every script in the skill, because the script's directory, the skill root or
-    any parent can end up on ``sys.path``. Returns ``None`` when the walk cannot finish, so the caller
-    trusts nothing. Modules outside the skill (``PYTHONPATH``, a working directory elsewhere,
-    site-packages) cannot be seen; the existing ``json``/``os`` trust has the same exposure.
+    name is the part before the first ``.``. A directory counts only when it holds an ``__init__`` module (a
+    regular stdlib module wins over a namespace directory); for a symlinked directory that is checked with
+    one non-recursive listing, and the skill root itself counts when it holds one. All names are lower case,
+    so case-insensitive file systems are covered. The result applies to every script in the skill, because
+    the script's directory, the skill root or any parent can end up on ``sys.path``.
+
+    A trusted stdlib module imports other stdlib modules itself (``base64`` imports ``struct``), and those
+    imports can be shadowed too. So when any importable entry in the skill is named like any standard-library
+    module, the result is ``None`` and the caller trusts no stdlib import in the whole skill. ``None`` is also
+    returned when the walk cannot finish. Modules outside the skill (``PYTHONPATH``, a working directory
+    elsewhere, site-packages) cannot be seen; the existing ``json``/``os`` trust has the same exposure.
     """
 
     names: set[str] = set()
     seen = 0
-
-    def add(name: str) -> None:
-        names.update((name, name.lower()))
-
     try:
         for directory, directories, files in os.walk(skill.directory, followlinks=False, onerror=_raise_walk_error):
             directories[:] = [name for name in directories if name != ".git"]
@@ -1907,14 +1911,16 @@ def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
             for name in files:
                 stem = _shadow_stem(name)
                 if stem:
-                    add(stem)
-            if _has_init_module(files) and os.path.abspath(directory) != os.path.abspath(skill.directory):
-                add(os.path.basename(directory))
+                    names.add(stem)
+            if _has_init_module(files):
+                names.add(os.path.basename(os.path.abspath(directory)).lower())
             for name in directories:
                 path = os.path.join(directory, name)
                 if os.path.islink(path) and _has_init_module(os.listdir(path)):
-                    add(name)
+                    names.add(name.lower())
     except OSError:
+        return None
+    if not names.isdisjoint(ALL_STDLIB_MODULE_NAMES_LOWER):
         return None
     return frozenset(names)
 

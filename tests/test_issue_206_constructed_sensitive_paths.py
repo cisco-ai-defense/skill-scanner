@@ -3579,3 +3579,104 @@ def test_unreadable_subdirectory_trusts_no_stdlib_import(make_skill):
         assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
     finally:
         locked.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("module", "shadow"),
+    [("base64", "struct"), ("pathlib", "fnmatch"), ("glob", "fnmatch"), ("zipfile", "binascii")],
+)
+def test_shadowing_a_module_that_a_trusted_stdlib_module_imports_disables_trust(make_skill, module, shadow):
+    # ``import base64`` itself imports ``struct``, so a skill-local ``struct.py`` would run instead.
+    skill = make_skill(
+        {"scripts/run.py": f"import {module}\n{_SENSITIVE_READ}", f"scripts/{shadow}.py": "raise RuntimeError\n"}
+    )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+
+
+def test_skill_with_only_non_stdlib_modules_still_trusts_stdlib_imports(make_skill):
+    skill = make_skill(
+        {
+            "scripts/run.py": f"import base64\n{_SENSITIVE_READ}",
+            "scripts/helpers.py": "x = 1\n",
+            "scripts/mylib/__init__.py": "",
+            "scripts/token/helper.py": "x = 1\n",
+        }
+    )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def _names_for(directory):
+    from types import SimpleNamespace
+
+    import skill_scanner.core.analyzers.static as static_module
+
+    return static_module._skill_shadow_module_names(SimpleNamespace(directory=directory))
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("mylib/__Init__.py", "mylib"),
+        ("mylib/__INIT__.PY", "mylib"),
+        ("mylib/__init__.PYC", "mylib"),
+        ("MYLIB.PY", "mylib"),
+        ("MyLib.Cpython-312-x86_64-linux-gnu.SO", "mylib"),
+    ],
+)
+def test_shadow_names_are_matched_without_regard_to_case(tmp_path, entry, expected):
+    target = tmp_path / entry
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x")
+
+    assert expected in _names_for(tmp_path)
+
+
+def test_directory_without_init_or_with_other_modules_only_is_not_a_package(tmp_path):
+    (tmp_path / "mylib").mkdir()
+    (tmp_path / "mylib" / "other.py").write_text("x")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "notes.txt").write_text("x")
+
+    names = _names_for(tmp_path)
+
+    assert "mylib" not in names and "data" not in names and "other" in names
+
+
+def test_skill_root_that_is_itself_a_package_counts_as_a_shadow(tmp_path):
+    root = tmp_path / "mylib"
+    root.mkdir()
+    (root / "__init__.py").write_text("x")
+
+    assert "mylib" in _names_for(root)
+
+
+def test_any_stdlib_named_importable_entry_makes_the_name_set_unusable(tmp_path):
+    root = tmp_path / "skill"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "Struct.py").write_text("x")
+
+    assert _names_for(root) is None
+
+
+def test_skill_root_named_like_a_stdlib_package_with_init_makes_the_name_set_unusable(tmp_path):
+    root = tmp_path / "token"
+    root.mkdir()
+    (root / "__init__.py").write_text("x")
+
+    assert _names_for(root) is None
+
+
+def test_symlinked_package_directory_name_is_lower_cased(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "__init__.py").write_text("x")
+    root = tmp_path / "skill"
+    root.mkdir()
+    try:
+        (root / "MyLib").symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not supported here")
+
+    assert "mylib" in _names_for(root)

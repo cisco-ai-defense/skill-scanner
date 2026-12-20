@@ -2019,6 +2019,45 @@ _UNTRUSTED_STDLIB_MODULES = frozenset(
 )  # fmt: skip
 
 
+# Private (underscore) top-level names in ``sys.stdlib_module_names`` on CPython 3.11 to 3.14, frozen so the
+# result does not depend on the interpreter running the scanner.
+_PRIVATE_STDLIB_MODULES = frozenset(
+    {
+        "__future__", "_abc", "_aix_support", "_android_support", "_apple_support", "_ast", "_ast_unparse",
+        "_asyncio", "_bisect", "_blake2", "_bootsubprocess", "_bz2", "_codecs", "_codecs_cn", "_codecs_hk",
+        "_codecs_iso2022", "_codecs_jp", "_codecs_kr", "_codecs_tw", "_collections", "_collections_abc",
+        "_colorize", "_compat_pickle", "_compression", "_contextvars", "_crypt", "_csv", "_ctypes", "_curses",
+        "_curses_panel", "_datetime", "_dbm", "_decimal", "_elementtree", "_frozen_importlib",
+        "_frozen_importlib_external", "_functools", "_gdbm", "_hashlib", "_heapq", "_hmac", "_imp",
+        "_interpchannels", "_interpqueues", "_interpreters", "_io", "_ios_support", "_json", "_locale",
+        "_lsprof", "_lzma", "_markupbase", "_md5", "_msi", "_multibytecodec", "_multiprocessing", "_opcode",
+        "_opcode_metadata", "_operator", "_osx_support", "_overlapped", "_pickle", "_posixshmem",
+        "_posixsubprocess", "_py_abc", "_py_warnings", "_pydatetime", "_pydecimal", "_pyio", "_pylong",
+        "_pyrepl", "_queue", "_random", "_remote_debugging", "_scproxy", "_sha1", "_sha2", "_sha256", "_sha3",
+        "_sha512", "_signal", "_sitebuiltins", "_socket", "_sqlite3", "_sre", "_ssl", "_stat", "_statistics",
+        "_string", "_strptime", "_struct", "_suggestions", "_symtable", "_sysconfig", "_thread",
+        "_threading_local", "_tkinter", "_tokenize", "_tracemalloc", "_types", "_typing", "_uuid",
+        "_warnings", "_weakref", "_weakrefset", "_winapi", "_wmi", "_zoneinfo", "_zstd",
+    }
+)  # fmt: skip
+
+# Every standard-library module name that a trusted module could import by itself, lower case: a trusted module's
+# own imports (``base64`` imports ``struct``, ``pathlib`` imports ``fnmatch``) can be shadowed by a file shipped
+# with the skill, so ``find`` callers disable the trusting pass when the skill ships an importable entry with
+# any of these names. Union of the frozen lists above and the running interpreter's own list.
+ALL_STDLIB_MODULE_NAMES_LOWER = frozenset(
+    name.lower()
+    for name in (
+        *sys.stdlib_module_names,
+        *_STDLIB_TOP_LEVEL_MODULES,
+        *_UNTRUSTED_STDLIB_MODULES,
+        *_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES,
+        *_PRIVATE_STDLIB_MODULES,
+        *(name.split(".", 1)[0] for name in _STDLIB_SUBMODULES),
+    )
+)
+
+
 def _is_trusted_stdlib_module(dotted_name: str | None) -> bool:
     """Return whether a dotted module name is a trusted stdlib import.
 
