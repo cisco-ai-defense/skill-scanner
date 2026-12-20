@@ -3041,3 +3041,141 @@ def test_unlisted_codec_spellings_stay_unreported(encoding):
     source = f"path='/etc/'+'passwd'\nopen(path, encoding={encoding!r})\n"
 
     assert find_constructed_sensitive_file_reads(source) == ()
+
+
+_SAMPLE_STDLIB_IMPORTS = [
+    "math", "re", "pathlib", "urllib.request", "base64", "csv", "string", "hashlib", "collections",
+    "itertools", "functools", "typing", "dataclasses", "datetime", "time", "textwrap", "urllib.parse",
+    "struct", "copy", "enum", "logging", "argparse", "subprocess", "sqlite3", "xml.etree.ElementTree",
+    "http.client", "tempfile", "shutil", "random", "socket",
+]  # fmt: skip
+_TRUSTED_STDLIB_TOP_LEVEL = sorted(
+    name
+    for name in sys.stdlib_module_names
+    if not name.startswith("_") and name not in sensitive_reads._UNTRUSTED_STDLIB_MODULES
+)
+_SENSITIVE_READ = "path='/etc/'+'passwd'\nopen(path).read()\n"
+
+
+@pytest.mark.parametrize("module", _SAMPLE_STDLIB_IMPORTS)
+def test_reviewed_stdlib_import_keeps_constructed_read_reported(module):
+    source = f"import {module}\n{_SENSITIVE_READ}"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+@pytest.mark.parametrize("module", _SAMPLE_STDLIB_IMPORTS)
+def test_reviewed_stdlib_alias_import_keeps_constructed_read_reported(module):
+    source = f"import {module} as lib\n{_SENSITIVE_READ}"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+@pytest.mark.parametrize("module", _SAMPLE_STDLIB_IMPORTS)
+def test_reviewed_stdlib_from_import_keeps_constructed_read_reported(module):
+    source = f"from {module} import something\n{_SENSITIVE_READ}"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+@pytest.mark.parametrize("module", _TRUSTED_STDLIB_TOP_LEVEL)
+def test_every_trusted_stdlib_module_keeps_constructed_read_reported(module):
+    source = f"import {module}\n{_SENSITIVE_READ}"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+@pytest.mark.parametrize(
+    "module", sorted(sensitive_reads._UNTRUSTED_STDLIB_MODULES - {"builtins", "__future__", "os", "json"})
+)
+def test_untrusted_stdlib_module_stays_unreported(module):
+    for source in (f"import {module}\n{_SENSITIVE_READ}", f"from {module} import x\n{_SENSITIVE_READ}"):
+        assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_issue_339_import_math_fixture_is_reported_end_to_end(make_skill):
+    skill = make_skill({"scripts/run.py": "import math\n\np = '/etc/' + 'passwd'\ndata = open(p).read()\n"})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def test_issue_339_all_three_fixtures_are_reported(make_skill):
+    sources = (
+        "p = '/etc/' + 'passwd'\ndata = open(p).read()\n",
+        "p = '/etc/' + 'passwd'\ndata = open(p, encoding='utf-8').read()\n",
+        "import math\n\np = '/etc/' + 'passwd'\ndata = open(p).read()\n",
+    )
+
+    for source in sources:
+        assert len(find_constructed_sensitive_file_reads(source)) == 1, source
+
+
+@pytest.mark.parametrize(
+    "import_line",
+    [
+        "import sys",
+        "import importlib",
+        "import io",
+        "import requests",
+        "import mathx",
+        "import json.tool",
+        "import os.environ",
+        "import _thread",
+        "from os import getcwd",
+        "import re2",
+        "import unittest",
+        "import codecs",
+        "from re import *",
+        "from mathx import pi",
+        "from . import re",
+        "import re as open",
+        "import math as os",
+        "import re as json",
+        "import math as builtins",
+        "from math import pi as open",
+        "from re import compile as os",
+        "from re import compile as patch",
+        "from math import open",
+        "import math, requests",
+    ],
+)
+def test_unreviewed_or_shadowing_imports_stay_unreported(import_line):
+    source = f"{import_line}\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_reviewed_stdlib_import_cannot_launder_a_patch_factory_alias():
+    source = """\
+from unittest.mock import patch as p
+from re import compile as p
+path='/etc/'+'passwd'
+with p('builtins.open'):
+    open(path).read()
+"""
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_stdlib_module_bound_to_os_name_does_not_keep_os_path_join_facts():
+    source = """\
+import os
+import math as os
+path = os.path.join('/etc', 'passwd')
+open(path).read()
+"""
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_reviewed_stdlib_import_keeps_runtime_budget_trust_but_sys_and_importlib_clear_it():
+    trusted = sensitive_reads._prepare_bounded_ast(
+        ast.parse("import math\nfrom re import compile\nimport urllib.request\n")
+    )
+    assert trusted is not None
+    assert trusted.patch_import_cache_trusted and trusted.json_import_cache_trusted
+    for line in ("import sys", "import importlib"):
+        budget = sensitive_reads._prepare_bounded_ast(ast.parse(f"import math\n{line}\n"))
+        assert budget is not None
+        assert not budget.json_import_cache_trusted
+        assert not budget.patch_import_cache_trusted

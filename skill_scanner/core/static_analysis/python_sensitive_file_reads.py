@@ -1855,12 +1855,90 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
     )
 
 
+# Reviewed standard-library imports: every top-level stdlib module not listed
+# below. Importing one of them runs only CPython's own stdlib code. Measured on
+# CPython 3.10 and 3.13, importing each module in a fresh interpreter leaves
+# ``builtins``, ``os``, ``os.path``, ``json`` and ``unittest.mock`` untouched
+# (and does not change ``sys.meta_path``, ``sys.path_hooks`` or ``os.environ``).
+#
+# Trusting an import here can only keep facts alive, so it can make the scanner
+# report more, never less: every other use of ``_is_reviewed_static_import`` is
+# "reviewed means do not give up". A skill-local ``csv.py`` that shadows the
+# stdlib module could at worst cause a false positive, never hide a read that
+# the untrusted-import path would have reported.
+_STDLIB_TOP_LEVEL_MODULES = frozenset(getattr(sys, "stdlib_module_names", ()))
+
+# Top-level modules that stay untrusted even though they are standard library.
+_UNTRUSTED_STDLIB_MODULES = frozenset(
+    {
+        # Modeled separately above, or tracked identities that the scanner
+        # follows by name; a generic import of them keeps the old handling.
+        "builtins", "__future__", "__main__", "os", "posixpath", "ntpath", "genericpath", "json",
+        # Interpreter and import-system control: can rebind builtins, edit
+        # sys.modules/meta_path, or load arbitrary code.
+        "sys", "importlib", "imp", "runpy", "pkgutil", "zipimport", "zipapp", "site", "sitecustomize",
+        "usercustomize", "distutils", "venv", "ensurepip", "gc",
+        # Replace or wrap file objects and open().
+        "io", "codecs", "encodings",
+        # Native-code access and interpreter-level tracing/patching.
+        "ctypes", "trace", "profile", "cProfile",
+        # Pull in or drive unittest.mock, or run user code interactively.
+        "unittest", "doctest", "test", "idlelib", "lib2to3", "pdb", "bdb", "code", "codeop", "pydoc",
+        "readline", "rlcompleter",
+        # GUI toolkits and import-time side effects (browser launch, printing).
+        "tkinter", "turtle", "turtledemo", "antigravity", "this",
+    }
+)  # fmt: skip
+
+
+def _is_trusted_stdlib_module(dotted_name: str | None) -> bool:
+    """Return whether a dotted module name is a trusted stdlib import."""
+
+    if not dotted_name:
+        return False
+    top_level = dotted_name.split(".", 1)[0]
+    return (
+        top_level in _STDLIB_TOP_LEVEL_MODULES
+        and top_level not in _UNTRUSTED_STDLIB_MODULES
+        and not top_level.startswith("_")
+    )
+
+
+# Names whose rebinding by an import must keep the conservative path: they are
+# either the tracked runtime identities or the call target itself.
+_TRACKED_IMPORT_BINDING_NAMES = frozenset(
+    {"open", "os", "json", "builtins", "__builtins__", "patch", "globals", "locals", "vars", "posixpath", "ntpath"}
+)
+
+
+def _is_side_effect_free_stdlib_import(node: ast.AST) -> bool:
+    """Recognize imports of the explicit side-effect-free stdlib allowlist."""
+
+    if isinstance(node, ast.Import):
+        return bool(node.names) and all(
+            _is_trusted_stdlib_module(imported.name)
+            and _bound_import_name(imported) not in _TRACKED_IMPORT_BINDING_NAMES
+            for imported in node.names
+        )
+    return (
+        isinstance(node, ast.ImportFrom)
+        and node.level == 0
+        and _is_trusted_stdlib_module(node.module)
+        and bool(node.names)
+        and all(
+            imported.name != "*" and (imported.asname or imported.name) not in _TRACKED_IMPORT_BINDING_NAMES
+            for imported in node.names
+        )
+    )
+
+
 def _is_reviewed_static_import(node: ast.AST) -> bool:
     """Recognize imports whose identities are explicitly modeled here."""
 
     return (
         _is_reviewed_patch_import(node)
         or (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "__future__")
+        or _is_side_effect_free_stdlib_import(node)
         or (
             isinstance(node, ast.Import)
             and bool(node.names)
@@ -2625,6 +2703,7 @@ class _StraightLineSensitiveReadScanner:
                 for imported in statement.names:
                     local_name = _bound_import_name(imported)
                     bindings.pop(local_name, None)
+                    patch_factory_names.discard(local_name)
                     reviewed_json_modules.discard(local_name)
                     if reviewed_json_import and imported.name == "json":
                         reviewed_json_modules.add(local_name)
@@ -2668,6 +2747,8 @@ class _StraightLineSensitiveReadScanner:
                         local_name = imported.asname or imported.name
                         bindings.pop(local_name, None)
                         reviewed_json_modules.discard(local_name)
+                        if not (statement.module == "unittest.mock" and imported.name == "patch"):
+                            patch_factory_names.discard(local_name)
                         if local_name == "os":
                             os_available = False
                         if (
