@@ -1860,25 +1860,41 @@ class _DecodedScalar(NamedTuple):
     written: bool  # the source spells the text out on that one line
 
 
-def _local_module_names_by_directory(skill: Skill) -> dict[str, frozenset[str]]:
-    """Map each directory to the module names shipped in it, from the skill's own file list (no disk access).
+_MAX_SHADOW_SCAN_ENTRIES = 50_000
 
-    A script run as ``python scripts/run.py`` puts ``scripts/`` first on ``sys.path``, so a sibling
-    ``token.py``, ``logging/__init__.py`` or ``x.so`` shadows the standard-library module of that name.
+
+def _skill_shadow_module_names(skill: Skill) -> frozenset[str] | None:
+    """Names that a file or directory inside the skill could shadow on ``sys.path``.
+
+    Walks the skill root once with ``lstat`` semantics (symlinks to files and directories show up as
+    entries but are not followed). Every entry gives its name up to the first ``.`` (``token.py``,
+    ``token.pyc``, ``token.cpython-312-x86_64-linux-gnu.so``, ``token.abi3.so`` all give ``token``), in
+    lower case too for case-insensitive file systems; directories count even without an ``__init__``.
+    The result applies to every script in the skill, because the script's directory, the skill root or
+    any parent can end up on ``sys.path``. Returns ``None`` when the walk cannot finish, so the caller
+    trusts nothing. Modules outside the skill (``PYTHONPATH``, a working directory elsewhere,
+    site-packages) cannot be seen; the existing ``json``/``os`` trust has the same exposure.
     """
 
-    names: dict[str, set[str]] = {}
-    relative_paths = [skill_file.relative_path.replace("\\", "/") for skill_file in skill.files]
-    packages = {posixpath.dirname(path) for path in relative_paths if posixpath.basename(path) == "__init__.py"}
-    for path in relative_paths:
-        directory, base = posixpath.split(path)
-        if base.endswith((".py", ".pyc", ".so", ".pyd")) and base != "__init__.py":
-            names.setdefault(directory, set()).add(base.split(".", 1)[0])
-    for package in packages:
-        parent, name = posixpath.split(package)
-        if name:
-            names.setdefault(parent, set()).add(name)
-    return {directory: frozenset(found) for directory, found in names.items()}
+    names: set[str] = set()
+    seen = 0
+    try:
+        for _, directories, files in os.walk(skill.directory, followlinks=False, onerror=_raise_walk_error):
+            directories[:] = [name for name in directories if name != ".git"]
+            for name in (*directories, *files):
+                seen += 1
+                if seen > _MAX_SHADOW_SCAN_ENTRIES:
+                    return None
+                stem = name.split(".", 1)[0]
+                if stem:
+                    names.update((stem, stem.lower()))
+    except OSError:
+        return None
+    return frozenset(names)
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
 
 
 def _frontmatter_text_view(skill: Skill) -> str | None:
@@ -2558,7 +2574,8 @@ class StaticAnalyzer(BaseAnalyzer):
         """Scan all script files (Python, Bash) for vulnerabilities."""
         findings = []
         skip_in_docs = set(self.policy.rule_scoping.skip_in_docs)
-        local_modules = _local_module_names_by_directory(skill)
+        shadow_names: frozenset[str] | None = None
+        shadow_names_known = False
 
         for skill_file in skill.files:
             if skill_file.file_type not in ("python", "bash", "javascript", "typescript"):
@@ -2674,12 +2691,13 @@ class StaticAnalyzer(BaseAnalyzer):
                     and self._is_rule_enabled(rule.id)
                 ):
                     if sensitive_file_candidates is None:
-                        script_dir = posixpath.dirname(skill_file.relative_path.replace("\\", "/"))
+                        if not shadow_names_known:
+                            shadow_names = _skill_shadow_module_names(skill)
+                            shadow_names_known = True
                         sensitive_file_candidates = find_constructed_sensitive_file_reads(
                             content,
                             skill_file.relative_path,
-                            local_module_names=local_modules.get(script_dir, frozenset())
-                            | local_modules.get("", frozenset()),
+                            local_module_names=shadow_names,
                         )
                     regex_match_lines = {match.get("line_number") for match in matches}
                     for path_candidate in sensitive_file_candidates:

@@ -147,15 +147,16 @@ def find_constructed_sensitive_file_reads(
     source: str,
     filename: str = "<unknown>",
     *,
-    local_module_names: frozenset[str] = frozenset(),
+    local_module_names: frozenset[str] | None = frozenset(),
 ) -> tuple[PythonSensitiveFileReadCandidate, ...]:
     """Find bounded, positively resolved sensitive-path reads in Python source.
 
     Two passes run. The first treats every import the way the pass always has, so it never loses a
     finding. When the module has a plain import of a reviewed stdlib module, a second pass trusts
     those imports and may prove reads the first cannot; its findings are only added.
-    ``local_module_names`` lists modules shipped next to the script (``token.py``, ``logging/``), which
-    shadow the stdlib module of the same name, so imports of them are never trusted.
+    ``local_module_names`` lists names of files and directories shipped with the script (``token.py``,
+    ``logging/``), which can shadow the stdlib module of the same name, so imports of them are never
+    trusted. ``None`` means the names could not be determined, so the second pass is skipped.
     """
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_PATH_SOURCE_BYTES:
@@ -167,7 +168,7 @@ def find_constructed_sensitive_file_reads(
     except (MemoryError, RecursionError, SyntaxError, UnicodeError, ValueError):
         return ()
     base = _scan_tree(source, filename, tree, trust_stdlib_imports=False)
-    if not any(
+    if local_module_names is None or not any(
         isinstance(node, ast.Import) and _is_trusted_stdlib_import_syntax(node, local_module_names)
         for node in ast.walk(tree)
     ):
@@ -2055,7 +2056,7 @@ def _is_trusted_stdlib_import_syntax(node: ast.AST, local_module_names: frozense
         and bool(node.names)
         and all(
             _is_trusted_stdlib_module(imported.name)
-            and imported.name.split(".", 1)[0] not in local_module_names
+            and imported.name.split(".", 1)[0].lower() not in local_module_names
             and _bound_import_name(imported) not in _TRACKED_IMPORT_BINDING_NAMES
             for imported in node.names
         )

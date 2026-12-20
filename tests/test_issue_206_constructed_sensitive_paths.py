@@ -3384,19 +3384,92 @@ def test_skill_local_module_named_like_a_stdlib_module_is_not_trusted():
     assert find_constructed_sensitive_file_reads(shadowed, local_module_names=frozenset({"math"})) == ()
 
 
+_SHADOW_SCRIPT = f"import token\n{_SENSITIVE_READ}"
+
+
+def _scan_with_shadow(make_skill, files, *, extra=None):
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT, **files})
+    if extra is not None:
+        extra(skill.directory)
+    return len(_matches(StaticAnalyzer(use_yara=False), skill))
+
+
+def test_skill_without_shadow_modules_still_reports_a_trusted_import(make_skill):
+    assert _scan_with_shadow(make_skill, {"scripts/helpers.py": "x = 1\n", "other/data.txt": ""}) == 1
+
+
 @pytest.mark.parametrize(
     "shadow",
-    ["scripts/math.py", "scripts/math/__init__.py", "math.py"],
+    [
+        "scripts/token.py",
+        "token.py",
+        "other/token.py",
+        "scripts/token/__init__.py",
+    ],
 )
-def test_skill_shipping_a_shadow_module_next_to_the_script_is_not_trusted(make_skill, shadow):
-    files = {"scripts/run.py": f"import math\n{_SENSITIVE_READ}", shadow: "x = 1\n"}
-
-    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill(files))) == 0
-    del files[shadow]
-    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill(files))) == 1
+def test_skill_shipping_a_shadow_module_anywhere_is_not_trusted(make_skill, shadow):
+    assert _scan_with_shadow(make_skill, {shadow: "x = 1\n"}) == 0
 
 
-def test_unrelated_local_module_does_not_stop_trusting_a_stdlib_import(make_skill):
-    files = {"scripts/run.py": f"import math\n{_SENSITIVE_READ}", "scripts/helpers.py": "x = 1\n", "other/math.py": ""}
+@pytest.mark.parametrize(
+    "name",
+    [
+        "token.pyc",
+        "token.pyw",
+        "token.pyd",
+        "token.abi3.so",
+        "token.cpython-312-x86_64-linux-gnu.so",
+        "Token.py",
+        "token/__init__.pyc",
+        "token/__init__.so",
+        "token/__init__.abi3.so",
+        "token/__init__.pyd",
+        "token/data.txt",
+    ],
+)
+def test_compiled_or_odd_shadow_names_are_not_trusted(make_skill, name):
+    def add(root):
+        target = root / "scripts" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
 
-    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill(files))) == 1
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 0
+
+
+def test_shadow_in_a_parent_directory_of_the_script_is_not_trusted(make_skill):
+    # ``cd scripts && python -m sub.run`` puts ``scripts/`` on ``sys.path``.
+    skill = make_skill({"scripts/sub/run.py": _SHADOW_SCRIPT, "scripts/token.py": "x = 1\n"})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_symlinked_shadow_module_is_not_trusted(make_skill, kind):
+    def add(root):
+        (root / "real").mkdir()
+        (root / "real" / "m.py").write_text("x = 1\n")
+        link = root / "scripts" / "token"
+        try:
+            if kind == "file":
+                link = link.with_suffix(".py")
+                link.symlink_to(root / "real" / "m.py")
+            else:
+                link.symlink_to(root / "real", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not supported here")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 0
+
+
+def test_unreadable_skill_root_trusts_no_stdlib_import(make_skill, monkeypatch):
+    def failing_walk(*args, **kwargs):
+        raise OSError("boom")
+
+    monkeypatch.setattr("skill_scanner.core.analyzers.static.os.walk", failing_walk)
+
+    assert _scan_with_shadow(make_skill, {}) == 0
+
+
+def test_unknown_local_module_names_keep_only_the_plain_pass():
+    assert find_constructed_sensitive_file_reads(f"import math\n{_SENSITIVE_READ}", local_module_names=None) == ()
+    assert len(find_constructed_sensitive_file_reads(f"{_SENSITIVE_READ}", local_module_names=None)) == 1
