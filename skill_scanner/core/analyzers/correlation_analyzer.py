@@ -3038,7 +3038,12 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     min(event.line for event in consuming_network_events),
                     True,
                 )
-                severity = Severity.HIGH if self._has_suspicious_url(sink) else Severity.MEDIUM
+                severity = (
+                    Severity.HIGH
+                    if self._has_suspicious_url(sink)
+                    or any(event.destination_class == "external" for event in consuming_network_events)
+                    else Severity.MEDIUM
+                )
                 findings.append(self._make_flow_finding(flow, severity, self._flow_spec(flow), signals, graph))
 
         for source in downloads:
