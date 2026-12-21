@@ -83,7 +83,7 @@ from ...core.static_analysis.python_shell_semantics import (
 from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
 from ...data.packs.core.python._helpers import description_length
-from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool
+from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool, declares_tool
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
 from ...threats.threats import ThreatMapping
@@ -4689,12 +4689,12 @@ class StaticAnalyzer(BaseAnalyzer):
         if not skill.manifest.allowed_tools:
             return findings
 
-        allowed_tools_lower = [tool.lower() for tool in skill.manifest.allowed_tools]
+        allowed_tools = skill.manifest.allowed_tools
         # Capability mismatches are manifest findings.  Keep their location
         # stable and package-relative rather than leaking the checkout path.
         skillmd = "SKILL.md"
 
-        if "read" not in allowed_tools_lower:
+        if not declares_tool(allowed_tools, "Read"):
             if self._code_reads_files(skill):
                 findings.append(
                     Finding(
@@ -4732,7 +4732,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     )
                 )
 
-        if "write" not in allowed_tools_lower:
+        if not declares_tool(allowed_tools, "Write"):
             if self._code_writes_files(skill):
                 findings.append(
                     Finding(
@@ -4811,7 +4811,7 @@ class StaticAnalyzer(BaseAnalyzer):
         # the AGENT can use, not what helper scripts exist in the repo.
         # If direct Python execution is a concern, COMMAND_INJECTION_EVAL catches actual risks.
 
-        if "grep" not in allowed_tools_lower:
+        if not declares_tool(allowed_tools, "Grep"):
             if self._code_uses_grep(skill):
                 findings.append(
                     Finding(
@@ -4846,7 +4846,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     )
                 )
 
-        if "glob" not in allowed_tools_lower:
+        if not declares_tool(allowed_tools, "Glob"):
             if self._code_uses_glob(skill):
                 findings.append(
                     Finding(
