@@ -42,6 +42,7 @@ from .finding_identity import stable_finding_suffix
 from .finding_taxonomy import annotate_findings_taxonomy, taxonomy_scan_metadata
 from .loader import SkillLoader, SkillLoadError
 from .models import Finding, Report, ScanResult, Severity, Skill, SkillManifest, ThreatCategory
+from .plugin_hooks import attach_plugin_hook_context
 from .scan_policy import ScanPolicy
 from .suppressions import apply_suppressions, build_suppression_summary
 
@@ -372,6 +373,8 @@ class SkillScanner:
             )
         except _SkillMetadataSizeRejection as rejection:
             return self._scan_load_rejection(skill_directory, rejection)
+        if any(a.get_name() == "behavioral_analyzer" for a in self.analyzers):
+            attach_plugin_hook_context(skill, skill_directory, self.loader.max_file_size_bytes)
         return self._scan_single_skill(skill, skill_directory, load_telemetry=load_telemetry)
 
     @staticmethod
@@ -1699,6 +1702,8 @@ class SkillScanner:
                     logger.debug("Skipping %s: covered by a manifest skill", skill_dir)
                     continue
 
+                if any(a.get_name() == "behavioral_analyzer" for a in self.analyzers):
+                    attach_plugin_hook_context(skill, skills_directory, self.loader.max_file_size_bytes)
                 result = self._scan_single_skill(skill, skill_dir, load_telemetry=load_telemetry)
                 report.add_scan_result(result)
 
