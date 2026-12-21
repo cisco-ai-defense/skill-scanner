@@ -6,7 +6,7 @@
     "analyzer": "static",
     "category": "unicode_steganography",
     "severity": "HIGH",
-    "implementation_sha256": "ea73f7ba82a23a2202b244e0c042f463917c3bc2dfce9f2553597689288d90a6"
+    "implementation_sha256": "335ce8e60be399619f42649a668b2fc1e96fd6eb7474ec538195d03fc597ccd7"
   },
   "dataset": {
     "id": "ProtectSkills/MaliciousSkillBench",
