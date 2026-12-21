@@ -657,6 +657,8 @@ disabled_rules:
   - capability_inflation_generic    # YARA rule names work too
 ```
 
+The value must be a list, even for one rule (`disabled_rules: [MANIFEST_INVALID_NAME]`). A bare string or a non-string entry fails policy loading.
+
 **Impact:** Disabled rules are never evaluated. Use sparingly — prefer `severity_overrides` to demote rather than silence.
 
 **Important:** Do not list a rule in both `disabled_rules` and `rule_scoping`. If a rule is disabled, scoping entries for that rule are ignored.
