@@ -2253,7 +2253,11 @@ def _script_dict_stores(tree: ast.Module) -> frozenset[int]:
         for name in dict_names - other_names
         if not name.startswith("__") and name not in _TRACKED_IMPORT_BINDING_NAMES
     }
-    doomed = _stores_that_cannot_find_their_dict(tree)
+    try:
+        doomed = _stores_that_cannot_find_their_dict(tree)
+    except RecursionError:
+        # Too deeply nested to walk: exempt nothing, so every store stays tagged. The plain pass is unaffected.
+        return frozenset()
     return frozenset(
         id(node)
         for node in candidates
@@ -2293,7 +2297,9 @@ def _stores_that_cannot_find_their_dict(tree: ast.Module) -> frozenset[int]:
     Such a store raises ``NameError`` or ``UnboundLocalError``, so it keeps its tag like any other store
     instead of letting a read after it count as reachable. Only a store that runs straight through its
     scope is considered: one inside a loop or comprehension, a conditional, ``match``, ``try`` or ``with``
-    (which can run it after a later line, skip it, or swallow its error) keeps the exemption. Of the rest, two shapes are flagged:
+    (which can run it after a later line, skip it, or swallow its error) keeps the exemption. A class
+    body runs as soon as its ``class`` statement does, so a guard around the class covers it too; a function
+    body runs later and does not inherit the guard around its ``def``. Of the rest, two shapes are flagged:
 
     * the store's own scope (module or function) binds ``name`` itself, with no ``global`` or ``nonlocal``
       for it there, and every such binding starts after the store. At module level this also needs no
@@ -2336,7 +2342,11 @@ def _stores_that_cannot_find_their_dict(tree: ast.Module) -> frozenset[int]:
                 and isinstance(child.value, ast.Name)
             ):
                 stores.append((id(child), child.value.id, position(child), list(chain)))
-            if isinstance(child, _SCOPE_NODES):
+            if isinstance(child, ast.ClassDef):
+                # A class body runs at once, inside whatever guard holds the class statement.
+                visit(child, chain + [child], guarded)
+            elif isinstance(child, _SCOPE_NODES):
+                # A function or lambda body runs later, outside the guard around its definition.
                 visit(child, chain + [child], False)
             else:
                 visit(child, chain, guarded or isinstance(child, _NOT_STRAIGHT_LINE))

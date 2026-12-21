@@ -4129,18 +4129,41 @@ def test_other_stores_after_a_trusted_import_stay_unreported(statements):
             True,
         ),
         ("try:\n    cfg['k'] = 1\nexcept NameError:\n    pass\ncfg = {{}}\n{read}", True),
+        # A class body runs at once, so the try around it still catches the error.
+        ("try:\n    class C:\n        cfg['k'] = 1\n        cfg = {{}}\nexcept NameError:\n    pass\n{read}", True),
         ("if 0:\n    cfg['k'] = 1\nelse:\n    cfg = {{}}\n{read}", True),
         ("[0 for cfg['k'] in []]\ncfg = {{}}\n{read}", True),
         # No dict exists yet when the store runs, so it raises and the read is never reached.
         ("def main():\n    cfg['k'] = 1\n    cfg = {{}}\n    {read}", False),
         ("def g():\n    cfg = {{}}\ndef main():\n    cfg['k'] = 1\n    {read}", False),
         ("class C:\n    cfg['k'] = 1\n    cfg = {{}}\n{read}", False),
+        # A function body runs later, outside the try that holds its def.
+        (
+            "try:\n    def main():\n        cfg['k'] = 1\n        cfg = {{}}\n        {read}\nexcept NameError:\n    pass\nmain()",
+            False,
+        ),
     ],
 )
 def test_dict_store_in_a_function_needs_the_dict_made_first(statements, reported):
     source = "import shutil\n" + statements.format(read=f"open({_P}).read()") + "\n"
 
     assert bool(find_constructed_sensitive_file_reads(source)) is reported
+
+
+def test_deeply_nested_expression_keeps_the_plain_pass_finding():
+    # Deep enough for a recursive AST walk to hit the recursion limit; the parser itself accepts it.
+    # The read comes before the import, so the plain pass reports it; the trusted pass must not raise.
+    source = f"{_SENSITIVE_READ}import shutil\ncfg = {{}}\ncfg['k'] = 1\n" + "+".join(["0"] * 1200) + "\n"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+def test_deeply_nested_expression_exempts_no_dict_store():
+    # Too deep to walk, so no store is exempt: the store keeps its tag and the read after it stays
+    # unreported, the same as when the store is not a dict store at all.
+    source = "import shutil\ncfg = {}\ncfg['k'] = 1\n" + "+".join(["0"] * 1200) + f"\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax needs Python 3.12")
