@@ -68,6 +68,18 @@ _REVIEWED_TEXT_CODECS = frozenset(
         "iso8859-1",
         "iso_8859_1",
         "iso8859_1",
+        "cp1252",
+        "windows-1252",
+        "windows_1252",
+        "utf-16",
+        "utf16",
+        "utf_16",
+        "utf-16-le",
+        "utf-16le",
+        "utf_16_le",
+        "utf-16-be",
+        "utf-16be",
+        "utf_16_be",
     }
 )
 # Built-in error handlers; open() never calls a handler until decoding, and none of these run user code.
@@ -2011,6 +2023,8 @@ _UNTRUSTED_STDLIB_MODULES = frozenset(
         # Interpreter and import-system control: can rebind builtins, edit
         # sys.modules/meta_path, or load arbitrary code.
         "sys", "importlib", "runpy", "pkgutil", "zipimport", "zipapp", "site", "venv", "ensurepip", "gc",
+        # Reaches interpreter state and live frames (inspect.builtins, inspect.sys, frame globals).
+        "inspect",
         # Replace or wrap file objects and open().
         "io", "codecs", "encodings",
         # Native-code access and interpreter-level tracing/patching.

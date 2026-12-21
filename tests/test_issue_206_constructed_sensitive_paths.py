@@ -6,7 +6,9 @@
 import ast
 import codecs
 import importlib
+import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -192,7 +194,8 @@ def test_open_accepts_builtin_text_encoding_and_error_handlers(options):
         "'rb', encoding='utf-8'",
         "mode='rb', encoding=None",
         "encoding='definitely-not-a-codec'",
-        "encoding='cp1252'",
+        "encoding='cp1251'",
+        "encoding='utf-32'",
         "encoding=codec",
         "encoding=1",
         "encoding=b'utf-8'",
@@ -3034,7 +3037,16 @@ def test_nonempty_literal_truth_allows_guaranteed_boolean_operand(container):
 
 @pytest.mark.parametrize("encoding", sorted(sensitive_reads._REVIEWED_TEXT_CODECS))
 def test_every_reviewed_codec_spelling_is_built_in_and_reported(encoding):
-    assert codecs.lookup(encoding).name in {"utf-8", "utf-8-sig", "ascii", "iso8859-1"}
+    assert codecs.lookup(encoding).name in {
+        "utf-8",
+        "utf-8-sig",
+        "ascii",
+        "iso8859-1",
+        "cp1252",
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+    }
     source = f"path='/etc/'+'passwd'\nopen(path, encoding={encoding.upper()!r})\n"
 
     assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
@@ -3118,6 +3130,7 @@ def test_import_needing_an_optional_c_extension_stays_unreported(module):
 # as clearing its facts. They guard reviewed design decisions: what the trusted lists must never contain.
 _MUST_STAY_UNTRUSTED = [
     "gc", "io", "codecs", "sys", "importlib", "pkgutil", "runpy", "site", "ctypes", "unittest", "pdb", "tkinter",
+    "inspect",
 ]  # fmt: skip
 
 
@@ -3135,6 +3148,57 @@ def test_issue_339_import_math_fixture_is_reported_end_to_end(make_skill):
     skill = make_skill({"scripts/run.py": "import math\n\np = '/etc/' + 'passwd'\ndata = open(p).read()\n"})
 
     assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+_ISSUE_339_SKILL_MD = """---
+name: demo-issue-339
+description: Minimal benign fixture for the constructed sensitive-path AST pass.
+---
+
+# Demo Skill
+
+Runs `scripts/run.py`.
+"""
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        'p = "/etc/" + "passwd"\ndata = open(p).read()\n',
+        'p = "/etc/" + "passwd"\ndata = open(p, encoding="utf-8").read()\n',
+        'import math\n\np = "/etc/" + "passwd"\ndata = open(p).read()\n',
+    ],
+    ids=["baseline", "encoding-utf-8", "import-math"],
+)
+def test_issue_339_fixtures_fail_the_cli_gate(tmp_path, script):
+    # The issue's own reproduction: `skill-scanner scan <skill> --format json --fail-on-findings`.
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "SKILL.md").write_text(_ISSUE_339_SKILL_MD, encoding="utf-8")
+    (tmp_path / "scripts" / "run.py").write_text(script, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SKILL_SCANNER_LLM")}
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "skill_scanner.cli.cli",
+            "scan",
+            str(tmp_path),
+            "--format",
+            "json",
+            "--fail-on-findings",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 1, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["is_safe"] is False
+    assert {(f["rule_id"], f["severity"]) for f in report["findings"]} >= {("DATA_EXFIL_SENSITIVE_FILES", "HIGH")}
 
 
 @pytest.mark.parametrize(
@@ -3992,7 +4056,7 @@ def test_positional_open_arguments_are_handled_like_the_keyword_form(options):
         "'r', 0",
         "'r', -2",
         "'r', buf",
-        "'r', -1, 'cp1252'",
+        "'r', -1, 'cp1251'",
         "'r', -1, codec",
         "'r', -1, 'utf-8', 'custom'",
         "'r', -1, 'utf-8', 'xmlcharrefreplace'",
