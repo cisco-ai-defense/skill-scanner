@@ -33,6 +33,8 @@ import re
 import sys
 from dataclasses import dataclass, field
 
+from ._stdlib_from_import_names import STDLIB_FROM_IMPORT_NAMES
+
 MAX_PYTHON_PATH_SOURCE_BYTES = 1024 * 1024
 MAX_PYTHON_PATH_AST_NODES = 50_000
 MAX_PYTHON_PATH_BINDINGS = 4_096
@@ -47,8 +49,65 @@ MAX_PYTHON_PATH_RUNTIME_PROVENANCE_WORK = 250_000
 _MAX_C_INT = (1 << 31) - 1
 
 _READ_ONLY_MODES = frozenset({"r", "rb", "br", "rt", "tr"})
+# Spellings of always-built-in codecs, matched exactly after lowercasing, so scanning never
+# calls codecs.lookup on the skill's text; anything else stays unreviewed.
+_REVIEWED_TEXT_CODECS = frozenset(
+    {
+        "utf-8",
+        "utf8",
+        "utf_8",
+        "utf-8-sig",
+        "utf_8_sig",
+        "ascii",
+        "us-ascii",
+        "us_ascii",
+        "latin-1",
+        "latin1",
+        "latin_1",
+        "iso-8859-1",
+        "iso8859-1",
+        "iso_8859_1",
+        "iso8859_1",
+        "cp1252",
+        "windows-1252",
+        "windows_1252",
+        "utf-16",
+        "utf16",
+        "utf_16",
+        "utf-16-le",
+        "utf-16le",
+        "utf_16_le",
+        "utf-16-be",
+        "utf-16be",
+        "utf_16_be",
+    }
+)
+# Built-in error handlers; open() never calls a handler until decoding, and none of these run user code.
+_REVIEWED_ERROR_HANDLERS = frozenset({"strict", "ignore", "replace", "surrogateescape", "backslashreplace"})
+_OPEN_POSITIONAL_PARAMETERS = ("file", "mode", "buffering", "encoding", "errors", "newline", "closefd")
 _OPEN_KEYWORDS = frozenset({"buffering", "closefd", "encoding", "errors", "file", "mode", "newline", "opener"})
 _ENV_FILE_RE = re.compile(r"^\.env(?:\.[A-Za-z0-9_-]+)?$")
+
+
+def _is_none_constant(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _is_reviewed_text_codec(node: ast.AST) -> bool:
+    """Accept a str constant naming one of the reviewed built-in codecs."""
+
+    return (
+        isinstance(node, ast.Constant)
+        and type(node.value) is str
+        and node.value.isascii()
+        and node.value.lower() in _REVIEWED_TEXT_CODECS
+    )
+
+
+def _is_reviewed_error_handler(node: ast.AST) -> bool:
+    """Accept a str constant naming one of the reviewed built-in error handlers."""
+
+    return isinstance(node, ast.Constant) and type(node.value) is str and node.value in _REVIEWED_ERROR_HANDLERS
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,8 +161,19 @@ _AST_TYPE_ALIAS_TYPES: tuple[type[ast.AST], ...] = (
 def find_constructed_sensitive_file_reads(
     source: str,
     filename: str = "<unknown>",
+    *,
+    local_module_names: frozenset[str] | None = frozenset(),
 ) -> tuple[PythonSensitiveFileReadCandidate, ...]:
-    """Find bounded, positively resolved sensitive-path reads in Python source."""
+    """Find bounded, positively resolved sensitive-path reads in Python source.
+
+    Two passes run. The first treats every import the way the pass always has, so it never loses a
+    finding. When the module has an ``import`` or ``from ... import`` of a reviewed stdlib module, a
+    second pass trusts those imports and may prove reads the first cannot; its findings are only added.
+    ``local_module_names`` lists the module names that files and packages next to the script supply
+    (``token.py``, ``logging/__init__.py``), which can shadow the stdlib module of the same name, so
+    imports of them are never trusted. ``None`` means no stdlib import of this script can be trusted (the
+    names could not be determined, or one of them is a stdlib name), so the second pass is skipped.
+    """
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_PATH_SOURCE_BYTES:
         return ()
@@ -113,6 +183,36 @@ def find_constructed_sensitive_file_reads(
         tree = ast.parse(source, filename=filename)
     except (MemoryError, RecursionError, SyntaxError, UnicodeError, ValueError):
         return ()
+    base = _scan_tree(source, filename, tree, trust_stdlib_imports=False)
+    if local_module_names is None or not any(
+        _is_trusted_stdlib_import_syntax(node, local_module_names) for node in ast.walk(tree)
+    ):
+        return base
+    # The plain pass only leaves the runtime-budget tag on each node, which the second pass overwrites,
+    # so the same tree can be reused.
+    trusted = _scan_tree(source, filename, tree, trust_stdlib_imports=True, local_module_names=local_module_names)
+    seen = {(c.path, c.line_number, c.start_column, c.end_column) for c in base}
+    extra = [c for c in trusted if (c.path, c.line_number, c.start_column, c.end_column) not in seen]
+    if not extra:
+        return base
+    # Findings of the plain pass are always kept; the extras only fill the room that is left.
+    merged = [*base, *extra[: max(0, MAX_PYTHON_PATH_CANDIDATES - len(base))]]
+    merged.sort(key=lambda c: (c.line_number, c.start_column, c.end_column, c.path))
+    return tuple(merged)
+
+
+def _scan_tree(
+    source: str,
+    filename: str,
+    tree: ast.Module,
+    *,
+    trust_stdlib_imports: bool,
+    local_module_names: frozenset[str] = frozenset(),
+) -> tuple[PythonSensitiveFileReadCandidate, ...]:
+    """Run one scan. Without ``trust_stdlib_imports`` the import handling is exactly the original."""
+
+    if trust_stdlib_imports:
+        _tag_trusted_stdlib_imports(tree, local_module_names)
     runtime_budget = _prepare_bounded_ast(tree)
     if runtime_budget is None or runtime_budget.is_exhausted():
         return ()
@@ -939,6 +1039,8 @@ def _target_may_replace_runtime_open(
 ) -> bool:
     if not _visit_runtime_node(target):
         return True
+    if _store_may_follow_trusted_import(target):
+        return True
     if (
         isinstance(target, ast.Attribute)
         and target.attr == "open"
@@ -1031,6 +1133,8 @@ def _node_may_replace_runtime_open(
     while pending:
         node = pending.pop()
         if not _visit_runtime_node(node):
+            return True
+        if _store_may_follow_trusted_import(node):
             return True
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             # Definitions do not execute their bodies at the definition site.
@@ -1811,12 +1915,577 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
     )
 
 
+# Reviewed standard-library imports: the modules in ``_STDLIB_TOP_LEVEL_MODULES`` that are not in
+# ``_UNTRUSTED_STDLIB_MODULES``, plus the dotted names in ``_STDLIB_SUBMODULES``. Importing one runs only
+# CPython's own stdlib code. Measured on CPython 3.11 to 3.14, importing each in a fresh interpreter left
+# ``builtins``, ``os``, ``os.path``, ``json``, ``unittest.mock``, ``sys.meta_path``, ``sys.path_hooks`` and
+# ``os.environ`` unchanged.
+#
+# What the lists guarantee: ``import X`` neither raises nor emits a warning (so it also survives ``-W error``) on
+# CPython 3.11 to 3.14 on Linux, macOS or Windows, even when every optional extension module is missing, so the
+# read after it still runs. The one assumption is a build
+# with sockets (``_socket``; every Linux, macOS and Windows desktop build), which ``socket``, ``http.client``,
+# ``urllib.request`` and similar need. Names that can raise are in
+# ``_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES`` (top level; this is also where the optional-extension modules
+# that are public stdlib names live) or left out of ``_STDLIB_SUBMODULES``:
+# - removed or added between 3.11 and 3.14, Windows-only or Unix-only modules;
+# - modules that need an optional extension: every module declared with ``PY_STDLIB_MOD`` (conditionally built)
+#   or passed to ``PY_STDLIB_MOD_SET_NA`` (disabled per platform) in ``configure.ac`` on the 3.11 to 3.14
+#   branches, except the test modules (``_test*``, ``xxlimited``, ``xxlimited_35``, ``xxsubtype``) and ``_socket``.
+#   Each name was imported with all of those set to ``None`` in ``sys.modules``, once keeping the built-in hash
+#   modules and once keeping only ``_hashlib`` (a real build has at least one hash backend); names that failed are
+#   out (for example ``ssl``, ``plistlib``, ``subprocess``, ``asyncio``);
+# - modules with a module-level platform ``raise`` (``asyncio.unix_events``), or that warn at import
+#   (``sre_compile``, ``sre_constants``, ``sre_parse``, and ``nturl2path`` on 3.14).
+#
+# A skill-local file named like a stdlib module (for example ``platform.py``) could run code at import time. The
+# existing trusted ``json``, ``os`` and ``unittest.mock`` imports have the same exposure.
+#
+# Trusted modules re-export ``builtins``, ``os``, ``io``, ``sys`` and more as attributes, so after one of these
+# imports has run, attribute and subscript stores count as possibly replacing ``open``; see
+# ``_mark_stores_after_trusted_stdlib_import``. That makes the trusting pass more cautious about stores than the
+# plain pass, which is why ``find_constructed_sensitive_file_reads`` runs both and returns the union: the plain
+# pass (no stdlib trust, no store tagging) gives exactly the original findings, and the trusting pass, run only
+# when the module has such an import, can only add findings.
+#
+# The top-level list is the intersection of the public names in ``sys.stdlib_module_names`` on 3.11 to 3.14 (the
+# versions pyproject supports), so results do not depend on the interpreter running the scanner. Nothing checks
+# the lists for completeness: a stdlib module added by a newer interpreter is simply not trusted until it is
+# added here by hand.
+_STDLIB_TOP_LEVEL_MODULES = frozenset(
+    {
+        "abc", "antigravity", "argparse", "array", "ast", "atexit", "base64", "bdb", "binascii", "bisect",
+        "builtins", "cProfile", "calendar", "cmath", "cmd", "code", "codecs", "codeop", "collections",
+        "colorsys", "compileall", "concurrent", "configparser", "contextlib", "contextvars", "copy",
+        "copyreg", "csv", "ctypes", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis", "doctest",
+        "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "filecmp", "fileinput", "fnmatch",
+        "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob",
+        "graphlib", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "importlib", "inspect", "io",
+        "ipaddress", "itertools", "json", "keyword", "linecache", "locale", "logging", "mailbox", "marshal",
+        "math", "mimetypes", "modulefinder", "multiprocessing", "netrc", "ntpath", "numbers", "opcode",
+        "operator", "optparse", "os", "pathlib", "pdb", "pickle", "pickletools", "pkgutil", "platform",
+        "poplib", "posixpath", "pprint", "profile", "pstats", "py_compile", "pyclbr", "pydoc", "pydoc_data",
+        "queue", "quopri", "random", "re", "reprlib", "rlcompleter", "runpy", "sched", "secrets", "select",
+        "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket", "socketserver",
+        "stat", "statistics", "string", "stringprep", "struct", "symtable", "sys", "sysconfig", "tabnanny",
+        "tarfile", "tempfile", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token",
+        "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "turtle", "turtledemo", "types", "typing",
+        "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave", "weakref", "wsgiref", "xml",
+        "xmlrpc", "zipapp", "zipfile", "zipimport", "zoneinfo",
+    }
+)  # fmt: skip
+
+# Public stdlib names that are deliberately absent from the frozen list because importing them can raise
+# on some supported interpreter or OS (removed or added between 3.11 and 3.14, Windows-only, or Unix-only).
+_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES = frozenset(
+    {
+        "aifc", "annotationlib", "asynchat", "asyncio", "asyncore", "audioop", "bz2", "cgi", "cgitb", "chunk",
+        "compression", "crypt", "curses", "distutils", "fcntl", "grp", "gzip", "imaplib", "imghdr", "imp",
+        "lib2to3", "lzma", "mailcap", "mmap", "msilib", "msvcrt", "nis", "nntplib", "nt", "nturl2path",
+        "ossaudiodev", "pipes", "plistlib", "posix", "pty", "pwd", "pyexpat", "readline", "resource", "smtpd",
+        "sndhdr", "spwd", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "subprocess",
+        "sunau", "syslog", "telnetlib", "termios", "tty", "uu", "webbrowser", "winreg", "winsound", "xdrlib",
+        "zlib",
+    }
+)  # fmt: skip
+
+# Real stdlib submodules that ``import a.b.c`` may trust: the public submodules (no underscore, ``test``,
+# ``tests`` or ``idlelib`` part) of the trusted packages found by ``pkgutil.walk_packages`` on 3.11 to 3.14,
+# intersected across the four, minus the names dropped by the rules above. A dotted name outside this set
+# (``math.nope``) raises, so it stays untrusted. ``collections.abc`` is added by hand: 3.14 does not list it but
+# imports it on all four.
+_STDLIB_SUBMODULES = frozenset(
+    {
+        "collections.abc", "concurrent.futures", "concurrent.futures.thread", "dbm.dumb", "email.base64mime",
+        "email.charset", "email.contentmanager", "email.encoders", "email.errors", "email.feedparser",
+        "email.generator", "email.header", "email.headerregistry", "email.iterators", "email.message",
+        "email.mime", "email.mime.application", "email.mime.audio", "email.mime.base", "email.mime.image",
+        "email.mime.message", "email.mime.multipart", "email.mime.nonmultipart", "email.mime.text",
+        "email.parser", "email.policy", "email.quoprimime", "email.utils", "html.entities", "html.parser",
+        "http.client", "http.cookiejar", "http.cookies", "http.server", "logging.config", "logging.handlers",
+        "multiprocessing.context", "multiprocessing.dummy", "multiprocessing.dummy.connection",
+        "multiprocessing.process", "multiprocessing.reduction", "pydoc_data.topics", "urllib.error",
+        "urllib.parse", "urllib.request", "urllib.response", "urllib.robotparser", "wsgiref.handlers",
+        "wsgiref.headers", "wsgiref.simple_server", "wsgiref.types", "wsgiref.util", "wsgiref.validate",
+        "xml.dom", "xml.dom.NodeFilter", "xml.dom.domreg", "xml.dom.minicompat", "xml.dom.minidom",
+        "xml.dom.pulldom", "xml.dom.xmlbuilder", "xml.etree", "xml.etree.ElementInclude",
+        "xml.etree.ElementPath", "xml.etree.ElementTree", "xml.etree.cElementTree", "xml.parsers", "xml.sax",
+        "xml.sax.handler", "xml.sax.saxutils", "xml.sax.xmlreader",
+    }
+)  # fmt: skip
+
+# Top-level modules in ``_STDLIB_TOP_LEVEL_MODULES`` that stay untrusted even though they are standard library.
+_UNTRUSTED_STDLIB_MODULES = frozenset(
+    {
+        # Modeled separately above, or tracked identities that the scanner
+        # follows by name; a generic import of them keeps the old handling.
+        "builtins", "os", "posixpath", "ntpath", "genericpath", "json",
+        # Interpreter and import-system control: can rebind builtins, edit
+        # sys.modules/meta_path, or load arbitrary code.
+        "sys", "importlib", "runpy", "pkgutil", "zipimport", "zipapp", "site", "venv", "ensurepip", "gc",
+        # Reaches interpreter state and live frames (inspect.builtins, inspect.sys, frame globals).
+        "inspect",
+        # Replace or wrap file objects and open().
+        "io", "codecs", "encodings",
+        # Native-code access and interpreter-level tracing/patching.
+        "ctypes", "trace", "profile", "cProfile",
+        # Pull in or drive unittest.mock, or run user code interactively.
+        "unittest", "doctest", "idlelib", "pdb", "bdb", "code", "codeop", "pydoc", "rlcompleter",
+        # GUI toolkits and import-time side effects (browser launch, printing).
+        "tkinter", "turtle", "turtledemo", "antigravity", "this",
+    }
+)  # fmt: skip
+
+
+# Private (underscore) top-level names in ``sys.stdlib_module_names`` on CPython 3.11 to 3.14, frozen so the
+# result does not depend on the interpreter running the scanner.
+_PRIVATE_STDLIB_MODULES = frozenset(
+    {
+        "__future__", "_abc", "_aix_support", "_android_support", "_apple_support", "_ast", "_ast_unparse",
+        "_asyncio", "_bisect", "_blake2", "_bootsubprocess", "_bz2", "_codecs", "_codecs_cn", "_codecs_hk",
+        "_codecs_iso2022", "_codecs_jp", "_codecs_kr", "_codecs_tw", "_collections", "_collections_abc",
+        "_colorize", "_compat_pickle", "_compression", "_contextvars", "_crypt", "_csv", "_ctypes", "_curses",
+        "_curses_panel", "_datetime", "_dbm", "_decimal", "_elementtree", "_frozen_importlib",
+        "_frozen_importlib_external", "_functools", "_gdbm", "_hashlib", "_heapq", "_hmac", "_imp",
+        "_interpchannels", "_interpqueues", "_interpreters", "_io", "_ios_support", "_json", "_locale",
+        "_lsprof", "_lzma", "_markupbase", "_md5", "_msi", "_multibytecodec", "_multiprocessing", "_opcode",
+        "_opcode_metadata", "_operator", "_osx_support", "_overlapped", "_pickle", "_posixshmem",
+        "_posixsubprocess", "_py_abc", "_py_warnings", "_pydatetime", "_pydecimal", "_pyio", "_pylong",
+        "_pyrepl", "_queue", "_random", "_remote_debugging", "_scproxy", "_sha1", "_sha2", "_sha256", "_sha3",
+        "_sha512", "_signal", "_sitebuiltins", "_socket", "_sqlite3", "_sre", "_ssl", "_stat", "_statistics",
+        "_string", "_strptime", "_struct", "_suggestions", "_symtable", "_sysconfig", "_thread",
+        "_threading_local", "_tkinter", "_tokenize", "_tracemalloc", "_types", "_typing", "_uuid",
+        "_warnings", "_weakref", "_weakrefset", "_winapi", "_wmi", "_zoneinfo", "_zstd",
+    }
+)  # fmt: skip
+
+# Every standard-library module name that a trusted module could import by itself, lower case: a trusted module's
+# own imports (``base64`` imports ``struct``, ``pathlib`` imports ``fnmatch``) can be shadowed by a file next to
+# the script, so the caller disables the trusting pass for a script when a directory that can be on its
+# ``sys.path`` holds an importable entry with any of these names. Union of the frozen lists above and the
+# running interpreter's own list. A trusted module can also try to import a name that is not in the standard
+# library (``zoneinfo`` asks for ``_sysconfigdata_<abi>_<platform>``); those names are not covered.
+ALL_STDLIB_MODULE_NAMES_LOWER = frozenset(
+    name.lower()
+    for name in (
+        *sys.stdlib_module_names,
+        *_STDLIB_TOP_LEVEL_MODULES,
+        *_UNTRUSTED_STDLIB_MODULES,
+        *_PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES,
+        *_PRIVATE_STDLIB_MODULES,
+        *(name.split(".", 1)[0] for name in _STDLIB_SUBMODULES),
+    )
+)
+
+
+def _is_trusted_stdlib_module(dotted_name: str | None) -> bool:
+    """Return whether a dotted module name is a trusted stdlib import.
+
+    A dotted name must be a real stdlib submodule in ``_STDLIB_SUBMODULES``, because
+    ``import math.nope`` raises and then no read runs.
+    """
+
+    if not dotted_name:
+        return False
+    top_level = dotted_name.split(".", 1)[0]
+    if top_level not in _STDLIB_TOP_LEVEL_MODULES or top_level in _UNTRUSTED_STDLIB_MODULES:
+        return False
+    return top_level == dotted_name or dotted_name in _STDLIB_SUBMODULES
+
+
+# Names whose rebinding by an import must keep the conservative path: they are
+# either the tracked runtime identities or the call target itself.
+_TRACKED_IMPORT_BINDING_NAMES = frozenset(
+    {"open", "os", "json", "builtins", "__builtins__", "patch", "globals", "locals", "vars", "posixpath", "ntpath"}
+)
+
+
+_TRUSTED_IMPORT_ATTR = "_skill_scanner_trusted_stdlib_import"
+
+
+def _is_trusted_stdlib_import_syntax(node: ast.AST, local_module_names: frozenset[str] = frozenset()) -> bool:
+    """Recognize ``import X``, ``import X as Y`` and ``from M import a`` of trusted stdlib modules."""
+
+    if isinstance(node, ast.Import):
+        return _is_trusted_plain_import_syntax(node, local_module_names)
+    if isinstance(node, ast.ImportFrom):
+        return _is_trusted_from_import_syntax(node, local_module_names)
+    return False
+
+
+# Imports the plain pass already reviews by name; the same imports may sit next to trusted ones in one statement.
+_PLAIN_REVIEWED_IMPORT_NAMES = frozenset({"builtins", "json", "os", "os.path"})
+
+
+def _is_trusted_plain_import_syntax(node: ast.Import, local_module_names: frozenset[str]) -> bool:
+    """Plain ``import`` whose names are trusted stdlib modules or imports the plain pass reviews.
+
+    ``import os, json, re`` counts, so the statement gives the same facts as the three separate ones. At
+    least one name must be a trusted stdlib module; a statement of reviewed names only is the plain pass's.
+    """
+
+    trusted_names = 0
+    for imported in node.names:
+        if imported.name in _PLAIN_REVIEWED_IMPORT_NAMES:
+            continue
+        if not (
+            _is_trusted_stdlib_module(imported.name)
+            and imported.name.split(".", 1)[0].lower() not in local_module_names
+            and _bound_import_name(imported) not in _TRACKED_IMPORT_BINDING_NAMES
+        ):
+            return False
+        trusted_names += 1
+    return trusted_names > 0
+
+
+def _is_trusted_from_import_syntax(node: ast.ImportFrom, local_module_names: frozenset[str]) -> bool:
+    """``from M import a, b as c`` where M is trusted and every name is known to exist on CPython 3.11 to 3.14.
+
+    Star imports and relative imports stay untrusted. The name table holds only public attributes that are
+    neither modules nor the built-in ``open`` object, so no imported object is ``builtins``, ``os`` or a
+    built-in ``open``. It does hold functions that are merely named ``open`` (``wave.open``, ``shelve.open``,
+    ``dbm.open``); importing one under that name is not trusted, because no bound name may be one that the
+    scan tracks.
+    """
+
+    if node.level != 0 or not node.module or not node.names:
+        return False
+    known = STDLIB_FROM_IMPORT_NAMES.get(node.module)
+    return (
+        known is not None
+        and _is_trusted_stdlib_module(node.module)
+        and node.module.split(".", 1)[0].lower() not in local_module_names
+        and all(
+            imported.name in known and (imported.asname or imported.name) not in _TRACKED_IMPORT_BINDING_NAMES
+            for imported in node.names
+        )
+    )
+
+
+def _is_trusted_stdlib_import(node: ast.AST) -> bool:
+    """Whether this import was tagged as trusted; only the second pass tags any."""
+
+    return isinstance(node, (ast.Import, ast.ImportFrom)) and getattr(node, _TRUSTED_IMPORT_ATTR, False)
+
+
+def _tag_trusted_stdlib_imports(tree: ast.Module, local_module_names: frozenset[str] = frozenset()) -> None:
+    """Switch on stdlib trust for one tree: tag trusted imports, then the stores that may follow them."""
+
+    for node in ast.walk(tree):
+        if _is_trusted_stdlib_import_syntax(node, local_module_names):
+            setattr(node, _TRUSTED_IMPORT_ATTR, True)
+    _mark_stores_after_trusted_stdlib_import(tree)
+
+
+_AFTER_TRUSTED_IMPORT_ATTR = "_skill_scanner_after_trusted_stdlib_import"
+
+
+def _store_may_follow_trusted_import(node: ast.AST) -> bool:
+    """Recognize an attribute or subscript store/delete that may run after a trusted stdlib import.
+
+    Trusted modules re-export ``builtins`` and friends, so ``gzip.builtins.open = len``
+    replaces ``open`` without naming ``builtins``. Aliases (``a, b = gzip, 1``, class
+    attributes, containers) cannot be tracked completely, so every store or delete
+    tagged by ``_mark_stores_after_trusted_stdlib_import`` counts as a possible
+    replacement. The one exception is a constant-key store into a dict the script built
+    itself; see ``_script_dict_stores``. Implicit dunder calls (``__class_getitem__`` and
+    similar) are not modelled; ``import builtins`` has the same limit on main.
+    """
+
+    return (
+        isinstance(node, (ast.Attribute, ast.Subscript))
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+        and getattr(node, _AFTER_TRUSTED_IMPORT_ATTR, False)
+    )
+
+
+# Node fields that bind an identifier without a ``Name`` node: function, class and type-parameter names,
+# parameters, import aliases, ``except ... as``, and match captures.
+_IDENTIFIER_BINDING_FIELDS = ("name", "asname", "arg", "rest")
+
+
+def _script_dict_stores(tree: ast.Module) -> frozenset[int]:
+    """Ids of the ``name[constant] = value`` targets whose ``name`` can only be a dict the script built itself.
+
+    What makes a store after a trusted import dangerous is its receiver: ``shutil.sys.modules["wave"] = None``
+    and ``shutil.sys.meta_path = []`` both stop a later import, and neither names ``open``. So the attribute
+    name or the key cannot tell a harmless store from a harmful one, but the receiver can. A name qualifies
+    when every binding of that identifier anywhere in the file, in any scope, is an assignment of a dict
+    display to plain names (``cfg = {}``, ``a = b = {"k": 1}``, ``cfg: dict = {}``). Such a name is unbound or
+    holds an exact ``dict`` made by that display, never ``sys.modules`` or a module's ``__dict__``, and
+    ``dict.__setitem__`` with a constant key runs no Python code. Rebinding the name any other way needs a
+    store or a call that the scan already treats as unsafe.
+    A store that would raise ``NameError`` before any dict exists stays tagged (see
+    ``_stores_that_cannot_find_their_dict``).
+
+    Still tagged: augmented assignment (``cfg["k"] |= x`` changes the stored object in place), deletion
+    (it raises when the key is missing), keys that are not constants, the key ``"open"``, attribute stores,
+    and dunder or tracked names such as ``__builtins__``.
+    """
+
+    dict_bindings: set[int] = set()
+    augmented: set[int] = set()
+    candidates: list[ast.Subscript] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+            if all(isinstance(target, ast.Name) for target in node.targets):
+                dict_bindings.update(id(target) for target in node.targets)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Dict):
+            if isinstance(node.target, ast.Name):
+                dict_bindings.add(id(node.target))
+        elif isinstance(node, ast.AugAssign):
+            augmented.add(id(node.target))
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Store)
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.slice, ast.Constant)
+            and not (isinstance(node.slice.value, str) and node.slice.value == "open")
+        ):
+            candidates.append(node)
+    if not candidates:
+        return frozenset()
+
+    dict_names: set[str] = set()
+    other_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if id(node) in dict_bindings:
+                dict_names.add(node.id)
+            elif isinstance(node.ctx, (ast.Store, ast.Del)):
+                other_names.add(node.id)
+            continue
+        for field_name in _IDENTIFIER_BINDING_FIELDS:
+            bound = getattr(node, field_name, None)
+            if isinstance(bound, str):
+                if bound == "*":
+                    # A star import can bind any name.
+                    return frozenset()
+                other_names.add(bound.split(".", 1)[0])
+    script_dicts = {
+        name
+        for name in dict_names - other_names
+        if not name.startswith("__") and name not in _TRACKED_IMPORT_BINDING_NAMES
+    }
+    try:
+        doomed = _stores_that_cannot_find_their_dict(tree)
+    except RecursionError:
+        # Too deeply nested to walk: exempt nothing, so every store stays tagged. The plain pass is unaffected.
+        return frozenset()
+    return frozenset(
+        id(node)
+        for node in candidates
+        if isinstance(node.value, ast.Name)
+        and node.value.id in script_dicts
+        and id(node) not in augmented
+        and id(node) not in doomed
+    )
+
+
+_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+_NOT_STRAIGHT_LINE = tuple(
+    getattr(ast, name)
+    for name in (
+        "For",
+        "AsyncFor",
+        "While",
+        "ListComp",
+        "SetComp",
+        "DictComp",
+        "GeneratorExp",
+        "If",
+        "IfExp",
+        "Match",
+        "Try",
+        "TryStar",
+        "With",
+        "AsyncWith",
+    )
+    if hasattr(ast, name)
+)
+
+
+def _stores_that_cannot_find_their_dict(tree: ast.Module) -> frozenset[int]:
+    """Ids of ``name[...]`` stores that raise before any dict is bound to ``name`` where they look it up.
+
+    Such a store raises ``NameError`` or ``UnboundLocalError``, so it keeps its tag like any other store
+    instead of letting a read after it count as reachable. Only a store that runs straight through its
+    scope is considered: one inside a loop or comprehension, a conditional, ``match``, ``try`` or ``with``
+    (which can run it after a later line, skip it, or swallow its error) keeps the exemption. A class
+    body runs as soon as its ``class`` statement does, so a guard around the class covers it too; a function
+    body runs later and does not inherit the guard around its ``def``. Of the rest, two shapes are flagged:
+
+    * the store's own scope (module or function) binds ``name`` itself, with no ``global`` or ``nonlocal``
+      for it there, and every such binding starts after the store. At module level this also needs no
+      ``global name`` anywhere, since a function could bind it first. A class body is left out: a name it
+      has not bound yet is looked up in the module.
+    * nothing could ever resolve ``name`` for the store: no module-level binding, no ``global name``
+      anywhere, and no enclosing function binding it.
+
+    Everything else, a closure over an enclosing function or a module binding written below the function
+    that uses it, is left exempt, since that order works at runtime. "Before" is source order, which is
+    run order for the straight-line stores considered here.
+    """
+
+    # scope node id -> name -> source positions of its dict-display bindings in that scope
+    bindings: dict[int, dict[str, list[tuple[int, int]]]] = {}
+    # scope node id -> names it declares global or nonlocal
+    declared: dict[int, set[str]] = {}
+    declared_global: set[str] = set()
+    # (store id, name, position, chain of scope nodes from the module inward) for straight-line stores
+    stores: list[tuple[int, str, tuple[int, int], list[ast.AST]]] = []
+
+    def position(node: ast.AST) -> tuple[int, int]:
+        return (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+
+    def visit(node: ast.AST, chain: list[ast.AST], guarded: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.Assign, ast.AnnAssign)) and isinstance(child.value, ast.Dict):
+                targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        bindings.setdefault(id(chain[-1]), {}).setdefault(target.id, []).append(position(target))
+            if isinstance(child, (ast.Global, ast.Nonlocal)):
+                declared.setdefault(id(chain[-1]), set()).update(child.names)
+                if isinstance(child, ast.Global):
+                    declared_global.update(child.names)
+            if (
+                not guarded
+                and isinstance(child, ast.Subscript)
+                and isinstance(child.ctx, ast.Store)
+                and isinstance(child.value, ast.Name)
+            ):
+                stores.append((id(child), child.value.id, position(child), list(chain)))
+            if isinstance(child, ast.ClassDef):
+                # A class body runs at once, inside whatever guard holds the class statement.
+                visit(child, chain + [child], guarded)
+            elif isinstance(child, _SCOPE_NODES):
+                # A function or lambda body runs later, outside the guard around its definition.
+                visit(child, chain + [child], False)
+            else:
+                visit(child, chain, guarded or isinstance(child, _NOT_STRAIGHT_LINE))
+
+    visit(tree, [tree], False)
+
+    doomed: set[int] = set()
+    for store_id, name, at, chain in stores:
+        scope = chain[-1]
+        local = bindings.get(id(scope), {}).get(name)
+        own_binding_later = (
+            local is not None
+            and min(local) > at
+            and not isinstance(scope, ast.ClassDef)
+            and name not in declared.get(id(scope), set())
+            and (len(chain) > 1 or name not in declared_global)
+        )
+        unresolvable = (
+            name not in bindings.get(id(tree), {})
+            and name not in declared_global
+            and not any(
+                name in bindings.get(id(outer), {}) for outer in chain[1:-1] if not isinstance(outer, ast.ClassDef)
+            )
+            and (local is None or isinstance(scope, ast.ClassDef) and min(local) > at)
+        )
+        if own_binding_later or unresolvable:
+            doomed.add(store_id)
+    return frozenset(doomed)
+
+
+def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
+    """Tag attribute and subscript stores that may run after a trusted stdlib import.
+
+    Module-level code is walked in execution order. The state turns on at a trusted
+    import statement, wherever it sits in an ``if``, ``try``, ``with`` or loop body, and
+    a branch that ran it stays on afterwards. A class body runs at definition, so its
+    imports carry on. A loop containing a trusted import is on from its first iteration.
+    A function body can run later than the ``def``, after any import in the module, so
+    every store inside a function, method or nested def is tagged when the module has a
+    trusted import anywhere. Stores before the first import, outside functions, are not tagged.
+
+    One store is left untagged because it cannot reach any object of the interpreter: ``name[constant] = value``
+    where ``name`` is only ever bound to a dict display; see ``_script_dict_stores``.
+    """
+
+    harmless = _script_dict_stores(tree)
+
+    def tag(root: ast.AST, on: bool) -> None:
+        if not on:
+            return
+        for node in ast.walk(root):
+            if (
+                isinstance(node, (ast.Attribute, ast.Subscript))
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and id(node) not in harmless
+            ):
+                setattr(node, _AFTER_TRUSTED_IMPORT_ATTR, True)
+
+    def tag_header(statement: ast.stmt, on: bool) -> None:
+        # Everything evaluated at the statement itself, not its nested statement lists.
+        for _, value in ast.iter_fields(statement):
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, ast.AST) and not isinstance(item, (ast.stmt, ast.excepthandler, ast.match_case)):
+                    tag(item, on)
+
+    def has_trusted_import(statements: list[ast.stmt]) -> bool:
+        return any(_is_trusted_stdlib_import(node) for statement in statements for node in ast.walk(statement))
+
+    anywhere = has_trusted_import(tree.body)
+
+    def visit_body(body: list[ast.stmt], on: bool) -> bool:
+        for statement in body:
+            on = visit(statement, on)
+        return on
+
+    def visit(statement: ast.stmt, on: bool) -> bool:
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            return on or _is_trusted_stdlib_import(statement)
+        tag_header(statement, on)
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit_body(statement.body, anywhere)
+            return on
+        if isinstance(statement, ast.ClassDef):
+            return visit_body(statement.body, on)
+        if isinstance(statement, ast.If):
+            return visit_body(statement.body, on) | visit_body(statement.orelse, on)
+        if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+            loop_on = on or has_trusted_import([*statement.body, *statement.orelse])
+            if loop_on and not on:
+                tag_header(statement, True)
+            return visit_body(statement.orelse, visit_body(statement.body, loop_on))
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            return visit_body(statement.body, on)
+        if isinstance(statement, (ast.Try, ast.TryStar)):
+            after_body = visit_body(statement.body, on)
+            result = visit_body(statement.orelse, after_body)
+            for handler in statement.handlers:
+                if handler.type is not None:
+                    tag(handler.type, after_body)
+                result |= visit_body(handler.body, after_body)
+            return visit_body(statement.finalbody, result or after_body)
+        if isinstance(statement, ast.Match):
+            result = on
+            for case in statement.cases:
+                tag(case.pattern, on)
+                if case.guard is not None:
+                    tag(case.guard, on)
+                result |= visit_body(case.body, on)
+            return result
+        return on
+
+    try:
+        visit_body(tree.body, False)
+    except RecursionError:
+        # Pathologically nested source: fail closed, as if a trusted import ran first.
+        tag(tree, True)
+
+
 def _is_reviewed_static_import(node: ast.AST) -> bool:
     """Recognize imports whose identities are explicitly modeled here."""
 
     return (
         _is_reviewed_patch_import(node)
         or (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "__future__")
+        or _is_trusted_stdlib_import(node)
         or (
             isinstance(node, ast.Import)
             and bool(node.names)
@@ -3372,6 +4041,9 @@ class _StraightLineSensitiveReadScanner:
                     return False
                 pending.extend(current.elts)
                 continue
+            if self._literal_int(current) is not None:
+                # ``-1`` is a unary operation on an int literal; it runs no user code.
+                continue
             if self._exact_string(current, bindings, os_available) is not None:
                 continue
             return False
@@ -4389,7 +5061,11 @@ class _StraightLineSensitiveReadScanner:
     ) -> str | None:
         """Resolve a call whose arguments cannot dispatch user code."""
 
-        if not open_available or len(call.args) > 2 or any(isinstance(argument, ast.Starred) for argument in call.args):
+        if (
+            not open_available
+            or len(call.args) > len(_OPEN_POSITIONAL_PARAMETERS)
+            or any(isinstance(argument, ast.Starred) for argument in call.args)
+        ):
             return None
         if any(keyword.arg is None or keyword.arg not in _OPEN_KEYWORDS for keyword in call.keywords):
             return None
@@ -4398,25 +5074,25 @@ class _StraightLineSensitiveReadScanner:
             return None
         if any(keyword.arg == "opener" for keyword in call.keywords):
             return None
-        file_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "file"]
-        mode_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "mode"]
-        closefd_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "closefd"]
-        if closefd_keywords and not (
-            isinstance(closefd_keywords[0], ast.Constant) and closefd_keywords[0].value is True
-        ):
-            return None
-        if (call.args and file_keywords) or (len(call.args) >= 2 and mode_keywords):
+        # ``open(file, mode, buffering, encoding, errors, newline, closefd, opener)`` (``opener`` is never allowed): a keyword for a position
+        # that is already filled raises ``TypeError``, so it is never a read.
+        if any(name in _OPEN_POSITIONAL_PARAMETERS[: len(call.args)] for name in keyword_names):
             return None
         if any(not self._expression_is_inert(argument, bindings, os_available) for argument in call.args):
             return None
         if any(not self._expression_is_inert(keyword.value, bindings, os_available) for keyword in call.keywords):
             return None
 
-        path_node = call.args[0] if call.args else (file_keywords[0] if file_keywords else None)
-        mode_node = call.args[1] if len(call.args) >= 2 else (mode_keywords[0] if mode_keywords else None)
-        path = self._exact_string(path_node, bindings, os_available)
+        params: dict[str, ast.AST] = dict(zip(_OPEN_POSITIONAL_PARAMETERS, call.args, strict=False))
+        params.update({keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None})
+        closefd_node = params.get("closefd")
+        if closefd_node is not None and not (isinstance(closefd_node, ast.Constant) and closefd_node.value is True):
+            return None
+
+        path = self._exact_string(params.get("file"), bindings, os_available)
         if path is None or "\x00" in path:
             return None
+        mode_node = params.get("mode")
         if mode_node is not None:
             mode = self._exact_string(mode_node, bindings, os_available)
             if mode not in _READ_ONLY_MODES:
@@ -4424,24 +5100,27 @@ class _StraightLineSensitiveReadScanner:
         else:
             mode = "r"
 
-        keyword_values = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None}
-        buffering_node = keyword_values.get("buffering")
+        buffering_node = params.get("buffering")
         if buffering_node is not None:
             buffering = self._literal_int(buffering_node)
             if buffering is None or not -1 <= buffering <= _MAX_C_INT:
                 return None
             if buffering == 0 and "b" not in mode:
                 return None
-        for keyword_name in ("encoding", "errors"):
-            value_node = keyword_values.get(keyword_name)
-            if value_node is not None and not (isinstance(value_node, ast.Constant) and value_node.value is None):
+        encoding_node = params.get("encoding")
+        if encoding_node is not None and not _is_none_constant(encoding_node):
+            if not _is_reviewed_text_codec(encoding_node):
                 return None
-        newline_node = keyword_values.get("newline")
+        errors_node = params.get("errors")
+        if errors_node is not None and not _is_none_constant(errors_node):
+            if not _is_reviewed_error_handler(errors_node):
+                return None
+        newline_node = params.get("newline")
         if newline_node is not None and not (
             isinstance(newline_node, ast.Constant) and newline_node.value in {None, "", "\n", "\r", "\r\n"}
         ):
             return None
-        if "b" in mode and any(name in keyword_values for name in ("encoding", "errors", "newline")):
+        if "b" in mode and any(name in params for name in ("encoding", "errors", "newline")):
             return None
         return _normalize_path(path)
 

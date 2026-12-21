@@ -4,6 +4,11 @@
 """Regression coverage for constructed sensitive paths (issue #206)."""
 
 import ast
+import codecs
+import importlib
+import json
+import os
+import subprocess
 import sys
 
 import pytest
@@ -147,6 +152,65 @@ def test_filename_open_accepts_explicit_true_closefd():
 )
 def test_open_requires_valid_non_dispatching_optional_arguments(options):
     source = f"path='/etc/'+'passwd'\nopen(path, {options})\n"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "encoding='utf-8'",
+        "encoding='UTF-8'",
+        "encoding='utf8'",
+        "encoding='utf_8'",
+        "encoding='utf-8-sig'",
+        "encoding='ascii'",
+        "encoding='latin-1'",
+        "encoding='iso-8859-1'",
+        "errors='ignore'",
+        "errors='strict'",
+        "errors='replace'",
+        "errors='surrogateescape'",
+        "errors='backslashreplace'",
+        "encoding='utf-8', errors='ignore'",
+        "errors='ignore', encoding='utf-8'",
+        "'r', encoding='utf-8'",
+        "mode='rt', encoding='utf-8'",
+        "encoding=None",
+        "errors=None",
+        "encoding=None, errors=None",
+    ],
+)
+def test_open_accepts_builtin_text_encoding_and_error_handlers(options):
+    source = f"path='/etc/'+'passwd'\nopen(path, {options}).read()\n"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "mode='rb', errors='ignore'",
+        "'rb', encoding='utf-8'",
+        "mode='rb', encoding=None",
+        "encoding='definitely-not-a-codec'",
+        "encoding='cp1251'",
+        "encoding='utf-32'",
+        "encoding=codec",
+        "encoding=1",
+        "encoding=b'utf-8'",
+        "encoding='utf-8'.upper()",
+        "errors='custom'",
+        "errors='xmlcharrefreplace'",
+        "errors='namereplace'",
+        "errors=handler",
+        "errors=1",
+        "encoding='utf-8', errors='custom'",
+        "encoding='definitely-not-a-codec', errors='ignore'",
+    ],
+)
+def test_open_rejects_unproven_text_encoding_and_error_handlers(options):
+    source = f"path='/etc/'+'passwd'\nopen(path, {options}).read()\n"
 
     assert find_constructed_sensitive_file_reads(source) == ()
 
@@ -2969,3 +3033,1304 @@ def test_nonempty_literal_truth_allows_guaranteed_boolean_operand(container):
     source = f"path='/etc/'+'passwd'\nresult={container} and open(path)\n"
 
     assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+@pytest.mark.parametrize("encoding", sorted(sensitive_reads._REVIEWED_TEXT_CODECS))
+def test_every_reviewed_codec_spelling_is_built_in_and_reported(encoding):
+    assert codecs.lookup(encoding).name in {
+        "utf-8",
+        "utf-8-sig",
+        "ascii",
+        "iso8859-1",
+        "cp1252",
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+    }
+    source = f"path='/etc/'+'passwd'\nopen(path, encoding={encoding.upper()!r})\n"
+
+    assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+@pytest.mark.parametrize("encoding", ["u8", "utf", "cp65001", "l1", "utf‑8", "utf-8\x00"])
+def test_unlisted_codec_spellings_stay_unreported(encoding):
+    source = f"path='/etc/'+'passwd'\nopen(path, encoding={encoding!r})\n"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+_SAMPLE_STDLIB_IMPORTS = ["math", "urllib.request", "collections.abc", "xml.etree.ElementTree", "logging.handlers"]
+_SENSITIVE_READ = "path='/etc/'+'passwd'\nopen(path).read()\n"
+
+
+def _trusted_stdlib_names():
+    top_level = sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
+    return sorted(top_level | sensitive_reads._STDLIB_SUBMODULES)
+
+
+@pytest.mark.parametrize("module", _SAMPLE_STDLIB_IMPORTS)
+def test_reviewed_stdlib_import_keeps_constructed_read_reported(module):
+    for statement in (f"import {module}", f"import {module} as lib"):
+        source = f"{statement}\n{_SENSITIVE_READ}"
+
+        assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+def test_every_trusted_stdlib_module_keeps_constructed_read_reported():
+    failures = [
+        module
+        for module in _trusted_stdlib_names()
+        if [c.line_number for c in find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}")] != [3]
+    ]
+
+    assert failures == []
+
+
+def test_trusted_submodules_belong_to_trusted_packages():
+    for name in sensitive_reads._STDLIB_SUBMODULES:
+        assert sensitive_reads._is_trusted_stdlib_module(name.split(".", 1)[0]), name
+        assert not any(part.startswith("_") or part in {"test", "tests", "idlelib"} for part in name.split(".")), name
+
+
+def test_listed_trusted_stdlib_modules_exist_and_import_on_the_running_interpreter():
+    # Deliberately not a completeness check: a new Python may add stdlib names without breaking this test.
+    top_level = sensitive_reads._STDLIB_TOP_LEVEL_MODULES - sensitive_reads._UNTRUSTED_STDLIB_MODULES
+    assert top_level <= set(sys.stdlib_module_names)
+    for name in sorted(top_level | sensitive_reads._STDLIB_SUBMODULES):
+        importlib.import_module(name)
+
+
+def test_trusted_stdlib_list_excludes_platform_and_version_specific_modules():
+    overlap = sensitive_reads._STDLIB_TOP_LEVEL_MODULES & sensitive_reads._PLATFORM_OR_VERSION_SPECIFIC_STDLIB_MODULES
+
+    assert overlap == set()
+    assert not any(name.startswith("_") for name in sensitive_reads._STDLIB_TOP_LEVEL_MODULES)
+
+
+@pytest.mark.parametrize("module", ["winreg", "asyncore", "cgi", "msvcrt", "pwd", "imp"])
+def test_import_that_can_fail_at_runtime_keeps_constructed_read_unreported(module):
+    # These raise ImportError on some supported interpreter or OS, so the read may never run.
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "ssl", "sqlite3", "bz2", "lzma", "zlib", "gzip", "sqlite3.dbapi2", "dbm.ndbm", "pyexpat", "plistlib",
+        "xmlrpc.client", "xml.parsers.expat", "xml.dom.expatbuilder", "mmap", "multiprocessing.synchronize",
+        "multiprocessing.pool", "concurrent.futures.process",
+    ],
+)  # fmt: skip
+def test_import_needing_an_optional_c_extension_stays_unreported(module):
+    # These raise ImportError on a Python built without the extension module.
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
+# The "stays unreported" tests below mostly pass on main too, because main treats every import it does not model
+# as clearing its facts. They guard reviewed design decisions: what the trusted lists must never contain.
+_MUST_STAY_UNTRUSTED = [
+    "gc", "io", "codecs", "sys", "importlib", "pkgutil", "runpy", "site", "ctypes", "unittest", "pdb", "tkinter",
+    "inspect",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("module", [*_MUST_STAY_UNTRUSTED, "subprocess", "asyncio", "asyncio.unix_events"])
+def test_named_untrusted_or_platform_stdlib_module_stays_unreported(module):
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
+@pytest.mark.parametrize("module", sorted(sensitive_reads._UNTRUSTED_STDLIB_MODULES - {"builtins", "os", "json"}))
+def test_untrusted_stdlib_module_stays_unreported(module):
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
+def test_issue_339_import_math_fixture_is_reported_end_to_end(make_skill):
+    skill = make_skill({"scripts/run.py": "import math\n\np = '/etc/' + 'passwd'\ndata = open(p).read()\n"})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+_ISSUE_339_SKILL_MD = """---
+name: demo-issue-339
+description: Minimal benign fixture for the constructed sensitive-path AST pass.
+---
+
+# Demo Skill
+
+Runs `scripts/run.py`.
+"""
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        'p = "/etc/" + "passwd"\ndata = open(p).read()\n',
+        'p = "/etc/" + "passwd"\ndata = open(p, encoding="utf-8").read()\n',
+        'import math\n\np = "/etc/" + "passwd"\ndata = open(p).read()\n',
+    ],
+    ids=["baseline", "encoding-utf-8", "import-math"],
+)
+def test_issue_339_fixtures_fail_the_cli_gate(tmp_path, script):
+    # The issue's own reproduction: `skill-scanner scan <skill> --format json --fail-on-findings`.
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "SKILL.md").write_text(_ISSUE_339_SKILL_MD, encoding="utf-8")
+    (tmp_path / "scripts" / "run.py").write_text(script, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SKILL_SCANNER_LLM")}
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "skill_scanner.cli.cli",
+            "scan",
+            str(tmp_path),
+            "--format",
+            "json",
+            "--fail-on-findings",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 1, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["is_safe"] is False
+    assert {(f["rule_id"], f["severity"]) for f in report["findings"]} >= {("DATA_EXFIL_SENSITIVE_FILES", "HIGH")}
+
+
+@pytest.mark.parametrize(
+    "import_line",
+    [
+        "import sys",
+        "import importlib",
+        "import io",
+        "import requests",
+        "import mathx",
+        "import json.tool",
+        "import os.environ",
+        "import math.nope",
+        "import sysconfig.__main__",
+        "import asyncio.windows_events",
+        "from string import nope",
+        "from collections import Mapping",
+        "from urllib import request",
+        "from re import *",
+        "import _thread",
+        "import re2",
+        "import unittest",
+        "import codecs",
+        "import re as open",
+        "import math as os",
+        "import re as json",
+        "import math as builtins",
+        "import math, requests",
+        "import os, requests",
+        "import os, re as open",
+        "import math as os, re",
+    ],
+)
+def test_unreviewed_or_shadowing_imports_stay_unreported(import_line):
+    source = f"{import_line}\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_stdlib_module_bound_to_os_name_does_not_keep_os_path_join_facts():
+    source = """\
+import os
+import math as os
+path = os.path.join('/etc', 'passwd')
+open(path).read()
+"""
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_reviewed_stdlib_import_keeps_runtime_budget_trust_but_sys_and_importlib_clear_it():
+    def prepare(source):
+        tree = ast.parse(source)
+        sensitive_reads._tag_trusted_stdlib_imports(tree)
+        return sensitive_reads._prepare_bounded_ast(tree)
+
+    trusted = prepare("import math\nimport re as r\nimport urllib.request\n")
+    assert trusted is not None
+    assert trusted.patch_import_cache_trusted and trusted.json_import_cache_trusted
+    for line in ("import sys", "import importlib"):
+        budget = prepare(f"import math\n{line}\n")
+        assert budget is not None
+        assert not budget.json_import_cache_trusted
+        assert not budget.patch_import_cache_trusted
+
+
+_TRUSTED_IMPORT_STORES = [
+    "import inspect\ninspect.builtins.open = len",
+    "import inspect as g\ng.builtins.open = len",
+    "import subprocess\nsubprocess.builtins.open = len",
+    "import tokenize\ntokenize.builtins.open = len",
+    "import reprlib\ndel reprlib.builtins.open",
+    "import shutil\nshutil.__builtins__['open'] = len",
+    "import inspect\ninspect.builtins.__dict__['open'] = len",
+    "import inspect\ninspect.builtins.open += 1",
+    "import inspect\ninspect.builtins.open: object = len",
+    "import inspect\ng = inspect\ng.builtins.open = len",
+    "import inspect\nb = inspect.builtins\nb.open = len",
+    "import inspect\n(b := inspect.builtins)\nb.open = len",
+    "import inspect\nfor inspect.builtins.open in [len]:\n    pass",
+    "import inspect\nmath = 1\nclass C:\n    inspect.builtins.open = len",
+    "import inspect\na, b = inspect, 1\na.builtins.open = len",
+    "import inspect\nb, _ = inspect.builtins, 1\nb.open = len",
+    "import inspect\n*b, = [inspect.builtins]\nb[0].open = len",
+    "import inspect\nclass C:\n    m = inspect\nC.m.builtins.open = len",
+    "import inspect\nL = [inspect]\nL[0].builtins.open = len",
+    "import inspect\nfor x.y in [1]:\n    pass",
+    "import inspect\nwith open('/dev/null') as x.y:\n    pass",
+    "import inspect\n[0 for x.y in [1]]",
+    "import inspect\n(a, [b.c, *d.e]) = (1, [2], 3)",
+    "import inspect\nd = {}\ndel d['k']",
+    "import inspect\nobj = object()\nobj.attr = 1",
+]
+
+
+@pytest.mark.parametrize("prefix", _TRUSTED_IMPORT_STORES)
+def test_store_through_trusted_stdlib_import_stays_unreported(prefix):
+    assert find_constructed_sensitive_file_reads(f"{prefix}\n{_SENSITIVE_READ}") == ()
+
+
+def test_store_through_trusted_stdlib_import_inside_function_stays_unreported():
+    source = f"import inspect\ndef patch_it():\n    inspect.builtins.open = len\npatch_it()\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize("prefix", ["import math\nx = math.pi", "import math\nimport re as r\ny = r.IGNORECASE"])
+def test_plain_attribute_load_from_trusted_stdlib_import_still_reports(prefix):
+    source = f"{prefix}\n{_SENSITIVE_READ}"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import re\nx.k = 1\n",
+        "if True:\n    import re\nx.k = 1\n",
+        "try:\n    import re\nexcept ImportError:\n    pass\nx.k = 1\n",
+        "with open('/dev/null'):\n    import re\nx.k = 1\n",
+        "class C:\n    import re\nx.k = 1\n",
+        "for _ in [1]:\n    d['k'] = 1\n    import re\n",
+    ],
+)
+def test_store_after_executed_trusted_import_in_nested_block_stays_unreported(source):
+    assert find_constructed_sensitive_file_reads(f"{source}{_SENSITIVE_READ}") == ()
+
+
+_FUNCTION_BODY_STORES = [
+    # A function can run after a later trusted import, so its stores are hazards wherever the import sits.
+    "def f():\n    inspect.builtins.open = len\n    path = '/etc/' + 'passwd'\n    return open(path)\nimport inspect\nf()\n",
+    "def f():\n    inspect.builtins.open = len\n    path = '/etc/' + 'passwd'\n    return open(path)\nimport inspect\n",
+    "class C:\n    def m(self):\n        inspect.builtins.open = len\n        path = '/etc/' + 'passwd'\n        return open(path)\nimport inspect\n",
+    "def outer():\n    def inner():\n        inspect.builtins.open = len\n        path = '/etc/' + 'passwd'\n        return open(path)\nimport inspect\n",
+    "def f():\n    inspect.builtins.open = len\n    path = '/etc/' + 'passwd'\n    return open(path)\nif x:\n    import inspect\n",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("source", _FUNCTION_BODY_STORES)
+def test_store_in_function_body_with_later_trusted_import_stays_unreported(source):
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        # Each trusted import sits only in the part of the statement that the case names.
+        "try:\n    pass\nexcept Exception:\n    import re\nx.k = 1",
+        "try:\n    pass\nfinally:\n    import re\nx.k = 1",
+        "for x.k in []:\n    import math",
+        "if c:\n    pass\nelse:\n    import math\nx.k = 1",
+        "try:\n    import math\nexcept [0 for x.y in []]:\n    pass",
+        "import math\nmatch d:\n    case _ if [0 for x.y in []]:\n        pass",
+    ],
+)
+def test_store_after_trusted_import_in_each_part_of_compound_statements_stays_unreported(prefix):
+    assert find_constructed_sensitive_file_reads(f"{prefix}\n{_SENSITIVE_READ}") == ()
+
+
+def test_pathologically_deep_tree_fails_closed_when_tagging_stores():
+    tree = ast.parse("x.y = 1\n")
+    node = tree.body[0]
+    for _ in range(sys.getrecursionlimit() * 3):
+        node = ast.If(test=ast.Constant(value=True), body=[node], orelse=[])
+    tree.body[0] = node
+
+    sensitive_reads._mark_stores_after_trusted_stdlib_import(tree)
+
+    store = next(n for n in ast.walk(tree) if isinstance(n, ast.Attribute))
+    assert sensitive_reads._store_may_follow_trusted_import(store)
+
+
+_READ_IN_FUNCTION = "def g():\n    {store}\n    p = '/etc/' + 'passwd'\n    return open(p).read()\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # A trusted import elsewhere must never hide a read that the plain pass reports.
+        _READ_IN_FUNCTION.format(store="d = {}; d['a'] = 1") + "def h():\n    import math\n",
+        _READ_IN_FUNCTION.format(store="o.a = 1") + "def h():\n    import math\n",
+        "class C:\n    def m(self):\n        self.n = 1\n        p = '/etc/' + 'passwd'\n        return open(p).read()\n"
+        "def h():\n    import urllib.request\n",
+        "import os\n" + _READ_IN_FUNCTION.format(store="d = {}; d['a'] = 1") + "def h():\n    import math\n",
+        "import os\nos.environ['A'] = '1'\ndef helper():\n    import re\n" + _SENSITIVE_READ,
+        "class A: pass\nA.x = 1\n" + _SENSITIVE_READ + "import math\n",
+        "import json\nd = {}\nd['k'] = 1\n" + _SENSITIVE_READ + "try:\n    import re\nexcept ImportError:\n    pass\n",
+    ],
+)  # fmt: skip
+def test_trusted_import_elsewhere_never_hides_a_read_the_plain_pass_reports(source):
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+def test_result_is_the_plain_pass_findings_plus_trusted_ones_without_duplicates():
+    # The first read is found by both passes, the second only once ``import math`` is trusted.
+    source = "p = '/etc/' + 'passwd'\nopen(p)\nimport math\nq = '/etc/' + 'passwd'\nopen(q)\n"
+    result = find_constructed_sensitive_file_reads(source)
+
+    assert [(c.path, c.line_number) for c in result] == [("/etc/passwd", 2), ("/etc/passwd", 5)]
+
+
+@pytest.mark.parametrize("module", ["sre_compile", "sre_constants", "sre_parse", "nturl2path"])
+def test_stdlib_module_that_warns_on_import_stays_unreported(module):
+    # A DeprecationWarning is an exception under ``-W error``, so the read may never run.
+    assert find_constructed_sensitive_file_reads(f"import {module}\n{_SENSITIVE_READ}") == ()
+
+
+_P = "'/etc/passwd'"
+
+
+def test_plain_pass_findings_are_kept_when_trusted_extras_fill_the_cap():
+    # One extra read on an early line must not push the last plain-pass read past the cap.
+    source = (
+        f"def g():\n    import math\n    open({_P})\n" + f"open({_P})\n" * sensitive_reads.MAX_PYTHON_PATH_CANDIDATES
+    )
+    lines = [c.line_number for c in find_constructed_sensitive_file_reads(source)]
+
+    assert len(lines) == sensitive_reads.MAX_PYTHON_PATH_CANDIDATES
+    assert lines[-1] == 3 + sensitive_reads.MAX_PYTHON_PATH_CANDIDATES
+    assert 3 not in lines
+
+
+def test_union_keeps_plain_findings_and_adds_the_trusted_pass_ones():
+    # The plain pass reports line 3 only; the trusting pass proves line 6 as well, and f's store alone must not
+    # replace the plain result.
+    source = f"def f(z):\n    z.q = 1\n    open({_P})\ndef h():\n    import math\n    open({_P})\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [3, 6]
+
+
+def test_union_is_ordered_by_line_even_when_the_extra_finding_comes_first():
+    source = f"def h():\n    import math\n    open({_P})\ndef f(z):\n    z.q = 1\n    open({_P})\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [3, 6]
+
+
+def test_skill_local_module_named_like_a_stdlib_module_is_not_trusted():
+    source = f"import math\n{_SENSITIVE_READ}"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+    assert find_constructed_sensitive_file_reads(source, local_module_names=frozenset({"math"})) == ()
+    assert (
+        find_constructed_sensitive_file_reads(
+            "import xml.etree.ElementTree\n" + _SENSITIVE_READ, local_module_names=frozenset({"xml"})
+        )
+        == ()
+    )
+    # Another trusted import in the same file must not make the shadowed one trusted as well.
+    shadowed = f"import re\nimport math\n{_SENSITIVE_READ}"
+    assert find_constructed_sensitive_file_reads(shadowed, local_module_names=frozenset({"math"})) == ()
+
+
+_SHADOW_SCRIPT = f"import token\n{_SENSITIVE_READ}"
+
+
+def _scan_with_shadow(make_skill, files, *, extra=None):
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT, **files})
+    if extra is not None:
+        extra(skill.directory)
+    return len(_matches(StaticAnalyzer(use_yara=False), skill))
+
+
+def test_skill_without_shadow_modules_still_reports_a_trusted_import(make_skill):
+    assert _scan_with_shadow(make_skill, {"scripts/helpers.py": "x = 1\n", "other/data.txt": ""}) == 1
+
+
+@pytest.mark.parametrize(
+    "shadow",
+    [
+        "scripts/token.py",
+        "token.py",
+        "scripts/token/__init__.py",
+        "token/__init__.py",
+    ],
+)
+def test_skill_shipping_a_shadow_module_in_a_script_directory_is_not_trusted(make_skill, shadow):
+    assert _scan_with_shadow(make_skill, {shadow: "x = 1\n"}) == 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "token.pyc",
+        "token.pyw",
+        "token.pyd",
+        "token.abi3.so",
+        "token.cpython-312-x86_64-linux-gnu.so",
+        "Token.py",
+        "token/__init__.pyc",
+        "token/__init__.so",
+        "token/__init__.abi3.so",
+        "token/__init__.pyd",
+    ],
+)
+def test_compiled_or_odd_shadow_names_are_not_trusted(make_skill, name):
+    def add(root):
+        target = root / "scripts" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 0
+
+
+def test_shadow_in_a_parent_directory_of_the_script_is_not_trusted(make_skill):
+    # ``cd scripts && python -m sub.run`` puts ``scripts/`` on ``sys.path``.
+    skill = make_skill({"scripts/sub/run.py": _SHADOW_SCRIPT, "scripts/token.py": "x = 1\n"})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_symlinked_shadow_module_is_not_trusted(make_skill, kind):
+    def add(root):
+        (root / "real").mkdir()
+        (root / "real" / "__init__.py").write_text("x = 1\n")
+        (root / "real" / "m.py").write_text("x = 1\n")
+        link = root / "scripts" / "token"
+        try:
+            if kind == "file":
+                link = link.with_suffix(".py")
+                link.symlink_to(root / "real" / "m.py")
+            else:
+                link.symlink_to(root / "real", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not supported here")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 0
+
+
+def test_unreadable_script_directory_trusts_no_stdlib_import(make_skill, monkeypatch):
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT})
+    analyzer = StaticAnalyzer(use_yara=False)
+    assert len(_matches(analyzer, skill)) == 1
+    real_scandir = os.scandir
+
+    def failing_scandir(path="."):
+        if os.path.realpath(path) == os.path.realpath(skill.directory / "scripts"):
+            raise OSError("boom")
+        return real_scandir(path)
+
+    monkeypatch.setattr(static_module.os, "scandir", failing_scandir)
+
+    assert len(_matches(analyzer, skill)) == 0
+
+
+def test_unknown_local_module_names_keep_only_the_plain_pass():
+    assert find_constructed_sensitive_file_reads(f"import math\n{_SENSITIVE_READ}", local_module_names=None) == ()
+    assert len(find_constructed_sensitive_file_reads(f"{_SENSITIVE_READ}", local_module_names=None)) == 1
+
+
+@pytest.mark.parametrize("module", ["string", "types", "re"])
+def test_data_files_and_namespace_directories_do_not_turn_trust_off(make_skill, module):
+    skill = make_skill(
+        {
+            "scripts/run.py": f"import {module}\n{_SENSITIVE_READ}",
+            "references/string.md": "docs\n",
+            "references/re.png": "png",
+            "data/types/notes.txt": "x",
+        }
+    )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def test_each_script_directory_is_listed_once_per_scan(make_skill, monkeypatch):
+    files = {f"scripts/run{i}.py": _SHADOW_SCRIPT for i in range(3)}
+    files.update({f"scripts/sub/run{i}.py": _SHADOW_SCRIPT for i in range(2)})
+    skill = make_skill(files)
+    listed = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path="."):
+        relative = os.path.relpath(path, os.path.realpath(skill.directory))
+        if not relative.startswith(".."):
+            listed.append(relative)
+        return real_scandir(path)
+
+    monkeypatch.setattr(static_module.os, "scandir", counting_scandir)
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 5
+    assert sorted(listed) == [".", "scripts", os.path.join("scripts", "sub")]
+
+
+def test_git_directory_is_not_a_shadow(make_skill):
+    def add(root):
+        (root / ".git").mkdir()
+        (root / ".git" / "token.py").write_text("x = 1\n")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 1
+
+
+def test_symlink_to_outside_directory_is_not_followed(make_skill, tmp_path):
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "token.py").write_text("x = 1\n")
+
+    def add(root):
+        try:
+            (root / "scripts" / "linked").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not supported here")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 1
+
+
+def test_symlinked_package_without_init_is_not_a_shadow(make_skill, tmp_path):
+    outside = tmp_path / "ns"
+    outside.mkdir()
+    (outside / "data.txt").write_text("x")
+
+    def add(root):
+        try:
+            (root / "scripts" / "token").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not supported here")
+
+    assert _scan_with_shadow(make_skill, {}, extra=add) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root user for chmod")
+def test_unreadable_subdirectory_trusts_no_stdlib_import(make_skill):
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT})
+    # Only a directory named like a stdlib module is opened, to look for an ``__init__`` module.
+    locked = skill.directory / "scripts" / "queue"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("module", "shadow"),
+    [("base64", "struct"), ("pathlib", "fnmatch"), ("glob", "fnmatch"), ("zipfile", "binascii")],
+)
+def test_shadowing_a_module_that_a_trusted_stdlib_module_imports_disables_trust(make_skill, module, shadow):
+    # ``import base64`` itself imports ``struct``, so a skill-local ``struct.py`` would run instead.
+    skill = make_skill(
+        {"scripts/run.py": f"import {module}\n{_SENSITIVE_READ}", f"scripts/{shadow}.py": "raise RuntimeError\n"}
+    )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+
+
+def test_skill_with_only_non_stdlib_modules_still_trusts_stdlib_imports(make_skill):
+    skill = make_skill(
+        {
+            "scripts/run.py": f"import base64\n{_SENSITIVE_READ}",
+            "scripts/helpers.py": "x = 1\n",
+            "scripts/mylib/__init__.py": "",
+            "scripts/token/helper.py": "x = 1\n",
+        }
+    )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def _names_for(directory, script="run.py"):
+    """Shadow names for a script at ``script`` (relative to the skill root ``directory``)."""
+
+    return static_module._ShadowModuleNames(directory).for_script(os.path.join(directory, script))
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("Token/__Init__.py", None),
+        ("TOKEN/__INIT__.PY", None),
+        ("token/__init__.PYC", None),
+        ("TOKEN.PY", None),
+        ("Token.Cpython-312-x86_64-linux-gnu.SO", None),
+        ("MYLIB.PY", "mylib"),
+        ("MyLib.Cpython-312-x86_64-linux-gnu.SO", "mylib"),
+    ],
+)
+def test_shadow_names_are_matched_without_regard_to_case(tmp_path, entry, expected):
+    target = tmp_path / entry
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x")
+
+    names = _names_for(tmp_path)
+
+    assert names is None if expected is None else expected in names
+
+
+def test_directory_without_init_or_with_other_modules_only_is_not_a_package(tmp_path):
+    (tmp_path / "token").mkdir()
+    (tmp_path / "token" / "other.py").write_text("x")
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "queue" / "notes.txt").write_text("x")
+    (tmp_path / "helpers.py").write_text("x")
+
+    # ``token/other.py`` is only importable as ``token.other``, which the stdlib ``token`` module wins.
+    assert _names_for(tmp_path) == frozenset({"helpers"})
+
+
+def test_directory_named_like_an_init_module_does_not_make_a_package(tmp_path):
+    (tmp_path / "token" / "__init__.py").mkdir(parents=True)
+    (tmp_path / "queue" / "__init__.cpython-312-x86_64-linux-gnu.so").mkdir(parents=True)
+
+    # Python needs an ``__init__`` file; a directory with that name leaves stdlib ``token`` in charge.
+    assert _names_for(tmp_path) == frozenset()
+
+
+def test_skill_root_that_is_itself_a_package_counts_as_a_shadow(tmp_path):
+    root = tmp_path / "mylib"
+    root.mkdir()
+    (root / "__init__.py").write_text("x")
+
+    assert "mylib" in _names_for(root)
+
+
+def test_any_stdlib_named_importable_entry_makes_the_name_set_unusable(tmp_path):
+    root = tmp_path / "skill"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "Struct.py").write_text("x")
+
+    assert _names_for(root, "scripts/run.py") is None
+    assert _names_for(root, "scripts/sub/run.py") is None
+    assert _names_for(root) == frozenset()
+
+
+def test_skill_root_named_like_a_stdlib_package_with_init_makes_the_name_set_unusable(tmp_path):
+    root = tmp_path / "token"
+    root.mkdir()
+    (root / "__init__.py").write_text("x")
+
+    assert _names_for(root) is None
+
+
+def test_symlinked_package_directory_name_is_matched_in_lower_case(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "__init__.py").write_text("x")
+    root = tmp_path / "skill"
+    root.mkdir()
+    try:
+        (root / "Token").symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not supported here")
+
+    assert _names_for(root) is None
+
+
+# Round 12: shadow walk cost, combined imports, from-imports and positional open arguments.
+
+
+def _fake_scandir(monkeypatch, listings):
+    """Replace ``os.scandir`` for the paths in ``listings`` and count how many entries each listing yields."""
+
+    real = os.scandir
+    yielded = []
+
+    class _Entry:
+        """A listed regular file."""
+
+        def __init__(self, name):
+            self.name = name
+
+        def is_dir(self):
+            return False
+
+        def is_file(self):
+            return True
+
+    class _Listing:
+        def __init__(self, names):
+            self.names = names
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def __iter__(self):
+            for name in self.names:
+                yielded.append(name)
+                yield _Entry(name)
+
+    def scandir(path="."):
+        key = os.path.realpath(path)
+        if key in listings:
+            return _Listing(listings[key])
+        return real(path)
+
+    monkeypatch.setattr(static_module.os, "scandir", scandir)
+    return yielded
+
+
+def _symlink_or_skip(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not supported here")
+
+
+def test_symlinked_directory_listing_counts_toward_the_entry_budget(tmp_path, monkeypatch):
+    target = tmp_path / "big"
+    target.mkdir()
+    root = tmp_path / "skill"
+    root.mkdir()
+    _symlink_or_skip(root / "token", target)
+    yielded = _fake_scandir(monkeypatch, {os.path.realpath(target): [f"z{i}.txt" for i in range(1000)]})
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 50)
+
+    assert _names_for(root) is None
+    # The listing stops as soon as the budget is spent; it is not read to the end.
+    assert len(yielded) <= 60
+
+
+def test_symlinked_directory_listing_stops_at_the_first_init_module(tmp_path, monkeypatch):
+    target = tmp_path / "pkg"
+    target.mkdir()
+    root = tmp_path / "skill"
+    root.mkdir()
+    _symlink_or_skip(root / "Token", target)
+    yielded = _fake_scandir(monkeypatch, {os.path.realpath(target): ["__init__.py"] + [f"z{i}" for i in range(1000)]})
+
+    assert _names_for(root) is None
+    assert yielded == ["__init__.py"]
+
+
+def test_many_symlinks_to_one_directory_list_the_target_once(tmp_path, monkeypatch):
+    target = tmp_path / "shared"
+    target.mkdir()
+    root = tmp_path / "skill"
+    root.mkdir()
+    for name in sorted(sensitive_reads._STDLIB_TOP_LEVEL_MODULES)[:20]:
+        _symlink_or_skip(root / name, target)
+    yielded = _fake_scandir(monkeypatch, {os.path.realpath(target): [f"z{i}.txt" for i in range(30)]})
+
+    assert _names_for(root) == frozenset()
+    assert len(yielded) == 30
+
+
+def test_symlinked_directory_that_cannot_be_listed_trusts_nothing(tmp_path, monkeypatch):
+    target = tmp_path / "locked"
+    target.mkdir()
+    root = tmp_path / "skill"
+    root.mkdir()
+    _symlink_or_skip(root / "token", target)
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.realpath(path) == os.path.realpath(target):
+            raise PermissionError(path)
+        return real(path)
+
+    monkeypatch.setattr(static_module.os, "scandir", scandir)
+
+    assert _names_for(root) is None
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import os, json, re",
+        "import re, os",
+        "import json, math, os.path",
+        "import os, math as m",
+        "import builtins, re",
+        "import math, os as aliased_os",
+    ],
+)
+def test_combined_import_of_reviewed_and_trusted_modules_keeps_the_read_reported(statement):
+    source = f"{statement}\n{_SENSITIVE_READ}"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+def test_combined_import_keeps_the_os_binding_tracked():
+    source = "import os, re\np = os.path.join('/etc', 'passwd')\nopen(p).read()\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+def test_combined_import_keeps_the_json_binding_tracked():
+    source = "import json, re\np = json.loads('\"/etc/passwd\"')\nopen(p).read()\n"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["import os, json", "import os.path, builtins", "import os, requests", "import os, math as os"],
+)
+def test_combined_import_without_a_trusted_module_or_with_a_bad_name_adds_nothing_over_the_plain_pass(statement):
+    source = f"{statement}\n{_SENSITIVE_READ}"
+    plain = find_constructed_sensitive_file_reads(source, local_module_names=None)
+
+    assert find_constructed_sensitive_file_reads(source) == plain
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "from pathlib import Path",
+        "from pathlib import Path, PurePath",
+        "from typing import List, Dict as D",
+        "from dataclasses import dataclass, field",
+        "from collections import OrderedDict as OD",
+        "from collections.abc import Mapping",
+        "from urllib.parse import urlparse",
+        "from math import pi",
+        "from string import ascii_letters",
+        "from datetime import datetime",
+        "from threading import Thread",
+        "from re import compile",
+    ],
+)
+def test_from_import_of_a_known_stdlib_name_keeps_the_read_reported(statement):
+    source = f"{statement}\n{_SENSITIVE_READ}"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [3]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "from pathlib import nope",
+        "from pathlib import Path, nope",
+        "from collections import Mapping",
+        "from math import *",
+        "from . import helper",
+        "from .pathlib import Path",
+        "from .. import typing",
+        "from json import loads",
+        "from sys import path",
+        "from io import open",
+        "from codecs import open",
+        "from os import path",
+        "from re import compile as open",
+        "from re import compile as os",
+        "from re import compile as json",
+        "from re import compile as builtins",
+        "from re import compile as patch",
+        "from re import compile as globals",
+        "from shutil import os",
+        "from tempfile import _os",
+        "from urllib import request",
+        "from xml.etree import ElementTree",
+        "from math.nope import pi",
+        "from unittest.mock import patch",
+        "from tarfile import open",
+        "from no_such_module import thing",
+        "from typing import _GenericAlias",
+        "from typing import Mapping, os",
+    ],
+)
+def test_unknown_or_tracked_from_imports_add_nothing_over_the_plain_pass(statement):
+    source = f"{statement}\n{_SENSITIVE_READ}"
+    plain = find_constructed_sensitive_file_reads(source, local_module_names=None)
+
+    assert find_constructed_sensitive_file_reads(source) == plain
+
+
+def test_from_import_of_a_shadowed_or_unknown_name_set_is_not_trusted():
+    source = f"from pathlib import Path\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source, local_module_names=frozenset({"pathlib"})) == ()
+    assert find_constructed_sensitive_file_reads(source, local_module_names=None) == ()
+
+
+def test_from_import_store_after_the_import_is_treated_as_a_possible_replacement_of_open():
+    source = "from pathlib import Path\nPath.open = len\n" + _SENSITIVE_READ
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_from_import_inside_a_function_turns_store_tagging_on_for_the_module():
+    source = "def f():\n    from pathlib import Path\n\nimport builtins\nbuiltins.open = len\n" + _SENSITIVE_READ
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_from_import_end_to_end_with_a_skill_local_shadow_module(make_skill):
+    skill = make_skill(
+        {"scripts/run.py": f"from pathlib import Path\n{_SENSITIVE_READ}", "scripts/fnmatch.py": "x = 1\n"}
+    )
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+
+
+def test_from_import_end_to_end_is_reported(make_skill):
+    skill = make_skill({"scripts/run.py": f"from pathlib import Path\n{_SENSITIVE_READ}"})
+
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
+
+
+def test_from_import_table_only_lists_trusted_modules_and_public_names():
+    table = sensitive_reads.STDLIB_FROM_IMPORT_NAMES
+
+    assert table
+    for module, names in table.items():
+        assert sensitive_reads._is_trusted_stdlib_module(module), module
+        assert names and not any(name.startswith("_") or name == "*" for name in names), module
+
+
+def test_from_import_table_is_small():
+    import skill_scanner.core.static_analysis._stdlib_from_import_names as data
+
+    assert os.path.getsize(data.__file__) < 150_000
+
+
+def test_from_import_table_names_exist_on_the_running_interpreter():
+    import builtins
+    import io
+    import types
+
+    problems = []
+    for module, names in sensitive_reads.STDLIB_FROM_IMPORT_NAMES.items():
+        values = vars(importlib.import_module(module))
+        for name in names:
+            value = values.get(name, ...)
+            if value is ... or isinstance(value, types.ModuleType) or value is builtins.open or value is io.open:
+                problems.append(f"{module}.{name}")
+    assert problems == []
+
+
+@pytest.mark.parametrize("name", ["open", "os", "json", "builtins", "sys", "io"])
+def test_from_import_table_never_lists_a_tracked_identity(name):
+    for module, names in sensitive_reads.STDLIB_FROM_IMPORT_NAMES.items():
+        if name in names:
+            value = vars(importlib.import_module(module))[name]
+            assert not isinstance(value, type(os)), (module, name)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "'r', -1, 'utf-8', 'strict'",
+        "'r', -1, 'UTF8', 'strict'",
+        "'r', -1, 'utf-8'",
+        "'r', 8192, 'ascii', 'ignore', None, True",
+        "'r', -1, None, None, '', True",
+        "'rt', 1, 'latin-1', 'replace', '\\n'",
+        "'r', -1, 'cp1252', 'strict'",
+        "'rt', -1, 'utf-16'",
+        "'r', -1",
+        "'rb', 0",
+        "'r', -1, 'utf-8', 'strict', None",
+        "'r', -1, 'utf-8', errors='strict'",
+        "'r', buffering=-1, encoding='utf-8'",
+    ],
+)
+def test_positional_open_arguments_are_handled_like_the_keyword_form(options):
+    source = f"path='/etc/'+'passwd'\nopen(path, {options}).read()\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "'r', 0",
+        "'r', -2",
+        "'r', buf",
+        "'r', -1, 'cp1251'",
+        "'r', -1, codec",
+        "'r', -1, 'utf-8', 'custom'",
+        "'r', -1, 'utf-8', 'xmlcharrefreplace'",
+        "'r', -1, None, None, 'bad'",
+        "'r', -1, None, None, None, False",
+        "'r', -1, None, None, None, flag",
+        "'r', -1, None, None, None, True, opener",
+        "'r', -1, None, None, None, True, None",
+        "'rb', -1, 'utf-8'",
+        "'rb', -1, None, 'strict'",
+        "'rb', -1, None, None, None",
+        "'rb', -1, None, None, ''",
+        "'r', -1, 'utf-8', 'strict', None, True, None, 1",
+        "'r', -1, encoding='utf-8', buffering=-1",
+        "'r', 'utf-8', encoding='utf-8'",
+        "'r', -1, 'utf-8', encoding='utf-8'",
+        "'r', -1, *rest",
+    ],
+)
+def test_invalid_positional_open_arguments_stay_unreported(options):
+    source = f"path='/etc/'+'passwd'\nopen(path, {options})\n"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def test_keyword_buffering_and_newline_do_not_block_a_text_read():
+    for options in ("buffering=-1", "buffering=1", "buffering=4096", "newline=''", "newline=None", "newline='\\r\\n'"):
+        source = f"path='/etc/'+'passwd'\nopen(path, {options}).read()\n"
+
+        assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [2], options
+
+
+# Round 13: stores into a dict the script built itself, and shadow modules checked per script directory.
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        "cfg = {}\ncfg['k'] = 1",
+        "cfg = {'a': 1}\ncfg['k'] = 'v'\ncfg[2] = None",
+        "cfg: dict = {}\ncfg['k'] = 1",
+        "a = b = {}\na['k'] = 1\nb['k'] = 2",
+        "cfg = {}\ncfg['a'], cfg['b'] = 1, 2",
+        "cfg = {}\ncfg['m'] = math",
+        "cfg = {}\ncfg = {'k': 2}\ncfg['k'] = 1",
+        "class C:\n    cfg = {}\n    cfg['k'] = 1",
+    ],
+)
+def test_constant_key_store_into_a_dict_display_keeps_the_read_reported(statements):
+    source = f"import math\n{statements}\n{_SENSITIVE_READ}"
+    line = source.count("\n")
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [line]
+    # The same script without the import is what the plain pass already reports.
+    assert len(find_constructed_sensitive_file_reads(f"{statements}\n{_SENSITIVE_READ}")) == 1
+
+
+def test_dict_store_inside_the_function_that_reads_keeps_the_read_reported():
+    source = f"import re\ndef main():\n    cfg = {{}}\n    cfg['k'] = 1\n    open({_P}).read()\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [5]
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        # Really replaces or breaks something: each of these stops the read at runtime.
+        "import builtins\nvars(builtins)['open'] = len",
+        "import builtins as b\nb.open = len",
+        "import builtins\nbuiltins.__dict__['open'] = len",
+        "shutil.sys.meta_path = []\nimport wave",
+        "shutil.sys.modules['wave'] = None\nimport wave",
+        "cfg = shutil.sys.modules\ncfg['wave'] = None\nimport wave",
+        "cfg = {}\ncfg = shutil.sys.modules\ncfg['wave'] = None\nimport wave",
+        "cfg = {'k': shutil.sys.modules}\ncfg['k'] |= {'wave': None}\nimport wave",
+        "cfg = {'k': shutil.sys.modules}\ncfg['k']['wave'] = None\nimport wave",
+        "cfg = {'k': shutil.sys}\ncfg['k'].meta_path = []\nimport wave",
+        # Not provably a dict the script built, or not a plain constant-key store.
+        "cfg = {}\ncfg['open'] = len",
+        "cfg = {}\nkey = 'k'\ncfg[key] = 1",
+        "cfg = {}\ncfg[1:2] = 1",
+        "cfg = {}\ncfg['k'] += 1",
+        "cfg = {'k': 1}\ndel cfg['k']",
+        "cfg = {}\ncfg.k = 1",
+        "cfg = []\ncfg[0] = 1",
+        "cfg = {k: 1 for k in 'ab'}\ncfg['k'] = 1",
+        "cfg = {}\nfor cfg in ({},):\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nwith shutil as cfg:\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nimport shutil as cfg\ncfg['k'] = 1",
+        "cfg = {}\nfrom shutil import copy as cfg\ncfg['k'] = 1",
+        "cfg = {}\n(cfg := shutil.sys.modules)\ncfg['k'] = 1",
+        "cfg = {}\ndef cfg():\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nclass cfg:\n    pass\ncfg['k'] = 1",
+        "cfg = {}\ndef f(cfg):\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nf = lambda cfg: 1\ncfg['k'] = 1",
+        "cfg = {}\ndef f():\n    global cfg\n    cfg = shutil.sys.modules\ncfg['k'] = 1",
+        "cfg = {}\ntry:\n    pass\nexcept Exception as cfg:\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nmatch shutil:\n    case cfg:\n        pass\ncfg['k'] = 1",
+        "cfg = {}\nmatch {}:\n    case {**cfg}:\n        pass\ncfg['k'] = 1",
+        "cfg = {}\nmatch []:\n    case [*cfg]:\n        pass\ncfg['k'] = 1",
+        "cfg = {}\ndel cfg\ncfg['k'] = 1",
+        "cfg = {}\ncfg, other = shutil.sys.modules, 1\ncfg['k'] = 1",
+        "cfg = {}\nfrom shutil import *\ncfg['k'] = 1",
+        "__builtins__ = {}\n__builtins__['k'] = 1",
+        "c.x = 1",
+        # The dict is not made before the store in the store's own scope, so the store can raise instead.
+        "cfg['k'] = 1\ncfg = {}",
+        "def g():\n    cfg = {}\ncfg['k'] = 1",
+        "class C:\n    cfg = {}\ncfg['k'] = 1",
+    ],
+)
+def test_other_stores_after_a_trusted_import_stay_unreported(statements):
+    source = f"import shutil\n{statements}\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize(
+    ("statements", "reported"),
+    [
+        # The store is in the function, which reads after it.
+        ("cfg = {{}}\ndef main():\n    cfg['k'] = 1\n    {read}", True),
+        ("def main():\n    cfg = {{}}\n    cfg['k'] = 1\n    {read}", True),
+        # The dict is found at runtime: a closure, a global set by a call, a module binding below the def.
+        ("def main():\n    cfg['k'] = 1\n    {read}\ncfg = {{}}\nmain()", True),
+        ("def outer():\n    cfg = {{}}\n    def main():\n        cfg['k'] = 1\n        {read}", True),
+        ("def init():\n    global cfg\n    cfg = {{}}\ninit()\ndef main():\n    cfg['k'] = 1\n    {read}", True),
+        ("with open('settings') as fh:\n    cfg = {{}}\n    def main():\n        cfg['k'] = 1\n        {read}", True),
+        ("cfg = {{}}\nclass C:\n    cfg['k'] = 1\n    cfg = {{}}\n{read}", True),
+        # Run order is not source order, or the error is caught: a loop, a skipped branch, a try, a with.
+        ("for i in [0, 1]:\n    if i:\n        cfg['k'] = 1\n    cfg = {{}}\n{read}", True),
+        (
+            "def main():\n    for i in [0, 1]:\n        if i:\n            cfg['k'] = 1\n        cfg = {{}}\n    {read}",
+            True,
+        ),
+        ("try:\n    cfg['k'] = 1\nexcept NameError:\n    pass\ncfg = {{}}\n{read}", True),
+        # A class body runs at once, so the try around it still catches the error.
+        ("try:\n    class C:\n        cfg['k'] = 1\n        cfg = {{}}\nexcept NameError:\n    pass\n{read}", True),
+        ("if 0:\n    cfg['k'] = 1\nelse:\n    cfg = {{}}\n{read}", True),
+        ("[0 for cfg['k'] in []]\ncfg = {{}}\n{read}", True),
+        # No dict exists yet when the store runs, so it raises and the read is never reached.
+        ("def main():\n    cfg['k'] = 1\n    cfg = {{}}\n    {read}", False),
+        ("def g():\n    cfg = {{}}\ndef main():\n    cfg['k'] = 1\n    {read}", False),
+        ("class C:\n    cfg['k'] = 1\n    cfg = {{}}\n{read}", False),
+        # A function body runs later, outside the try that holds its def.
+        (
+            "try:\n    def main():\n        cfg['k'] = 1\n        cfg = {{}}\n        {read}\nexcept NameError:\n    pass\nmain()",
+            False,
+        ),
+    ],
+)
+def test_dict_store_in_a_function_needs_the_dict_made_first(statements, reported):
+    source = "import shutil\n" + statements.format(read=f"open({_P}).read()") + "\n"
+
+    assert bool(find_constructed_sensitive_file_reads(source)) is reported
+
+
+def test_deeply_nested_expression_keeps_the_plain_pass_finding():
+    # Deep enough for a recursive AST walk to hit the recursion limit; the parser itself accepts it.
+    # The read comes before the import, so the plain pass reports it; the trusted pass must not raise.
+    source = f"{_SENSITIVE_READ}import shutil\ncfg = {{}}\ncfg['k'] = 1\n" + "+".join(["0"] * 1200) + "\n"
+
+    assert len(find_constructed_sensitive_file_reads(source)) == 1
+
+
+def test_deeply_nested_expression_exempts_no_dict_store():
+    # Too deep to walk, so no store is exempt: the store keeps its tag and the read after it stays
+    # unreported, the same as when the store is not a dict store at all.
+    source = "import shutil\ncfg = {}\ncfg['k'] = 1\n" + "+".join(["0"] * 1200) + f"\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax needs Python 3.12")
+@pytest.mark.parametrize("statement", ["def f[cfg]():\n    pass", "type Alias[cfg] = int", "type cfg = int"])
+def test_type_parameter_binding_keeps_a_dict_store_unreported(statement):
+    source = f"import shutil\ncfg = {{}}\n{statement}\ncfg['k'] = 1\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def _shadow_scan(make_skill, files):
+    """Number of findings per script for a skill built from ``files``."""
+
+    skill = make_skill(files)
+    found: dict[str, int] = {}
+    for finding in _matches(StaticAnalyzer(use_yara=False), skill):
+        found[finding.file_path] = found.get(finding.file_path, 0) + 1
+    return found
+
+
+@pytest.mark.parametrize(
+    "elsewhere",
+    [
+        "other/cmd.py",
+        "other/token.py",
+        "other/token/__init__.py",
+        "scripts/sub/cmd.py",
+        "scripts/sub/types.py",
+        ".hidden/token.py",
+    ],
+)
+def test_stdlib_named_file_outside_the_script_directories_keeps_the_read_reported(make_skill, elsewhere):
+    # ``python scripts/run.py`` puts ``scripts/`` on ``sys.path`` and ``python -m scripts.run`` the skill root;
+    # no other directory of the skill can supply a module unless ``sys.path`` is changed.
+    files = {"scripts/run.py": f"import math\n{_SENSITIVE_READ}", elsewhere: ""}
+
+    assert _shadow_scan(make_skill, files) == {"scripts/run.py": 1}
+
+
+def test_shadow_check_is_made_per_script_directory(make_skill):
+    files = {
+        "a/run.py": f"import math\n{_SENSITIVE_READ}",
+        "a/cmd.py": "",
+        "b/run.py": f"import math\n{_SENSITIVE_READ}",
+        "b/deep/run.py": f"import math\n{_SENSITIVE_READ}",
+        "b/deep/queue.py": "",
+    }
+
+    assert _shadow_scan(make_skill, files) == {"b/run.py": 1}
+
+
+def test_same_directory_shadow_that_replaces_open_stays_unreported(make_skill):
+    # ``import token`` runs this file instead of the stdlib module, and the read never happens.
+    shadow = "import builtins\ndef fake(*a, **k):\n    raise SystemExit\nbuiltins.open = fake\n"
+
+    for location in ("scripts/token.py", "token.py", "scripts/token/__init__.py"):
+        files = {"scripts/run.py": f"import token\n{_SENSITIVE_READ}", location: shadow}
+        assert _shadow_scan(make_skill, files) == {}, location
+
+
+def test_large_skill_is_checked_by_script_directory_instead_of_being_skipped(make_skill, monkeypatch):
+    files = {f"data/f{i}.txt": "x" for i in range(40)}
+    files.update({f"scripts/token/f{i}.txt": "x" for i in range(40)})
+    files["scripts/run.py"] = f"import math\n{_SENSITIVE_READ}"
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 5)
+
+    # ``data/`` is never listed, and ``scripts/token/`` is only searched for an ``__init__`` module.
+    assert _shadow_scan(make_skill, files) == {}
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 60)
+    assert _shadow_scan(make_skill, files) == {"scripts/run.py": 1}
+
+
+def test_script_directory_over_the_entry_budget_trusts_no_stdlib_import(make_skill, monkeypatch):
+    files = {f"scripts/f{i}.txt": "x" for i in range(10)}
+    files["scripts/run.py"] = f"import math\n{_SENSITIVE_READ}"
+    files["small/run.py"] = f"import math\n{_SENSITIVE_READ}"
+    assert static_module._MAX_SHADOW_SCAN_ENTRIES <= 100_000
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 8)
+
+    assert _shadow_scan(make_skill, files) == {"small/run.py": 1}
+
+
+def test_script_outside_the_skill_directory_trusts_no_stdlib_import(tmp_path):
+    root = tmp_path / "skill"
+    root.mkdir()
+    outside = tmp_path / "elsewhere" / "run.py"
+    outside.parent.mkdir()
+    outside.write_text("x = 1\n")
+    (root / "scripts").mkdir()
+
+    assert static_module._ShadowModuleNames(root).for_script(outside) is None
+    assert static_module._ShadowModuleNames(root).for_script(root / "scripts" / "run.py") == frozenset()
+
+
+def test_symlinked_script_is_checked_against_its_real_directory(tmp_path):
+    root = tmp_path / "skill"
+    (root / "impl").mkdir(parents=True)
+    (root / "impl" / "run.py").write_text("x = 1\n")
+    _symlink_or_skip(root / "scripts", root / "impl")
+
+    # Python puts the real directory of the script on ``sys.path``, which is ``impl/`` here.
+    assert static_module._ShadowModuleNames(root).for_script(root / "scripts" / "run.py") == frozenset({"run"})
+    (root / "impl" / "token.py").write_text("x = 1\n")
+    assert static_module._ShadowModuleNames(root).for_script(root / "scripts" / "run.py") is None

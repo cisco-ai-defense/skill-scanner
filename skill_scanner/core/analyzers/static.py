@@ -72,7 +72,10 @@ from ...core.rules.yara_behavior_context import classify_yara_behavior_context
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
 from ...core.static_analysis.comment_stripping import comment_stripped_lines
-from ...core.static_analysis.python_sensitive_file_reads import find_constructed_sensitive_file_reads
+from ...core.static_analysis.python_sensitive_file_reads import (
+    ALL_STDLIB_MODULE_NAMES_LOWER,
+    find_constructed_sensitive_file_reads,
+)
 from ...core.static_analysis.python_shell_semantics import (
     PythonShellLiteralCandidate,
     find_python_shell_candidates,
@@ -1860,6 +1863,128 @@ class _DecodedScalar(NamedTuple):
     written: bool  # the source spells the text out on that one line
 
 
+_MAX_SHADOW_SCAN_ENTRIES = 50_000
+# ``importlib.machinery.all_suffixes()`` on Linux, macOS and Windows, plus ``.pyw``: multi-part forms such as
+# ``.cpython-312-x86_64-linux-gnu.so``, ``.abi3.so`` and ``.cp312-win_amd64.pyd`` all end in one of these.
+_IMPORTABLE_MODULE_SUFFIXES = (".py", ".pyw", ".pyc", ".so", ".pyd")
+
+
+def _shadow_stem(name: str) -> str | None:
+    """The lower-case importable module name of a file name, or ``None`` if Python could not import the file."""
+
+    lowered = name.lower()
+    stem = lowered.split(".", 1)[0]
+    return stem if stem and lowered.endswith(_IMPORTABLE_MODULE_SUFFIXES) else None
+
+
+class _ShadowBudgetError(Exception):
+    """The script directories hold more entries than the shadow check is willing to list."""
+
+
+class _ShadowModuleNames:
+    """Per scan: which skill files could be imported in place of a standard-library module by a given script.
+
+    Python only finds a skill file by a top-level name when its directory is on ``sys.path``. For a script run
+    as ``python path/run.py`` that is the script's own directory; for ``python -m pkg.run``, or when another
+    file imports the script as part of a package, it is a parent directory. So only the script's directory and
+    its parents up to the skill root are listed, each once per scan and without recursion. Any other directory
+    of the skill needs a ``sys.path`` or ``PYTHONPATH`` change, which the scan cannot see; the existing
+    ``json``/``os`` trust has the same exposure, as it has for modules outside the skill.
+
+    In a listed directory a file counts when its name ends in an importable suffix (``token.py``, ``token.pyc``,
+    ``token.cpython-312-x86_64-linux-gnu.so``, ``token.abi3.so``, ``token.pyd``); its module name is the part
+    before the first ``.``. A subdirectory named like a standard-library module counts when it holds an
+    ``__init__`` module (a regular stdlib module wins over a namespace directory), which is checked with one
+    listing that stops at the first ``__init__`` module and is cached by real path. The skill root itself
+    counts when it holds one. Names are compared in lower case, so case-insensitive file systems are covered.
+
+    A trusted stdlib module imports other stdlib modules itself (``base64`` imports ``struct``), and those
+    imports can be shadowed too. Which ones run depends on the Python version, the platform and the build, so
+    there is no fixed list to compare against: when a listed directory holds an importable entry named like
+    any standard-library module, the answer for the script is ``None`` and the caller trusts none of its stdlib
+    imports. ``None`` is also the answer when a directory cannot be listed or holds more than
+    ``_MAX_SHADOW_SCAN_ENTRIES`` entries, when the ``__init__`` searches of one scan have read that many
+    entries between them, or when the real path of the script is not under the skill root.
+    """
+
+    def __init__(self, skill_directory: str | os.PathLike[str]) -> None:
+        self._root = os.path.realpath(skill_directory)
+        self._probed = 0
+        self._names_by_directory: dict[str, frozenset[str] | None] = {}
+        self._package_by_real_path: dict[str, bool] = {}
+
+    def for_script(self, script_path: str | os.PathLike[str]) -> frozenset[str] | None:
+        """Module names the script's directories supply, or ``None`` when its stdlib imports cannot be trusted."""
+
+        # Python puts the real directory of the script on ``sys.path``, so symlinks are resolved first.
+        chain = [os.path.dirname(os.path.realpath(script_path))]
+        while chain[-1] != self._root:
+            parent = os.path.dirname(chain[-1])
+            if parent == chain[-1]:
+                return None
+            chain.append(parent)
+        names: set[str] = set()
+        for directory in chain:
+            listed = self._names_in(directory)
+            if listed is None:
+                return None
+            names.update(listed)
+        return frozenset(names)
+
+    def _names_in(self, directory: str) -> frozenset[str] | None:
+        if directory not in self._names_by_directory:
+            try:
+                self._names_by_directory[directory] = self._list(directory)
+            except (OSError, _ShadowBudgetError):
+                self._names_by_directory[directory] = None
+        return self._names_by_directory[directory]
+
+    def _list(self, directory: str) -> frozenset[str] | None:
+        names: set[str] = set()
+        holds_init = False
+        with os.scandir(directory) as listing:
+            for seen, entry in enumerate(listing, start=1):
+                if seen > _MAX_SHADOW_SCAN_ENTRIES:
+                    raise _ShadowBudgetError
+                lowered = entry.name.lower()
+                if entry.is_dir():
+                    if lowered in ALL_STDLIB_MODULE_NAMES_LOWER and self._holds_init_module(entry.path):
+                        return None
+                    continue
+                stem = _shadow_stem(entry.name)
+                if stem in ALL_STDLIB_MODULE_NAMES_LOWER:
+                    return None
+                if stem == "__init__":
+                    holds_init = True
+                if stem:
+                    names.add(stem)
+        if holds_init and directory == self._root:
+            # The parent of the skill root may be on ``sys.path``, which makes the root an importable package.
+            root_name = os.path.basename(directory).lower()
+            if root_name in ALL_STDLIB_MODULE_NAMES_LOWER:
+                return None
+            names.add(root_name)
+        return frozenset(names)
+
+    def _holds_init_module(self, path: str) -> bool:
+        real_path = os.path.realpath(path)
+        known = self._package_by_real_path.get(real_path)
+        if known is not None:
+            return known
+        found = False
+        with os.scandir(path) as listing:
+            for entry in listing:
+                self._probed += 1
+                if self._probed > _MAX_SHADOW_SCAN_ENTRIES:
+                    raise _ShadowBudgetError
+                # Python needs an ``__init__`` file (a symlink to one counts); a directory of that name does not do.
+                if _shadow_stem(entry.name) == "__init__" and entry.is_file():
+                    found = True
+                    break
+        self._package_by_real_path[real_path] = found
+        return found
+
+
 def _frontmatter_text_view(skill: Skill) -> str | None:
     """Return SKILL.md's frontmatter text: every value and comment except ``allowed-tools``.
 
@@ -2537,6 +2662,7 @@ class StaticAnalyzer(BaseAnalyzer):
         """Scan all script files (Python, Bash) for vulnerabilities."""
         findings = []
         skip_in_docs = set(self.policy.rule_scoping.skip_in_docs)
+        shadow_modules = _ShadowModuleNames(skill.directory)
 
         for skill_file in skill.files:
             if skill_file.file_type not in ("python", "bash", "javascript", "typescript"):
@@ -2655,6 +2781,7 @@ class StaticAnalyzer(BaseAnalyzer):
                         sensitive_file_candidates = find_constructed_sensitive_file_reads(
                             content,
                             skill_file.relative_path,
+                            local_module_names=shadow_modules.for_script(skill_file.path),
                         )
                     regex_match_lines = {match.get("line_number") for match in matches}
                     for path_candidate in sensitive_file_candidates:
