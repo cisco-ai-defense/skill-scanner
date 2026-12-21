@@ -5,10 +5,9 @@
   category: command_injection
   severity: CRITICAL
   patterns:
-    # Method calls such as ``compiler.eval(`` and definitions ``def eval(`` are not the builtin.
-    - "(?<!['\\\"])(?<!\\.)(?<!def )\\beval\\s*\\("
-    # ...but eval reached through a global object is still the builtin.
-    - "(?<!['\\\"])\\b(?:builtins|__builtins__|globalThis|window|global)\\.eval\\s*\\("
+    # Bare eval( and eval reached through any receiver, such as JS self.eval( or an alias w.eval(.
+    # In Python files, method calls and definitions named eval are dropped by the static analyzer.
+    - "(?<!['\\\"])\\beval\\s*\\("
     - "(?<!['\\\"\\.])\\bexec\\s*\\("
     - "\\b__import__\\s*\\(\\s*(?:input\\s*\\(|request\\.|os\\.environ|sys\\.argv|argv|args\\[|user_)"
     - "(?<!re\\.)(?<!['\\\"])(?<!\\.)\\bcompile\\s*\\("  # compile() but not re.compile() or method calls

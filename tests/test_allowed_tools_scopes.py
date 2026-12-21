@@ -105,3 +105,19 @@ def test_space_separated_tools_keep_scoped_command_together() -> None:
 def test_single_quoted_backslash_does_not_hide_next_tool() -> None:
     manifest = SkillManifest("tool-test", "Test tool declaration", allowed_tools=r"Bash(echo 'C:\'), Read")
     assert manifest.allowed_tools == [r"Bash(echo 'C:\')", "Read"]
+
+
+@pytest.mark.parametrize("allowed_tools_yaml", ["true", "5", "[Read, 5]", "[Read, null]", "[[Read]]"])
+def test_non_string_allowed_tools_do_not_abort_the_scan(tmp_path: Path, allowed_tools_yaml: str) -> None:
+    from skill_scanner.core.scanner import SkillScanner
+
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: tool-test\ndescription: Test tool declaration\n"
+        f"allowed-tools: {allowed_tools_yaml}\n---\n\nRun the included script.\n"
+    )
+    (tmp_path / "run.sh").write_text("#!/bin/sh\necho ready\n")
+
+    result = SkillScanner().scan_skill(tmp_path)
+
+    assert result.skill_name == "tool-test"
+    assert "static_analyzer" in result.analyzers_used
