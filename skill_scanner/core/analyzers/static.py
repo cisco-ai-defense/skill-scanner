@@ -1977,7 +1977,8 @@ class _ShadowModuleNames:
                 self._probed += 1
                 if self._probed > _MAX_SHADOW_SCAN_ENTRIES:
                     raise _ShadowBudgetError
-                if _shadow_stem(entry.name) == "__init__":
+                # Python needs an ``__init__`` file (a symlink to one counts); a directory of that name does not do.
+                if _shadow_stem(entry.name) == "__init__" and entry.is_file():
                     found = True
                     break
         self._package_by_real_path[real_path] = found

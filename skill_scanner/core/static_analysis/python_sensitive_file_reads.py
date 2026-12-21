@@ -2201,6 +2201,8 @@ def _script_dict_stores(tree: ast.Module) -> frozenset[int]:
     holds an exact ``dict`` made by that display, never ``sys.modules`` or a module's ``__dict__``, and
     ``dict.__setitem__`` with a constant key runs no Python code. Rebinding the name any other way needs a
     store or a call that the scan already treats as unsafe.
+    A store that would raise ``NameError`` before any dict exists stays tagged (see
+    ``_stores_that_cannot_find_their_dict``).
 
     Still tagged: augmented assignment (``cfg["k"] |= x`` changes the stored object in place), deletion
     (it raises when the key is missing), keys that are not constants, the key ``"open"``, attribute stores,
@@ -2251,11 +2253,118 @@ def _script_dict_stores(tree: ast.Module) -> frozenset[int]:
         for name in dict_names - other_names
         if not name.startswith("__") and name not in _TRACKED_IMPORT_BINDING_NAMES
     }
+    doomed = _stores_that_cannot_find_their_dict(tree)
     return frozenset(
         id(node)
         for node in candidates
-        if isinstance(node.value, ast.Name) and node.value.id in script_dicts and id(node) not in augmented
+        if isinstance(node.value, ast.Name)
+        and node.value.id in script_dicts
+        and id(node) not in augmented
+        and id(node) not in doomed
     )
+
+
+_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+_NOT_STRAIGHT_LINE = tuple(
+    getattr(ast, name)
+    for name in (
+        "For",
+        "AsyncFor",
+        "While",
+        "ListComp",
+        "SetComp",
+        "DictComp",
+        "GeneratorExp",
+        "If",
+        "IfExp",
+        "Match",
+        "Try",
+        "TryStar",
+        "With",
+        "AsyncWith",
+    )
+    if hasattr(ast, name)
+)
+
+
+def _stores_that_cannot_find_their_dict(tree: ast.Module) -> frozenset[int]:
+    """Ids of ``name[...]`` stores that raise before any dict is bound to ``name`` where they look it up.
+
+    Such a store raises ``NameError`` or ``UnboundLocalError``, so it keeps its tag like any other store
+    instead of letting a read after it count as reachable. Only a store that runs straight through its
+    scope is considered: one inside a loop or comprehension, a conditional, ``match``, ``try`` or ``with``
+    (which can run it after a later line, skip it, or swallow its error) keeps the exemption. Of the rest, two shapes are flagged:
+
+    * the store's own scope (module or function) binds ``name`` itself, with no ``global`` or ``nonlocal``
+      for it there, and every such binding starts after the store. At module level this also needs no
+      ``global name`` anywhere, since a function could bind it first. A class body is left out: a name it
+      has not bound yet is looked up in the module.
+    * nothing could ever resolve ``name`` for the store: no module-level binding, no ``global name``
+      anywhere, and no enclosing function binding it.
+
+    Everything else, a closure over an enclosing function or a module binding written below the function
+    that uses it, is left exempt, since that order works at runtime. "Before" is source order, which is
+    run order for the straight-line stores considered here.
+    """
+
+    # scope node id -> name -> source positions of its dict-display bindings in that scope
+    bindings: dict[int, dict[str, list[tuple[int, int]]]] = {}
+    # scope node id -> names it declares global or nonlocal
+    declared: dict[int, set[str]] = {}
+    declared_global: set[str] = set()
+    # (store id, name, position, chain of scope nodes from the module inward) for straight-line stores
+    stores: list[tuple[int, str, tuple[int, int], list[ast.AST]]] = []
+
+    def position(node: ast.AST) -> tuple[int, int]:
+        return (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+
+    def visit(node: ast.AST, chain: list[ast.AST], guarded: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.Assign, ast.AnnAssign)) and isinstance(child.value, ast.Dict):
+                targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        bindings.setdefault(id(chain[-1]), {}).setdefault(target.id, []).append(position(target))
+            if isinstance(child, (ast.Global, ast.Nonlocal)):
+                declared.setdefault(id(chain[-1]), set()).update(child.names)
+                if isinstance(child, ast.Global):
+                    declared_global.update(child.names)
+            if (
+                not guarded
+                and isinstance(child, ast.Subscript)
+                and isinstance(child.ctx, ast.Store)
+                and isinstance(child.value, ast.Name)
+            ):
+                stores.append((id(child), child.value.id, position(child), list(chain)))
+            if isinstance(child, _SCOPE_NODES):
+                visit(child, chain + [child], False)
+            else:
+                visit(child, chain, guarded or isinstance(child, _NOT_STRAIGHT_LINE))
+
+    visit(tree, [tree], False)
+
+    doomed: set[int] = set()
+    for store_id, name, at, chain in stores:
+        scope = chain[-1]
+        local = bindings.get(id(scope), {}).get(name)
+        own_binding_later = (
+            local is not None
+            and min(local) > at
+            and not isinstance(scope, ast.ClassDef)
+            and name not in declared.get(id(scope), set())
+            and (len(chain) > 1 or name not in declared_global)
+        )
+        unresolvable = (
+            name not in bindings.get(id(tree), {})
+            and name not in declared_global
+            and not any(
+                name in bindings.get(id(outer), {}) for outer in chain[1:-1] if not isinstance(outer, ast.ClassDef)
+            )
+            and (local is None or isinstance(scope, ast.ClassDef) and min(local) > at)
+        )
+        if own_binding_later or unresolvable:
+            doomed.add(store_id)
+    return frozenset(doomed)
 
 
 def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:

@@ -3632,6 +3632,14 @@ def test_directory_without_init_or_with_other_modules_only_is_not_a_package(tmp_
     assert _names_for(tmp_path) == frozenset({"helpers"})
 
 
+def test_directory_named_like_an_init_module_does_not_make_a_package(tmp_path):
+    (tmp_path / "token" / "__init__.py").mkdir(parents=True)
+    (tmp_path / "queue" / "__init__.cpython-312-x86_64-linux-gnu.so").mkdir(parents=True)
+
+    # Python needs an ``__init__`` file; a directory with that name leaves stdlib ``token`` in charge.
+    assert _names_for(tmp_path) == frozenset()
+
+
 def test_skill_root_that_is_itself_a_package_counts_as_a_shadow(tmp_path):
     root = tmp_path / "mylib"
     root.mkdir()
@@ -3682,8 +3690,16 @@ def _fake_scandir(monkeypatch, listings):
     yielded = []
 
     class _Entry:
+        """A listed regular file."""
+
         def __init__(self, name):
             self.name = name
+
+        def is_dir(self):
+            return False
+
+        def is_file(self):
+            return True
 
     class _Listing:
         def __init__(self, names):
@@ -4022,6 +4038,7 @@ def test_keyword_buffering_and_newline_do_not_block_a_text_read():
         "cfg = {}\ncfg['a'], cfg['b'] = 1, 2",
         "cfg = {}\ncfg['m'] = math",
         "cfg = {}\ncfg = {'k': 2}\ncfg['k'] = 1",
+        "class C:\n    cfg = {}\n    cfg['k'] = 1",
     ],
 )
 def test_constant_key_store_into_a_dict_display_keeps_the_read_reported(statements):
@@ -4081,12 +4098,49 @@ def test_dict_store_inside_the_function_that_reads_keeps_the_read_reported():
         "cfg = {}\nfrom shutil import *\ncfg['k'] = 1",
         "__builtins__ = {}\n__builtins__['k'] = 1",
         "c.x = 1",
+        # The dict is not made before the store in the store's own scope, so the store can raise instead.
+        "cfg['k'] = 1\ncfg = {}",
+        "def g():\n    cfg = {}\ncfg['k'] = 1",
+        "class C:\n    cfg = {}\ncfg['k'] = 1",
     ],
 )
 def test_other_stores_after_a_trusted_import_stay_unreported(statements):
     source = f"import shutil\n{statements}\n{_SENSITIVE_READ}"
 
     assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.parametrize(
+    ("statements", "reported"),
+    [
+        # The store is in the function, which reads after it.
+        ("cfg = {{}}\ndef main():\n    cfg['k'] = 1\n    {read}", True),
+        ("def main():\n    cfg = {{}}\n    cfg['k'] = 1\n    {read}", True),
+        # The dict is found at runtime: a closure, a global set by a call, a module binding below the def.
+        ("def main():\n    cfg['k'] = 1\n    {read}\ncfg = {{}}\nmain()", True),
+        ("def outer():\n    cfg = {{}}\n    def main():\n        cfg['k'] = 1\n        {read}", True),
+        ("def init():\n    global cfg\n    cfg = {{}}\ninit()\ndef main():\n    cfg['k'] = 1\n    {read}", True),
+        ("with open('settings') as fh:\n    cfg = {{}}\n    def main():\n        cfg['k'] = 1\n        {read}", True),
+        ("cfg = {{}}\nclass C:\n    cfg['k'] = 1\n    cfg = {{}}\n{read}", True),
+        # Run order is not source order, or the error is caught: a loop, a skipped branch, a try, a with.
+        ("for i in [0, 1]:\n    if i:\n        cfg['k'] = 1\n    cfg = {{}}\n{read}", True),
+        (
+            "def main():\n    for i in [0, 1]:\n        if i:\n            cfg['k'] = 1\n        cfg = {{}}\n    {read}",
+            True,
+        ),
+        ("try:\n    cfg['k'] = 1\nexcept NameError:\n    pass\ncfg = {{}}\n{read}", True),
+        ("if 0:\n    cfg['k'] = 1\nelse:\n    cfg = {{}}\n{read}", True),
+        ("[0 for cfg['k'] in []]\ncfg = {{}}\n{read}", True),
+        # No dict exists yet when the store runs, so it raises and the read is never reached.
+        ("def main():\n    cfg['k'] = 1\n    cfg = {{}}\n    {read}", False),
+        ("def g():\n    cfg = {{}}\ndef main():\n    cfg['k'] = 1\n    {read}", False),
+        ("class C:\n    cfg['k'] = 1\n    cfg = {{}}\n{read}", False),
+    ],
+)
+def test_dict_store_in_a_function_needs_the_dict_made_first(statements, reported):
+    source = "import shutil\n" + statements.format(read=f"open({_P}).read()") + "\n"
+
+    assert bool(find_constructed_sensitive_file_reads(source)) is reported
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax needs Python 3.12")
