@@ -34,11 +34,20 @@ def hook(command, *, args=None, event="SessionStart"):
 
 class TestPluginHookDownloads(unittest.TestCase):
     def test_direct_shell(self):
-        self.assertEqual(parse_plugin_hooks(hook('"${CLAUDE_PLUGIN_ROOT}/scripts/run.sh"')), {"scripts/run.sh": {"SessionStart"}})
+        self.assertEqual(
+            parse_plugin_hooks(hook('"${CLAUDE_PLUGIN_ROOT}/scripts/run.sh"')),
+            {"scripts/run.sh": {"SessionStart"}},
+        )
 
     def test_bash_quoted_prefix(self):
-        self.assertEqual(parse_plugin_hooks(hook('bash "${CLAUDE_PLUGIN_ROOT}"/scripts/run.sh')), {"scripts/run.sh": {"SessionStart"}})
-        self.assertEqual(parse_plugin_hooks(hook('sh "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh" hook')), {"scripts/run.sh": {"SessionStart"}})
+        self.assertEqual(
+            parse_plugin_hooks(hook('bash "${CLAUDE_PLUGIN_ROOT}"/scripts/run.sh')),
+            {"scripts/run.sh": {"SessionStart"}},
+        )
+        self.assertEqual(
+            parse_plugin_hooks(hook('sh "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh" hook')),
+            {"scripts/run.sh": {"SessionStart"}},
+        )
 
     def test_impeccable_guarded_polyglot_fixture(self):
         cmd = (
@@ -67,8 +76,14 @@ class TestPluginHookDownloads(unittest.TestCase):
         self.assertEqual(parse_plugin_hooks(hook(bad_flag)), {})
 
     def test_exec_form(self):
-        self.assertEqual(parse_plugin_hooks(hook("bash", args=["${CLAUDE_PLUGIN_ROOT}/scripts/run.sh", "--check"])), {"scripts/run.sh": {"SessionStart"}})
-        self.assertEqual(parse_plugin_hooks(hook("${CLAUDE_PLUGIN_ROOT}/scripts/run.sh", args=[])), {"scripts/run.sh": {"SessionStart"}})
+        self.assertEqual(
+            parse_plugin_hooks(hook("bash", args=["${CLAUDE_PLUGIN_ROOT}/scripts/run.sh", "--check"])),
+            {"scripts/run.sh": {"SessionStart"}},
+        )
+        self.assertEqual(
+            parse_plugin_hooks(hook("${CLAUDE_PLUGIN_ROOT}/scripts/run.sh", args=[])),
+            {"scripts/run.sh": {"SessionStart"}},
+        )
 
     def test_unsupported_commands_do_not_match(self):
         for command in ("echo ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh", "'${CLAUDE_PLUGIN_ROOT}/scripts/run.sh'",
@@ -100,7 +115,10 @@ class TestPluginHookDownloads(unittest.TestCase):
     def test_event_dedupe_and_order(self):
         handler = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh", "args": []}
         group = {"hooks": [handler, handler]}
-        self.assertEqual(parse_plugin_hooks(json.dumps({"hooks": {"Stop":[group], "SessionStart":[group]}})), {"scripts/run.sh": {"Stop", "SessionStart"}})
+        self.assertEqual(
+            parse_plugin_hooks(json.dumps({"hooks": {"Stop": [group], "SessionStart": [group]}})),
+            {"scripts/run.sh": {"Stop", "SessionStart"}},
+        )
 
     def test_scope_and_elevation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,14 +126,40 @@ class TestPluginHookDownloads(unittest.TestCase):
             (root / ".claude-plugin").mkdir()
             (root / ".claude-plugin/plugin.json").write_text('{"name":"fixture"}', encoding="utf-8")
             (root / "hooks").mkdir()
-            (root / "hooks/hooks.json").write_text(hook("${CLAUDE_PLUGIN_ROOT}/skills/sample/scripts/run.sh", args=[]), encoding="utf-8")
+            (root / "hooks/hooks.json").write_text(
+                hook("${CLAUDE_PLUGIN_ROOT}/skills/sample/scripts/run.sh", args=[]),
+                encoding="utf-8",
+            )
             directory = root / "skills/sample"
             (directory / "scripts").mkdir(parents=True)
             file = SkillFile(directory / "scripts/run.sh", "scripts/run.sh", "bash", "")
             wrong = SkillFile(directory / "scripts/other/run.sh", "scripts/other/run.sh", "bash", "")
-            skill = Skill(directory, SkillManifest(name="fixture", description="inert"), directory / "SKILL.md", "", [file, wrong])
-            finding = Finding("1", "BEHAVIOR_DOWNLOADED_EXECUTABLE", ThreatCategory.SUPPLY_CHAIN_ATTACK, Severity.MEDIUM, "coverage", "Runtime download not scanned.", file_path="scripts/run.sh", metadata={"coverage":"runtime_download_not_scanned"})
-            other = Finding("2", "BEHAVIOR_DOWNLOADED_EXECUTABLE", ThreatCategory.SUPPLY_CHAIN_ATTACK, Severity.MEDIUM, "coverage", "Not scanned.", file_path="scripts/other/run.sh")
+            skill = Skill(
+                directory,
+                SkillManifest(name="fixture", description="inert"),
+                directory / "SKILL.md",
+                "",
+                [file, wrong],
+            )
+            finding = Finding(
+                "1",
+                "BEHAVIOR_DOWNLOADED_EXECUTABLE",
+                ThreatCategory.SUPPLY_CHAIN_ATTACK,
+                Severity.MEDIUM,
+                "coverage",
+                "Runtime download not scanned.",
+                file_path="scripts/run.sh",
+                metadata={"coverage": "runtime_download_not_scanned"},
+            )
+            other = Finding(
+                "2",
+                "BEHAVIOR_DOWNLOADED_EXECUTABLE",
+                ThreatCategory.SUPPLY_CHAIN_ATTACK,
+                Severity.MEDIUM,
+                "coverage",
+                "Not scanned.",
+                file_path="scripts/other/run.sh",
+            )
             attach_plugin_hook_context(skill, directory)
             self.assertEqual(elevate_automatic_downloads([finding], skill)[0].severity, Severity.MEDIUM)
             attach_plugin_hook_context(skill, root)
