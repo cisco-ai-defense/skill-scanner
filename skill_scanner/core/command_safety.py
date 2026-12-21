@@ -26,6 +26,7 @@ that considers:
 """
 
 import logging
+import posixpath
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -280,6 +281,442 @@ _DANGEROUS_ARG_PATTERNS = [
     re.compile(r"\bgit\s+(?:clone|remote\s+add)\s+.*[;&|]"),
 ]
 
+# Normalized absolute prefixes that should never be written to via shell redirection.
+_DANGEROUS_REDIRECT_PREFIXES = (
+    "/etc/",
+    "/private/etc/",
+    "/dev/tcp/",
+    "/dev/udp/",
+    "/boot/",
+    "/sbin/",
+    "/usr/sbin/",
+    "/var/spool/cron/",
+)
+
+_REDIRECT_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>")
+_COMMAND_PREFIX_KEYWORDS = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
+_FD_DUP_RE = re.compile(r"^(?:\d+-?|-)$")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCTAL_DIGITS = frozenset("01234567")
+
+
+def _read_ansi_c_quoted(raw: str, start: int) -> tuple[str, int]:
+    """Read a bash ``$'...'`` string starting right after the opening ``'``."""
+    out: list[str] = []
+    i = start
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "'":
+            return "".join(out), i + 1
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in ("'", '"', "\\"):
+                out.append(nxt)
+                i += 2
+            elif nxt == "x":
+                j = i + 2
+                while j < n and j < i + 4 and raw[j] in _HEX_DIGITS:
+                    j += 1
+                if j > i + 2:
+                    out.append(chr(int(raw[i + 2 : j], 16)))
+                    i = j
+                else:
+                    out.append(nxt)
+                    i += 2
+            elif nxt == "u":
+                j = i + 2
+                while j < n and j < i + 6 and raw[j] in _HEX_DIGITS:
+                    j += 1
+                if j > i + 2:
+                    codepoint = int(raw[i + 2 : j], 16)
+                    if codepoint <= 0x10FFFF:
+                        out.append(chr(codepoint))
+                    i = j
+                else:
+                    out.append(nxt)
+                    i += 2
+            elif nxt == "U":
+                j = i + 2
+                while j < n and j < i + 10 and raw[j] in _HEX_DIGITS:
+                    j += 1
+                if j > i + 2:
+                    codepoint = int(raw[i + 2 : j], 16)
+                    if codepoint <= 0x10FFFF:
+                        out.append(chr(codepoint))
+                    i = j
+                else:
+                    out.append(nxt)
+                    i += 2
+            elif nxt in _OCTAL_DIGITS:
+                j = i + 1
+                while j < n and j < i + 4 and raw[j] in _OCTAL_DIGITS:
+                    j += 1
+                out.append(chr(int(raw[i + 1 : j], 8) & 0xFF))
+                i = j
+            else:
+                out.append(nxt)
+                i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), i
+
+
+def _read_shell_word(raw: str, start: int) -> tuple[str, int]:
+    """Read and unquote one shell word starting at ``start``.
+
+    Tolerates unclosed quotes at end-of-string because YARA ``matched_data``
+    snippets often end before a closing quote.
+    """
+    out: list[str] = []
+    i = start
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch in _REDIRECT_WORD_STOP_CHARS:
+            break
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            part, i = _read_ansi_c_quoted(raw, i + 2)
+            out.append(part)
+            continue
+        if ch == '"' or (ch == "$" and i + 1 < n and raw[i + 1] == '"'):
+            i += 2 if ch == "$" else 1
+            while i < n and raw[i] != '"':
+                if raw[i] == "\\" and i + 1 < n and raw[i + 1] == "\n":
+                    i += 2
+                elif raw[i] == "\\" and i + 2 < n and raw[i + 1] == "\r" and raw[i + 2] == "\n":
+                    i += 3
+                elif raw[i] == "\\" and i + 1 < n and raw[i + 1] in ('"', "\\", "$", "`"):
+                    out.append(raw[i + 1])
+                    i += 2
+                else:
+                    out.append(raw[i])
+                    i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and raw[i] != "'":
+                out.append(raw[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if raw[i + 1] == "\n":
+                i += 2
+            elif raw[i + 1] == "\r" and i + 2 < n and raw[i + 2] == "\n":
+                i += 3
+            else:
+                out.append(raw[i + 1])
+                i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), i
+
+
+def _read_balanced_subshell(raw: str, start: int, *, double_paren: bool) -> tuple[str, int]:
+    """Read inside ``$(...)`` or ``$((...))`` starting right after the opening parens.
+
+    Tolerates unclosed substitutions at end-of-string (for truncated YARA snippets).
+    """
+    in_single = False
+    in_double = False
+    depth = 1
+    i = start
+    n = len(raw)
+
+    while i < n:
+        ch = raw[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            _, i = _read_ansi_c_quoted(raw, i + 2)
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            if double_paren and depth == 1 and i + 1 < n and raw[i + 1] == ")":
+                return raw[start:i], i + 2
+            depth -= 1
+            if depth == 0:
+                return raw[start:i], i + 1
+            i += 1
+            continue
+        i += 1
+
+    return raw[start:n], n
+
+
+def _extract_redirect_targets(raw: str, *, _depth: int = 0) -> list[str]:
+    """Extract unquoted output-redirection target paths from a shell command."""
+    if _depth > 16:
+        return []
+    targets: list[str] = []
+    in_single = False
+    in_double = False
+    in_double_bracket = False
+    at_word_start = True
+    at_command_start = True
+    at_pipeline_start = True
+    i = 0
+    n = len(raw)
+
+    while i < n:
+        ch = raw[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+                if i + 2 < n and raw[i + 2] == "(":
+                    _, i = _read_balanced_subshell(raw, i + 3, double_paren=True)
+                else:
+                    inner, i = _read_balanced_subshell(raw, i + 2, double_paren=False)
+                    targets.extend(_extract_redirect_targets(inner, _depth=_depth + 1))
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "\\" and i + 1 < n:
+            if raw[i + 1] == "\n":
+                i += 2
+            elif raw[i + 1] == "\r" and i + 2 < n and raw[i + 2] == "\n":
+                i += 3
+            else:
+                at_word_start = False
+                at_command_start = False
+                at_pipeline_start = False
+                i += 2
+            continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            _, i = _read_ansi_c_quoted(raw, i + 2)
+            at_word_start = False
+            at_command_start = False
+            at_pipeline_start = False
+            continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+            if i + 2 < n and raw[i + 2] == "(":
+                at_word_start = False
+                at_command_start = False
+                at_pipeline_start = False
+                i += 3
+            else:
+                at_word_start = True
+                at_command_start = True
+                at_pipeline_start = True
+                i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            at_word_start = False
+            at_command_start = False
+            at_pipeline_start = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            at_word_start = False
+            at_command_start = False
+            at_pipeline_start = False
+            i += 1
+            continue
+        if ch in " \t":
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "|":
+            at_word_start = True
+            at_command_start = True
+            if i + 1 < n and raw[i + 1] == "|":
+                at_pipeline_start = True
+                i += 2
+            else:
+                at_pipeline_start = False
+                i += 1
+            continue
+        if ch in "\r\n;&":
+            at_word_start = True
+            at_command_start = True
+            at_pipeline_start = True
+            i += 1
+            continue
+        if ch == "(":
+            at_word_start = True
+            if at_command_start:
+                at_pipeline_start = True
+            i += 1
+            continue
+        if ch == ")":
+            at_word_start = True
+            at_command_start = False
+            at_pipeline_start = False
+            i += 1
+            continue
+        if ch == "#" and at_word_start:
+            newline = raw.find("\n", i)
+            if newline == -1:
+                break
+            i = newline
+            continue
+        if (
+            at_command_start
+            and at_word_start
+            and not in_double_bracket
+            and raw[i : i + 2] == "[["
+            and (i + 2 == n or raw[i + 2] in " \t\r\n")
+        ):
+            in_double_bracket = True
+            at_word_start = True
+            at_command_start = False
+            at_pipeline_start = False
+            i += 2
+            continue
+        if (
+            at_word_start
+            and in_double_bracket
+            and raw[i : i + 2] == "]]"
+            and (i + 2 == n or raw[i + 2] in _REDIRECT_WORD_STOP_CHARS)
+        ):
+            in_double_bracket = False
+            at_word_start = True
+            at_command_start = False
+            at_pipeline_start = False
+            i += 2
+            continue
+        if at_command_start and at_word_start and not in_double_bracket:
+            j = i
+            while j < n and raw[j] not in _REDIRECT_WORD_STOP_CHARS:
+                j += 1
+            word = raw[i:j]
+            if word in _COMMAND_PREFIX_KEYWORDS:
+                at_word_start = True
+                at_pipeline_start = True
+                i = j
+                continue
+            if word == "time" and at_pipeline_start:
+                at_word_start = True
+                i = j
+                k = i
+                while k < n and raw[k] in " \t":
+                    k += 1
+                if raw[k : k + 2] == "-p" and (k + 2 == n or raw[k + 2] in _REDIRECT_WORD_STOP_CHARS):
+                    i = k + 2
+                continue
+            if word == "function":
+                # Skip ``function <name> [()]`` so the following ``{`` or ``(``
+                # starts command position for the function body.
+                k = j
+                while k < n and raw[k] in " \t":
+                    k += 1
+                name_start = k
+                while k < n and raw[k] not in _REDIRECT_WORD_STOP_CHARS:
+                    k += 1
+                if k > name_start:
+                    while k < n and raw[k] in " \t":
+                        k += 1
+                    if raw[k : k + 2] == "()":
+                        k += 2
+                    at_word_start = True
+                    at_pipeline_start = True
+                    i = k
+                    continue
+            k = j
+            while k < n and raw[k] in " \t":
+                k += 1
+            if word and raw[k : k + 2] == "()":
+                # POSIX ``name() { ... }`` or ``name () { ... }`` function declaration.
+                at_word_start = True
+                at_pipeline_start = True
+                i = k + 2
+                continue
+
+        if ch == ">":
+            if in_double_bracket:
+                at_word_start = True
+                i += 1
+                continue
+            i += 1
+            is_fd_dup_op = False
+            if i < n and raw[i] in (">", "|"):
+                i += 1
+            elif i < n and raw[i] == "&":
+                is_fd_dup_op = True
+                i += 1
+
+            while i < n:
+                if raw[i] in " \t":
+                    i += 1
+                elif raw[i] == "\\" and i + 1 < n and raw[i + 1] == "\n":
+                    i += 2
+                elif raw[i] == "\\" and i + 2 < n and raw[i + 1] == "\r" and raw[i + 2] == "\n":
+                    i += 3
+                else:
+                    break
+
+            target, i = _read_shell_word(raw, i)
+            at_word_start = True
+            at_command_start = False
+            at_pipeline_start = False
+            if not target:
+                continue
+            if is_fd_dup_op and _FD_DUP_RE.match(target):
+                continue
+            targets.append(target)
+            continue
+
+        at_word_start = False
+        at_command_start = False
+        at_pipeline_start = False
+        i += 1
+
+    return targets
+
+
+def _is_dangerous_redirect_target(target: str) -> bool:
+    """Return True if a parsed redirect target resolves to a sensitive path."""
+    if not target:
+        return False
+    # Collapse leading multiple slashes because posixpath.normpath preserves
+    # an initial ``//`` per POSIX.
+    collapsed = "/" + target.lstrip("/") if target.startswith("/") else target
+    normalized = posixpath.normpath(collapsed).lower()
+    return any(normalized.startswith(prefix) for prefix in _DANGEROUS_REDIRECT_PREFIXES)
+
 
 @dataclass
 class CommandContext:
@@ -294,6 +731,7 @@ class CommandContext:
     has_background: bool = False
     chained_commands: list[str] = field(default_factory=list)
     pipe_targets: list[str] = field(default_factory=list)
+    redirect_targets: list[str] = field(default_factory=list)
 
 
 def parse_command(raw: str) -> CommandContext:
@@ -308,6 +746,7 @@ def parse_command(raw: str) -> CommandContext:
     # Match a single pipe token and exclude logical OR (||).
     ctx.has_pipeline = bool(re.search(r"(?<!\|)\|(?!\|)", raw))
     ctx.has_redirect = bool(re.search(r"[12]?>", raw))
+    ctx.redirect_targets = _extract_redirect_targets(raw)
     ctx.has_subshell = "$(" in raw or "`" in raw.replace("``", "")
     ctx.has_background = raw.rstrip().endswith("&") and not raw.rstrip().endswith("&&")
 
@@ -378,11 +817,22 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
     base = ctx.base_command.lower()
 
     # Check for dangerous argument patterns (overrides all)
+    raw_lower = ctx.raw_command.lower()
     for pattern in _DANGEROUS_ARG_PATTERNS:
-        if pattern.search(ctx.raw_command):
+        if pattern.search(ctx.raw_command) or pattern.search(raw_lower):
             return CommandVerdict(
                 CommandRisk.DANGEROUS,
                 f"Dangerous argument pattern detected: {pattern.pattern}",
+                False,
+            )
+
+    # Check parsed output-redirection targets (catches quoted, escaped, and
+    # path-normalized writes such as ``echo x > "/etc/SHADOW"``).
+    for target in ctx.redirect_targets:
+        if _is_dangerous_redirect_target(target):
+            return CommandVerdict(
+                CommandRisk.DANGEROUS,
+                f"Dangerous redirect target detected: {target}",
                 False,
             )
 
