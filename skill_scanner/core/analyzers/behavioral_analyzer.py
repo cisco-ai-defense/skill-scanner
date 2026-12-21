@@ -42,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 from markdown_it import MarkdownIt
 
 from ...core.models import Finding, Severity, Skill, ThreatCategory
+from ...core.plugin_hooks import elevate_automatic_downloads
 from ...core.static_analysis.bash_taint_tracker import (
     BashTaintFlow,
     BashTaintType,
@@ -303,6 +304,8 @@ class BehavioralAnalyzer(BaseAnalyzer):
                 findings.extend(self._generate_findings_from_bash_downloads(content, script_file.relative_path))
             except Exception as e:
                 logger.warning("Failed to analyze bash script %s: %s", script_file.relative_path, e)
+
+        findings = elevate_automatic_downloads(findings, skill)
 
         # Analyze code blocks embedded in markdown files
         findings.extend(self._analyze_markdown_code_blocks(skill))
