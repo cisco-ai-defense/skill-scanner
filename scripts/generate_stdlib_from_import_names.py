@@ -184,7 +184,9 @@ def _measure(modules: list[str], work: Path) -> dict[str, set[str]]:
             continue
         if any(run[module] is None for run in runs):
             if module in CURATED or module in CURATED_ALL:
-                raise SystemExit(f"curated module {module} does not import on every interpreter; review CURATED")
+                raise SystemExit(
+                    f"curated module {module} fails to import in at least one measured run; review CURATED"
+                )
             continue
         common = set.intersection(*(set(run[module]["names"]) for run in runs))
         if all(automatic(run[module]["file"]) for run in runs):

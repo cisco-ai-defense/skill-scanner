@@ -4037,6 +4037,8 @@ def test_from_import_table_never_lists_a_tracked_identity(name):
         "'r', 8192, 'ascii', 'ignore', None, True",
         "'r', -1, None, None, '', True",
         "'rt', 1, 'latin-1', 'replace', '\\n'",
+        "'r', -1, 'cp1252', 'strict'",
+        "'rt', -1, 'utf-16'",
         "'r', -1",
         "'rb', 0",
         "'r', -1, 'utf-8', 'strict', None",
