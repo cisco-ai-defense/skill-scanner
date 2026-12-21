@@ -155,11 +155,12 @@ def find_constructed_sensitive_file_reads(
     """Find bounded, positively resolved sensitive-path reads in Python source.
 
     Two passes run. The first treats every import the way the pass always has, so it never loses a
-    finding. When the module has a plain import of a reviewed stdlib module, a second pass trusts
-    those imports and may prove reads the first cannot; its findings are only added.
-    ``local_module_names`` lists names of files and directories shipped with the script (``token.py``,
-    ``logging/``), which can shadow the stdlib module of the same name, so imports of them are never
-    trusted. ``None`` means the names could not be determined, so the second pass is skipped.
+    finding. When the module has an ``import`` or ``from ... import`` of a reviewed stdlib module, a
+    second pass trusts those imports and may prove reads the first cannot; its findings are only added.
+    ``local_module_names`` lists the module names that files and packages next to the script supply
+    (``token.py``, ``logging/__init__.py``), which can shadow the stdlib module of the same name, so
+    imports of them are never trusted. ``None`` means no stdlib import of this script can be trusted (the
+    names could not be determined, or one of them is a stdlib name), so the second pass is skipped.
     """
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_PATH_SOURCE_BYTES:
@@ -1936,8 +1937,9 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
 # when the module has such an import, can only add findings.
 #
 # The top-level list is the intersection of the public names in ``sys.stdlib_module_names`` on 3.11 to 3.14 (the
-# versions pyproject supports), so results do not depend on the interpreter running the scanner. A test fails
-# when a newer interpreter adds a public name that is in none of the lists.
+# versions pyproject supports), so results do not depend on the interpreter running the scanner. Nothing checks
+# the lists for completeness: a stdlib module added by a newer interpreter is simply not trusted until it is
+# added here by hand.
 _STDLIB_TOP_LEVEL_MODULES = frozenset(
     {
         "abc", "antigravity", "argparse", "array", "ast", "atexit", "base64", "bdb", "binascii", "bisect",
@@ -2044,9 +2046,11 @@ _PRIVATE_STDLIB_MODULES = frozenset(
 )  # fmt: skip
 
 # Every standard-library module name that a trusted module could import by itself, lower case: a trusted module's
-# own imports (``base64`` imports ``struct``, ``pathlib`` imports ``fnmatch``) can be shadowed by a file shipped
-# with the skill, so ``find`` callers disable the trusting pass when the skill ships an importable entry with
-# any of these names. Union of the frozen lists above and the running interpreter's own list.
+# own imports (``base64`` imports ``struct``, ``pathlib`` imports ``fnmatch``) can be shadowed by a file next to
+# the script, so the caller disables the trusting pass for a script when a directory that can be on its
+# ``sys.path`` holds an importable entry with any of these names. Union of the frozen lists above and the
+# running interpreter's own list. A trusted module can also try to import a name that is not in the standard
+# library (``zoneinfo`` asks for ``_sysconfigdata_<abi>_<platform>``); those names are not covered.
 ALL_STDLIB_MODULE_NAMES_LOWER = frozenset(
     name.lower()
     for name in (
@@ -2124,8 +2128,10 @@ def _is_trusted_from_import_syntax(node: ast.ImportFrom, local_module_names: fro
     """``from M import a, b as c`` where M is trusted and every name is known to exist on CPython 3.11 to 3.14.
 
     Star imports and relative imports stay untrusted. The name table holds only public attributes that are
-    neither modules nor ``open``, so no imported object is ``builtins``, ``os`` or a built-in ``open``, and
-    no bound name may be one that the scan tracks.
+    neither modules nor the built-in ``open`` object, so no imported object is ``builtins``, ``os`` or a
+    built-in ``open``. It does hold functions that are merely named ``open`` (``wave.open``, ``shelve.open``,
+    ``dbm.open``); importing one under that name is not trusted, because no bound name may be one that the
+    scan tracks.
     """
 
     if node.level != 0 or not node.module or not node.names:
@@ -2167,14 +2173,88 @@ def _store_may_follow_trusted_import(node: ast.AST) -> bool:
     replaces ``open`` without naming ``builtins``. Aliases (``a, b = gzip, 1``, class
     attributes, containers) cannot be tracked completely, so every store or delete
     tagged by ``_mark_stores_after_trusted_stdlib_import`` counts as a possible
-    replacement. Implicit dunder calls (``__class_getitem__`` and similar) are not
-    modelled; ``import builtins`` has the same limit on main.
+    replacement. The one exception is a constant-key store into a dict the script built
+    itself; see ``_script_dict_stores``. Implicit dunder calls (``__class_getitem__`` and
+    similar) are not modelled; ``import builtins`` has the same limit on main.
     """
 
     return (
         isinstance(node, (ast.Attribute, ast.Subscript))
         and isinstance(node.ctx, (ast.Store, ast.Del))
         and getattr(node, _AFTER_TRUSTED_IMPORT_ATTR, False)
+    )
+
+
+# Node fields that bind an identifier without a ``Name`` node: function, class and type-parameter names,
+# parameters, import aliases, ``except ... as``, and match captures.
+_IDENTIFIER_BINDING_FIELDS = ("name", "asname", "arg", "rest")
+
+
+def _script_dict_stores(tree: ast.Module) -> frozenset[int]:
+    """Ids of the ``name[constant] = value`` targets whose ``name`` can only be a dict the script built itself.
+
+    What makes a store after a trusted import dangerous is its receiver: ``shutil.sys.modules["wave"] = None``
+    and ``shutil.sys.meta_path = []`` both stop a later import, and neither names ``open``. So the attribute
+    name or the key cannot tell a harmless store from a harmful one, but the receiver can. A name qualifies
+    when every binding of that identifier anywhere in the file, in any scope, is an assignment of a dict
+    display to plain names (``cfg = {}``, ``a = b = {"k": 1}``, ``cfg: dict = {}``). Such a name is unbound or
+    holds an exact ``dict`` made by that display, never ``sys.modules`` or a module's ``__dict__``, and
+    ``dict.__setitem__`` with a constant key runs no Python code. Rebinding the name any other way needs a
+    store or a call that the scan already treats as unsafe.
+
+    Still tagged: augmented assignment (``cfg["k"] |= x`` changes the stored object in place), deletion
+    (it raises when the key is missing), keys that are not constants, the key ``"open"``, attribute stores,
+    and dunder or tracked names such as ``__builtins__``.
+    """
+
+    dict_bindings: set[int] = set()
+    augmented: set[int] = set()
+    candidates: list[ast.Subscript] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+            if all(isinstance(target, ast.Name) for target in node.targets):
+                dict_bindings.update(id(target) for target in node.targets)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Dict):
+            if isinstance(node.target, ast.Name):
+                dict_bindings.add(id(node.target))
+        elif isinstance(node, ast.AugAssign):
+            augmented.add(id(node.target))
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Store)
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.slice, ast.Constant)
+            and not (isinstance(node.slice.value, str) and node.slice.value == "open")
+        ):
+            candidates.append(node)
+    if not candidates:
+        return frozenset()
+
+    dict_names: set[str] = set()
+    other_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if id(node) in dict_bindings:
+                dict_names.add(node.id)
+            elif isinstance(node.ctx, (ast.Store, ast.Del)):
+                other_names.add(node.id)
+            continue
+        for field_name in _IDENTIFIER_BINDING_FIELDS:
+            bound = getattr(node, field_name, None)
+            if isinstance(bound, str):
+                if bound == "*":
+                    # A star import can bind any name.
+                    return frozenset()
+                other_names.add(bound.split(".", 1)[0])
+    script_dicts = {
+        name
+        for name in dict_names - other_names
+        if not name.startswith("__") and name not in _TRACKED_IMPORT_BINDING_NAMES
+    }
+    return frozenset(
+        id(node)
+        for node in candidates
+        if isinstance(node.value, ast.Name) and node.value.id in script_dicts and id(node) not in augmented
     )
 
 
@@ -2188,13 +2268,22 @@ def _mark_stores_after_trusted_stdlib_import(tree: ast.Module) -> None:
     A function body can run later than the ``def``, after any import in the module, so
     every store inside a function, method or nested def is tagged when the module has a
     trusted import anywhere. Stores before the first import, outside functions, are not tagged.
+
+    One store is left untagged because it cannot reach any object of the interpreter: ``name[constant] = value``
+    where ``name`` is only ever bound to a dict display; see ``_script_dict_stores``.
     """
+
+    harmless = _script_dict_stores(tree)
 
     def tag(root: ast.AST, on: bool) -> None:
         if not on:
             return
         for node in ast.walk(root):
-            if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if (
+                isinstance(node, (ast.Attribute, ast.Subscript))
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and id(node) not in harmless
+            ):
                 setattr(node, _AFTER_TRUSTED_IMPORT_ATTR, True)
 
     def tag_header(statement: ast.stmt, on: bool) -> None:

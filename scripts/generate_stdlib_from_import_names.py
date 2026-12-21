@@ -24,7 +24,9 @@ release of each, with and without the optional C extensions (``_ssl``, ``zlib`` 
 ``email.errors.HeaderWriteError`` arrived in a 3.11 security release), so the newest patch alone is not enough.
 
 A name is kept when it is a real attribute of the module (``vars(module)``, so nothing comes from a module
-``__getattr__``), public (no leading underscore), and neither a module nor ``open``. Modules that are not
+``__getattr__``), public (no leading underscore), not a module, and not the built-in ``open`` object
+(``io.open`` and re-exports of it; a module's own function named ``open``, as in ``wave``, ``shelve`` and
+``dbm``, is kept, and the scan never trusts an import that binds the name ``open``). Modules that are not
 plain Python files, that test the platform, that probe with ``hasattr``/``getattr`` or that star-import at
 module level are left out (their names can differ between operating systems); ``CURATED`` adds back the
 documented, all-platform API of a few widely used ones, and each curated name is checked against the

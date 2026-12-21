@@ -3251,11 +3251,11 @@ def test_plain_attribute_load_from_trusted_stdlib_import_still_reports(prefix):
 @pytest.mark.parametrize(
     "source",
     [
-        "import re\nd = {}\nd['k'] = 1\n",
-        "if True:\n    import re\nd = {}\nd['k'] = 1\n",
-        "try:\n    import re\nexcept ImportError:\n    pass\nd = {}\nd['k'] = 1\n",
-        "with open('/dev/null'):\n    import re\nd = {}\nd['k'] = 1\n",
-        "class C:\n    import re\nd = {}\nd['k'] = 1\n",
+        "import re\nx.k = 1\n",
+        "if True:\n    import re\nx.k = 1\n",
+        "try:\n    import re\nexcept ImportError:\n    pass\nx.k = 1\n",
+        "with open('/dev/null'):\n    import re\nx.k = 1\n",
+        "class C:\n    import re\nx.k = 1\n",
         "for _ in [1]:\n    d['k'] = 1\n    import re\n",
     ],
 )
@@ -3282,10 +3282,10 @@ def test_store_in_function_body_with_later_trusted_import_stays_unreported(sourc
     "prefix",
     [
         # Each trusted import sits only in the part of the statement that the case names.
-        "try:\n    pass\nexcept Exception:\n    import re\nd = {}\nd['k'] = 1",
-        "try:\n    pass\nfinally:\n    import re\nd = {}\nd['k'] = 1",
-        "d = {}\nfor d['k'] in []:\n    import math",
-        "if c:\n    pass\nelse:\n    import math\nd = {}\nd['k'] = 1",
+        "try:\n    pass\nexcept Exception:\n    import re\nx.k = 1",
+        "try:\n    pass\nfinally:\n    import re\nx.k = 1",
+        "for x.k in []:\n    import math",
+        "if c:\n    pass\nelse:\n    import math\nx.k = 1",
         "try:\n    import math\nexcept [0 for x.y in []]:\n    pass",
         "import math\nmatch d:\n    case _ if [0 for x.y in []]:\n        pass",
     ],
@@ -3406,11 +3406,11 @@ def test_skill_without_shadow_modules_still_reports_a_trusted_import(make_skill)
     [
         "scripts/token.py",
         "token.py",
-        "other/token.py",
         "scripts/token/__init__.py",
+        "token/__init__.py",
     ],
 )
-def test_skill_shipping_a_shadow_module_anywhere_is_not_trusted(make_skill, shadow):
+def test_skill_shipping_a_shadow_module_in_a_script_directory_is_not_trusted(make_skill, shadow):
     assert _scan_with_shadow(make_skill, {shadow: "x = 1\n"}) == 0
 
 
@@ -3464,13 +3464,20 @@ def test_symlinked_shadow_module_is_not_trusted(make_skill, kind):
     assert _scan_with_shadow(make_skill, {}, extra=add) == 0
 
 
-def test_unreadable_skill_root_trusts_no_stdlib_import(make_skill, monkeypatch):
-    def failing_walk(*args, **kwargs):
-        raise OSError("boom")
+def test_unreadable_script_directory_trusts_no_stdlib_import(make_skill, monkeypatch):
+    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT})
+    analyzer = StaticAnalyzer(use_yara=False)
+    assert len(_matches(analyzer, skill)) == 1
+    real_scandir = os.scandir
 
-    monkeypatch.setattr("skill_scanner.core.analyzers.static.os.walk", failing_walk)
+    def failing_scandir(path="."):
+        if os.path.realpath(path) == os.path.realpath(skill.directory / "scripts"):
+            raise OSError("boom")
+        return real_scandir(path)
 
-    assert _scan_with_shadow(make_skill, {}) == 0
+    monkeypatch.setattr(static_module.os, "scandir", failing_scandir)
+
+    assert len(_matches(analyzer, skill)) == 0
 
 
 def test_unknown_local_module_names_keep_only_the_plain_pass():
@@ -3492,33 +3499,23 @@ def test_data_files_and_namespace_directories_do_not_turn_trust_off(make_skill, 
     assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
 
 
-def _walk_counter(monkeypatch, root_holder):
-    import skill_scanner.core.analyzers.static as static_module
+def test_each_script_directory_is_listed_once_per_scan(make_skill, monkeypatch):
+    files = {f"scripts/run{i}.py": _SHADOW_SCRIPT for i in range(3)}
+    files.update({f"scripts/sub/run{i}.py": _SHADOW_SCRIPT for i in range(2)})
+    skill = make_skill(files)
+    listed = []
+    real_scandir = os.scandir
 
-    calls = []
-    real_walk = os.walk
+    def counting_scandir(path="."):
+        relative = os.path.relpath(path, os.path.realpath(skill.directory))
+        if not relative.startswith(".."):
+            listed.append(relative)
+        return real_scandir(path)
 
-    def counting_walk(top, *args, **kwargs):
-        if str(top) == str(root_holder["root"]):
-            calls.append(top)
-        return real_walk(top, *args, **kwargs)
+    monkeypatch.setattr(static_module.os, "scandir", counting_scandir)
 
-    monkeypatch.setattr(static_module.os, "walk", counting_walk)
-    return calls
-
-
-def test_skill_root_is_walked_once_per_scan(make_skill, monkeypatch):
-    skill = make_skill({f"scripts/run{i}.py": _SHADOW_SCRIPT for i in range(3)})
-    calls = _walk_counter(monkeypatch, {"root": skill.directory})
-
-    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 3
-    assert len(calls) == 1
-
-
-def test_hidden_directory_shadow_is_not_trusted(make_skill):
-    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT, ".hidden/token.py": "x = 1\n"})
-
-    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
+    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 5
+    assert sorted(listed) == [".", "scripts", os.path.join("scripts", "sub")]
 
 
 def test_git_directory_is_not_a_shadow(make_skill):
@@ -3557,24 +3554,11 @@ def test_symlinked_package_without_init_is_not_a_shadow(make_skill, tmp_path):
     assert _scan_with_shadow(make_skill, {}, extra=add) == 1
 
 
-def test_entry_cap_fails_closed_instead_of_returning_a_partial_set(make_skill, monkeypatch):
-    import skill_scanner.core.analyzers.static as static_module
-
-    files = {f"data/f{i}.txt": "x" for i in range(10)}
-    skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT, **files})
-    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
-
-    assert static_module._MAX_SHADOW_SCAN_ENTRIES <= 100_000
-    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 5)
-
-    assert static_module._skill_shadow_module_names(skill) is None
-    assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 0
-
-
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root user for chmod")
 def test_unreadable_subdirectory_trusts_no_stdlib_import(make_skill):
     skill = make_skill({"scripts/run.py": _SHADOW_SCRIPT})
-    locked = skill.directory / "locked"
+    # Only a directory named like a stdlib module is opened, to look for an ``__init__`` module.
+    locked = skill.directory / "scripts" / "queue"
     locked.mkdir()
     locked.chmod(0)
     try:
@@ -3609,20 +3593,20 @@ def test_skill_with_only_non_stdlib_modules_still_trusts_stdlib_imports(make_ski
     assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
 
 
-def _names_for(directory):
-    from types import SimpleNamespace
+def _names_for(directory, script="run.py"):
+    """Shadow names for a script at ``script`` (relative to the skill root ``directory``)."""
 
-    import skill_scanner.core.analyzers.static as static_module
-
-    return static_module._skill_shadow_module_names(SimpleNamespace(directory=directory))
+    return static_module._ShadowModuleNames(directory).for_script(os.path.join(directory, script))
 
 
 @pytest.mark.parametrize(
     ("entry", "expected"),
     [
-        ("mylib/__Init__.py", "mylib"),
-        ("mylib/__INIT__.PY", "mylib"),
-        ("mylib/__init__.PYC", "mylib"),
+        ("Token/__Init__.py", None),
+        ("TOKEN/__INIT__.PY", None),
+        ("token/__init__.PYC", None),
+        ("TOKEN.PY", None),
+        ("Token.Cpython-312-x86_64-linux-gnu.SO", None),
         ("MYLIB.PY", "mylib"),
         ("MyLib.Cpython-312-x86_64-linux-gnu.SO", "mylib"),
     ],
@@ -3632,18 +3616,20 @@ def test_shadow_names_are_matched_without_regard_to_case(tmp_path, entry, expect
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("x")
 
-    assert expected in _names_for(tmp_path)
+    names = _names_for(tmp_path)
+
+    assert names is None if expected is None else expected in names
 
 
 def test_directory_without_init_or_with_other_modules_only_is_not_a_package(tmp_path):
-    (tmp_path / "mylib").mkdir()
-    (tmp_path / "mylib" / "other.py").write_text("x")
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "notes.txt").write_text("x")
+    (tmp_path / "token").mkdir()
+    (tmp_path / "token" / "other.py").write_text("x")
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "queue" / "notes.txt").write_text("x")
+    (tmp_path / "helpers.py").write_text("x")
 
-    names = _names_for(tmp_path)
-
-    assert "mylib" not in names and "data" not in names and "other" in names
+    # ``token/other.py`` is only importable as ``token.other``, which the stdlib ``token`` module wins.
+    assert _names_for(tmp_path) == frozenset({"helpers"})
 
 
 def test_skill_root_that_is_itself_a_package_counts_as_a_shadow(tmp_path):
@@ -3659,7 +3645,9 @@ def test_any_stdlib_named_importable_entry_makes_the_name_set_unusable(tmp_path)
     (root / "scripts").mkdir(parents=True)
     (root / "scripts" / "Struct.py").write_text("x")
 
-    assert _names_for(root) is None
+    assert _names_for(root, "scripts/run.py") is None
+    assert _names_for(root, "scripts/sub/run.py") is None
+    assert _names_for(root) == frozenset()
 
 
 def test_skill_root_named_like_a_stdlib_package_with_init_makes_the_name_set_unusable(tmp_path):
@@ -3670,18 +3658,18 @@ def test_skill_root_named_like_a_stdlib_package_with_init_makes_the_name_set_unu
     assert _names_for(root) is None
 
 
-def test_symlinked_package_directory_name_is_lower_cased(tmp_path):
+def test_symlinked_package_directory_name_is_matched_in_lower_case(tmp_path):
     real = tmp_path / "real"
     real.mkdir()
     (real / "__init__.py").write_text("x")
     root = tmp_path / "skill"
     root.mkdir()
     try:
-        (root / "MyLib").symlink_to(real, target_is_directory=True)
+        (root / "Token").symlink_to(real, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks are not supported here")
 
-    assert "mylib" in _names_for(root)
+    assert _names_for(root) is None
 
 
 # Round 12: shadow walk cost, combined imports, from-imports and positional open arguments.
@@ -3734,7 +3722,7 @@ def test_symlinked_directory_listing_counts_toward_the_entry_budget(tmp_path, mo
     target.mkdir()
     root = tmp_path / "skill"
     root.mkdir()
-    _symlink_or_skip(root / "linked", target)
+    _symlink_or_skip(root / "token", target)
     yielded = _fake_scandir(monkeypatch, {os.path.realpath(target): [f"z{i}.txt" for i in range(1000)]})
     monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 50)
 
@@ -3748,10 +3736,10 @@ def test_symlinked_directory_listing_stops_at_the_first_init_module(tmp_path, mo
     target.mkdir()
     root = tmp_path / "skill"
     root.mkdir()
-    _symlink_or_skip(root / "Linked", target)
+    _symlink_or_skip(root / "Token", target)
     yielded = _fake_scandir(monkeypatch, {os.path.realpath(target): ["__init__.py"] + [f"z{i}" for i in range(1000)]})
 
-    assert _names_for(root) == frozenset({"linked"})
+    assert _names_for(root) is None
     assert yielded == ["__init__.py"]
 
 
@@ -3760,8 +3748,8 @@ def test_many_symlinks_to_one_directory_list_the_target_once(tmp_path, monkeypat
     target.mkdir()
     root = tmp_path / "skill"
     root.mkdir()
-    for index in range(20):
-        _symlink_or_skip(root / f"link{index}", target)
+    for name in sorted(sensitive_reads._STDLIB_TOP_LEVEL_MODULES)[:20]:
+        _symlink_or_skip(root / name, target)
     yielded = _fake_scandir(monkeypatch, {os.path.realpath(target): [f"z{i}.txt" for i in range(30)]})
 
     assert _names_for(root) == frozenset()
@@ -3773,7 +3761,7 @@ def test_symlinked_directory_that_cannot_be_listed_trusts_nothing(tmp_path, monk
     target.mkdir()
     root = tmp_path / "skill"
     root.mkdir()
-    _symlink_or_skip(root / "linked", target)
+    _symlink_or_skip(root / "token", target)
     real = os.scandir
 
     def scandir(path="."):
@@ -4019,3 +4007,187 @@ def test_keyword_buffering_and_newline_do_not_block_a_text_read():
         source = f"path='/etc/'+'passwd'\nopen(path, {options}).read()\n"
 
         assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [2], options
+
+
+# Round 13: stores into a dict the script built itself, and shadow modules checked per script directory.
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        "cfg = {}\ncfg['k'] = 1",
+        "cfg = {'a': 1}\ncfg['k'] = 'v'\ncfg[2] = None",
+        "cfg: dict = {}\ncfg['k'] = 1",
+        "a = b = {}\na['k'] = 1\nb['k'] = 2",
+        "cfg = {}\ncfg['a'], cfg['b'] = 1, 2",
+        "cfg = {}\ncfg['m'] = math",
+        "cfg = {}\ncfg = {'k': 2}\ncfg['k'] = 1",
+    ],
+)
+def test_constant_key_store_into_a_dict_display_keeps_the_read_reported(statements):
+    source = f"import math\n{statements}\n{_SENSITIVE_READ}"
+    line = source.count("\n")
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [line]
+    # The same script without the import is what the plain pass already reports.
+    assert len(find_constructed_sensitive_file_reads(f"{statements}\n{_SENSITIVE_READ}")) == 1
+
+
+def test_dict_store_inside_the_function_that_reads_keeps_the_read_reported():
+    source = f"import re\ndef main():\n    cfg = {{}}\n    cfg['k'] = 1\n    open({_P}).read()\n"
+
+    assert [c.line_number for c in find_constructed_sensitive_file_reads(source)] == [5]
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        # Really replaces or breaks something: each of these stops the read at runtime.
+        "import builtins\nvars(builtins)['open'] = len",
+        "import builtins as b\nb.open = len",
+        "import builtins\nbuiltins.__dict__['open'] = len",
+        "shutil.sys.meta_path = []\nimport wave",
+        "shutil.sys.modules['wave'] = None\nimport wave",
+        "cfg = shutil.sys.modules\ncfg['wave'] = None\nimport wave",
+        "cfg = {}\ncfg = shutil.sys.modules\ncfg['wave'] = None\nimport wave",
+        "cfg = {'k': shutil.sys.modules}\ncfg['k'] |= {'wave': None}\nimport wave",
+        "cfg = {'k': shutil.sys.modules}\ncfg['k']['wave'] = None\nimport wave",
+        "cfg = {'k': shutil.sys}\ncfg['k'].meta_path = []\nimport wave",
+        # Not provably a dict the script built, or not a plain constant-key store.
+        "cfg = {}\ncfg['open'] = len",
+        "cfg = {}\nkey = 'k'\ncfg[key] = 1",
+        "cfg = {}\ncfg[1:2] = 1",
+        "cfg = {}\ncfg['k'] += 1",
+        "cfg = {'k': 1}\ndel cfg['k']",
+        "cfg = {}\ncfg.k = 1",
+        "cfg = []\ncfg[0] = 1",
+        "cfg = {k: 1 for k in 'ab'}\ncfg['k'] = 1",
+        "cfg = {}\nfor cfg in ({},):\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nwith shutil as cfg:\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nimport shutil as cfg\ncfg['k'] = 1",
+        "cfg = {}\nfrom shutil import copy as cfg\ncfg['k'] = 1",
+        "cfg = {}\n(cfg := shutil.sys.modules)\ncfg['k'] = 1",
+        "cfg = {}\ndef cfg():\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nclass cfg:\n    pass\ncfg['k'] = 1",
+        "cfg = {}\ndef f(cfg):\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nf = lambda cfg: 1\ncfg['k'] = 1",
+        "cfg = {}\ndef f():\n    global cfg\n    cfg = shutil.sys.modules\ncfg['k'] = 1",
+        "cfg = {}\ntry:\n    pass\nexcept Exception as cfg:\n    pass\ncfg['k'] = 1",
+        "cfg = {}\nmatch shutil:\n    case cfg:\n        pass\ncfg['k'] = 1",
+        "cfg = {}\nmatch {}:\n    case {**cfg}:\n        pass\ncfg['k'] = 1",
+        "cfg = {}\nmatch []:\n    case [*cfg]:\n        pass\ncfg['k'] = 1",
+        "cfg = {}\ndel cfg\ncfg['k'] = 1",
+        "cfg = {}\ncfg, other = shutil.sys.modules, 1\ncfg['k'] = 1",
+        "cfg = {}\nfrom shutil import *\ncfg['k'] = 1",
+        "__builtins__ = {}\n__builtins__['k'] = 1",
+        "c.x = 1",
+    ],
+)
+def test_other_stores_after_a_trusted_import_stay_unreported(statements):
+    source = f"import shutil\n{statements}\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax needs Python 3.12")
+@pytest.mark.parametrize("statement", ["def f[cfg]():\n    pass", "type Alias[cfg] = int", "type cfg = int"])
+def test_type_parameter_binding_keeps_a_dict_store_unreported(statement):
+    source = f"import shutil\ncfg = {{}}\n{statement}\ncfg['k'] = 1\n{_SENSITIVE_READ}"
+
+    assert find_constructed_sensitive_file_reads(source) == ()
+
+
+def _shadow_scan(make_skill, files):
+    """Number of findings per script for a skill built from ``files``."""
+
+    skill = make_skill(files)
+    found: dict[str, int] = {}
+    for finding in _matches(StaticAnalyzer(use_yara=False), skill):
+        found[finding.file_path] = found.get(finding.file_path, 0) + 1
+    return found
+
+
+@pytest.mark.parametrize(
+    "elsewhere",
+    [
+        "other/cmd.py",
+        "other/token.py",
+        "other/token/__init__.py",
+        "scripts/sub/cmd.py",
+        "scripts/sub/types.py",
+        ".hidden/token.py",
+    ],
+)
+def test_stdlib_named_file_outside_the_script_directories_keeps_the_read_reported(make_skill, elsewhere):
+    # ``python scripts/run.py`` puts ``scripts/`` on ``sys.path`` and ``python -m scripts.run`` the skill root;
+    # no other directory of the skill can supply a module unless ``sys.path`` is changed.
+    files = {"scripts/run.py": f"import math\n{_SENSITIVE_READ}", elsewhere: ""}
+
+    assert _shadow_scan(make_skill, files) == {"scripts/run.py": 1}
+
+
+def test_shadow_check_is_made_per_script_directory(make_skill):
+    files = {
+        "a/run.py": f"import math\n{_SENSITIVE_READ}",
+        "a/cmd.py": "",
+        "b/run.py": f"import math\n{_SENSITIVE_READ}",
+        "b/deep/run.py": f"import math\n{_SENSITIVE_READ}",
+        "b/deep/queue.py": "",
+    }
+
+    assert _shadow_scan(make_skill, files) == {"b/run.py": 1}
+
+
+def test_same_directory_shadow_that_replaces_open_stays_unreported(make_skill):
+    # ``import token`` runs this file instead of the stdlib module, and the read never happens.
+    shadow = "import builtins\ndef fake(*a, **k):\n    raise SystemExit\nbuiltins.open = fake\n"
+
+    for location in ("scripts/token.py", "token.py", "scripts/token/__init__.py"):
+        files = {"scripts/run.py": f"import token\n{_SENSITIVE_READ}", location: shadow}
+        assert _shadow_scan(make_skill, files) == {}, location
+
+
+def test_large_skill_is_checked_by_script_directory_instead_of_being_skipped(make_skill, monkeypatch):
+    files = {f"data/f{i}.txt": "x" for i in range(40)}
+    files.update({f"scripts/token/f{i}.txt": "x" for i in range(40)})
+    files["scripts/run.py"] = f"import math\n{_SENSITIVE_READ}"
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 5)
+
+    # ``data/`` is never listed, and ``scripts/token/`` is only searched for an ``__init__`` module.
+    assert _shadow_scan(make_skill, files) == {}
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 60)
+    assert _shadow_scan(make_skill, files) == {"scripts/run.py": 1}
+
+
+def test_script_directory_over_the_entry_budget_trusts_no_stdlib_import(make_skill, monkeypatch):
+    files = {f"scripts/f{i}.txt": "x" for i in range(10)}
+    files["scripts/run.py"] = f"import math\n{_SENSITIVE_READ}"
+    files["small/run.py"] = f"import math\n{_SENSITIVE_READ}"
+    assert static_module._MAX_SHADOW_SCAN_ENTRIES <= 100_000
+    monkeypatch.setattr(static_module, "_MAX_SHADOW_SCAN_ENTRIES", 8)
+
+    assert _shadow_scan(make_skill, files) == {"small/run.py": 1}
+
+
+def test_script_outside_the_skill_directory_trusts_no_stdlib_import(tmp_path):
+    root = tmp_path / "skill"
+    root.mkdir()
+    outside = tmp_path / "elsewhere" / "run.py"
+    outside.parent.mkdir()
+    outside.write_text("x = 1\n")
+    (root / "scripts").mkdir()
+
+    assert static_module._ShadowModuleNames(root).for_script(outside) is None
+    assert static_module._ShadowModuleNames(root).for_script(root / "scripts" / "run.py") == frozenset()
+
+
+def test_symlinked_script_is_checked_against_its_real_directory(tmp_path):
+    root = tmp_path / "skill"
+    (root / "impl").mkdir(parents=True)
+    (root / "impl" / "run.py").write_text("x = 1\n")
+    _symlink_or_skip(root / "scripts", root / "impl")
+
+    # Python puts the real directory of the script on ``sys.path``, which is ``impl/`` here.
+    assert static_module._ShadowModuleNames(root).for_script(root / "scripts" / "run.py") == frozenset({"run"})
+    (root / "impl" / "token.py").write_text("x = 1\n")
+    assert static_module._ShadowModuleNames(root).for_script(root / "scripts" / "run.py") is None
