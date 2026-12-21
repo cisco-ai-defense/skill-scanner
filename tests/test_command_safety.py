@@ -425,6 +425,11 @@ class TestRedirectTargetSafety:
         assert parse_command('echo ok; time -p [[ "$path" > "/etc/shadow" ]]').redirect_targets == []
         assert parse_command('echo ok; function check { [[ "$path" > "/etc/shadow" ]]; }').redirect_targets == []
         assert parse_command('echo ok; check() { [[ "$path" > "/etc/shadow" ]]; }').redirect_targets == []
+        assert parse_command('echo ok; check () { [[ "$path" > "/etc/shadow" ]]; }').redirect_targets == []
+        assert parse_command('echo ok | time [[ x > "/etc/shadow"').redirect_targets == ["/etc/shadow"]
+        assert parse_command('echo "$(echo x > "/etc/shadow")"').redirect_targets == ["/etc/shadow"]
+        assert parse_command('echo "$(echo x > "/etc/shadow').redirect_targets == ["/etc/shadow"]
+        assert parse_command('# note\necho x > "/etc/shadow"').redirect_targets == ["/etc/shadow"]
         assert parse_command('[[ "$path" > "/etc/shadow" ]] && echo x > "/etc/shadow"').redirect_targets == [
             "/etc/shadow"
         ]
@@ -464,6 +469,10 @@ class TestRedirectTargetSafety:
             'echo $((1)) [[ x > "/etc/shadow"',
             'echo $(true) [[ x > "/etc/shadow"',
             'echo $(echo hi > "/etc/shadow")',
+            'echo "$(echo x > "/etc/shadow")"',
+            'echo "$(echo x > "/etc/shadow',
+            'echo ok | time [[ x > "/etc/shadow"',
+            '# note\necho x > "/etc/shadow"',
             'echo time [[ x > "/etc/shadow"',
             'echo function check [[ x > "/etc/shadow"',
             r"""echo $'it\'s ok' > "/etc/SHADOW" """,
@@ -494,6 +503,9 @@ class TestRedirectTargetSafety:
             'echo ok; time -p [[ "$path" > "/etc/shadow" ]]',
             'echo ok; function check { [[ "$path" > "/etc/shadow" ]]; }',
             'echo ok; check() { [[ "$path" > "/etc/shadow" ]]; }',
+            'echo ok; check () { [[ "$path" > "/etc/shadow" ]]; }',
+            'echo ok || time [[ "$path" > "/etc/shadow" ]]',
+            'echo "$(echo ok)"',
         ],
     )
     def test_benign_redirects_stay_safe(self, cmd):
@@ -511,6 +523,8 @@ class TestRedirectTargetSafety:
             "echo updating > $'\\U0000002f/etc/SHADOW'",
             r'echo x\ #y > "/etc/SHADOW"',
             'echo [[ x > "/etc/SHADOW"',
+            'echo "$(echo x > "/etc/SHADOW")"',
+            'echo ok | time [[ x > "/etc/SHADOW"',
         ],
     )
     def test_quoted_redirect_not_suppressed_end_to_end(self, tmp_path, script_line):

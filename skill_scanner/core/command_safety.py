@@ -294,7 +294,7 @@ _DANGEROUS_REDIRECT_PREFIXES = (
 )
 
 _REDIRECT_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>")
-_COMMAND_PREFIX_KEYWORDS = frozenset({"if", "elif", "while", "until", "then", "do", "else", "time", "!", "{"})
+_COMMAND_PREFIX_KEYWORDS = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
 _FD_DUP_RE = re.compile(r"^(?:\d+-?|-)$")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _OCTAL_DIGITS = frozenset("01234567")
@@ -418,15 +418,15 @@ def _read_shell_word(raw: str, start: int) -> tuple[str, int]:
     return "".join(out), i
 
 
-def _extract_redirect_targets(raw: str) -> list[str]:
-    """Extract unquoted output-redirection target paths from a shell command."""
-    targets: list[str] = []
+def _read_balanced_subshell(raw: str, start: int, *, double_paren: bool) -> tuple[str, int]:
+    """Read inside ``$(...)`` or ``$((...))`` starting right after the opening parens.
+
+    Tolerates unclosed substitutions at end-of-string (for truncated YARA snippets).
+    """
     in_single = False
     in_double = False
-    in_double_bracket = False
-    at_word_start = True
-    at_command_start = True
-    i = 0
+    depth = 1
+    i = start
     n = len(raw)
 
     while i < n:
@@ -444,6 +444,73 @@ def _extract_redirect_targets(raw: str) -> list[str]:
                 in_double = False
             i += 1
             continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            _, i = _read_ansi_c_quoted(raw, i + 2)
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            if double_paren and depth == 1 and i + 1 < n and raw[i + 1] == ")":
+                return raw[start:i], i + 2
+            depth -= 1
+            if depth == 0:
+                return raw[start:i], i + 1
+            i += 1
+            continue
+        i += 1
+
+    return raw[start:n], n
+
+
+def _extract_redirect_targets(raw: str, *, _depth: int = 0) -> list[str]:
+    """Extract unquoted output-redirection target paths from a shell command."""
+    if _depth > 16:
+        return []
+    targets: list[str] = []
+    in_single = False
+    in_double = False
+    in_double_bracket = False
+    at_word_start = True
+    at_command_start = True
+    at_pipeline_start = True
+    i = 0
+    n = len(raw)
+
+    while i < n:
+        ch = raw[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+                if i + 2 < n and raw[i + 2] == "(":
+                    _, i = _read_balanced_subshell(raw, i + 3, double_paren=True)
+                else:
+                    inner, i = _read_balanced_subshell(raw, i + 2, double_paren=False)
+                    targets.extend(_extract_redirect_targets(inner, _depth=_depth + 1))
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
 
         if ch == "\\" and i + 1 < n:
             if raw[i + 1] == "\n":
@@ -453,57 +520,79 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             else:
                 at_word_start = False
                 at_command_start = False
+                at_pipeline_start = False
                 i += 2
             continue
         if ch == "$" and i + 1 < n and raw[i + 1] == "'":
             _, i = _read_ansi_c_quoted(raw, i + 2)
             at_word_start = False
             at_command_start = False
+            at_pipeline_start = False
             continue
         if ch == "$" and i + 1 < n and raw[i + 1] == "(":
             if i + 2 < n and raw[i + 2] == "(":
                 at_word_start = False
                 at_command_start = False
+                at_pipeline_start = False
                 i += 3
             else:
                 at_word_start = True
                 at_command_start = True
+                at_pipeline_start = True
                 i += 2
             continue
         if ch == "'":
             in_single = True
             at_word_start = False
             at_command_start = False
+            at_pipeline_start = False
             i += 1
             continue
         if ch == '"':
             in_double = True
             at_word_start = False
             at_command_start = False
+            at_pipeline_start = False
             i += 1
             continue
         if ch in " \t":
             at_word_start = True
             i += 1
             continue
-        if ch in "\r\n;|&":
+        if ch == "|":
             at_word_start = True
             at_command_start = True
+            if i + 1 < n and raw[i + 1] == "|":
+                at_pipeline_start = True
+                i += 2
+            else:
+                at_pipeline_start = False
+                i += 1
+            continue
+        if ch in "\r\n;&":
+            at_word_start = True
+            at_command_start = True
+            at_pipeline_start = True
             i += 1
             continue
         if ch == "(":
             at_word_start = True
-            # Plain ``(`` starts a subshell (command position) only when already
-            # at command position; otherwise it is not a command separator.
+            if at_command_start:
+                at_pipeline_start = True
             i += 1
             continue
         if ch == ")":
             at_word_start = True
             at_command_start = False
+            at_pipeline_start = False
             i += 1
             continue
         if ch == "#" and at_word_start:
-            break
+            newline = raw.find("\n", i)
+            if newline == -1:
+                break
+            i = newline
+            continue
         if (
             at_command_start
             and at_word_start
@@ -514,6 +603,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             in_double_bracket = True
             at_word_start = True
             at_command_start = False
+            at_pipeline_start = False
             i += 2
             continue
         if (
@@ -525,6 +615,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             in_double_bracket = False
             at_word_start = True
             at_command_start = False
+            at_pipeline_start = False
             i += 2
             continue
         if at_command_start and at_word_start and not in_double_bracket:
@@ -534,13 +625,17 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             word = raw[i:j]
             if word in _COMMAND_PREFIX_KEYWORDS:
                 at_word_start = True
+                at_pipeline_start = True
                 i = j
-                if word == "time":
-                    k = i
-                    while k < n and raw[k] in " \t":
-                        k += 1
-                    if raw[k : k + 2] == "-p" and (k + 2 == n or raw[k + 2] in _REDIRECT_WORD_STOP_CHARS):
-                        i = k + 2
+                continue
+            if word == "time" and at_pipeline_start:
+                at_word_start = True
+                i = j
+                k = i
+                while k < n and raw[k] in " \t":
+                    k += 1
+                if raw[k : k + 2] == "-p" and (k + 2 == n or raw[k + 2] in _REDIRECT_WORD_STOP_CHARS):
+                    i = k + 2
                 continue
             if word == "function":
                 # Skip ``function <name> [()]`` so the following ``{`` or ``(``
@@ -557,12 +652,17 @@ def _extract_redirect_targets(raw: str) -> list[str]:
                     if raw[k : k + 2] == "()":
                         k += 2
                     at_word_start = True
+                    at_pipeline_start = True
                     i = k
                     continue
-            if word and raw[j : j + 2] == "()":
-                # POSIX ``name() { ... }`` function declaration.
+            k = j
+            while k < n and raw[k] in " \t":
+                k += 1
+            if word and raw[k : k + 2] == "()":
+                # POSIX ``name() { ... }`` or ``name () { ... }`` function declaration.
                 at_word_start = True
-                i = j + 2
+                at_pipeline_start = True
+                i = k + 2
                 continue
 
         if ch == ">":
@@ -591,6 +691,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
             target, i = _read_shell_word(raw, i)
             at_word_start = True
             at_command_start = False
+            at_pipeline_start = False
             if not target:
                 continue
             if is_fd_dup_op and _FD_DUP_RE.match(target):
@@ -600,6 +701,7 @@ def _extract_redirect_targets(raw: str) -> list[str]:
 
         at_word_start = False
         at_command_start = False
+        at_pipeline_start = False
         i += 1
 
     return targets
