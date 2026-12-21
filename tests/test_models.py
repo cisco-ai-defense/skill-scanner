@@ -217,15 +217,23 @@ class TestScanResultModel:
         )
         assert not result.is_safe
 
-    def test_is_safe_false_when_an_analyzer_failed(self):
+    def test_scan_complete_false_when_an_analyzer_failed(self):
         result = ScanResult(
             skill_name="incomplete-skill",
             skill_directory="/tmp/incomplete-skill",
             findings=[_mk_finding("1", Severity.INFO, ThreatCategory.POLICY_VIOLATION)],
             analyzers_failed=[{"analyzer": "llm_analyzer", "error": "HTTP 500"}],
         )
-        assert not result.is_safe
-        assert result.to_dict()["is_safe"] is False
+        assert result.is_safe
+        assert not result.scan_complete
+        data = result.to_dict()
+        assert data["is_safe"] is True
+        assert data["scan_complete"] is False
+
+    def test_scan_complete_true_when_no_analyzer_failed(self):
+        result = ScanResult(skill_name="clean-skill", skill_directory="/tmp/clean-skill")
+        assert result.scan_complete
+        assert result.to_dict()["scan_complete"] is True
 
     def test_max_severity_uses_priority_order(self):
         result = ScanResult(

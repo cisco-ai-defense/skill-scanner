@@ -658,6 +658,59 @@ class TestFailGateAnalyzerFailures:
         assert _report_fails_gate(report, "high") is False
 
 
+class _FailingLLMAnalyzer:
+    """Stand-in for an LLM analyzer whose backend returned an error."""
+
+    last_error = "HTTP 500"
+
+    def get_name(self):
+        return "llm_analyzer"
+
+    def analyze(self, skill):
+        return []
+
+
+_CLEAN_SKILL = "---\nname: {n}\ndescription: Formats text files nicely for the user\nlicense: MIT\n---\nhello\n"
+
+
+class TestCliFailGateOnIncompleteScan:
+    @pytest.fixture(autouse=True)
+    def _failing_analyzer(self, monkeypatch):
+        from skill_scanner.cli import cli
+
+        real = cli._build_analyzers
+        monkeypatch.setattr(cli, "_build_analyzers", lambda *a, **kw: [*real(*a, **kw), _FailingLLMAnalyzer()])
+
+    def _run(self, monkeypatch, argv):
+        from skill_scanner.cli import cli
+
+        monkeypatch.setattr("sys.argv", ["skill-scanner", *argv])
+        return cli.main()
+
+    @pytest.mark.parametrize("gate", [["--fail-on-findings"], ["--fail-on-severity", "high"]])
+    def test_scan_exits_1_and_reports_incomplete_scan(self, tmp_path, monkeypatch, capsys, gate):
+        import json
+
+        (tmp_path / "SKILL.md").write_text(_CLEAN_SKILL.format(n="note-formatter"))
+        rc = self._run(monkeypatch, ["scan", str(tmp_path), "--format", "json", *gate])
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1
+        assert data["scan_complete"] is False
+        assert data["is_safe"] is True
+
+    def test_scan_all_exits_1_and_reports_incomplete_scan(self, tmp_path, monkeypatch, capsys):
+        import json
+
+        for name in ("alpha", "beta"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "SKILL.md").write_text(_CLEAN_SKILL.format(n=name))
+        rc = self._run(monkeypatch, ["scan-all", str(tmp_path), "--format", "json", "--fail-on-findings"])
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1
+        assert [r["scan_complete"] for r in data["results"]] == [False, False]
+        assert all(r["is_safe"] for r in data["results"])
+
+
 class TestResolveFailSeverity:
     def test_fail_on_severity_takes_precedence(self):
         from types import SimpleNamespace

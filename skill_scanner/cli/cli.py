@@ -470,7 +470,7 @@ def _result_fails_gate(result, threshold: str) -> bool:
     A scan where an analyzer failed is incomplete, so it fails the gate just
     like a finding at or above *threshold*.
     """
-    return bool(result.analyzers_failed) or _has_findings_at_or_above(result.findings, threshold)
+    return not result.scan_complete or _has_findings_at_or_above(result.findings, threshold)
 
 
 def _report_fails_gate(report, threshold: str) -> bool:
@@ -482,7 +482,7 @@ def _report_fails_gate(report, threshold: str) -> bool:
     """
     return (
         bool(report.skills_skipped)
-        or any(result.analyzers_failed for result in report.scan_results)
+        or any(not result.scan_complete for result in report.scan_results)
         or _report_has_findings_at_or_above(report, threshold)
     )
 

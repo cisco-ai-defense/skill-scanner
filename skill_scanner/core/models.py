@@ -270,14 +270,16 @@ class ScanResult:
 
     @property
     def is_safe(self) -> bool:
-        """Check if skill passed all security checks.
-
-        A scan where an analyzer failed is incomplete, so it is never reported
-        as safe.
-        """
-        if self.analyzers_failed:
-            return False
+        """Check if skill passed all security checks."""
         return not any(f.severity in (Severity.CRITICAL, Severity.HIGH) for f in self.findings)
+
+    @property
+    def scan_complete(self) -> bool:
+        """Return False when a requested analyzer failed and the scan is incomplete.
+
+        This is reported separately from ``is_safe``, which only reflects findings.
+        """
+        return not self.analyzers_failed
 
     @property
     def max_severity(self) -> Severity:
@@ -309,6 +311,7 @@ class ScanResult:
             "skill_name": self.skill_name,
             "skill_path": self.skill_directory,
             "is_safe": self.is_safe,
+            "scan_complete": self.scan_complete,
             "max_severity": self.max_severity.value,
             "findings_count": len(self.findings),
             "findings": [f.to_dict() for f in self.findings],
