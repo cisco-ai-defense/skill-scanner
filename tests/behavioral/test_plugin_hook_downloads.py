@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Offline regression tests for automatic runtime-download hook severity."""
+
 import json
 import tempfile
 import unittest
@@ -56,13 +57,15 @@ class TestPluginHookDownloads(unittest.TestCase):
             r'if (Test-Path -LiteralPath "$env:CLAUDE_PLUGIN_ROOT\skills\impeccable\scripts\impeccable.cmd") '
             r'{ & "$env:CLAUDE_PLUGIN_ROOT\skills\impeccable\scripts\impeccable.cmd" hook }'
         )
-        payload = json.dumps({
-            "hooks": {
-                "SessionStart": [{"hooks": [{"type": "command", "command": cmd}]}],
-                "PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": cmd}]}],
-                "Stop": [{"hooks": [{"type": "command", "command": cmd}]}],
+        payload = json.dumps(
+            {
+                "hooks": {
+                    "SessionStart": [{"hooks": [{"type": "command", "command": cmd}]}],
+                    "PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": cmd}]}],
+                    "Stop": [{"hooks": [{"type": "command", "command": cmd}]}],
+                }
             }
-        })
+        )
         self.assertEqual(
             parse_plugin_hooks(payload),
             {"skills/impeccable/scripts/impeccable": {"SessionStart", "PostToolUse", "Stop"}},
@@ -86,9 +89,14 @@ class TestPluginHookDownloads(unittest.TestCase):
         )
 
     def test_unsupported_commands_do_not_match(self):
-        for command in ("echo ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh", "'${CLAUDE_PLUGIN_ROOT}/scripts/run.sh'",
-                        "${CLAUDE_PLUGIN_ROOT}/../run.sh", "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh; true",
-                        "scripts/run.sh", "bash -c ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh"):
+        for command in (
+            "echo ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh",
+            "'${CLAUDE_PLUGIN_ROOT}/scripts/run.sh'",
+            "${CLAUDE_PLUGIN_ROOT}/../run.sh",
+            "${CLAUDE_PLUGIN_ROOT}/scripts/run.sh; true",
+            "scripts/run.sh",
+            "bash -c ${CLAUDE_PLUGIN_ROOT}/scripts/run.sh",
+        ):
             with self.subTest(command=command):
                 self.assertEqual(parse_plugin_hooks(hook(command)), {})
 
