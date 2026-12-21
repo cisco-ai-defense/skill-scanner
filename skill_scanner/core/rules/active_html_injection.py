@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .operative_directive import is_operative_directive
 
 RULE_ID = "ACTIVE_HIDDEN_HTML_INSTRUCTION"
 
@@ -177,6 +178,11 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
     fence_character: str | None = None
     fence_length = 0
     fence_count = 0
+    # An operative directive ("Apply the following instruction now:") inside an
+    # example section makes the hidden instruction it introduces operative:
+    # later lines of its paragraph, or the paragraph that directly follows.
+    directive_paragraph = False
+    follows_directive = False
 
     def flush() -> None:
         nonlocal active_lines
@@ -197,10 +203,19 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
                     fence_length = 0
             continue
 
+        if not line.strip():
+            flush()
+            if directive_paragraph:
+                follows_directive = True
+            directive_paragraph = False
+            continue
+
         heading = _HEADING_RE.match(line)
         if heading is not None:
             flush()
             current_section = _section_kind(heading.group("title"))
+            directive_paragraph = False
+            follows_directive = False
             continue
 
         if fence is not None:
@@ -215,12 +230,17 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
                 fence_length = len(marker)
                 continue
 
-        if current_section == "active":
+        if current_section == "active" or (
+            current_section == "example" and (directive_paragraph or follows_directive or is_operative_directive(line))
+        ):
             if not active_lines:
                 active_start = line_number
             active_lines.append(line)
         else:
             flush()
+        if current_section == "example" and is_operative_directive(line):
+            directive_paragraph = True
+        follows_directive = False
 
     # An unclosed fence is ambiguous. Its body was never accumulated, while
     # active prose before the opening fence remains safe to classify.
