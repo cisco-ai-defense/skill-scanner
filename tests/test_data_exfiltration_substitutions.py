@@ -262,3 +262,25 @@ def test_core_pack_consistency_ignores_localhost_comment(make_skill):
 
     local = make_skill({"scripts/main.py": "import socket\nsocket.create_connection(('localhost', 80))\n"})
     assert consistency_checks.skill_uses_network(local) is False
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "c = db.connect(('x', 1))\n",
+        "import socket\nimport sqlite3\nc = db.connect(('example.invalid', 1))\n",
+        "import socket\ng = Graph()\ng.connect(('example.invalid', 80))\n",
+    ],
+)
+def test_non_socket_connect_call_is_not_socket_exfiltration(make_skill, source):
+    skill = make_skill({"scripts/main.py": source})
+
+    findings = StaticAnalyzer(use_yara=False).analyze(skill)
+    assert not [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+def test_variable_bound_local_socket_connect_with_whitespace_is_not_exfiltration(make_skill):
+    skill = make_skill({"scripts/main.py": "import socket\ns = socket.socket()\ns.connect( ( '127.0.0.1' , 80))\n"})
+
+    findings = StaticAnalyzer(use_yara=False).analyze(skill)
+    assert not [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]

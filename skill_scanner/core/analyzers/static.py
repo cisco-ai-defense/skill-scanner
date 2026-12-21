@@ -2521,6 +2521,7 @@ class StaticAnalyzer(BaseAnalyzer):
             scan_context = SignatureScanContext(content)
             python_shell_candidates = None
             sensitive_file_candidates = None
+            named_socket_connects = None
 
             for rule in rules:
                 # Skip rules scoped out of documentation files
@@ -2653,6 +2654,51 @@ class StaticAnalyzer(BaseAnalyzer):
                                 "match_end": relative_end,
                                 "matched_pattern": "python_ast:constructed_sensitive_file_read",
                                 "matched_text": path_candidate.path,
+                                "file_path": skill_file.relative_path,
+                                "context_kind": context_kind,
+                                "polarity": polarity,
+                            }
+                        )
+                if (
+                    rule.id == "DATA_EXFIL_SOCKET_CONNECT"
+                    and skill_file.file_type == "python"
+                    and self._is_rule_enabled(rule.id)
+                ):
+                    # ``s = socket.socket(); s.connect((host, port))``: the
+                    # receiver is only known to be a socket from the AST, so
+                    # these calls are reported here rather than by a regex.
+                    if named_socket_connects is None:
+                        named_socket_connects = self._named_external_socket_connects(content)
+                    regex_match_lines = {match.get("line_number") for match in matches}
+                    for call in named_socket_connects:
+                        if call.lineno in regex_match_lines or not 1 <= call.lineno <= len(scan_context.lines):
+                            continue
+                        line = scan_context.lines[call.lineno - 1]
+                        if any(pattern.search(line) for pattern in rule.compiled_exclude_patterns):
+                            continue
+                        leading_space = len(line) - len(line.lstrip())
+                        start_column = call.col_offset
+                        end_column = (
+                            call.end_col_offset
+                            if call.end_lineno == call.lineno and call.end_col_offset is not None
+                            else len(line)
+                        )
+                        context_kind, polarity = scan_context.classify_match(
+                            call.lineno - 1,
+                            skill_file.relative_path,
+                            match_start=start_column,
+                            match_end=end_column,
+                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                        )
+                        matches.append(
+                            {
+                                "line_number": call.lineno,
+                                "line_content": line.strip(),
+                                "pattern_index": None,
+                                "match_start": max(0, start_column - leading_space),
+                                "match_end": min(len(line.strip()), end_column - leading_space),
+                                "matched_pattern": "python_ast:named_socket_connect",
+                                "matched_text": line[start_column:end_column],
                                 "file_path": skill_file.relative_path,
                                 "context_kind": context_kind,
                                 "polarity": polarity,
@@ -4075,6 +4121,31 @@ class StaticAnalyzer(BaseAnalyzer):
             for node in ast.walk(tree)
             if isinstance(node, ast.Call)
         )
+
+    @classmethod
+    def _named_external_socket_connects(cls, content: str) -> list[ast.Call]:
+        """Return ``name.connect(...)`` calls on names bound to a socket that can reach a remote host.
+
+        ``socket.socket().connect(...)`` and module-level ``socket.*`` calls are
+        left to the signature regexes; this only covers receivers that the AST
+        has seen bound to ``socket.socket(...)``.
+        """
+        try:
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError):
+            return []
+        socket_names = frozenset(cls._socket_object_names(tree))
+        if not socket_names:
+            return []
+        return [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in socket_names
+            and cls._socket_call_can_contact_remote(node, socket_names)
+        ]
 
     @staticmethod
     def _decode_obfuscated_unicode_with_provenance(text: str) -> _DecodedUnicodeText:
