@@ -27,6 +27,7 @@ import hashlib
 import logging
 import os
 import pickletools
+import posixpath
 import re
 import tomllib
 import unicodedata
@@ -1439,6 +1440,36 @@ _DEFAULT_SAFE_CLEANUP_DIRS = {
     ".nuxt",
     ".cache",
 }
+
+
+def _is_safe_cleanup_target(target: str, safe_cleanup_dirs: set[str]) -> bool:
+    """Whether a recursive-delete target is inside an allowlisted cleanup directory.
+
+    The allowlist is matched on whole path components, never as a substring:
+    ``/etc/*-tmp-important`` is not a temp-directory cleanup just because its
+    file name contains ``tmp``.
+    """
+
+    def _components(value: str) -> tuple[str, ...]:
+        normalized = posixpath.normpath(value.strip().strip("'\""))
+        return tuple(part for part in normalized.split("/") if part not in {"", "."})
+
+    parts = _components(target)
+    if not parts:
+        return False
+    for safe_dir in safe_cleanup_dirs:
+        safe_parts = _components(str(safe_dir))
+        # A trailing glob in a policy entry (e.g. /tmp/app/*) covers its directory.
+        if safe_parts and safe_parts[-1] == "*":
+            safe_parts = safe_parts[:-1]
+        if not safe_parts:
+            continue
+        width = len(safe_parts)
+        if any(parts[i : i + width] == safe_parts for i in range(len(parts) - width + 1)):
+            return True
+    return False
+
+
 _DEFAULT_PLACEHOLDER_MARKERS = {
     "your-",
     "your_",
@@ -3817,8 +3848,10 @@ class StaticAnalyzer(BaseAnalyzer):
                     continue
 
                 # Skip files inside known benign hidden directories (from policy)
-                hidden_parts = [p for p in parts if p.startswith(".") and p != "."]
-                if any(p.lower() in benign_dotdirs for p in hidden_parts):
+                # Every hidden directory on the path must be benign: .cache/.secret/run.sh
+                # is not exempt just because .cache is.
+                hidden_dirs = [p for p in parts[:-1] if p.startswith(".") and p != "."]
+                if hidden_dirs and all(p.lower() in benign_dotdirs for p in hidden_dirs):
                     continue
 
                 if ext in CODE_EXTENSIONS or skill_file.file_type in {
@@ -4925,20 +4958,17 @@ class StaticAnalyzer(BaseAnalyzer):
             is_asset_file = (
                 (len(path_parts) > 1 and path_parts[0] in ASSET_DIRS)
                 or skill_file.relative_path.endswith((".template", ".tmpl", ".tpl"))
-                or (
-                    skill_file.file_type == "other"
-                    and skill_file.relative_path.endswith(
-                        (
-                            ".txt",
-                            ".json",
-                            ".yaml",
-                            ".yml",
-                            ".html",
-                            ".css",
-                            ".svg",
-                            ".xml",
-                            ".xsd",
-                        )
+                or skill_file.relative_path.lower().endswith(
+                    (
+                        ".txt",
+                        ".json",
+                        ".yaml",
+                        ".yml",
+                        ".html",
+                        ".css",
+                        ".svg",
+                        ".xml",
+                        ".xsd",
                     )
                 )
             )
@@ -6212,9 +6242,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 if "rm -rf" in rm_source or "rm -r" in rm_source:
                     rm_targets = _RM_TARGET_PATTERN.findall(rm_source)
                     if rm_targets:
-                        all_safe = all(
-                            any(safe_dir in target for safe_dir in safe_cleanup_dirs) for target in rm_targets
-                        )
+                        all_safe = all(_is_safe_cleanup_target(target, safe_cleanup_dirs) for target in rm_targets)
                         if all_safe:
                             continue
 

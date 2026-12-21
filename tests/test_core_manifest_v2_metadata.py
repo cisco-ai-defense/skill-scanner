@@ -10,6 +10,7 @@ from pathlib import Path
 
 import yaml
 
+from skill_scanner.core.analyzers.behavioral_analyzer import ALIGNMENT_THREAT_CATEGORIES, alignment_rule_id
 from skill_scanner.core.models import Severity, ThreatCategory
 from skill_scanner.core.python_rule_inventory import (
     BUNDLED_INDIRECT_PYTHON_IMPLEMENTATIONS,
@@ -49,6 +50,8 @@ _DYNAMIC_BASE_IDENTITIES = {
     "CORRELATED_NESTED_ARCHIVE_SCRIPT": ("malware", "HIGH"),
     "CORRELATED_MANIFEST_CAPABILITY_MISMATCH": ("unauthorized_tool_use", "HIGH"),
     "VIRUSTOTAL_MALICIOUS_FILE": ("malware", "CRITICAL"),
+    # The alignment check rates severity itself, so CRITICAL is the ceiling.
+    **{alignment_rule_id(name): (category.value, "CRITICAL") for name, category in ALIGNMENT_THREAT_CATEGORIES.items()},
     **{meta_detected_rule_id(category): (category.value, "CRITICAL") for category in ThreatCategory},
 }
 
@@ -77,6 +80,7 @@ _ALLOWED_SEVERITY_DEMOTIONS = {
     "CORRELATED_NESTED_ARCHIVE_SCRIPT": ["MEDIUM"],
     "CORRELATED_MANIFEST_CAPABILITY_MISMATCH": ["MEDIUM"],
     "VIRUSTOTAL_MALICIOUS_FILE": ["HIGH", "MEDIUM"],
+    **{alignment_rule_id(name): ["HIGH", "MEDIUM", "LOW"] for name in ALIGNMENT_THREAT_CATEGORIES},
     **{meta_detected_rule_id(category): ["HIGH", "MEDIUM", "LOW", "INFO"] for category in ThreatCategory},
 }
 

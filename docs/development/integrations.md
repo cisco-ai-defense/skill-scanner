@@ -96,7 +96,7 @@ Add to your [`.pre-commit-config.yaml`](https://github.com/cisco-ai-defense/skil
 ```yaml
 repos:
   - repo: https://github.com/cisco-ai-defense/skill-scanner
-    rev: 2.3.2  # the latest release tag (no "v" prefix)
+    rev: 2.3.4  # the latest release tag (no "v" prefix)
     hooks:
       - id: skill-scanner
 ```
@@ -120,6 +120,9 @@ or from cloud credentials for Bedrock and Vertex AI. `llm_model` and `llm_provid
 If the judge cannot be built, the commit is blocked with exit code 2 instead of passing on the rules
 alone. For a `bedrock/` model, add `additional_dependencies: [boto3]` to the hook. Run
 `pre-commit install` once, or `skill-scanner-pre-commit --install` without the pre-commit framework.
+
+If scanning a skill fails with an error, the commit is blocked with exit code 1 instead of letting
+the unscanned skill through.
 
 The hook accepts `--severity`, `--skills-path`, `--scan-all` and `--lenient` as `args`; settings in
 `.skill_scannerrc` cover the rest.
