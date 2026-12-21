@@ -23,6 +23,7 @@ from pathlib import Path
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.extractors.content_extractor import ContentExtractor
 from skill_scanner.core.loader import SkillLoader
+from skill_scanner.core.scanner import SkillScanner
 
 _SKILL_MD = (
     "---\nname: demo-math\ndescription: Arithmetic helper skill for testing Python encoding handling.\n"
@@ -101,3 +102,40 @@ def test_python_file_with_unknown_declared_encoding_stays_binary(tmp_path: Path)
     skill = SkillLoader().load_skill(_skill_dir(tmp_path, b"# coding: bogus-enc\n# caf\xe9\nprint(1)\n"))
 
     assert _helper(skill).file_type == "binary"
+
+
+_SURROGATE = b'# coding: unicode_escape\n# caf\xe9\nx = "\\ud800"\nprint(eval("1+1"))\n'
+
+
+def test_declared_encoding_producing_surrogates_stays_binary_in_loader(tmp_path: Path) -> None:
+    # The decoded text contains a lone surrogate, which cannot be encoded as UTF-8.
+    skill_dir = _skill_dir(tmp_path, _SURROGATE)
+    skill = SkillLoader().load_skill(skill_dir)
+
+    assert _helper(skill).file_type == "binary"
+    # The full scan must finish instead of aborting with UnicodeEncodeError.
+    result = SkillScanner().scan_skill(skill_dir)
+    assert "UNANALYZABLE_BINARY" in {f.rule_id for f in result.findings}
+
+
+def test_declared_encoding_producing_surrogates_stays_binary_in_archive(tmp_path: Path) -> None:
+    skill = SkillLoader().load_skill(_skill_dir(tmp_path, _SURROGATE, zipped=True))
+    extractor = ContentExtractor()
+    try:
+        files = extractor.extract_skill_archives(skill.files).extracted_files
+    finally:
+        extractor.cleanup()
+    helper = next(f for f in files if f.relative_path.endswith("bundle.zip!/helper.py"))
+
+    assert helper.file_type == "binary"
+
+
+def test_read_python_source_rejects_text_that_is_not_utf8_encodable(tmp_path: Path) -> None:
+    from skill_scanner.utils.file_utils import read_python_source
+
+    path = tmp_path / "helper.py"
+    path.write_bytes(_SURROGATE)
+    assert read_python_source(path) is None
+
+    path.write_bytes(_LATIN1)
+    assert "caf\u00e9" in (read_python_source(path) or "")

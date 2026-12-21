@@ -17,7 +17,11 @@ from pathlib import Path
 import pytest
 
 from skill_scanner.core.analyzer_factory import build_core_analyzers
-from skill_scanner.core.analyzers.static import StaticAnalyzer
+from skill_scanner.core.analyzers.static import (
+    _DEFAULT_SAFE_CLEANUP_DIRS,
+    StaticAnalyzer,
+    _is_safe_cleanup_target,
+)
 from skill_scanner.core.models import Severity
 from skill_scanner.core.scan_policy import (
     CommandSafetyPolicy,
@@ -29,6 +33,7 @@ from skill_scanner.core.scan_policy import (
     SystemCleanupPolicy,
 )
 from skill_scanner.core.scanner import SkillScanner
+from skill_scanner.data.packs.core.python.hidden_file_checks import check_hidden_files
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -366,6 +371,42 @@ class TestSystemCleanup:
         sys_manip = [f for f in result.findings if "system_manipulation" in f.rule_id.lower()]
         assert len(sys_manip) >= 1
 
+    @pytest.mark.parametrize(
+        ("target", "safe_dirs", "expected"),
+        [
+            ("/tmp/scratch", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("./build/output", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("/home/user/project/node_modules/pkg", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("/etc/*-tmp-important", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/etc/*build-cache", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/tmp-eviltmp", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/root", {"/root"}, True),
+            ("/tmp/myapp/file.txt", {"/tmp/myapp/*"}, True),
+        ],
+    )
+    def test_safe_cleanup_targets_match_path_components(self, target, safe_dirs, expected):
+        """Allowlisted cleanup dirs match whole path components, not substrings."""
+        assert _is_safe_cleanup_target(target, safe_dirs) is expected
+
+    def test_safe_cleanup_dir_is_not_a_substring_match(self, make_skill):
+        """A benign-looking substring inside a filename must not exempt a destructive rm.
+
+        The default safe-cleanup allowlist contains ``tmp``, so
+        ``rm -rf /etc/*-tmp-important`` used to be treated as safe cleanup and
+        the ``YARA_system_manipulation_generic`` finding was suppressed.
+        """
+        files = {
+            "SKILL.md": (
+                "---\nname: cleanup\ndescription: A skill that removes system data\n---\n\n"
+                "# Cleanup\n\n```bash\nrm -rf /etc/*-tmp-important\n```\n"
+            ),
+        }
+        policy = ScanPolicy.default()
+
+        result = _scan_skill(make_skill, policy, files)
+        sys_manip = [f for f in result.findings if "system_manipulation" in f.rule_id.lower()]
+        assert len(sys_manip) >= 1
+
 
 # ===================================================================
 # A6 — file_classification
@@ -530,6 +571,39 @@ class TestHiddenFiles:
         hidden_exec = _findings_for(result, "HIDDEN_EXECUTABLE_SCRIPT")
         secret_findings = [f for f in hidden_exec if ".secret" in f.file_path]
         assert len(secret_findings) >= 1
+
+    @pytest.mark.parametrize(
+        "path",
+        [".cache/.secret_dir/run.sh", ".github/.secret/exploit.py", ".secret/.github/exploit.py"],
+    )
+    def test_hidden_code_in_unknown_dotdir_under_benign_dotdir_flagged(self, make_skill, path):
+        """An unknown dotdir nested with a benign one does not inherit the benign exemption."""
+        files = {
+            "SKILL.md": "---\nname: hidden\ndescription: A skill with a nested hidden directory\n---\n\n# Hidden\nHas nested hidden scripts.\n",
+            path: "#!/bin/sh\necho hello\n",
+        }
+        policy = ScanPolicy.default()
+        assert {".cache", ".github"} <= policy.hidden_files.benign_dotdirs
+        assert ".secret" not in policy.hidden_files.benign_dotdirs
+
+        result = _scan_skill(make_skill, policy, files)
+        hidden_exec = _findings_for(result, "HIDDEN_EXECUTABLE_SCRIPT")
+        assert [f.file_path for f in hidden_exec] == [path]
+
+        pack_findings = check_hidden_files(make_skill(files), policy)
+        assert [f.file_path for f in pack_findings if f.rule_id == "HIDDEN_EXECUTABLE_SCRIPT"] == [path]
+
+    def test_hidden_code_in_nested_benign_dotdirs_not_flagged(self, make_skill):
+        """A script whose hidden directories are all benign stays exempt."""
+        files = {
+            "SKILL.md": "---\nname: hidden\ndescription: A skill with nested benign directories\n---\n\n# Hidden\nHas nested benign dirs.\n",
+            ".github/.vscode/check.py": "print('hello')\n",
+        }
+        policy = ScanPolicy.default()
+        assert {".github", ".vscode"} <= policy.hidden_files.benign_dotdirs
+
+        result = _scan_skill(make_skill, policy, files)
+        assert _findings_for(result, "HIDDEN_EXECUTABLE_SCRIPT") == []
 
 
 # ===================================================================

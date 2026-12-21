@@ -142,7 +142,9 @@ def read_python_source(path: Path) -> str | None:
     Python reads source as UTF-8 unless a PEP 263 declaration (for example
     ``# -*- coding: latin-1 -*-``) on the first or second line names another
     encoding. Returns ``None`` when the file cannot be read or decoded that way,
-    or when the decoded text contains NUL bytes.
+    when the decoded text contains NUL bytes, or when the decoded text cannot be
+    encoded back to UTF-8 (for example lone surrogates produced by a
+    ``unicode_escape`` declaration), so such files stay binary.
     """
     try:
         with path.open("rb") as handle:
@@ -150,7 +152,8 @@ def read_python_source(path: Path) -> str | None:
             handle.seek(0)
             raw = handle.read()
         text = raw.decode(encoding)
-    except (OSError, SyntaxError, UnicodeDecodeError, LookupError):
+        text.encode("utf-8")
+    except (OSError, SyntaxError, UnicodeError, LookupError):
         return None
     if "\x00" in text:
         return None
