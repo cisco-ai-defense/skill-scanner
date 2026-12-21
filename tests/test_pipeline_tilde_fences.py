@@ -89,3 +89,65 @@ class TestTildeFencedBlocks:
         skill = _load(tmp_path, {"SKILL.md": _HEADER + "Use ~~strikethrough~~ for removed text.\n"})
 
         assert _rules(skill) == []
+
+
+def _closing(fence: str, indent: str = "") -> str:
+    return f"{indent}{fence}\n"
+
+
+class TestClosingFenceOnItsOwnLine:
+    def test_tilde_sequence_inside_a_command_does_not_end_the_block(self, tmp_path: Path) -> None:
+        # Reviewer repro: echo "~~~" before the pipeline must not hide it.
+        body = 'echo "~~~"\n' + _PIPELINE
+        skill = _load(tmp_path, {"SKILL.md": _HEADER + _fence("~~~", "bash", body)})
+
+        assert ("PIPELINE_TAINT_FLOW", "CRITICAL") in _rules(skill)
+
+    def test_backtick_sequence_inside_a_command_does_not_end_the_block(self, tmp_path: Path) -> None:
+        body = 'echo "' + BACKTICKS + '"\n' + _PIPELINE
+        skill = _load(tmp_path, {"SKILL.md": _HEADER + _fence(BACKTICKS, "bash", body)})
+
+        assert ("PIPELINE_TAINT_FLOW", "CRITICAL") in _rules(skill)
+
+    def test_tilde_sequence_inside_a_command_in_referenced_markdown(self, tmp_path: Path) -> None:
+        body = 'echo "~~~"\n' + _PIPELINE
+        skill = _load(
+            tmp_path,
+            {
+                "SKILL.md": _HEADER + "See [guide](docs/guide.md).\n",
+                "docs/guide.md": "# Guide\n\n" + _fence("~~~", "bash", body),
+            },
+        )
+
+        assert "PIPELINE_TAINT_FLOW" in {rule for rule, _ in _rules(skill)}
+
+    @pytest.mark.parametrize(
+        ("open_fence", "close_fence", "indent"),
+        [
+            ("~~~", "~~~", "  "),
+            ("~~~~", "~~~~", ""),
+            ("~~~~", "~~~~~", "   "),
+            (BACKTICKS, BACKTICKS, "   "),
+            (BACKTICKS + "`", BACKTICKS + "`", ""),
+        ],
+    )
+    def test_indented_or_longer_fences_are_analyzed(
+        self, tmp_path: Path, open_fence: str, close_fence: str, indent: str
+    ) -> None:
+        text = f"{indent}{open_fence}bash\n" + 'echo "~~~"\n' + _PIPELINE + _closing(close_fence, indent)
+        skill = _load(tmp_path, {"SKILL.md": _HEADER + text})
+
+        assert ("PIPELINE_TAINT_FLOW", "CRITICAL") in _rules(skill)
+
+    def test_shorter_fence_line_does_not_close_a_longer_fence(self, tmp_path: Path) -> None:
+        # A ~~~ line is content inside a ~~~~ block.
+        body = "echo start\n~~~\n" + _PIPELINE
+        skill = _load(tmp_path, {"SKILL.md": _HEADER + f"~~~~bash\n{body}~~~~\n"})
+
+        assert ("PIPELINE_TAINT_FLOW", "CRITICAL") in _rules(skill)
+
+    def test_fence_line_with_trailing_text_does_not_close_the_block(self, tmp_path: Path) -> None:
+        body = "~~~ not a closing fence\n" + _PIPELINE
+        skill = _load(tmp_path, {"SKILL.md": _HEADER + _fence("~~~", "bash", body)})
+
+        assert ("PIPELINE_TAINT_FLOW", "CRITICAL") in _rules(skill)

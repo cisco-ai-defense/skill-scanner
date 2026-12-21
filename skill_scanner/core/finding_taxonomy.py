@@ -25,9 +25,9 @@ Every finding that leaves the scanner carries the same taxonomy fields in
     Sub-technique code and name, or ``None`` when the selection is a
     technique without a sub-technique.
 ``aitech_mappings`` / ``aisubtech_mappings``
-    OWASP, MITRE ATLAS and NIST AML crosswalks the taxonomy lists for the
-    technique and for the sub-technique.  The two lists differ: the
-    technique's list covers the whole technique family.
+    Ordered crosswalks from the active taxonomy for the technique and
+    sub-technique.  Entries may reference OWASP, MITRE ATLAS, MITRE ATT&CK,
+    NIST AML or Cisco AI MDL.  The technique's list covers the whole family.
 ``framework_mappings``
     The most specific of the two: the sub-technique's crosswalks when a
     sub-technique is selected, otherwise the technique's.

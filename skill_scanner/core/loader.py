@@ -22,11 +22,13 @@ import json
 import logging
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
 import frontmatter
+import yaml
 
 from ..utils.file_utils import (
     FileValidationError,
@@ -36,12 +38,16 @@ from ..utils.file_utils import (
 )
 from ..utils.markdown import extract_markdown_links
 from .exceptions import SkillLoadError
-from .file_magic import detect_magic
+from .file_magic import detect_magic, get_extension_family
 from .models import Skill, SkillFile, SkillManifest
 
 logger = logging.getLogger(__name__)
 
-_FRONTMATTER_QUOTE_RE = re.compile(r'^(description|name):[^\S\n]+(?!["\'])(.*:.*)$', re.MULTILINE)
+_FRONTMATTER_BLOCK_RE = re.compile(
+    r"\A(\s*-{3,}[^\S\n]*\n)(.*?)(^-{3,}[^\S\n]*$)",
+    re.MULTILINE | re.DOTALL,
+)
+_FRONTMATTER_QUOTE_RE = re.compile(r'^(description|name):[^\S\n]+(?!["\']|[^\S\n])((?=[^\r\n]*:)[^\r\n]*)(?=\r?$)', re.MULTILINE)
 
 _SCRIPT_MAGIC_TYPES = {
     "code/javascript": "javascript",
@@ -52,10 +58,122 @@ _SCRIPT_MAGIC_TYPES = {
     "code/typescript": "typescript",
 }
 _SCRIPT_MAGIC_MIN_CONFIDENCE = 0.85
+_MAX_SHEBANG_CHARS = 512
+_SHEBANG_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
+_UV_RUN_VALUE_FLAGS = frozenset(
+    {
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "-p",
+        "--python",
+        "--index",
+        "--default-index",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "--env-file",
+        "--color",
+        "--config-file",
+        "--directory",
+        "--project",
+        "--cache-dir",
+        "--python-preference",
+        "--python-fetch",
+        "--exclude-newer",
+        "--fork-strategy",
+        "--index-strategy",
+        "--keyring-provider",
+        "--link-mode",
+        "--prerelease",
+        "--resolution",
+        "--torch-backend",
+    }
+)
+_SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:python\d*(?:\.\d+)?|pypy\d*)$"), "python"),
+    (re.compile(r"(?:sh|bash|dash|ksh|zsh)$"), "bash"),
+    (re.compile(r"(?:tsx|ts-node)$"), "typescript"),
+    (re.compile(r"(?:node|nodejs|bun|deno)$"), "javascript"),
+)
+_KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
+
+
+def _is_uv_script_invocation(args: list[str]) -> bool:
+    """Return True when ``uv`` arguments represent a ``uv run ... (-s|--script)`` invocation."""
+    if not args or args[0] != "run":
+        return False
+    idx = 1
+    while idx < len(args):
+        token = args[idx]
+        if token == "--":
+            return False
+        if token in {"-s", "--script"} or token.startswith("--script="):
+            return True
+        if token in _UV_RUN_VALUE_FLAGS:
+            idx += 2
+            continue
+        if token.startswith("-"):
+            idx += 1
+            continue
+        return False
+    return False
+
+
+def _classify_shebang_line(first_line: str) -> str | None:
+    """Resolve a ``#!`` shebang line to a supported :class:`Skill` script type."""
+    if not first_line.startswith("#!") or len(first_line) > _MAX_SHEBANG_CHARS:
+        return None
+    try:
+        tokens = shlex.split(first_line[2:])
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+
+    interpreter = Path(tokens[0]).name.lower()
+    args = tokens[1:]
+    if interpreter == "env":
+        if args and args[0] in {"-S", "--split-string"}:
+            args = args[1:]
+        command = 0
+        while command < len(args) and (
+            args[command] in {"-i", "--ignore-environment"} or _SHEBANG_ENV_ASSIGNMENT_RE.match(args[command])
+        ):
+            command += 1
+        if command < len(args) and args[command] == "--":
+            command += 1
+        if command >= len(args) or args[command].startswith("-"):
+            return None
+        interpreter = Path(args[command]).name.lower()
+        args = args[command + 1 :]
+
+    if interpreter == "uv" and _is_uv_script_invocation(args):
+        return "python"
+
+    for pattern, script_type in _SHEBANG_SCRIPT_PATTERNS:
+        if pattern.fullmatch(interpreter):
+            return script_type
+    return None
 
 
 def _quote_frontmatter_scalar(match: re.Match[str]) -> str:
-    """Quote a YAML scalar while preserving literal backslashes and quotes."""
+    """Quote a YAML scalar while preserving literal backslashes and quotes.
+
+    Lines that already parse as YAML to a string, a flow sequence or a flow
+    mapping (for example a plain scalar followed by a ``#`` comment) are left
+    unchanged. Lines that fail to parse, or that YAML would turn into another
+    scalar type (``1:20`` is read as the integer 80), are quoted so the text
+    is kept as written.
+    """
+    try:
+        parsed = yaml.safe_load(match.group(0))
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get(match.group(1)), (str, list, dict)):
+        return match.group(0)
     return f"{match.group(1)}: {json.dumps(match.group(2), ensure_ascii=False)}"
 
 
@@ -66,22 +184,52 @@ def frontmatter_parse_input(content: str) -> str:
     does not read them as mappings. The static analyzer composes the same text, so
     the frontmatter values it scans are the ones the manifest gets.
     """
-    if "---" in content:
-        parts = content.split("---", 2)
-        if len(parts) >= 3:
-            fm = _FRONTMATTER_QUOTE_RE.sub(_quote_frontmatter_scalar, parts[1])
-            return f"---{fm}---{parts[2]}"
-    return content
+    match = _FRONTMATTER_BLOCK_RE.match(content)
+    if match is None:
+        return content
+    fm = _FRONTMATTER_QUOTE_RE.sub(_quote_frontmatter_scalar, match.group(2))
+    return f"{match.group(1)}{fm}{match.group(3)}{content[match.end() :]}"
 
 
-def _classify_extensionless_script(path: Path, file_type: str) -> str:
-    """Recognize extensionless source code so analyzers do not skip it.
+def _classify_extensionless_script(
+    path: Path,
+    file_type: str,
+    *,
+    content: str | None = None,
+) -> str:
+    """Recognize scripts lacking a standard code extension so analyzers do not skip them.
 
-    Extension-based classification remains authoritative when a suffix exists.
-    For extensionless files, only high-confidence Magika labels that map to a
-    script type supported by :class:`Skill` are accepted.
+    When ``get_file_type`` returns ``"other"``, an explicit ``#!`` shebang for a
+    supported script runtime takes precedence. Otherwise, recognized non-script
+    extensions (such as ``.json``, ``.yaml``, ``.txt``, or ``.conf``) remain
+    ``"other"``, while extensionless files and files with unrecognized suffixes
+    (such as ``.dat`` or ``.inc``) fall back to high-confidence Magika detection.
     """
-    if file_type != "other" or path.suffix:
+    if file_type != "other":
+        return file_type
+
+    if content is not None:
+        if not content:
+            return file_type
+        prefix = content[: _MAX_SHEBANG_CHARS + 1]
+        nl = prefix.find("\n")
+        first_line = (prefix[:nl] if nl != -1 else prefix).rstrip("\r")
+    else:
+        try:
+            with path.open("rb") as handle:
+                raw_line = handle.readline(_MAX_SHEBANG_CHARS + 2)
+            if not raw_line or b"\x00" in raw_line:
+                return file_type
+            first_line = raw_line.decode("utf-8-sig").rstrip("\r\n")
+        except (OSError, UnicodeDecodeError):
+            return file_type
+
+    shebang_type = _classify_shebang_line(first_line)
+    if shebang_type is not None:
+        return shebang_type
+
+    suffix = path.suffix.lower()
+    if suffix and (get_extension_family(suffix) is not None or suffix in _KNOWN_NON_SCRIPT_SUFFIXES):
         return file_type
 
     magic = detect_magic(path)
@@ -349,13 +497,18 @@ class SkillLoader:
             else:
                 raise SkillLoadError(f"Failed to parse YAML frontmatter: {e}")
 
-        # python-frontmatter strips outer whitespace from ``post.content``.
-        # Recover where that exact terminal body begins in the physical source
-        # without reparsing frontmatter or changing the normalized body.
-        trimmed_source = raw_content.rstrip()
+        # python-frontmatter strips outer whitespace from ``post.content`` and
+        # turns CRLF line endings into LF. Recover where that exact terminal body
+        # begins in the physical source without reparsing frontmatter or changing
+        # the normalized body. Each CRLF still counts as one ``\n``, so line
+        # numbers stay physical for files saved with Windows line endings.
+        trimmed_source = raw_content.replace("\r\n", "\n").rstrip()
         if body and trimmed_source.endswith(body):
             body_start = len(trimmed_source) - len(body)
-            body_line_offset = raw_content.count("\n", 0, body_start)
+            body_line_offset = trimmed_source.count("\n", 0, body_start)
+        elif not body and trimmed_source.lstrip().startswith("---"):
+            # A SKILL.md with frontmatter and no body: every line is frontmatter.
+            body_line_offset = trimmed_source.count("\n") + 1
         else:
             # Lenient/malformed inputs can lack a reliable one-file mapping.
             body_line_offset = 0
@@ -491,8 +644,6 @@ class SkillLoader:
             relative_path = str(resolved.relative_to(skill_root))
             file_type = get_file_type(resolved)
             size_bytes = resolved.stat().st_size
-            if size_bytes <= self.max_file_size_bytes:
-                file_type = _classify_extensionless_script(resolved, file_type)
 
             # Read content if not too large and not binary
             content = None
@@ -506,6 +657,9 @@ class SkillLoader:
                 except (FileValidationError, OSError, UnicodeDecodeError):
                     # Treat as binary if can't read as text
                     file_type = "binary"
+
+            if content is not None and file_type == "other":
+                file_type = _classify_extensionless_script(resolved, file_type, content=content)
 
             skill_file = SkillFile(
                 path=resolved,
