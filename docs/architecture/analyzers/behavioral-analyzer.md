@@ -197,6 +197,18 @@ source URL pattern, destination, and source/sink lines. It explicitly states
 that the runtime artifact was **not scanned**; a scan of a launcher does not
 establish the safety of the code it retrieves.
 
+A Bash launcher with this finding is rated HIGH when an explicitly scoped
+Claude plugin declares an automatic command hook that directly references
+that same launcher via the plugin-root placeholder. Evidence retains the
+hook event and scan-root-relative hook configuration location, not the full
+command or environment. Only the default `hooks/hooks.json` of an identified
+plugin is considered. In directory scans, enclosing plugin roots are considered
+only inside the selected directory. Single-skill scans do not read a parent
+plugin outside that skill. Unknown events, unrecognized shell expressions,
+custom hook locations, missing metadata, links and archived paths are not
+correlated; an uncorrelated MEDIUM does not prove there is no automatic hook.
+This reports configured behavior, not observed execution or malicious intent.
+
 The same check covers backtick- and tilde-fenced `bash`, `sh`, `shell`, `zsh`, and
 unlabeled blocks in the primary instruction Markdown file and other Markdown
 files. Single-line command chains and LF/CRLF fences are supported. Each block
@@ -281,7 +293,7 @@ archive extraction, indirect helper functions, and other languages require separ
 
 Legitimate installers, including kubectl and jq installers, can produce this
 MEDIUM finding because their runtime artifacts are outside scan coverage. It is
-not proof of maliciousness. This finding alone does not change `is_safe`, but it
+not proof of maliciousness. An uncorrelated MEDIUM finding alone does not change `is_safe`, but it
 does trigger `--fail-on-severity medium` gates. Review the downloaded artifact
 and choose the appropriate severity threshold for your workflow.
 
