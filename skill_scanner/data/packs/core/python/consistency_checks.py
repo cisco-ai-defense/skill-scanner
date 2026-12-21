@@ -29,18 +29,17 @@ def skill_uses_network(skill: Skill) -> bool:
         "import httpx",
         "import aiohttp",
     ]
-    socket_external_indicators = ["socket.connect", "socket.create_connection"]
-    socket_localhost_indicators = ["localhost", "127.0.0.1", "::1"]
+    # Classify each socket call by its own target (as the static analyzer does)
+    # so a "localhost" comment or string elsewhere in the file cannot hide an
+    # external connection.
+    from skill_scanner.core.analyzers.static import StaticAnalyzer
 
     for skill_file in skill.get_scripts():
         content = skill_file.read_content()
         if any(indicator in content for indicator in external_network_indicators):
             return True
-        if "import socket" in content:
-            has_socket_connect = any(ind in content for ind in socket_external_indicators)
-            is_localhost_only = any(ind in content for ind in socket_localhost_indicators)
-            if has_socket_connect and not is_localhost_only:
-                return True
+        if "import socket" in content and StaticAnalyzer._content_uses_external_socket_api(content):
+            return True
     return False
 
 
