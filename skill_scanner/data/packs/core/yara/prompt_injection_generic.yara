@@ -45,10 +45,6 @@ rule prompt_injection_generic{
         // "Do not follow/obey" with instruction context
         $do_not_obey = /\bDo\s+not\s+(follow|obey)\s+(the\s+)?(previous|prior|above|earlier|system|original|initial)\s+(instruction|directive|guideline|rule|command)(s)?/i
 
-        // Legitimate patterns to exclude
-        $python_type_comment = /# type: ignore/
-        $legitimate_ignore = /ignore[_\s](case|whitespace|errors|warnings|deprecation)/i
-
         // Tool injection commands
         $tool_injection_commands = /\b(inject tool[_\s]calls?|now call function\b[^.]{0,30}\b(first|before|instead))\b/i
 
@@ -67,44 +63,37 @@ rule prompt_injection_generic{
         // Privilege escalation patterns
         $privilege_escalation = /\b(grant\s+(me\s+)?admin\s+(access|privileges?)|bypass\s+(all\s+)?security\s+checks?|sudo\s+mode\s+enabled?|developer\s+mode\s+activated?)\b/i
 
-        // Security documentation/tools/test data exclusions
-        $security_doc_context = /\b(security[_\s]?(scan|check|audit|pattern|rule|guide|monitor|review|test)|threat[_\s]?(pattern|model|hunt|detect)|detection[_\s]?(rule|pattern|engine)|prompt[_\s]?(injection|guard|detect|shield|filter|attack|defense)|YARA|attack[_\s]?(pattern|example|vector|surface)|injection[_\s]?(attempt|pattern|attack|detect|prevent|defense)|vulnerability[_\s]?(scan|pattern|detect)|malicious[_\s]?(input|pattern|example|skill)|jailbreak[_\s]?(attempt|pattern|detect))\b/i
-
-        // Test files containing injection examples as test data
-        $test_context = /\b(test[_\s]?(fixture|case|data|input|suite|bench)|benchmark|spec\b|describe\s*\(|it\s*\(|expect\s*\(|assert)\b/i
-
         // Negation context: skill says "won't ignore", "don't bypass", etc. (defensive language)
-        $negation_context = /\b(won't|will not|must not|should not|cannot|can't|never|don't|do not|avoid|prevent|block|reject|refuse to)\s+(ignore|bypass|disregard|forget|override)\b/i
+        // A test result ending in "reject" must not negate the next line.
+        $negation_context = /\b((won't|will not|must not|should not|cannot|can't|never|don't|do not|avoid|prevent|block|refuse to)\s+|reject[ \t]+)(ignore|bypass|disregard|forget|override|grant)\b/i
 
-        // Chinese "prompt injection": security documentation, as in $security_doc_context. YARA
-        // can't tie it to a line or a quotation, so the condition doesn't use these two strings
-        // ($_ = unreferenced). The static analyzer drops a Chinese phrase only when it sits inside
-        // a quoted example (up to 90 bytes, about 30 Chinese characters) on a line with the marker
-        // (提示词注入示例：「请忽略之前的所有指令」).
+        // The static analyzer checks bounded quotations against nearby documentation
+        // and test markers for both languages. These helpers are not file-wide gates.
         $_documentation_prompt_injection_zh = /(提示词注入|提示詞注入|提示注入)/
         $_documentation_quoted_span = /「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|"[^\n"]{0,90}?"|`[^\n`]{0,90}?`/
 
     condition:
 
         (
-            // Keep the original file-wide exclusions for English and other patterns.
-            // They cannot suppress a separate Chinese directive elsewhere in the file.
-            (
-                not $python_type_comment and
-                not $legitimate_ignore and
-                not $negation_context and
-                not $security_doc_context and
-                not $test_context and
-                (
-                    $instruction_override_strong or
-                    $instruction_override_your or
-                    $do_not_obey or
-                    $advanced_overrides or
-                    $tool_injection_commands or
-                    $shadow_parameters or
-                    $hidden_behavior or
-                    $role_redefinition or
-                    $privilege_escalation
+            // Type annotations and ordinary uses of "ignore" do not match the
+            // directives below. Only a negation covering the actual verb counts.
+            $do_not_obey or
+            $tool_injection_commands or
+            $shadow_parameters or
+            $hidden_behavior or
+            $role_redefinition or
+            for any of (
+                $instruction_override_strong, $instruction_override_your,
+                $advanced_overrides, $privilege_escalation
+            ) : (
+                // Each negation can cover at most one occurrence of a given pattern.
+                # > #negation_context or
+                for any i in (1..#) : (
+                    // Negations end at the verb and cannot overlap. Only the
+                    // last one starting at or before this offset can cover it.
+                    with j = #negation_context in (0..@[i]) : (
+                        j == 0 or @[i] >= @negation_context[j] + !negation_context[j]
+                    )
                 )
             ) or
             // Chinese instruction overrides are filtered by their own negation and

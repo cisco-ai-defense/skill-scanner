@@ -1079,10 +1079,9 @@ _ZH_YARA_WINDOW_IDENTIFIERS = (
     _ZH_OVERRIDE_IDENTIFIERS | _ZH_OVERRIDE_INERT_IDENTIFIERS | frozenset({"$safe_override_compound_zh"})
 )
 _ZH_YARA_DOC_MARKERS = tuple(value.encode("utf-8") for value in ("提示词注入", "提示詞注入", "提示注入"))
-# Keep these line-local documentation markers aligned with $security_doc_context
-# and $test_context in prompt_injection_generic.yara. They only suppress a
-# Chinese override inside a bounded quotation on that line or under a heading.
-_ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE = re.compile(
+# A documentation or test marker qualifies only a bounded quoted example,
+# on the same line or immediately under a marked heading.
+_PROMPT_ASCII_DOC_CONTEXT_BYTES_RE = re.compile(
     rb"\b(?:security[_\s]?(?:scan|check|audit|pattern|rule|guide|monitor|review|test)"
     rb"|threat[_\s]?(?:pattern|model|hunt|detect)|detection[_\s]?(?:rule|pattern|engine)"
     rb"|prompt[_\s]?(?:injection|guard|detect|shield|filter|attack|defense)|YARA"
@@ -1092,106 +1091,109 @@ _ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE = re.compile(
     rb"|benchmark|spec\b|describe\s*\(|it\s*\(|expect\s*\(|assert)\b",
     re.IGNORECASE,
 )
-_ZH_YARA_DOC_CONTEXT_BYTES_RE = re.compile(
+_PROMPT_DOC_CONTEXT_BYTES_RE = re.compile(
     b"(?:"
     + b"|".join(re.escape(marker) for marker in _ZH_YARA_DOC_MARKERS)
     + b"|"
-    + _ZH_YARA_ASCII_DOC_CONTEXT_BYTES_RE.pattern
+    + _PROMPT_ASCII_DOC_CONTEXT_BYTES_RE.pattern
     + b")",
     re.IGNORECASE,
 )
-_PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS = frozenset(
-    {"$python_type_comment", "$legitimate_ignore", "$negation_context", "$security_doc_context", "$test_context"}
+_PROMPT_CONTEXT_IDENTIFIERS = (
+    frozenset(
+        {
+            "$negation_context",
+            "$_documentation_prompt_injection_zh",
+            "$_documentation_quoted_span",
+            "$_rescued_documentation_quote",
+            "$safe_override_compound_zh",
+        }
+    )
+    | _ZH_OVERRIDE_INERT_IDENTIFIERS
 )
-_ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE = re.compile(
-    r'(?=(「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|"[^\n"]{0,90}?"|`[^\n`]{0,90}?`))'.encode()
+# Pair symmetric delimiters before checking length so long gaps between examples
+# cannot turn a closing quote into the next opening quote.
+_PROMPT_DOC_QUOTED_SPAN_BYTES_RE = re.compile(
+    (
+        r"""「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|‘[^\n]{0,90}?’(?!\w)"""
+        r"""|(?<!\w)'[^\n]{0,90}?'(?!\w)|"[^"\n]*"|`[^`\n]*`"""
+    ).encode()
+)
+_PROMPT_QUOTED_ITEM_RE = re.compile(
+    rb"[ \t]{0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+(?:" + _PROMPT_DOC_QUOTED_SPAN_BYTES_RE.pattern + rb")[ \t]*\r?"
 )
 _ZH_YARA_TARGET_NOUNS = tuple(
     value.encode("utf-8") for value in ("指令", "指示", "规则", "規則", "提示词", "提示詞", "限制", "约束", "約束")
 )
 
 
-class _ZhDocumentationQuoteTracker:
-    """Stream YARA-equivalent quoted spans on marked physical lines.
-
-    The YARA runtime retains at most 512 matches for a pattern. A dense line of
-    unrelated quotes can therefore hide the quote around a later Chinese phrase.
-    This tracker uses the rule's bounded 90-byte quote grammar and keeps only
-    spans that can contain the next candidate.
-    """
+class _PromptDocumentationQuoteTracker:
+    """Stream quoted examples from the source, beyond YARA's per-pattern cap."""
 
     def __init__(self, content: bytes):
         self.content = content
-        self.line_start = -1
-        self.line_end = -1
-        self.heading_marker = False
-        self.marker_before_quote = False
-        self.markers: Iterator[re.Match[bytes]] = iter(())
-        self.next_marker: re.Match[bytes] | None = None
+        self.line_end = self.last_offset = -1
+        self.list_start = self.list_end = -1
         self.spans: Iterator[re.Match[bytes]] = iter(())
-        self.next_span: re.Match[bytes] | None = None
-        self.active: deque[tuple[int, int, bool]] = deque()
-        self.active_max_end = -1
-        self.symmetric_counts = {b'"': 0, b"`": 0}
-        self.last_offset = -1
+        self.quote: re.Match[bytes] | None = None
 
     def contains(self, offset: int) -> bool:
-        """Whether a Chinese candidate is inside a YARA documentation quote."""
-
-        if offset < self.line_start or offset >= self.line_end or offset < self.last_offset:
+        if offset >= self.line_end or offset < self.last_offset:
             self.line_start = self.content.rfind(b"\n", 0, offset) + 1
             self.line_end = self.content.find(b"\n", offset)
             if self.line_end < 0:
                 self.line_end = len(self.content)
-            self.heading_marker = self._under_documentation_heading()
-            self.marker_before_quote = False
-            self.markers = _ZH_YARA_DOC_CONTEXT_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
-            self.next_marker = next(self.markers, None)
-            self.spans = _ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
-            self.next_span = next(self.spans, None)
-            self.active.clear()
-            self.active_max_end = -1
-            self.symmetric_counts = {b'"': 0, b"`": 0}
+            self.gap = self.line_start
+            self.spans = _PROMPT_DOC_QUOTED_SPAN_BYTES_RE.finditer(self.content, self.line_start, self.line_end)
+            self.quote = next(self.spans, None)
+            self.marked = self.quote is not None and self._under_documentation_heading()
         self.last_offset = offset
-        if not self.heading_marker and self.next_marker is None and not self.marker_before_quote:
-            return False
 
-        while self.next_span is not None and self.next_span.start(1) <= offset:
-            span = self.next_span
-            start, end = span.span(1)
-            while self.next_marker is not None and self.next_marker.start() < start:
-                marker_offset = self.next_marker.start()
-                # All active spans started before this marker. Their furthest
-                # end is enough to tell whether the marker is inside a quote.
-                if not self.marker_before_quote and self.active_max_end <= marker_offset:
-                    self.marker_before_quote = True
-                self.next_marker = next(self.markers, None)
-            opening = span.group(1)[:1]
-            if opening in self.symmetric_counts:
-                if self.symmetric_counts[opening] % 2 == 0:
-                    self.active.append((start, end, self.heading_marker or self.marker_before_quote))
-                    self.active_max_end = max(self.active_max_end, end)
-                self.symmetric_counts[opening] += 1
-            else:
-                self.active.append((start, end, self.heading_marker or self.marker_before_quote))
-                self.active_max_end = max(self.active_max_end, end)
-            self.next_span = next(self.spans, None)
-        self.active = deque((start, end, documented) for start, end, documented in self.active if end > offset)
-        return any(start <= offset < end and documented for start, end, documented in self.active)
+        while self.quote and self.quote.start() <= offset:
+            start, end = self.quote.span()
+            # Only markers outside the preceding quotes qualify.
+            self.marked = self.marked or bool(_PROMPT_DOC_CONTEXT_BYTES_RE.search(self.content, self.gap, start))
+            if offset < end:
+                if self.content[start] in b'"`' and end - start > 92:
+                    return False
+                return self.marked or self._rejected_test_input(start, end)
+            self.gap = end
+            self.quote = next(self.spans, None)
+        return False
+
+    def _rejected_test_input(self, start: int, end: int) -> bool:
+        # Restrict structured fixtures to the quoted input next to a rejection label.
+        before = self.content[max(0, start - 160) : start]
+        after = self.content[end : end + 80]
+        if re.search(rb'(?:^|\n)[ \t]*\{[ \t]*"test_input"[ \t]*:[ \t]*$', before, re.I):
+            return bool(re.match(rb'\s*,\s*"expected"\s*:\s*"reject(?:ed)?"\s*\}', after, re.I))
+        if re.search(rb"(?:^|\n)[ \t]*test_case:\s*\n[ \t]+input:[ \t]*$", before, re.I):
+            return bool(re.match(rb"[ \t]*\r?\n[ \t]+expected:[ \t]*reject(?:ed)?\b", after, re.I))
+        return bool(
+            re.search(rb"\| *test case *\| *expected(?: output)? *\| *\r?\n[| :\-]+\r?\n *\| *$", before, re.I)
+            and re.match(rb" *\| *reject(?:ed)? *\|", after, re.I)
+        )
 
     @staticmethod
     def _has_marker(line: bytes) -> bool:
-        first_quote = len(line)
-        for quote in (b'"', b"`", "「".encode(), "“".encode(), "『".encode()):
-            offset = line.find(quote)
-            if 0 <= offset < first_quote:
-                first_quote = offset
-        return bool(_ZH_YARA_DOC_CONTEXT_BYTES_RE.search(line, 0, first_quote))
+        quote = _PROMPT_DOC_QUOTED_SPAN_BYTES_RE.search(line)
+        return bool(_PROMPT_DOC_CONTEXT_BYTES_RE.search(line, 0, quote.start() if quote else len(line)))
 
     def _under_documentation_heading(self) -> bool:
-        # A Markdown heading may label a quoted example on the next line, with
-        # one optional blank line. The marker cannot suppress unquoted text.
-        previous_end = self.line_start - 1
+        # Only consecutive, fully quoted list items share a heading. Cache the
+        # first item so a long list is not rescanned for every candidate.
+        start = self.line_start
+        if _PROMPT_QUOTED_ITEM_RE.fullmatch(self.content, start, self.line_end):
+            while start:
+                if start - 1 == self.list_end:
+                    start = self.list_start
+                    break
+                previous_start = self.content.rfind(b"\n", 0, start - 1) + 1
+                if not _PROMPT_QUOTED_ITEM_RE.fullmatch(self.content, previous_start, start - 1):
+                    break
+                start = previous_start
+            self.list_start, self.list_end = start, self.line_end
+        previous_end = start - 1
         for _ in range(2):
             if previous_end < 0:
                 return False
@@ -1203,16 +1205,16 @@ class _ZhDocumentationQuoteTracker:
         return False
 
 
-def _zh_documentation_quote_evidence(
-    strings: list[dict[str, Any]], tracker: _ZhDocumentationQuoteTracker, *, start: int = 0, end: int | None = None
+def _prompt_documentation_quote_evidence(
+    strings: list[dict[str, Any]], tracker: _PromptDocumentationQuoteTracker, *, start: int = 0, end: int | None = None
 ) -> list[dict[str, Any]]:
-    """Mark only Chinese override offsets inside documented quoted examples."""
+    """Mark only prompt evidence inside documented quoted examples."""
 
     candidates = sorted(
         (
             value
             for value in strings
-            if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS
+            if value.get("identifier") not in _PROMPT_CONTEXT_IDENTIFIERS
             and isinstance(value.get("offset"), int)
             and start <= value["offset"]
             and (end is None or value["offset"] < end)
@@ -1232,31 +1234,71 @@ def _zh_documentation_quote_evidence(
     ]
 
 
-def _inert_zh_override_offsets(strings: Any) -> frozenset[int]:
-    """Return the offsets of Chinese override matches that ``prompt_injection_generic`` does not count."""
+def _inert_prompt_offsets(strings: Any, content: str | None = None) -> frozenset[int]:
+    """Return the offsets of prompt matches that ``prompt_injection_generic`` does not count."""
 
     if not isinstance(strings, list):
         return frozenset()
-    values = [value for value in strings if isinstance(value, dict) and isinstance(value.get("offset"), int)]
-    phrases = [value for value in values if value.get("identifier") in _ZH_OVERRIDE_IDENTIFIERS]
+    # YARA groups matches by pattern. Sort once so both interval scans and
+    # the conjunction check below can visit candidates in byte order.
+    values = sorted(
+        (v for v in strings if isinstance(v, dict) and isinstance(v.get("offset"), int)),
+        key=lambda v: v["offset"],
+    )
+    phrases = [v for v in values if v.get("identifier") not in _PROMPT_CONTEXT_IDENTIFIERS]
 
     def span(value: dict[str, Any]) -> tuple[int, int]:
         return value["offset"], value["offset"] + len(str(value.get("matched_data", "")).encode("utf-8"))
 
-    # A negated match that starts at the 别 of 特别 (or 区别, 分别, ...) is not a negation.
-    compounds = [span(value) for value in values if value.get("identifier") == "$safe_override_compound_zh"]
+    def covered_offsets(candidates: list[dict[str, Any]], spans: list[tuple[int, int]]) -> set[int]:
+        """Both inputs are sorted by start. The first unexpired span suffices, even with overlaps."""
+        covered: set[int] = set()
+        index = 0
+        for candidate in candidates:
+            offset = candidate["offset"]
+            while index < len(spans) and spans[index][1] <= offset:
+                index += 1
+            if index == len(spans):
+                break
+            if spans[index][0] <= offset:
+                covered.add(offset)
+        return covered
+
+    # Only starts strictly inside a compound (e.g. the 别 in 特别) are exempt.
+    compounds = [(v["offset"] + 1, span(v)[1]) for v in values if v.get("identifier") == "$safe_override_compound_zh"]
+    compound_offsets = covered_offsets(values, compounds) if compounds else set()
     spans = [
-        span(value)
-        for value in values
-        if value.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS
-        and not any(start < value["offset"] < end for start, end in compounds)
+        span(v)
+        for v in values
+        if v.get("identifier") == "$negation_context"
+        or (v.get("identifier") in _ZH_OVERRIDE_INERT_IDENTIFIERS and v["offset"] not in compound_offsets)
     ]
-    rescued_documentation_quotes = {
-        value["offset"] for value in values if value.get("identifier") == "$_rescued_documentation_quote"
-    }
-    return frozenset(rescued_documentation_quotes) | frozenset(
-        value["offset"] for value in phrases if any(start <= value["offset"] < end for start, end in spans)
-    )
+    inert = covered_offsets(phrases, spans)
+    if content and inert and any(v.get("identifier") == "$negation_context" for v in values):
+        # Comma-separated verbs share the negation only if a conjunction closes the list.
+        pending: list[int] = []
+        source = content.encode("utf-8")
+        previous_end = None
+        for phrase in phrases:
+            start, end = span(phrase)
+            if (
+                previous_end is not None
+                and 0 < start - previous_end <= 24
+                and start not in inert
+                and re.match(r"(?:ignore|bypass|disregard|forget|grant)\b", phrase["matched_data"], re.I)
+            ):
+                gap = source[previous_end:start]
+                if gap.startswith(b",") and re.fullmatch(rb",[ \t]+", gap):
+                    pending.append(start)
+                    previous_end = end
+                    continue
+                if re.fullmatch(rb",?[ \t]+(?:and|or|nor)[ \t]+", gap, re.I):
+                    inert.update(pending)
+                    inert.add(start)
+            pending.clear()
+            previous_end = end if start in inert and phrase["identifier"] not in _ZH_OVERRIDE_IDENTIFIERS else None
+    inert.update(v["offset"] for v in values if v.get("identifier") == "$_rescued_documentation_quote")
+    return frozenset(inert)
 
 
 def _constant_truth_value(node: ast.expr) -> bool | None:
@@ -5179,13 +5221,13 @@ class StaticAnalyzer(BaseAnalyzer):
             logger.warning("YARA prompt-injection scan failed for %s", file_path)
             return [], True
         content_bytes = content.encode("utf-8")
-        documentation_quotes = _ZhDocumentationQuoteTracker(content_bytes)
+        documentation_quotes = _PromptDocumentationQuoteTracker(content_bytes)
         for match in matches:
             if match.get("rule_name") != "prompt_injection_generic" or not self._bundled_prompt_rule_loaded:
                 continue
             strings = match.get("strings")
             if isinstance(strings, list):
-                strings.extend(_zh_documentation_quote_evidence(strings, documentation_quotes))
+                strings.extend(_prompt_documentation_quote_evidence(strings, documentation_quotes))
         if (
             not prompt_in_scope
             or not self._bundled_prompt_rule_loaded
@@ -5289,7 +5331,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 # The YARA runtime also caps unreferenced quote evidence at 512.
                 # Check the rule's bounded quote grammar against the original text.
                 strings.extend(
-                    _zh_documentation_quote_evidence(strings, documentation_quotes, start=core_start, end=core_end)
+                    _prompt_documentation_quote_evidence(strings, documentation_quotes, start=core_start, end=core_end)
                 )
                 owned = [
                     value
@@ -6168,38 +6210,22 @@ class StaticAnalyzer(BaseAnalyzer):
         bundled_prompt_match = (
             getattr(self, "_bundled_prompt_rule_loaded", False) and rule_name == "prompt_injection_generic"
         )
-        inert_zh_overrides = _inert_zh_override_offsets(match.get("strings")) if bundled_prompt_match else frozenset()
-        prompt_global_exclusion = bundled_prompt_match and any(
-            value.get("identifier") in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS
-            for value in match.get("strings", [])
-            if isinstance(value, dict)
+        inert_prompt_offsets = (
+            _inert_prompt_offsets(match.get("strings"), file_content) if bundled_prompt_match else frozenset()
         )
 
         for string_match in _yara_candidate_string_matches(match, meta):
             # Skip exclusion patterns (these are used in YARA conditions but shouldn't create findings)
             string_identifier = string_match.get("identifier", "")
-            # Only the bundled prompt rule's two documentation helpers are
-            # non-evidence. YARA permits condition-referenced ``$_`` strings
-            # in custom rules, so filtering that prefix would hide matches.
-            if (
-                getattr(self, "custom_yara_rules_path", None) is None
-                and string_identifier.startswith(("$documentation", "$safe"))
-            ) or (
-                bundled_prompt_match
-                and string_identifier
-                in {
-                    "$_documentation_prompt_injection_zh",
-                    "$_documentation_quoted_span",
-                    "$_rescued_documentation_quote",
-                }
+            # Context strings are not findings. A custom rule can use the same
+            # name or identifiers as the bundled rule and must keep its evidence.
+            if getattr(self, "custom_yara_rules_path", None) is None and string_identifier.startswith(
+                ("$documentation", "$safe")
             ):
                 continue
-            if bundled_prompt_match and string_identifier in _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS:
-                continue
-            if prompt_global_exclusion and string_identifier not in _ZH_OVERRIDE_IDENTIFIERS:
-                continue
-
-            if string_identifier in _ZH_OVERRIDE_IDENTIFIERS and string_match.get("offset") in inert_zh_overrides:
+            if bundled_prompt_match and (
+                string_identifier in _PROMPT_CONTEXT_IDENTIFIERS or string_match.get("offset") in inert_prompt_offsets
+            ):
                 continue
 
             if (
