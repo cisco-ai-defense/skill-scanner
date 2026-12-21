@@ -1441,6 +1441,16 @@ rules:
       enabled: true
     description: "Nested archive contains an undeclared script (MEDIUM–HIGH based on behavior)"
 
+  CORRELATED_ANALYSIS_INCOMPLETE:
+    source: python
+    analyzer: correlation
+    category: policy_violation
+    taxonomy: not_applicable
+    severity: INFO
+    knobs:
+      enabled: true
+    description: "Correlation analysis stopped walking a Python expression nested beyond its depth limit"
+
   CORRELATED_MANIFEST_CAPABILITY_MISMATCH:
     source: python
     analyzer: correlation

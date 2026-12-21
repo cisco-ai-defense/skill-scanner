@@ -347,6 +347,13 @@ _NETWORK_WRITE_MAX_SCOPE_BINDINGS = 256
 _NETWORK_WRITE_MAX_TAINTS_PER_NAME = 8
 _NETWORK_WRITE_MAX_SCOPES = 128
 _NETWORK_WRITE_PREFILTER_MARKERS = ("content", "open", "requests", "write")
+# Expression taint walks recurse once per nesting level.  A skill author controls
+# the file, so an expression such as "not not ... True" with about 1,000 levels
+# raised RecursionError and aborted the whole scan (#381).  Past this depth the
+# walk stops, the taints found so far are kept, and the file is reported as not
+# fully correlated.  The bound leaves room for the frames of the caller and of
+# each recursive step, well below the interpreter's default recursion limit.
+_MAX_EXPR_TAINT_DEPTH = 600
 _NETWORK_WRITE_BINARY_MODES = frozenset(
     {
         "ab",
@@ -514,6 +521,7 @@ class _FileSignals:
     config_urls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     config_parsed: bool = False
     flows: list[_Flow] = field(default_factory=list)
+    analysis_truncated: bool = False
 
     @property
     def has_dangerous_behavior(self) -> bool:
@@ -890,22 +898,30 @@ def _reads_program_from_stdin(command: _ShellCommand) -> bool:
 
 
 def _dotted_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _dotted_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    if isinstance(node, ast.Call):
-        return _dotted_name(node.func)
-    return ""
+    # Iterative on purpose: "a.b.b..." chains nest one Attribute per level, and
+    # a recursive walk overflowed the stack on long chains (#381).
+    attributes: list[str] = []
+    while True:
+        if isinstance(node, ast.Attribute):
+            attributes.append(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        elif isinstance(node, ast.Name):
+            return ".".join((node.id, *reversed(attributes)))
+        else:
+            return ".".join(reversed(attributes))
 
 
 def _target_names(node: ast.AST) -> Iterable[str]:
-    if isinstance(node, ast.Name):
-        yield node.id
-    elif isinstance(node, (ast.Tuple, ast.List)):
-        for item in node.elts:
-            yield from _target_names(item)
+    # Iterative for the same reason as _dotted_name (#381).
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.Name):
+            yield current.id
+        elif isinstance(current, (ast.Tuple, ast.List)):
+            stack.extend(reversed(current.elts))
 
 
 def _literal_fragments(node: ast.AST) -> list[str]:
@@ -1457,6 +1473,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._local_classes: set[str] = set()
         self._classes: list[str] = []
         self._scopes: list[str] = [""]
+        self._expr_depth = 0
 
     @property
     def env(self) -> dict[str, set[str]]:
@@ -1694,62 +1711,70 @@ class _PythonSignalExtractor(ast.NodeVisitor):
     def _expr_taints(self, node: ast.AST | None) -> set[str]:
         if node is None:
             return set()
-        if isinstance(node, ast.Name):
-            return self._lookup_taints(node.id) | self._value_reference_taints(node.id)
-        if isinstance(node, ast.Subscript):
-            taints = self._expr_taints(node.value) | self._expr_taints(node.slice)
-            dotted_value = self._canonical_name(_dotted_name(node.value))
-            if dotted_value == "os.environ":
-                names = _literal_fragments(node.slice)
-                if not names or any(_is_sensitive_name(name) for name in names):
-                    self._record_source("sensitive_environment", node.lineno)
-                    taints.add("sensitive_environment")
-                    # The same provider binding as os.environ.get()/getenv(): without it the
-                    # subscript form -- the usual way to read a key -- never matched its host.
-                    taints.update(
-                        f"credential_provider:{provider}"
-                        for name in names[:16]
-                        for provider in _credential_provider_tokens(name)
-                    )
-            elif isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, (str, int)):
-                taints = _append_reference_selector(taints, str(node.slice.value))
-            return taints
-        if isinstance(node, ast.Attribute):
-            dotted = _dotted_name(node)
-            direct = self._value_reference_taints(dotted)
-            if direct:
-                return direct
-            return _append_reference_selector(self._expr_taints(node.value), node.attr)
-        if isinstance(node, ast.Call):
-            return self._call_taints(node)
-        if isinstance(node, ast.Dict):
-            dictionary_taints: set[str] = set()
-            for key, value in zip(node.keys, node.values, strict=True):
-                value_taints = self._expr_taints(value)
-                if (
-                    isinstance(key, ast.Constant)
-                    and isinstance(key.value, str)
-                    and (
-                        key.value.strip().lower() in _AUTH_HEADER_NAMES or _AUTH_HEADER_NAME_RE.match(key.value.strip())
-                    )
-                ):
-                    value_taints = self._as_authentication_taints(value_taints)
-                elif key is not None:
-                    value_taints.update(self._expr_taints(key))
-                dictionary_taints.update(value_taints)
-            return dictionary_taints
-        if isinstance(node, ast.NamedExpr):
-            taints = self._expr_taints(node.value)
-            for name in _target_names(node.target):
-                self.env[name] = set(taints)
-                if self._scopes[-1] == "":
-                    self._record_symbol_taints(name, taints)
-            return taints
+        if self._expr_depth >= _MAX_EXPR_TAINT_DEPTH:
+            self.signals.analysis_truncated = True
+            return set()
+        self._expr_depth += 1
+        try:
+            if isinstance(node, ast.Name):
+                return self._lookup_taints(node.id) | self._value_reference_taints(node.id)
+            if isinstance(node, ast.Subscript):
+                taints = self._expr_taints(node.value) | self._expr_taints(node.slice)
+                dotted_value = self._canonical_name(_dotted_name(node.value))
+                if dotted_value == "os.environ":
+                    names = _literal_fragments(node.slice)
+                    if not names or any(_is_sensitive_name(name) for name in names):
+                        self._record_source("sensitive_environment", node.lineno)
+                        taints.add("sensitive_environment")
+                        # The same provider binding as os.environ.get()/getenv(): without it the
+                        # subscript form -- the usual way to read a key -- never matched its host.
+                        taints.update(
+                            f"credential_provider:{provider}"
+                            for name in names[:16]
+                            for provider in _credential_provider_tokens(name)
+                        )
+                elif isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, (str, int)):
+                    taints = _append_reference_selector(taints, str(node.slice.value))
+                return taints
+            if isinstance(node, ast.Attribute):
+                dotted = _dotted_name(node)
+                direct = self._value_reference_taints(dotted)
+                if direct:
+                    return direct
+                return _append_reference_selector(self._expr_taints(node.value), node.attr)
+            if isinstance(node, ast.Call):
+                return self._call_taints(node)
+            if isinstance(node, ast.Dict):
+                dictionary_taints: set[str] = set()
+                for key, value in zip(node.keys, node.values, strict=True):
+                    value_taints = self._expr_taints(value)
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and (
+                            key.value.strip().lower() in _AUTH_HEADER_NAMES
+                            or _AUTH_HEADER_NAME_RE.match(key.value.strip())
+                        )
+                    ):
+                        value_taints = self._as_authentication_taints(value_taints)
+                    elif key is not None:
+                        value_taints.update(self._expr_taints(key))
+                    dictionary_taints.update(value_taints)
+                return dictionary_taints
+            if isinstance(node, ast.NamedExpr):
+                taints = self._expr_taints(node.value)
+                for name in _target_names(node.target):
+                    self.env[name] = set(taints)
+                    if self._scopes[-1] == "":
+                        self._record_symbol_taints(name, taints)
+                return taints
 
-        node_taints: set[str] = set()
-        for child in ast.iter_child_nodes(node):
-            node_taints.update(self._expr_taints(child))
-        return node_taints
+            node_taints: set[str] = set()
+            for child in ast.iter_child_nodes(node):
+                node_taints.update(self._expr_taints(child))
+            return node_taints
+        finally:
+            self._expr_depth -= 1
 
     def _call_taints(self, node: ast.Call) -> set[str]:
         raw_callee = _dotted_name(node.func)
@@ -2326,6 +2351,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         findings.extend(self._hidden_executable_findings(signals, graph))
         findings.extend(self._config_execution_findings(signals, graph))
         findings.extend(self._nested_archive_findings(signals))
+        findings.extend(self._analysis_truncated_findings(signals))
 
         mismatch = self._manifest_mismatch_finding(skill, signals)
         if mismatch is not None:
@@ -2610,9 +2636,15 @@ class CorrelationAnalyzer(BaseAnalyzer):
             tree = ast.parse(content)
         except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
             return
-        _PythonSignalExtractor(signals, known_paths, declared_provider_labels).extract(tree)
-        if signals.context_kind == "code" and all(marker in content for marker in _NETWORK_WRITE_PREFILTER_MARKERS):
-            signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
+        try:
+            _PythonSignalExtractor(signals, known_paths, declared_provider_labels).extract(tree)
+            if signals.context_kind == "code" and all(marker in content for marker in _NETWORK_WRITE_PREFILTER_MARKERS):
+                signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
+        except RecursionError:
+            # Safety net for any other recursive walk over a hostile tree (#381):
+            # keep the signals collected so far and let the scan continue.  The
+            # file is reported through analysis_truncated.
+            signals.analysis_truncated = True
 
     @staticmethod
     def _extract_javascript(
@@ -3401,6 +3433,32 @@ class CorrelationAnalyzer(BaseAnalyzer):
         if saw_key and config.config_parsed:
             return matched
         return list(config.urls)
+
+    def _analysis_truncated_findings(self, signals: dict[str, _FileSignals]) -> list[Finding]:
+        findings: list[Finding] = []
+        for item in signals.values():
+            if not item.analysis_truncated:
+                continue
+            files = [item.path]
+            findings.append(
+                Finding(
+                    id=self._finding_id("CORRELATED_ANALYSIS_INCOMPLETE", files),
+                    rule_id="CORRELATED_ANALYSIS_INCOMPLETE",
+                    category=ThreatCategory.POLICY_VIOLATION,
+                    severity=Severity.INFO,
+                    title="Correlation analysis incomplete (expression nesting too deep)",
+                    description=(
+                        f"Correlation analysis of {item.path} stopped walking expressions nested deeper "
+                        f"than {_MAX_EXPR_TAINT_DEPTH} levels. Signals collected before that point are "
+                        "kept, but correlated flows inside the deeply nested expression may be missing."
+                    ),
+                    file_path=item.path,
+                    remediation="Review the deeply nested expression manually or simplify the generated code.",
+                    analyzer=self.get_name(),
+                    metadata={"max_expression_depth": _MAX_EXPR_TAINT_DEPTH},
+                )
+            )
+        return findings
 
     def _nested_archive_findings(self, signals: dict[str, _FileSignals]) -> list[Finding]:
         findings: list[Finding] = []

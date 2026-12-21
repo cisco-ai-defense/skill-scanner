@@ -120,6 +120,12 @@ _IMPLEMENTATIONS = {
             Severity.LOW,
         ),
         _implementation(
+            "CORRELATED_ANALYSIS_INCOMPLETE",
+            "correlation",
+            ThreatCategory.POLICY_VIOLATION,
+            Severity.INFO,
+        ),
+        _implementation(
             "CORRELATED_NETWORK_EXECUTION_FLOW",
             "correlation",
             ThreatCategory.COMMAND_INJECTION,
