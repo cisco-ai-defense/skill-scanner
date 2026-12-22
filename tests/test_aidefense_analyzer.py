@@ -707,6 +707,99 @@ class TestResponseProcessing:
         # Should have no findings for NONE_VIOLATION
         assert len(findings) == 0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {},
+            {"classifications": []},
+            {"is_safe": None},
+            {"is_safe": "true"},
+            {"is_safe": True, "classifications": "SECURITY_VIOLATION"},
+            {"is_safe": True, "rules": {}},
+        ],
+    )
+    @pytest.mark.parametrize("content_kind", ["prompt", "code"])
+    @patch("httpx.AsyncClient.post")
+    async def test_incomplete_response_fails_closed(self, mock_post, content_kind, payload):
+        """Missing or malformed is_safe/classifications/rules must not report safe."""
+        analyzer = AIDefenseAnalyzer(api_key="test-key")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = payload
+        mock_post.return_value = mock_response
+
+        if content_kind == "prompt":
+            findings = await analyzer._analyze_prompt_content(
+                content="test content", skill_name="test", file_path="SKILL.md", content_type="skill_instructions"
+            )
+        else:
+            findings = await analyzer._analyze_code_content(
+                content="print('hi')", skill_name="test", file_path="script.py", language="python"
+            )
+
+        assert len(findings) == 1
+        assert findings[0].rule_id == "AIDEFENSE_ANALYSIS_FAILED"
+        assert findings[0].severity == Severity.HIGH
+        assert not ScanResult(skill_name="test", skill_directory=".", findings=findings).is_safe
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content_kind,expected_rule", [("prompt", "AIDEFENSE_UNSAFE"), ("code", "AIDEFENSE_CODE_UNSAFE")]
+    )
+    @pytest.mark.parametrize("action", ["", "Allow", None])
+    @patch("httpx.AsyncClient.post")
+    async def test_unsafe_without_classifications_fails_closed(self, mock_post, content_kind, expected_rule, action):
+        """is_safe=False without classifications or rules must still emit a HIGH finding."""
+        analyzer = AIDefenseAnalyzer(api_key="test-key")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        body = {"is_safe": False, "classifications": []}
+        if action is not None:
+            body["action"] = action
+        mock_response.json.return_value = body
+        mock_post.return_value = mock_response
+
+        if content_kind == "prompt":
+            findings = await analyzer._analyze_prompt_content(
+                content="test content", skill_name="test", file_path="SKILL.md", content_type="skill_instructions"
+            )
+        else:
+            findings = await analyzer._analyze_code_content(
+                content="print('hi')", skill_name="test", file_path="script.py", language="python"
+            )
+
+        assert len(findings) == 1
+        assert findings[0].rule_id == expected_rule
+        assert findings[0].severity == Severity.HIGH
+        assert not ScanResult(skill_name="test", skill_directory=".", findings=findings).is_safe
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content_kind,expected_rule", [("prompt", "AIDEFENSE_BLOCKED"), ("code", "AIDEFENSE_CODE_BLOCKED")]
+    )
+    @patch("httpx.AsyncClient.post")
+    async def test_blocked_without_classifications_preserves_blocked_rule(self, mock_post, content_kind, expected_rule):
+        """is_safe=False with action=Block and no classifications keeps the BLOCKED rule ID."""
+        analyzer = AIDefenseAnalyzer(api_key="test-key")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"is_safe": False, "classifications": [], "action": "Block"}
+        mock_post.return_value = mock_response
+
+        if content_kind == "prompt":
+            findings = await analyzer._analyze_prompt_content(
+                content="test content", skill_name="test", file_path="SKILL.md", content_type="skill_instructions"
+            )
+        else:
+            findings = await analyzer._analyze_code_content(
+                content="print('hi')", skill_name="test", file_path="script.py", language="python"
+            )
+
+        assert len(findings) == 1
+        assert findings[0].rule_id == expected_rule
+        assert findings[0].severity == Severity.HIGH
+
 
 class TestIntegrationScenarios:
     """Integration tests for realistic scenarios."""
