@@ -200,7 +200,11 @@ _BUILT_IN_PACK_SNAPSHOT: tuple[RulePack, ...] | None = None
 _BUILT_IN_PACK_SNAPSHOT_LOCK = threading.Lock()
 
 
-class _DuplicateKeySafeLoader(yaml.SafeLoader):
+# libyaml's parser is several times faster on the bundled packs; PyYAML builds without it lack CSafeLoader.
+_BaseSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _DuplicateKeySafeLoader(_BaseSafeLoader):
     """Safe YAML loader that rejects duplicate mapping keys."""
 
 
@@ -1268,19 +1272,24 @@ class PackLoader:
         signatures_file: Path | None,
         signatures_dir: Path | None,
         yara_dirs: list[Path],
+        signature_implementations: dict[str, tuple[dict[str, Any], Path]] | None = None,
     ) -> PackValidationReport:
         """Validate bundled implementation identity and declared metadata.
 
         The implementation inventory is shared by strict schema-v2 loading and
         the compatibility reporter. Missing category/severity values remain
         visible promotion blockers on the compatibility path.
+
+        Pass *signature_implementations* when the signature files are already
+        loaded, so that they are not parsed again.
         """
 
-        signature_implementations = self._load_bundled_signature_metadata(
-            pack_path,
-            signatures_file,
-            signatures_dir,
-        )
+        if signature_implementations is None:
+            signature_implementations = self._load_bundled_signature_metadata(
+                pack_path,
+                signatures_file,
+                signatures_dir,
+            )
         declared_signatures = {
             rule_id for rule_id, definition in definitions.items() if definition.source_type == "signature"
         }
@@ -1525,6 +1534,11 @@ class PackLoader:
             manifest_rules[rule_id] = raw_rule
 
         signatures_file, signatures_dir, yara_dirs = self._locate_implementations(pack_path, strict=True)
+        signature_metadata = self._load_bundled_signature_metadata(
+            pack_path,
+            signatures_file,
+            signatures_dir,
+        )
         implementation_report = self._validate_bundled_implementations(
             pack_path,
             definitions,
@@ -1532,13 +1546,9 @@ class PackLoader:
             signatures_file,
             signatures_dir,
             yara_dirs,
+            signature_metadata,
         )
         python_implementation_count = self._validate_bundled_python_implementations(definitions)
-        signature_metadata = self._load_bundled_signature_metadata(
-            pack_path,
-            signatures_file,
-            signatures_dir,
-        )
         return RulePack(
             name=pack_name,
             version=str(version),
