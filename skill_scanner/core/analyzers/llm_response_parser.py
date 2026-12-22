@@ -56,33 +56,39 @@ class ResponseParser:
         except json.JSONDecodeError:
             pass
 
-        # Try to extract JSON from markdown code blocks
-        # A fence without a closing ``` (e.g. a truncated response) runs to the
-        # end of the text; slicing with find()'s -1 would drop the last character.
-        fenced = response_content
-        if "```json" in response_content:
-            start = response_content.find("```json") + 7
-            end = response_content.find("```", start)
-            fenced = response_content[start : end if end != -1 else None].strip()
-        elif "```" in response_content:
-            start = response_content.find("```") + 3
-            end = response_content.find("```", start)
-            fenced = response_content[start : end if end != -1 else None].strip()
+        # raw_decode finds the end of an object without hand-counting braces, so
+        # braces and ``` inside JSON strings (e.g. quoted SKILL.md code) and
+        # trailing provider commentary do not matter.
+        decoder = json.JSONDecoder()
 
-        # Decode the first JSON object without hand-counting braces.  raw_decode
-        # correctly handles braces inside JSON strings and gives deterministic
-        # behavior for a valid object followed by provider commentary.  A string
-        # value can itself contain ``` (e.g. quoted SKILL.md code), which cuts the
-        # fenced text short, so fall back to the whole response.
-        for candidate in (fenced, response_content):
-            start_idx = candidate.find("{")
-            if start_idx == -1:
-                continue
+        # Decode the first object that starts inside the markdown code block.  A
+        # fence without a closing ``` (e.g. a truncated response) runs to the end.
+        label = "```json" if "```json" in response_content else "```"
+        fence = response_content.find(label)
+        block_start = fence + len(label) if fence != -1 else 0
+        block_end = response_content.find("```", block_start) if fence != -1 else -1
+        start_idx = response_content.find("{", block_start, block_end if block_end != -1 else None)
+        if start_idx != -1:
             try:
-                parsed, _ = json.JSONDecoder().raw_decode(candidate[start_idx:])
+                parsed, _ = decoder.raw_decode(response_content, start_idx)
             except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, dict):
-                return parsed
+                pass
+            else:
+                if isinstance(parsed, dict):
+                    return parsed
+
+        # Without an outer fence, the ``` found above belongs to a string of the
+        # object around it.  An object that ends before the fence, or that has
+        # another object after it, can be an example (even a SAFE one) and must
+        # not be returned in place of the analysis.
+        start_idx = response_content.find("{", 0, fence) if fence != -1 else -1
+        if start_idx != -1:
+            try:
+                parsed, end_idx = decoder.raw_decode(response_content, start_idx)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(parsed, dict) and end_idx > fence and "{" not in response_content[end_idx:]:
+                    return parsed
 
         raise ValueError(f"Could not parse JSON from response: {response_content[:200]}")
