@@ -59,26 +59,30 @@ class ResponseParser:
         # Try to extract JSON from markdown code blocks
         # A fence without a closing ``` (e.g. a truncated response) runs to the
         # end of the text; slicing with find()'s -1 would drop the last character.
+        fenced = response_content
         if "```json" in response_content:
             start = response_content.find("```json") + 7
             end = response_content.find("```", start)
-            response_content = response_content[start : end if end != -1 else None].strip()
+            fenced = response_content[start : end if end != -1 else None].strip()
         elif "```" in response_content:
             start = response_content.find("```") + 3
             end = response_content.find("```", start)
-            response_content = response_content[start : end if end != -1 else None].strip()
+            fenced = response_content[start : end if end != -1 else None].strip()
 
         # Decode the first JSON object without hand-counting braces.  raw_decode
         # correctly handles braces inside JSON strings and gives deterministic
-        # behavior for a valid object followed by provider commentary.
-        start_idx = response_content.find("{")
-        if start_idx != -1:
+        # behavior for a valid object followed by provider commentary.  A string
+        # value can itself contain ``` (e.g. quoted SKILL.md code), which cuts the
+        # fenced text short, so fall back to the whole response.
+        for candidate in (fenced, response_content):
+            start_idx = candidate.find("{")
+            if start_idx == -1:
+                continue
             try:
-                parsed, _ = json.JSONDecoder().raw_decode(response_content[start_idx:])
+                parsed, _ = json.JSONDecoder().raw_decode(candidate[start_idx:])
             except json.JSONDecodeError:
-                pass
-            else:
-                if isinstance(parsed, dict):
-                    return parsed
+                continue
+            if isinstance(parsed, dict):
+                return parsed
 
         raise ValueError(f"Could not parse JSON from response: {response_content[:200]}")
