@@ -176,6 +176,39 @@ jq '[.results[] | select(.max_severity == "HIGH" or .max_severity == "CRITICAL")
 Judged runs vary between identical runs, so repeat a judged comparison before trusting a small
 difference.
 
+To see which findings a policy change loosened or tightened, diff the findings in those two files.
+Each line is `loosened` or `tightened`, then the skill, rule, file and line, then the severity
+change (`gone` means the finding is no longer reported). This works with `scan-all` output and with
+a single `scan`:
+
+```bash
+jq -r -s '
+def rank: {CRITICAL:5, HIGH:4, MEDIUM:3, LOW:2, INFO:1}[.] // 0;
+def findings:
+  [ (if has("results") then .results[] else . end) as $s
+    | ($s.findings // [])[]
+    | {k: [$s.skill_name, .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ]
+  + [ (.cross_skill_findings // [])[]
+      | {k: ["(cross-skill)", .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ];
+def bag: findings | group_by(.k) | map({key: (.[0].k | join(" | ")), value: (map(.sev) | sort_by(-rank))}) | from_entries;
+(.[0] | bag) as $old | (.[1] | bag) as $new
+| [ ([($old | keys_unsorted[]), ($new | keys_unsorted[])] | unique[]) as $key
+    | ($old[$key] // []) as $o | ($new[$key] // []) as $n
+    | range(0; ([$o | length, $n | length] | max)) as $i
+    | $o[$i] as $a | $n[$i] as $b
+    | if $a == $b then empty
+      elif $b == null then ["loosened", $key, "\($a) -> gone"]
+      elif $a == null then ["tightened", $key, "new: \($b)"]
+      elif ($b | rank) < ($a | rank) then ["loosened", $key, "\($a) -> \($b)"]
+      else ["tightened", $key, "\($a) -> \($b)"]
+      end ]
+| if length == 0 then "no finding changes"
+  else sort_by([(.[0] != "loosened"), .[1]])[] | @tsv end
+' before.json after.json
+```
+
+If nothing changed, it prints `no finding changes`.
+
 ---
 
 ### Related
