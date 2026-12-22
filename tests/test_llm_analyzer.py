@@ -435,6 +435,33 @@ class TestJSONParsing:
         with pytest.raises(ValueError, match="Could not parse JSON"):
             analyzer.response_parser.parse(response)
 
+    PARTIAL = '{"overall_assessment": "example"}'
+    LOW_EXAMPLE = '{"findings": [{"severity": "LOW"}], "overall_assessment": "low example", "primary_threats": []}'
+
+    @pytest.mark.parametrize("other", [PARTIAL, LOW_EXAMPLE])
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "```json\n{unsafe}\n```\nProvider note: {other}",
+            "```\n{unsafe}\n```\nProvider note: {other}",
+            "Provider note: {other}\n```json\n{unsafe}\n```",
+            "{unsafe}\nProvider note: {other}",
+        ],
+    )
+    def test_parse_json_keeps_analysis_next_to_other_objects(self, template, other):
+        """A partial object or an example with its own finding does not replace the analysis."""
+        analyzer = LLMAnalyzer(api_key="test-key")
+        response = template.replace("{other}", other).replace("{unsafe}", self.ANALYSIS_WITH_FENCE)
+
+        assert analyzer.response_parser.parse(response) == json.loads(self.ANALYSIS_WITH_FENCE)
+
+    def test_parse_json_does_not_accept_example_next_to_partial_analysis(self):
+        """An analysis without its findings is not skipped in favour of the SAFE example."""
+        analyzer = LLMAnalyzer(api_key="test-key")
+
+        with pytest.raises(ValueError, match="Could not parse JSON"):
+            analyzer.response_parser.parse(f'{self.SAFE_EXAMPLE}\n{{"verdict": "MALICIOUS"}}')
+
     @pytest.mark.parametrize(
         "response",
         [

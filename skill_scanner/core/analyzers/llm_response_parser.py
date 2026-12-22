@@ -64,7 +64,7 @@ class ResponseParser:
         # raw_decode finds the end of an object, so braces and ``` inside JSON
         # strings (e.g. quoted SKILL.md code) do not matter.
         decoder = json.JSONDecoder()
-        analyses: list[dict[str, Any]] = []
+        analyses: list[tuple[int, dict[str, Any]]] = []
         unreadable = False
         position = 0
         while (start := response_content.find("{", position)) != -1:
@@ -74,16 +74,21 @@ class ResponseParser:
             except json.JSONDecodeError:
                 unreadable = unreadable or _ANALYSIS_START.match(response_content, start) is not None
                 continue
-            if "findings" in parsed or "overall_assessment" in parsed:
-                analyses.append(parsed)
+            if isinstance(parsed.get("findings"), list):
+                analyses.append((end, parsed))
                 position = end
+            elif parsed.keys() & {"findings", "overall_assessment", "verdict"}:
+                unreadable = True  # part of an analysis, not usable on its own
 
         # Never report less than the reply contains: an analysis that is not clean
         # wins, and a clean one counts only if no other analysis was unreadable.
-        reported = [a for a in analyses if a.get("findings") != [] or a.get("verdict", "SAFE") != "SAFE"]
+        # Of several that are not clean, take the first one from the code fence on.
+        # Merging them is not safe: one invalid example finding rejects the reply.
+        reported = [(end, a) for end, a in analyses if a["findings"] or a.get("verdict", "SAFE") != "SAFE"]
         if reported:
-            return reported[-1]
+            fence = max(response_content.find("```json"), response_content.find("```"))
+            return next((a for end, a in reported if end > fence), reported[0][1])
         if analyses and not unreadable:
-            return analyses[-1]
+            return analyses[-1][1]
 
         raise ValueError(f"Could not parse JSON from response: {response_content[:200]}")
