@@ -177,8 +177,9 @@ Judged runs vary between identical runs, so repeat a judged comparison before tr
 difference.
 
 To see which findings a policy change loosened or tightened, diff the findings in those two files.
-Each line is `loosened` or `tightened`, then the skill, rule, file and line, then the severity
-change (`gone` means the finding is no longer reported). This works with `scan-all` output and with
+Each line is `loosened` or `tightened`, then the skill name and path, rule, file and line, then the
+severity change (`gone` means the finding is no longer reported). The path keeps apart two skills
+that share a name, so pass the sample the same way in both runs. This works with `scan-all` output and with
 a single `scan`:
 
 ```bash
@@ -187,17 +188,22 @@ def rank: {CRITICAL:5, HIGH:4, MEDIUM:3, LOW:2, INFO:1}[.] // 0;
 def findings:
   [ (if has("results") then .results[] else . end) as $s
     | ($s.findings // [])[]
-    | {k: [$s.skill_name, .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ]
+    | {k: [$s.skill_name, ($s.skill_path // "-"), .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ]
   + [ (.cross_skill_findings // [])[]
       | {k: ["(cross-skill)", .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ];
 def bag: findings | group_by(.k) | map({key: (.[0].k | join(" | ")), value: (map(.sev) | sort_by(-rank))}) | from_entries;
+def without_matches($other):
+  reduce .[] as $s ({left: $other, rest: []};
+    (.left | index($s)) as $i
+    | if $i == null then .rest += [$s] else .left |= (.[0:$i] + .[$i+1:]) end);
 (.[0] | bag) as $old | (.[1] | bag) as $new
 | [ ([($old | keys_unsorted[]), ($new | keys_unsorted[])] | unique[]) as $key
     | ($old[$key] // []) as $o | ($new[$key] // []) as $n
+    | ($o | without_matches($n)) as $d
+    | $d.rest as $o | $d.left as $n
     | range(0; ([$o | length, $n | length] | max)) as $i
     | $o[$i] as $a | $n[$i] as $b
-    | if $a == $b then empty
-      elif $b == null then ["loosened", $key, "\($a) -> gone"]
+    | if $b == null then ["loosened", $key, "\($a) -> gone"]
       elif $a == null then ["tightened", $key, "new: \($b)"]
       elif ($b | rank) < ($a | rank) then ["loosened", $key, "\($a) -> \($b)"]
       else ["tightened", $key, "\($a) -> \($b)"]
