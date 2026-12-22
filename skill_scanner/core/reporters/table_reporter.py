@@ -158,6 +158,8 @@ class TableReporter:
         total_suppressed = sum(len(r.suppressed_findings) for r in report.scan_results)
         if total_suppressed:
             summary_data.append(["Suppressed by Policy", total_suppressed])
+        if report.skills_skipped:
+            summary_data.append(["Skills Skipped", len(report.skills_skipped)])
         lines.append(tabulate(summary_data, tablefmt=self.format_style))
         lines.append("")
 
@@ -209,6 +211,17 @@ class TableReporter:
             )
         )
         lines.append("")
+
+        if report.skills_skipped:
+            lines.append("Skipped Skills:")
+            lines.append(
+                tabulate(
+                    [[entry["skill"], entry["reason"]] for entry in report.skills_skipped],
+                    headers=["Skill", "Reason"],
+                    tablefmt=self.format_style,
+                )
+            )
+            lines.append("")
 
         return "\n".join(lines)
 

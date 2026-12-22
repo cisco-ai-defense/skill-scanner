@@ -115,6 +115,12 @@ class HTMLReporter:
         if report.cross_skill_findings:
             parts.append("<h2>Cross-Skill Findings</h2>")
             parts.append(self._findings_table(report.cross_skill_findings))
+        if report.skills_skipped:
+            parts.append(f"<h2>Skipped Skills ({len(report.skills_skipped)})</h2>")
+            parts.append("<ul>")
+            for entry in report.skills_skipped:
+                parts.append(f"<li>{_esc(entry['skill'])} - {_esc(entry['reason'])}</li>")
+            parts.append("</ul>")
         parts.append("</div>")
         parts.append(self._scripts())
         parts.append("</body>\n</html>")

@@ -49,6 +49,18 @@ def extract_pipeline_flows(group: dict[str, Any], findings: list[Finding]) -> li
     return chains
 
 
+def code_span(text: str) -> str:
+    """Return *text* as a one-line code span, so none of it is parsed as Markdown."""
+    text = re.sub(r"[\r\n]+", " ", text)
+    if not text:
+        return ""
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    # Markdown drops one space from each end when both ends have one, unless
+    # the span is only spaces.
+    pad = " " if "`" in text or (text[0] == text[-1] == " " and text.strip(" ")) else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 class MarkdownReporter:
     """Generates Markdown format reports."""
 
@@ -169,6 +181,8 @@ class MarkdownReporter:
         total_suppressed = sum(len(r.suppressed_findings) for r in report.scan_results)
         if total_suppressed:
             lines.append(f"- **Suppressed by policy:** {total_suppressed}")
+        if report.skills_skipped:
+            lines.append(f"- **Skills Skipped:** {len(report.skills_skipped)}")
         lines.append("")
 
         # Individual skill results
@@ -202,6 +216,14 @@ class MarkdownReporter:
                 for finding in report.cross_skill_findings:
                     lines.extend(self._format_finding(finding, indent=1))
                     lines.append("")
+
+        if report.skills_skipped:
+            lines.append("\n---\n")
+            lines.append("### Skipped Skills")
+            lines.append("")
+            for entry in report.skills_skipped:
+                lines.append(f"- [SKIP] {code_span(entry['skill'])} - {code_span(entry['reason'])}")
+            lines.append("")
 
         return "\n".join(lines)
 
