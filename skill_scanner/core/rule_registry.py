@@ -55,6 +55,12 @@ from typing import Any
 
 import yaml
 
+try:
+    # libyaml's parser is several times faster on the bundled packs.
+    from yaml import CSafeLoader as SafeLoader
+except ImportError:  # PyYAML built without libyaml
+    from yaml import SafeLoader
+
 from ..threats.cisco_ai_taxonomy import is_builtin_taxonomy_code
 from .cel.models import CelRollout, CelRule
 from .cel.validator import CelValidationError, validate_cel_expression
@@ -200,11 +206,7 @@ _BUILT_IN_PACK_SNAPSHOT: tuple[RulePack, ...] | None = None
 _BUILT_IN_PACK_SNAPSHOT_LOCK = threading.Lock()
 
 
-# libyaml's parser is several times faster on the bundled packs; PyYAML builds without it lack CSafeLoader.
-_BaseSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-
-
-class _DuplicateKeySafeLoader(_BaseSafeLoader):
+class _DuplicateKeySafeLoader(SafeLoader):
     """Safe YAML loader that rejects duplicate mapping keys."""
 
 
