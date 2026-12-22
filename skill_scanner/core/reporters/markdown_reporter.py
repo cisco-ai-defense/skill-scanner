@@ -51,11 +51,12 @@ def extract_pipeline_flows(group: dict[str, Any], findings: list[Finding]) -> li
 
 def code_span(text: str) -> str:
     """Return *text* as a one-line code span, so none of it is parsed as Markdown."""
-    text = " ".join(text.split())
+    text = re.sub(r"[\r\n]+", " ", text)
     if not text:
         return ""
     fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
-    pad = " " if "`" in text else ""
+    # Markdown drops one space from each end when both ends have one.
+    pad = " " if "`" in text or (text[0] == text[-1] == " ") else ""
     return f"{fence}{pad}{text}{pad}{fence}"
 
 

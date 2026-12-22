@@ -809,6 +809,19 @@ def test_markdown_renders_skipped_skill_as_literal_text(reason: str):
     assert spans == ["/skills/__crasher__", " ".join(reason.split())]
 
 
+@pytest.mark.parametrize("skill", ["/skills/a  b", "/skills/a ", " a ", "/skills/`a`  b"])
+def test_markdown_keeps_spaces_in_skipped_skill_path(skill: str):
+    """Collapsing spaces would name a different directory."""
+    report = Report()
+    report.skills_skipped.append({"skill": skill, "reason": SKIP_REASON})
+
+    output = MarkdownReporter().generate_report(report)
+
+    item = next(token for token in MarkdownIt().parse(output) if token.content.startswith("[SKIP]"))
+    spans = [child.content for child in item.children or [] if child.type == "code_inline"]
+    assert spans[0] == skill
+
+
 def test_html_escapes_skipped_reason():
     output = HTMLReporter().generate_report(_multi_skill_report(skipped=True))
 
