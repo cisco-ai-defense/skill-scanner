@@ -809,7 +809,7 @@ def test_markdown_renders_skipped_skill_as_literal_text(reason: str):
     assert spans == ["/skills/__crasher__", " ".join(reason.split())]
 
 
-@pytest.mark.parametrize("skill", ["/skills/a  b", "/skills/a ", " a ", "/skills/`a`  b"])
+@pytest.mark.parametrize("skill", ["/skills/a  b", "/skills/a ", " a ", " ", "/skills/`a`  b"])
 def test_markdown_keeps_spaces_in_skipped_skill_path(skill: str):
     """Collapsing spaces would name a different directory."""
     report = Report()

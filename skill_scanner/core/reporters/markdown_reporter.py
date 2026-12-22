@@ -55,8 +55,9 @@ def code_span(text: str) -> str:
     if not text:
         return ""
     fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
-    # Markdown drops one space from each end when both ends have one.
-    pad = " " if "`" in text or (text[0] == text[-1] == " ") else ""
+    # Markdown drops one space from each end when both ends have one, unless
+    # the span is only spaces.
+    pad = " " if "`" in text or (text[0] == text[-1] == " " and text.strip(" ")) else ""
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
