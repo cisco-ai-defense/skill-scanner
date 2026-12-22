@@ -766,3 +766,66 @@ def test_html_reporter_multi_skill_tables_have_no_duplicate_ids(scan_result: Sca
 
     assert [len(table["tbody"]) for table in parser.tables] == [len(scan_result.findings), 1]
     assert len(parser.ids) == len(set(parser.ids))
+
+
+SKIP_REASON = "maximum recursion depth exceeded <in>\nast.walk"
+
+
+def _multi_skill_report(*, skipped: bool) -> Report:
+    report = Report()
+    report.add_scan_result(ScanResult(skill_name="good", skill_directory="/skills/good"))
+    if skipped:
+        report.skills_skipped.append({"skill": "/skills/crasher", "reason": SKIP_REASON})
+    return report
+
+
+@pytest.mark.parametrize("reporter", [TableReporter(), MarkdownReporter(), HTMLReporter(), SARIFReporter()])
+def test_multi_skill_report_names_skipped_skills(reporter):
+    """A skill whose scan crashed must not disappear from the report."""
+    output = reporter.generate_report(_multi_skill_report(skipped=True))
+
+    assert "/skills/crasher" in output
+    assert "maximum recursion depth exceeded" in output
+
+
+@pytest.mark.parametrize("reporter", [TableReporter(), MarkdownReporter(), HTMLReporter(), SARIFReporter()])
+def test_multi_skill_report_without_skipped_skills_is_unchanged(reporter):
+    output = reporter.generate_report(_multi_skill_report(skipped=False))
+
+    assert "skipped" not in output.lower()
+
+
+def test_markdown_skipped_reason_stays_on_one_line():
+    """The reason is exception text, so a newline must not start a new block."""
+    output = MarkdownReporter().generate_report(_multi_skill_report(skipped=True))
+
+    assert "- **Skills Skipped:** 1" in output
+    assert "- [SKIP] /skills/crasher - maximum recursion depth exceeded <in> ast.walk" in output.splitlines()
+
+
+def test_html_escapes_skipped_reason():
+    output = HTMLReporter().generate_report(_multi_skill_report(skipped=True))
+
+    assert "&lt;in&gt;" in output
+    assert "<in>" not in output
+
+
+def test_sarif_marks_run_with_skipped_skills_as_incomplete():
+    run = json.loads(SARIFReporter().generate_report(_multi_skill_report(skipped=True)))["runs"][0]
+
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert invocation["toolExecutionNotifications"] == [
+        {
+            "level": "error",
+            "message": {"text": f"Skill skipped: /skills/crasher - {SKIP_REASON}"},
+        }
+    ]
+    assert run["results"] == []
+
+
+def test_sarif_run_without_skipped_skills_is_successful():
+    run = json.loads(SARIFReporter().generate_report(_multi_skill_report(skipped=False)))["runs"][0]
+
+    assert run["invocations"][0]["executionSuccessful"] is True
+    assert "toolExecutionNotifications" not in run["invocations"][0]

@@ -169,6 +169,8 @@ class MarkdownReporter:
         total_suppressed = sum(len(r.suppressed_findings) for r in report.scan_results)
         if total_suppressed:
             lines.append(f"- **Suppressed by policy:** {total_suppressed}")
+        if report.skills_skipped:
+            lines.append(f"- **Skills Skipped:** {len(report.skills_skipped)}")
         lines.append("")
 
         # Individual skill results
@@ -202,6 +204,17 @@ class MarkdownReporter:
                 for finding in report.cross_skill_findings:
                     lines.extend(self._format_finding(finding, indent=1))
                     lines.append("")
+
+        if report.skills_skipped:
+            lines.append("\n---\n")
+            lines.append("### Skipped Skills")
+            lines.append("")
+            for entry in report.skills_skipped:
+                # The reason is exception text; keep it on one line so it stays
+                # inside its list item.
+                reason = " ".join(entry["reason"].split())
+                lines.append(f"- [SKIP] {entry['skill']} - {reason}")
+            lines.append("")
 
         return "\n".join(lines)
 
