@@ -766,3 +766,85 @@ def test_html_reporter_multi_skill_tables_have_no_duplicate_ids(scan_result: Sca
 
     assert [len(table["tbody"]) for table in parser.tables] == [len(scan_result.findings), 1]
     assert len(parser.ids) == len(set(parser.ids))
+
+
+SKIP_REASON = "maximum recursion depth exceeded <in>\nast.walk"
+
+
+def _multi_skill_report(*, skipped: bool) -> Report:
+    report = Report()
+    report.add_scan_result(ScanResult(skill_name="good", skill_directory="/skills/good"))
+    if skipped:
+        report.skills_skipped.append({"skill": "/skills/crasher", "reason": SKIP_REASON})
+    return report
+
+
+@pytest.mark.parametrize("reporter", [TableReporter(), MarkdownReporter(), HTMLReporter(), SARIFReporter()])
+def test_multi_skill_report_names_skipped_skills(reporter):
+    """A skill whose scan crashed must not disappear from the report."""
+    output = reporter.generate_report(_multi_skill_report(skipped=True))
+
+    assert "/skills/crasher" in output
+    assert "maximum recursion depth exceeded" in output
+
+
+@pytest.mark.parametrize("reporter", [TableReporter(), MarkdownReporter(), HTMLReporter(), SARIFReporter()])
+def test_multi_skill_report_omits_skipped_section_when_nothing_was_skipped(reporter):
+    output = reporter.generate_report(_multi_skill_report(skipped=False))
+
+    assert "skipped" not in output.lower()
+
+
+@pytest.mark.parametrize("reason", [SKIP_REASON, "bad `name` in ``x``", "`", "# *not* a [heading](x)"])
+def test_markdown_renders_skipped_skill_as_literal_text(reason: str):
+    """Paths and exception text must survive rendering, on one line."""
+    report = Report()
+    report.skills_skipped.append({"skill": "/skills/__crasher__", "reason": reason})
+
+    output = MarkdownReporter().generate_report(report)
+
+    assert "- **Skills Skipped:** 1" in output
+    item = next(token for token in MarkdownIt().parse(output) if token.content.startswith("[SKIP]"))
+    spans = [child.content for child in item.children or [] if child.type == "code_inline"]
+    assert spans == ["/skills/__crasher__", " ".join(reason.split())]
+
+
+@pytest.mark.parametrize("skill", ["/skills/a  b", "/skills/a ", " a ", " ", "/skills/`a`  b"])
+def test_markdown_keeps_spaces_in_skipped_skill_path(skill: str):
+    """Collapsing spaces would name a different directory."""
+    report = Report()
+    report.skills_skipped.append({"skill": skill, "reason": SKIP_REASON})
+
+    output = MarkdownReporter().generate_report(report)
+
+    item = next(token for token in MarkdownIt().parse(output) if token.content.startswith("[SKIP]"))
+    spans = [child.content for child in item.children or [] if child.type == "code_inline"]
+    assert spans[0] == skill
+
+
+def test_html_escapes_skipped_reason():
+    output = HTMLReporter().generate_report(_multi_skill_report(skipped=True))
+
+    assert "&lt;in&gt;" in output
+    assert "<in>" not in output
+
+
+def test_sarif_marks_run_with_skipped_skills_as_incomplete():
+    run = json.loads(SARIFReporter().generate_report(_multi_skill_report(skipped=True)))["runs"][0]
+
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert invocation["toolExecutionNotifications"] == [
+        {
+            "level": "error",
+            "message": {"text": f"Skill skipped: /skills/crasher - {SKIP_REASON}"},
+        }
+    ]
+    assert run["results"] == []
+
+
+def test_sarif_run_without_skipped_skills_is_successful():
+    run = json.loads(SARIFReporter().generate_report(_multi_skill_report(skipped=False)))["runs"][0]
+
+    assert run["invocations"][0]["executionSuccessful"] is True
+    assert "toolExecutionNotifications" not in run["invocations"][0]

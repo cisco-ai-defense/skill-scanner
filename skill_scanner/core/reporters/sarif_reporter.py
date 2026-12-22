@@ -117,6 +117,21 @@ class SARIFReporter:
             all_results.extend(results)
         all_results.extend(self._convert_findings(report.cross_skill_findings))
 
+        invocation: dict[str, Any] = {
+            "executionSuccessful": not report.skills_skipped,
+            "endTimeUtc": report.timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if report.skills_skipped:
+            # SARIF 3.20.21: an "error" notification means the run failed, so
+            # consumers must not assume its results are complete.
+            invocation["toolExecutionNotifications"] = [
+                {
+                    "level": "error",
+                    "message": {"text": f"Skill skipped: {entry['skill']} - {entry['reason']}"},
+                }
+                for entry in report.skills_skipped
+            ]
+
         return {
             "$schema": self.SARIF_SCHEMA,
             "version": self.SARIF_VERSION,
@@ -124,12 +139,7 @@ class SARIFReporter:
                 {
                     "tool": self._create_tool_component(rules),
                     "results": all_results,
-                    "invocations": [
-                        {
-                            "executionSuccessful": True,
-                            "endTimeUtc": report.timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        }
-                    ],
+                    "invocations": [invocation],
                 }
             ],
         }

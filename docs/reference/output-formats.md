@@ -297,4 +297,5 @@ The `summary` format is the default and is implemented directly in the CLI (`ski
 - Use `--compact` with JSON for machine pipelines.
 - Use `--detailed` with Markdown for deep triage output.
 - Use `--fail-on-findings` with SARIF or JSON in CI gates.
+- When `scan-all` or `scan-repo` skips a skill it could not scan, the report lists that skill with the reason in every format. SARIF records it as an error-level entry in `toolExecutionNotifications` and sets `executionSuccessful` to `false`.
 - Use `--output-<fmt>` (e.g. `--output-json`) to write a specific format to a file; `--output`/`-o` serves as the default when no format-specific flag is given. Omit both to print to stdout.
