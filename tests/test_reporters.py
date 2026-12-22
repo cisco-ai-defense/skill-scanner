@@ -789,18 +789,24 @@ def test_multi_skill_report_names_skipped_skills(reporter):
 
 
 @pytest.mark.parametrize("reporter", [TableReporter(), MarkdownReporter(), HTMLReporter(), SARIFReporter()])
-def test_multi_skill_report_without_skipped_skills_is_unchanged(reporter):
+def test_multi_skill_report_omits_skipped_section_when_nothing_was_skipped(reporter):
     output = reporter.generate_report(_multi_skill_report(skipped=False))
 
     assert "skipped" not in output.lower()
 
 
-def test_markdown_skipped_reason_stays_on_one_line():
-    """The reason is exception text, so a newline must not start a new block."""
-    output = MarkdownReporter().generate_report(_multi_skill_report(skipped=True))
+@pytest.mark.parametrize("reason", [SKIP_REASON, "bad `name` in ``x``", "`", "# *not* a [heading](x)"])
+def test_markdown_renders_skipped_skill_as_literal_text(reason: str):
+    """Paths and exception text must survive rendering, on one line."""
+    report = Report()
+    report.skills_skipped.append({"skill": "/skills/__crasher__", "reason": reason})
+
+    output = MarkdownReporter().generate_report(report)
 
     assert "- **Skills Skipped:** 1" in output
-    assert "- [SKIP] /skills/crasher - maximum recursion depth exceeded <in> ast.walk" in output.splitlines()
+    item = next(token for token in MarkdownIt().parse(output) if token.content.startswith("[SKIP]"))
+    spans = [child.content for child in item.children or [] if child.type == "code_inline"]
+    assert spans == ["/skills/__crasher__", " ".join(reason.split())]
 
 
 def test_html_escapes_skipped_reason():

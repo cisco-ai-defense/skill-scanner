@@ -49,6 +49,16 @@ def extract_pipeline_flows(group: dict[str, Any], findings: list[Finding]) -> li
     return chains
 
 
+def code_span(text: str) -> str:
+    """Return *text* as a one-line code span, so none of it is parsed as Markdown."""
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if "`" in text else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 class MarkdownReporter:
     """Generates Markdown format reports."""
 
@@ -210,10 +220,7 @@ class MarkdownReporter:
             lines.append("### Skipped Skills")
             lines.append("")
             for entry in report.skills_skipped:
-                # The reason is exception text; keep it on one line so it stays
-                # inside its list item.
-                reason = " ".join(entry["reason"].split())
-                lines.append(f"- [SKIP] {entry['skill']} - {reason}")
+                lines.append(f"- [SKIP] {code_span(entry['skill'])} - {code_span(entry['reason'])}")
             lines.append("")
 
         return "\n".join(lines)
