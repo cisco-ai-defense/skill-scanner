@@ -47,6 +47,7 @@ import yara_x
 
 from ...config.yara_modes import YaraModeConfig
 from ...core.brand_claims import claims_anthropic_affiliation
+from ...core.file_magic import detect_magic, get_extension_family
 from ...core.loader import frontmatter_parse_input
 from ...core.models import Finding, Severity, Skill, SkillFile, ThreatCategory
 from ...core.rules.active_dynamic_execution import check_active_dynamic_execution
@@ -1632,6 +1633,30 @@ def _is_extracted_ooxml_text(skill_file: SkillFile) -> bool:
     """Return whether a readable member came from bounded OOXML extraction."""
 
     return skill_file.file_type != "binary" and _ooxml_member_identity(skill_file) is not None
+
+
+def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
+    """Identify inert binary images/fonts whose content matches their extension.
+
+    YARA scans raw bytes, so ordinary compressed images and font tables can
+    coincidentally contain valid UTF-8 encodings for tag-block, bidi, or
+    separator characters.  An extension alone must not suppress the finding: a
+    renamed text or payload file can still carry hidden Unicode instructions.
+    Suppress only when the configured inert extension maps to an image/font
+    family and the detected content family confirms that format.
+    """
+
+    if skill_file.file_type != "binary":
+        return False
+    ext = skill_file.path.suffix.lower()
+    expected_family = get_extension_family(ext)
+    if expected_family not in ("image", "font"):
+        return False
+    try:
+        magic = detect_magic(skill_file.path)
+    except OSError:
+        return False
+    return magic is not None and magic.content_family == expected_family
 
 
 def _semantic_metadata(
@@ -5424,7 +5449,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     _ext = skill_file.path.suffix.lower()
                     _inert_exts = set(self.policy.file_classification.inert_extensions)
                     _is_inert = _ext in _inert_exts
-                    _skip_shebang_inert = self.policy.file_classification.skip_inert_extensions
+                    _skip_inert = self.policy.file_classification.skip_inert_extensions
                     try:
                         yara_matches = self.yara_scanner.scan_file(
                             skill_file.path,
@@ -5440,13 +5465,17 @@ class StaticAnalyzer(BaseAnalyzer):
                             # provenance; unopened containers and every other
                             # member fail open.  Readable OOXML members are
                             # scanned below so active document text is retained.
-                            if rule_name == "prompt_injection_unicode_steganography" and _is_inert_ooxml_unicode_asset(
-                                skill_file
+                            # Confirmed inert image/font assets outside OOXML are
+                            # also raw compressed bytes, not text, but only when
+                            # their detected content matches the inert extension.
+                            if rule_name == "prompt_injection_unicode_steganography" and (
+                                _is_inert_ooxml_unicode_asset(skill_file)
+                                or (_is_inert and _skip_inert and _is_validated_inert_unicode_asset(skill_file))
                             ):
                                 continue
                             # Skip shebang-in-binary for inert file types (images,
                             # fonts, databases) — shebang-like bytes are coincidental.
-                            if rule_name == "embedded_shebang_in_binary" and _is_inert and _skip_shebang_inert:
+                            if rule_name == "embedded_shebang_in_binary" and _is_inert and _skip_inert:
                                 continue
                             findings.extend(self._create_findings_from_yara_match(match, skill))
                     except Exception as e:
