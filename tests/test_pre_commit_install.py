@@ -116,6 +116,21 @@ def test_install_honours_relative_git_environment_paths(
     _assert_hook(repo / (hooks_path or ".git/hooks") / "pre-commit")
 
 
+def test_install_follows_a_symlink_in_the_hooks_path(repo: Path, tmp_path: Path) -> None:
+    """``link/..`` is the parent of the link's target, not the repository."""
+    (tmp_path / "external" / "child").mkdir(parents=True)
+    try:
+        (repo / "link").symlink_to(tmp_path / "external" / "child", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlinks: {exc}")
+    _git(repo, "config", "core.hooksPath", "link/../hooks")
+
+    assert pre_commit.main(["--install"]) == 0
+
+    _assert_hook(tmp_path / "external" / "hooks" / "pre-commit")
+    assert not (repo / "hooks").exists()
+
+
 def test_install_works_in_a_linked_worktree(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """In a linked worktree ``.git`` is a file and hooks live in the main repository."""
     _git(repo, "commit", "-q", "--allow-empty", "-m", "init")

@@ -499,9 +499,9 @@ def install_hook() -> int:
         # Ask git where hooks live: core.hooksPath (Husky, shared hooks) moves
         # them, and in a linked worktree ``.git`` is a file. The answer is
         # relative to the current directory. Text mode would rewrite a carriage
-        # return in the path.
+        # return in the path, and normalizing it would skip symlinks before "..".
         result = subprocess.run(["git", "rev-parse", "--git-path", "hooks"], capture_output=True, check=True)
-        hooks_dir = Path(os.path.abspath(os.fsdecode(result.stdout.removesuffix(b"\n"))))
+        hooks_dir = Path.cwd() / os.fsdecode(result.stdout.removesuffix(b"\n"))
     except subprocess.CalledProcessError:
         print("Error: Not a git repository", file=sys.stderr)
         return 1
