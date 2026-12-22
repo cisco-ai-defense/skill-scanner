@@ -501,12 +501,26 @@ def install_hook() -> int:
             check=True,
         )
         repo_root = Path(result.stdout.strip())
+        # Ask git where hooks live: core.hooksPath (Husky, shared hooks) moves
+        # them, and in a linked worktree ``.git`` is a file. A relative
+        # core.hooksPath is resolved from the top of the worktree.
+        result = subprocess.run(
+            ["git", "rev-parse", "--git-path", "hooks"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        hooks_dir = repo_root / result.stdout.strip()
     except subprocess.CalledProcessError:
         print("Error: Not a git repository", file=sys.stderr)
         return 1
 
-    hooks_dir = repo_root / ".git" / "hooks"
-    hooks_dir.mkdir(exist_ok=True)
+    try:
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Error: Cannot use git hooks directory {hooks_dir}: {exc}", file=sys.stderr)
+        return 1
 
     hook_path = hooks_dir / "pre-commit"
 
