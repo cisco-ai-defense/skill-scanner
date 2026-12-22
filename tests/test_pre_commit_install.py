@@ -76,6 +76,14 @@ def test_install_honours_an_absolute_hooks_path(repo: Path, tmp_path: Path) -> N
     _assert_hook(shared / "pre-commit")
 
 
+def test_install_keeps_whitespace_in_the_hooks_path(repo: Path) -> None:
+    _git(repo, "config", "core.hooksPath", "hooks ")
+
+    assert pre_commit.main(["--install"]) == 0
+
+    _assert_hook(repo / "hooks " / "pre-commit")
+
+
 def test_install_works_in_a_linked_worktree(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """In a linked worktree ``.git`` is a file and hooks live in the main repository."""
     _git(repo, "commit", "-q", "--allow-empty", "-m", "init")
@@ -97,4 +105,20 @@ def test_install_fails_when_the_hooks_path_is_not_a_directory(repo: Path, capsys
 
     captured = capsys.readouterr()
     assert "not-a-directory" in captured.err
+    assert "installed" not in captured.out
+
+
+@pytest.mark.parametrize("operation", ["write_text", "chmod"])
+def test_install_fails_when_the_hook_cannot_be_written(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], operation: str
+) -> None:
+    def deny(self: Path, *args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, operation, deny)
+
+    assert pre_commit.main(["--install"]) == 1
+
+    captured = capsys.readouterr()
+    assert "Permission denied" in captured.err
     assert "installed" not in captured.out

@@ -511,7 +511,7 @@ def install_hook() -> int:
             text=True,
             check=True,
         )
-        hooks_dir = repo_root / result.stdout.strip()
+        hooks_dir = repo_root / result.stdout.removesuffix("\n")
     except subprocess.CalledProcessError:
         print("Error: Not a git repository", file=sys.stderr)
         return 1
@@ -547,8 +547,12 @@ exit $exit_code
             print("Aborted")
             return 1
 
-    hook_path.write_text(hook_script)
-    hook_path.chmod(0o755)
+    try:
+        hook_path.write_text(hook_script)
+        hook_path.chmod(0o755)
+    except OSError as exc:
+        print(f"Error: Cannot write git hook {hook_path}: {exc}", file=sys.stderr)
+        return 1
 
     print(f"✅ Pre-commit hook installed at {hook_path}")
     print("\nConfiguration:")
