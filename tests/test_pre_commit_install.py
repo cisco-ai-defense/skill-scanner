@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,11 @@ def _git(cwd: Path, *args: str) -> None:
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # An inherited GIT_DIR (tests run from a git hook) would send every git
+    # command here to the caller's repository.
+    local_env = subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, capture_output=True, text=True)
+    for name in local_env.stdout.split():
+        monkeypatch.delenv(name, raising=False)
     # Keep a developer's own core.hooksPath out of the test.
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-global-config"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -82,6 +88,32 @@ def test_install_keeps_whitespace_in_the_hooks_path(repo: Path) -> None:
     assert pre_commit.main(["--install"]) == 0
 
     _assert_hook(repo / "hooks " / "pre-commit")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows paths cannot contain a carriage return")
+def test_install_keeps_a_carriage_return_in_the_hooks_path(repo: Path) -> None:
+    _git(repo, "config", "core.hooksPath", "a\rb")
+
+    assert pre_commit.main(["--install"]) == 0
+
+    _assert_hook(repo / "a\rb" / "pre-commit")
+
+
+@pytest.mark.parametrize("hooks_path", [None, ".husky"])
+def test_install_honours_relative_git_environment_paths(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, hooks_path: str | None
+) -> None:
+    """Git resolves a relative GIT_DIR from the directory the command runs in."""
+    if hooks_path:
+        _git(repo, "config", "core.hooksPath", hooks_path)
+    (repo / "sub").mkdir()
+    monkeypatch.chdir(repo / "sub")
+    monkeypatch.setenv("GIT_DIR", "../.git")
+    monkeypatch.setenv("GIT_WORK_TREE", "..")
+
+    assert pre_commit.main(["--install"]) == 0
+
+    _assert_hook(repo / (hooks_path or ".git/hooks") / "pre-commit")
 
 
 def test_install_works_in_a_linked_worktree(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

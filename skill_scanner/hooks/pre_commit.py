@@ -494,24 +494,14 @@ def install_hook() -> int:
         Exit code
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        repo_root = Path(result.stdout.strip())
+        # Commits need a worktree, so fail here in a bare repository.
+        subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, check=True)
         # Ask git where hooks live: core.hooksPath (Husky, shared hooks) moves
-        # them, and in a linked worktree ``.git`` is a file. A relative
-        # core.hooksPath is resolved from the top of the worktree.
-        result = subprocess.run(
-            ["git", "rev-parse", "--git-path", "hooks"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        hooks_dir = repo_root / result.stdout.removesuffix("\n")
+        # them, and in a linked worktree ``.git`` is a file. The answer is
+        # relative to the current directory. Text mode would rewrite a carriage
+        # return in the path.
+        result = subprocess.run(["git", "rev-parse", "--git-path", "hooks"], capture_output=True, check=True)
+        hooks_dir = Path(os.path.abspath(os.fsdecode(result.stdout.removesuffix(b"\n"))))
     except subprocess.CalledProcessError:
         print("Error: Not a git repository", file=sys.stderr)
         return 1
