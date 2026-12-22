@@ -56,10 +56,9 @@ from typing import Any
 import yaml
 
 try:
-    # libyaml's parser is several times faster on the bundled packs.
-    from yaml import CSafeLoader as SafeLoader
+    from yaml import CSafeLoader as FastSafeLoader
 except ImportError:  # PyYAML built without libyaml
-    from yaml import SafeLoader
+    from yaml import SafeLoader as FastSafeLoader
 
 from ..threats.cisco_ai_taxonomy import is_builtin_taxonomy_code
 from .cel.models import CelRollout, CelRule
@@ -206,11 +205,21 @@ _BUILT_IN_PACK_SNAPSHOT: tuple[RulePack, ...] | None = None
 _BUILT_IN_PACK_SNAPSHOT_LOCK = threading.Lock()
 
 
-class _DuplicateKeySafeLoader(SafeLoader):
+class _DuplicateKeySafeLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate mapping keys."""
 
 
-def _construct_unique_mapping(loader: _DuplicateKeySafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+class _BuiltInPackLoader(FastSafeLoader):
+    """Same checks on libyaml's parser, several times faster.
+
+    libyaml reads a few edge cases differently (an empty ``!`` scalar, a tab
+    after a plain scalar), so only the packs shipped with the scanner use it.
+    """
+
+
+def _construct_unique_mapping(
+    loader: _DuplicateKeySafeLoader | _BuiltInPackLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict:
     loader.flatten_mapping(node)
     result: dict[Any, Any] = {}
     for key_node, value_node in node.value:
@@ -225,19 +234,22 @@ def _construct_unique_mapping(loader: _DuplicateKeySafeLoader, node: yaml.Mappin
     return result
 
 
-_DuplicateKeySafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,
-)
+for _loader_class in (_DuplicateKeySafeLoader, _BuiltInPackLoader):
+    _loader_class.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        _construct_unique_mapping,
+    )
 
 
 def _load_strict_yaml(path: Path) -> Any:
     """Load rule-pack YAML while retaining duplicate-key failures."""
 
     try:
+        is_built_in = path.resolve().is_relative_to(PackLoader._BUILT_IN_PACKS_DIR.resolve())
         with path.open(encoding="utf-8") as fh:
-            return yaml.load(fh, Loader=_DuplicateKeySafeLoader)
-    except (OSError, yaml.YAMLError, ValueError) as exc:
+            return yaml.load(fh, Loader=_BuiltInPackLoader if is_built_in else _DuplicateKeySafeLoader)
+    except (OSError, RuntimeError, yaml.YAMLError, ValueError) as exc:
+        # Path.resolve() raises RuntimeError on a symlink loop before Python 3.13.
         raise ValueError(f"Invalid rule-pack YAML {path}: {exc}") from exc
 
 
@@ -1274,7 +1286,7 @@ class PackLoader:
         signatures_file: Path | None,
         signatures_dir: Path | None,
         yara_dirs: list[Path],
-        signature_implementations: dict[str, tuple[dict[str, Any], Path]] | None = None,
+        signature_implementations: dict[str, tuple[dict[str, object], Path]] | None = None,
     ) -> PackValidationReport:
         """Validate bundled implementation identity and declared metadata.
 
@@ -1962,6 +1974,11 @@ def _get_validated_built_in_packs() -> list[RulePack]:
     if _BUILT_IN_PACK_SNAPSHOT is None:
         with _BUILT_IN_PACK_SNAPSHOT_LOCK:
             if _BUILT_IN_PACK_SNAPSHOT is None:
+                if not yaml.__with_libyaml__:
+                    logger.warning(
+                        "PyYAML was built without libyaml, so scans start more slowly. Results are the same. "
+                        "Reinstall PyYAML from a prebuilt wheel to fix this."
+                    )
                 loader = PackLoader()
                 pack_root = loader._BUILT_IN_PACKS_DIR
                 loaded: list[RulePack] = []

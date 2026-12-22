@@ -122,6 +122,69 @@ def test_strict_yaml_matches_pure_python_loader_on_bundled_packs() -> None:
         assert rule_registry._load_strict_yaml(path) == expected, path
 
 
+def test_only_built_in_packs_use_the_fast_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built_in = tmp_path / "built_in"
+    custom = tmp_path / "custom"
+    monkeypatch.setattr(PackLoader, "_BUILT_IN_PACKS_DIR", built_in)
+    loaders: list[type] = []
+    yaml_load = yaml.load
+
+    def record(stream, Loader):
+        loaders.append(Loader)
+        return yaml_load(stream, Loader=Loader)
+
+    monkeypatch.setattr(rule_registry.yaml, "load", record)
+
+    for directory in (built_in, custom):
+        directory.mkdir()
+        pack_file = directory / "pack.yaml"
+        pack_file.write_text("name: one\nname: two\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="duplicate YAML key: 'name'"):
+            rule_registry._load_strict_yaml(pack_file)
+
+    assert loaders == [rule_registry._BuiltInPackLoader, rule_registry._DuplicateKeySafeLoader]
+    assert issubclass(rule_registry._BuiltInPackLoader, getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
+@pytest.mark.parametrize("with_libyaml", [True, False])
+def test_missing_libyaml_warns_once(
+    with_libyaml: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(PackLoader, "_BUILT_IN_PACKS_DIR", tmp_path)
+    monkeypatch.setattr(rule_registry, "_BUILT_IN_PACK_SNAPSHOT", None)
+    monkeypatch.setattr(yaml, "__with_libyaml__", with_libyaml)
+
+    with caplog.at_level("WARNING", logger=rule_registry.logger.name):
+        rule_registry._get_validated_built_in_packs()
+        rule_registry._get_validated_built_in_packs()
+
+    messages = [record.message for record in caplog.records if "libyaml" in record.message]
+    assert len(messages) == (0 if with_libyaml else 1)
+
+
+def test_strict_yaml_reports_a_symlink_loop_as_invalid(tmp_path: Path) -> None:
+    pack_file = tmp_path / "pack.yaml"
+    try:
+        pack_file.symlink_to(pack_file)
+    except OSError:
+        pytest.skip("symlinks are not available")
+
+    with pytest.raises(ValueError, match="Invalid rule-pack YAML"):
+        rule_registry._load_strict_yaml(pack_file)
+
+
+def test_custom_pack_yaml_does_not_depend_on_libyaml(tmp_path: Path) -> None:
+    pack_file = tmp_path / "pack.yaml"
+
+    # libyaml reads this scalar as "" and accepts the trailing tab below.
+    pack_file.write_text("description: !\n", encoding="utf-8")
+    assert rule_registry._load_strict_yaml(pack_file) == {"description": None}
+
+    pack_file.write_text("description: text\t\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid rule-pack YAML"):
+        rule_registry._load_strict_yaml(pack_file)
+
+
 def test_category_normalization_changes_no_atr_or_promptguard_runtime_rule_behavior() -> None:
     rows: list[dict[str, object]] = []
     for name, expected_count in (("atr", 712), ("promptguard", 26)):
