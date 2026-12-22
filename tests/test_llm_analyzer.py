@@ -402,31 +402,53 @@ class TestJSONParsing:
         }
     )
 
-    @pytest.mark.parametrize("fence", ["```json", "```"])
-    def test_parse_json_skips_example_before_fenced_analysis(self, fence):
-        """An object before the fenced block is never taken for the analysis."""
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "A safe skill gives {safe}\nThis one:\n```json\n{unsafe}\n```",
+            "A safe skill gives {safe}\nThis one:\n```\n{unsafe}\n```",
+            "```json\n{safe}\n```\nThis one:\n```json\n{unsafe}\n```",
+            "```json\n{unsafe}\n```\nA safe skill gives:\n```json\n{safe}\n```",
+            "{unsafe}\nA safe skill gives {safe}",
+        ],
+    )
+    def test_parse_json_prefers_analysis_with_findings(self, template):
+        """A SAFE example before or after the analysis never replaces it."""
         analyzer = LLMAnalyzer(api_key="test-key")
-        response = f"A safe skill gives {self.SAFE_EXAMPLE}\nThis one:\n{fence}\n{self.ANALYSIS_WITH_FENCE}\n```"
+        response = template.replace("{safe}", self.SAFE_EXAMPLE).replace("{unsafe}", self.ANALYSIS_WITH_FENCE)
 
         assert analyzer.response_parser.parse(response)["overall_assessment"] == "unsafe"
 
     @pytest.mark.parametrize(
         "response",
         [
-            # The fenced analysis is truncated.
             f"A safe skill gives {SAFE_EXAMPLE}\n```json\n{ANALYSIS_WITH_FENCE[:-40]}",
             f"A safe skill gives {SAFE_EXAMPLE}\n```json\n{ANALYSIS_WITH_FENCE[:-40]}\n```",
-            # The example has a fence in a string value too.
-            f"{SAFE_EXAMPLE.replace('safe example', 'no ```json block')}\n```json\n{ANALYSIS_WITH_FENCE}\n```",
-            f"{SAFE_EXAMPLE.replace('safe example', 'no ```json block')}\n{ANALYSIS_WITH_FENCE[:-40]}",
+            f"```json\n{SAFE_EXAMPLE}\n```\n```json\n{ANALYSIS_WITH_FENCE[:-40]}\n```",
+            f"```json\n{ANALYSIS_WITH_FENCE[:-40]}\n```\nA safe skill gives {SAFE_EXAMPLE}",
         ],
     )
     def test_parse_json_does_not_fall_back_to_example(self, response):
-        """If the analysis cannot be decoded, the parse fails instead of returning the example."""
+        """If the analysis cannot be decoded, the parse fails instead of returning the SAFE example."""
         analyzer = LLMAnalyzer(api_key="test-key")
 
         with pytest.raises(ValueError, match="Could not parse JSON"):
             analyzer.response_parser.parse(response)
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            f"```bash\necho ok\n```\nAnalysis:\n{SAFE_EXAMPLE}",
+            f"Wrap output in ``` fences.\n```\n{SAFE_EXAMPLE}\n```",
+            f"{SAFE_EXAMPLE.replace('example', '``` sample')} Note: {{NAME}} is a placeholder.",
+            f'The skill sets {{"debug": true}}.\n{SAFE_EXAMPLE}',
+        ],
+    )
+    def test_parse_json_ignores_unrelated_fences_and_braces(self, response):
+        """Other code blocks, placeholders and JSON around the only analysis do not hide it."""
+        analyzer = LLMAnalyzer(api_key="test-key")
+
+        assert analyzer.response_parser.parse(response)["findings"] == []
 
     def test_parse_json_with_text_around(self):
         """Test parsing JSON with surrounding text."""

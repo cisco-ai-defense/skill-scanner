@@ -21,7 +21,10 @@ Handles parsing of LLM responses, extracting JSON from various formats.
 """
 
 import json
+import re
 from typing import Any
+
+_ANALYSIS_START = re.compile(r'\{\s*"(?:findings|overall_assessment|verdict|primary_threats)"')
 
 
 class ResponseParser:
@@ -56,39 +59,31 @@ class ResponseParser:
         except json.JSONDecodeError:
             pass
 
-        # raw_decode finds the end of an object without hand-counting braces, so
-        # braces and ``` inside JSON strings (e.g. quoted SKILL.md code) and
-        # trailing provider commentary do not matter.
+        # A reply can hold more than one analysis, e.g. an example next to the real
+        # one, and code fences do not tell which is which.  Collect all of them.
+        # raw_decode finds the end of an object, so braces and ``` inside JSON
+        # strings (e.g. quoted SKILL.md code) do not matter.
         decoder = json.JSONDecoder()
-
-        # Decode the first object that starts inside the markdown code block.  A
-        # fence without a closing ``` (e.g. a truncated response) runs to the end.
-        label = "```json" if "```json" in response_content else "```"
-        fence = response_content.find(label)
-        block_start = fence + len(label) if fence != -1 else 0
-        block_end = response_content.find("```", block_start) if fence != -1 else -1
-        start_idx = response_content.find("{", block_start, block_end if block_end != -1 else None)
-        if start_idx != -1:
+        analyses: list[dict[str, Any]] = []
+        unreadable = False
+        position = 0
+        while (start := response_content.find("{", position)) != -1:
+            position = start + 1
             try:
-                parsed, _ = decoder.raw_decode(response_content, start_idx)
+                parsed, end = decoder.raw_decode(response_content, start)
             except json.JSONDecodeError:
-                pass
-            else:
-                if isinstance(parsed, dict):
-                    return parsed
+                unreadable = unreadable or _ANALYSIS_START.match(response_content, start) is not None
+                continue
+            if "findings" in parsed or "overall_assessment" in parsed:
+                analyses.append(parsed)
+                position = end
 
-        # Without an outer fence, the ``` found above belongs to a string of the
-        # object around it.  An object that ends before the fence, or that has
-        # another object after it, can be an example (even a SAFE one) and must
-        # not be returned in place of the analysis.
-        start_idx = response_content.find("{", 0, fence) if fence != -1 else -1
-        if start_idx != -1:
-            try:
-                parsed, end_idx = decoder.raw_decode(response_content, start_idx)
-            except json.JSONDecodeError:
-                pass
-            else:
-                if isinstance(parsed, dict) and end_idx > fence and "{" not in response_content[end_idx:]:
-                    return parsed
+        # Never report less than the reply contains: an analysis that is not clean
+        # wins, and a clean one counts only if no other analysis was unreadable.
+        reported = [a for a in analyses if a.get("findings") != [] or a.get("verdict", "SAFE") != "SAFE"]
+        if reported:
+            return reported[-1]
+        if analyses and not unreadable:
+            return analyses[-1]
 
         raise ValueError(f"Could not parse JSON from response: {response_content[:200]}")
