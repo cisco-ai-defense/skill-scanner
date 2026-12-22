@@ -455,12 +455,23 @@ class TestJSONParsing:
 
         assert analyzer.response_parser.parse(response) == json.loads(self.ANALYSIS_WITH_FENCE)
 
-    def test_parse_json_does_not_accept_example_next_to_partial_analysis(self):
-        """An analysis without its findings is not skipped in favour of the SAFE example."""
+    @pytest.mark.parametrize(
+        "partial",
+        [
+            '{"verdict": "MALICIOUS"}',
+            '{"primary_threats": ["prompt injection"]}',
+            '{"status": "ok", "findings": [',
+            '{"status": "ok", "fin',
+            '{"fin',
+            "{",
+        ],
+    )
+    def test_parse_json_does_not_accept_example_next_to_partial_analysis(self, partial):
+        """A partial or cut off analysis is not skipped in favour of the SAFE example."""
         analyzer = LLMAnalyzer(api_key="test-key")
 
         with pytest.raises(ValueError, match="Could not parse JSON"):
-            analyzer.response_parser.parse(f'{self.SAFE_EXAMPLE}\n{{"verdict": "MALICIOUS"}}')
+            analyzer.response_parser.parse(f"{self.SAFE_EXAMPLE}\nAnalysis: {partial}")
 
     @pytest.mark.parametrize(
         "response",
@@ -469,6 +480,7 @@ class TestJSONParsing:
             f"Wrap output in ``` fences.\n```\n{SAFE_EXAMPLE}\n```",
             f"{SAFE_EXAMPLE.replace('example', '``` sample')} Note: {{NAME}} is a placeholder.",
             f'The skill sets {{"debug": true}}.\n{SAFE_EXAMPLE}',
+            f'The skill sets {{"debug": tru.\n{SAFE_EXAMPLE}',
         ],
     )
     def test_parse_json_ignores_unrelated_fences_and_braces(self, response):

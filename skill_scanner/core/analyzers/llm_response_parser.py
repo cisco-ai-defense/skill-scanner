@@ -21,10 +21,18 @@ Handles parsing of LLM responses, extracting JSON from various formats.
 """
 
 import json
-import re
 from typing import Any
 
-_ANALYSIS_START = re.compile(r'\{\s*"(?:findings|overall_assessment|verdict|primary_threats)"')
+_ANALYSIS_KEYS = ("findings", "overall_assessment", "verdict", "primary_threats")
+
+
+def _is_broken_analysis(content: str, start: int, error: json.JSONDecodeError) -> bool:
+    """Tell whether the object at ``start``, which does not decode, can be an analysis."""
+    if any(f'"{key}"' in content[start : error.pos] for key in _ANALYSIS_KEYS):
+        return True
+    # The reply ends inside the object, before or within a key.
+    rest = content[error.pos :].strip()
+    return not rest or (rest[0] == '"' and any(key.startswith(rest[1:]) for key in _ANALYSIS_KEYS))
 
 
 class ResponseParser:
@@ -71,13 +79,13 @@ class ResponseParser:
             position = start + 1
             try:
                 parsed, end = decoder.raw_decode(response_content, start)
-            except json.JSONDecodeError:
-                unreadable = unreadable or _ANALYSIS_START.match(response_content, start) is not None
+            except json.JSONDecodeError as error:
+                unreadable = unreadable or _is_broken_analysis(response_content, start, error)
                 continue
             if isinstance(parsed.get("findings"), list):
                 analyses.append((end, parsed))
                 position = end
-            elif parsed.keys() & {"findings", "overall_assessment", "verdict"}:
+            elif parsed.keys() & set(_ANALYSIS_KEYS):
                 unreadable = True  # part of an analysis, not usable on its own
 
         # Never report less than the reply contains: an analysis that is not clean
