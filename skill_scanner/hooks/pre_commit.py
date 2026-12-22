@@ -494,19 +494,23 @@ def install_hook() -> int:
         Exit code
     """
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        repo_root = Path(result.stdout.strip())
+        # Commits need a worktree, so fail here in a bare repository.
+        subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, check=True)
+        # Ask git where hooks live: core.hooksPath (Husky, shared hooks) moves
+        # them, and in a linked worktree ``.git`` is a file. The answer is
+        # relative to the current directory. Text mode would rewrite a carriage
+        # return in the path, and normalizing it would skip symlinks before "..".
+        result = subprocess.run(["git", "rev-parse", "--git-path", "hooks"], capture_output=True, check=True)
+        hooks_dir = Path.cwd() / os.fsdecode(result.stdout.removesuffix(b"\n"))
     except subprocess.CalledProcessError:
         print("Error: Not a git repository", file=sys.stderr)
         return 1
 
-    hooks_dir = repo_root / ".git" / "hooks"
-    hooks_dir.mkdir(exist_ok=True)
+    try:
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Error: Cannot use git hooks directory {hooks_dir}: {exc}", file=sys.stderr)
+        return 1
 
     hook_path = hooks_dir / "pre-commit"
 
@@ -533,8 +537,12 @@ exit $exit_code
             print("Aborted")
             return 1
 
-    hook_path.write_text(hook_script)
-    hook_path.chmod(0o755)
+    try:
+        hook_path.write_text(hook_script)
+        hook_path.chmod(0o755)
+    except OSError as exc:
+        print(f"Error: Cannot write git hook {hook_path}: {exc}", file=sys.stderr)
+        return 1
 
     print(f"✅ Pre-commit hook installed at {hook_path}")
     print("\nConfiguration:")
