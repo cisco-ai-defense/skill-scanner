@@ -374,6 +374,8 @@ file_classification:
     - ".jar"
     - ".war"
     - ".apk"
+    - ".skill"
+    - ".whl"
     - ".docx"
     - ".docm"
     - ".xlsx"

@@ -80,6 +80,8 @@ class ContentExtractor:
         ".jar",
         ".war",
         ".apk",
+        ".skill",
+        ".whl",
         ".docx",
         ".docm",
         ".xlsx",
@@ -128,22 +130,10 @@ class ContentExtractor:
         result = ExtractionResult()
 
         for skill_file in skill_files:
-            ext = skill_file.path.suffix.lower()
-            full_name = skill_file.path.name.lower()
-
-            is_tar = (
-                ext == ".tar"
-                or full_name.endswith(".tar.gz")
-                or full_name.endswith(".tgz")
-                or full_name.endswith(".tar.bz2")
-                or full_name.endswith(".tar.xz")
-            )
-            is_zip = ext in self.ZIP_EXTENSIONS
-
-            if not (is_zip or is_tar):
+            if not skill_file.path.exists():
                 continue
 
-            if not skill_file.path.exists():
+            if self._classify_archive_format(skill_file.path) is None:
                 continue
 
             try:
@@ -199,22 +189,76 @@ class ContentExtractor:
             return
 
         if result.total_extracted_count >= self.limits.max_file_count:
+            self._append_archive_truncated_finding(
+                source_relative_path,
+                result,
+                (
+                    f"Archive {source_relative_path} extraction truncated: maximum extracted file count "
+                    f"limit ({self.limits.max_file_count}) reached before processing archive."
+                ),
+            )
             return
 
-        ext = archive_path.suffix.lower()
-        name_lower = archive_path.name.lower()
-
-        is_tar = (
-            ext == ".tar"
-            or name_lower.endswith(".tar.gz")
-            or name_lower.endswith(".tgz")
-            or name_lower.endswith(".tar.bz2")
-            or name_lower.endswith(".tar.xz")
-        )
-        if is_tar:
+        archive_format = self._classify_archive_format(archive_path)
+        if archive_format == "tar":
             self._extract_tar(archive_path, source_relative_path, result, depth)
-        elif ext in self.ZIP_EXTENSIONS:
+        elif archive_format == "zip":
             self._extract_zip(archive_path, source_relative_path, result, depth)
+
+    def _classify_archive_format(self, path: Path) -> str | None:
+        """Classify a file as 'tar', 'zip', or None by extension then magic bytes."""
+        ext = path.suffix.lower()
+        name_lower = path.name.lower()
+        if ext == ".tar" or name_lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+            return "tar"
+        if ext in self.ZIP_EXTENSIONS:
+            return "zip"
+
+        try:
+            if not path.is_file():
+                return None
+            if zipfile.is_zipfile(path):
+                return "zip"
+            with path.open("rb") as handle:
+                header = handle.read(265)
+            if len(header) >= 262 and header[257:262] == b"ustar":
+                return "tar"
+        except OSError:
+            return None
+        return None
+
+    @staticmethod
+    def _normalize_archive_member_path(name: str) -> str:
+        """Normalize an archive member path while preserving POSIX case."""
+        return PurePosixPath(name.replace("\\", "/")).as_posix()
+
+    def _append_archive_truncated_finding(
+        self,
+        source_relative_path: str,
+        result: ExtractionResult,
+        description: str,
+    ) -> None:
+        """Record at most one ARCHIVE_TRUNCATED finding per archive path."""
+        if any(
+            finding.rule_id == "ARCHIVE_TRUNCATED" and finding.file_path == source_relative_path
+            for finding in result.findings
+        ):
+            return
+        result.findings.append(
+            Finding(
+                id=f"ARCHIVE_TRUNCATED_{stable_finding_suffix(source_relative_path)}",
+                rule_id="ARCHIVE_TRUNCATED",
+                category=ThreatCategory.OBFUSCATION,
+                severity=Severity.HIGH,
+                title="Archive extraction truncated by safety limits",
+                description=description,
+                file_path=source_relative_path,
+                remediation=(
+                    "Reduce archive size or file count within extraction limits, or inspect the omitted entries."
+                ),
+                analyzer="content_extractor",
+            )
+        )
 
     @staticmethod
     def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
@@ -255,7 +299,8 @@ class ContentExtractor:
                         )
                         return
 
-                # Check for path traversal and symlinks
+                # Check for path traversal, symlinks, and duplicate entries
+                seen_paths: set[str] = set()
                 for info in zf.infolist():
                     if ".." in info.filename or info.filename.startswith("/"):
                         result.findings.append(
@@ -296,6 +341,30 @@ class ContentExtractor:
                         )
                         return
 
+                    if info.is_dir():
+                        continue
+                    normalized = self._normalize_archive_member_path(info.filename)
+                    if normalized in seen_paths:
+                        result.findings.append(
+                            Finding(
+                                id=f"DUPLICATE_ENTRY_{stable_finding_suffix(source_relative_path, normalized)}",
+                                rule_id="ARCHIVE_DUPLICATE_ENTRY",
+                                category=ThreatCategory.OBFUSCATION,
+                                severity=Severity.HIGH,
+                                title="Duplicate member path in archive",
+                                description=(
+                                    f"Archive {source_relative_path} contains duplicate member path "
+                                    f"'{normalized}' (entry: '{info.filename}'). Duplicate entries can "
+                                    "cause extraction ambiguity or shadow earlier files."
+                                ),
+                                file_path=source_relative_path,
+                                remediation="Remove duplicate entries from the archive so every member path is unique.",
+                                analyzer="content_extractor",
+                            )
+                        )
+                        return
+                    seen_paths.add(normalized)
+
                 # Extract to temp dir
                 temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
                 self._temp_dirs.append(temp_dir)
@@ -304,8 +373,25 @@ class ContentExtractor:
                     if info.is_dir():
                         continue
                     if result.total_extracted_count >= self.limits.max_file_count:
+                        self._append_archive_truncated_finding(
+                            source_relative_path,
+                            result,
+                            (
+                                f"Archive {source_relative_path} extraction truncated at entry '{info.filename}': "
+                                f"maximum extracted file count limit ({self.limits.max_file_count}) reached."
+                            ),
+                        )
                         break
                     if result.total_extracted_size + info.file_size > self.limits.max_total_size_bytes:
+                        self._append_archive_truncated_finding(
+                            source_relative_path,
+                            result,
+                            (
+                                f"Archive {source_relative_path} extraction truncated at entry '{info.filename}': "
+                                f"maximum total extracted size limit ({self.limits.max_total_size_bytes:,} bytes) "
+                                "exceeded."
+                            ),
+                        )
                         break
 
                     extracted_path = Path(temp_dir) / info.filename
@@ -363,19 +449,12 @@ class ContentExtractor:
 
                 # Recursively extract nested archives
                 for sf in list(result.extracted_files):
-                    if sf.extracted_from == source_relative_path:
-                        nested_ext = sf.path.suffix.lower()
-                        nested_name = sf.path.name.lower()
-                        is_nested_archive = (
-                            nested_ext in self.ZIP_EXTENSIONS
-                            or nested_ext == ".tar"
-                            or nested_name.endswith(".tar.gz")
-                            or nested_name.endswith(".tgz")
-                            or nested_name.endswith(".tar.bz2")
-                            or nested_name.endswith(".tar.xz")
-                        )
-                        if is_nested_archive and sf.path.exists():
-                            self._extract_archive(sf.path, sf.relative_path, result, depth + 1)
+                    if (
+                        sf.extracted_from == source_relative_path
+                        and sf.path.exists()
+                        and self._classify_archive_format(sf.path) is not None
+                    ):
+                        self._extract_archive(sf.path, sf.relative_path, result, depth + 1)
 
         except zipfile.BadZipFile as e:
             result.findings.append(
@@ -491,6 +570,7 @@ class ContentExtractor:
 
                 with tarfile.open(fileobj=tar_payload, mode="r:") as tf:
                     members: list[tarfile.TarInfo] = []
+                    seen_paths: set[str] = set()
                     total_uncompressed = 0
 
                     # Validate the complete, bounded member list before writing
@@ -579,6 +659,31 @@ class ContentExtractor:
                             )
                             return
 
+                        if member.isfile():
+                            normalized = self._normalize_archive_member_path(member.name)
+                            if normalized in seen_paths:
+                                result.findings.append(
+                                    Finding(
+                                        id=f"DUPLICATE_ENTRY_{stable_finding_suffix(source_relative_path, normalized)}",
+                                        rule_id="ARCHIVE_DUPLICATE_ENTRY",
+                                        category=ThreatCategory.OBFUSCATION,
+                                        severity=Severity.HIGH,
+                                        title="Duplicate member path in archive",
+                                        description=(
+                                            f"Archive {source_relative_path} contains duplicate member path "
+                                            f"'{normalized}' (entry: '{member.name}'). Duplicate entries can "
+                                            "cause extraction ambiguity or shadow earlier files."
+                                        ),
+                                        file_path=source_relative_path,
+                                        remediation=(
+                                            "Remove duplicate entries from the archive so every member path is unique."
+                                        ),
+                                        analyzer="content_extractor",
+                                    )
+                                )
+                                return
+                            seen_paths.add(normalized)
+
                     temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
                     self._temp_dirs.append(temp_dir)
 
@@ -586,8 +691,25 @@ class ContentExtractor:
                         if not member.isfile():
                             continue
                         if result.total_extracted_count >= self.limits.max_file_count:
+                            self._append_archive_truncated_finding(
+                                source_relative_path,
+                                result,
+                                (
+                                    f"Archive {source_relative_path} extraction truncated at entry '{member.name}': "
+                                    f"maximum extracted file count limit ({self.limits.max_file_count}) reached."
+                                ),
+                            )
                             break
                         if result.total_extracted_size + member.size > self.limits.max_total_size_bytes:
+                            self._append_archive_truncated_finding(
+                                source_relative_path,
+                                result,
+                                (
+                                    f"Archive {source_relative_path} extraction truncated at entry '{member.name}': "
+                                    f"maximum total extracted size limit ({self.limits.max_total_size_bytes:,} bytes) "
+                                    "exceeded."
+                                ),
+                            )
                             break
 
                         tf.extract(member, temp_dir, filter="data")
@@ -618,19 +740,12 @@ class ContentExtractor:
 
                     # Recursively extract nested archives (mirrors ZIP path)
                     for sf in list(result.extracted_files):
-                        if sf.extracted_from == source_relative_path:
-                            nested_ext = sf.path.suffix.lower()
-                            nested_name = sf.path.name.lower()
-                            is_nested_archive = (
-                                nested_ext in self.ZIP_EXTENSIONS
-                                or nested_ext == ".tar"
-                                or nested_name.endswith(".tar.gz")
-                                or nested_name.endswith(".tgz")
-                                or nested_name.endswith(".tar.bz2")
-                                or nested_name.endswith(".tar.xz")
-                            )
-                            if is_nested_archive and sf.path.exists():
-                                self._extract_archive(sf.path, sf.relative_path, result, depth + 1)
+                        if (
+                            sf.extracted_from == source_relative_path
+                            and sf.path.exists()
+                            and self._classify_archive_format(sf.path) is not None
+                        ):
+                            self._extract_archive(sf.path, sf.relative_path, result, depth + 1)
 
         except (tarfile.TarError, OSError) as e:
             result.findings.append(

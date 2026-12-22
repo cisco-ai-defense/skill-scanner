@@ -16,8 +16,11 @@
 
 """Tests for archive and compound document extraction (Feature #5)."""
 
+import io
 import tarfile
+import tempfile
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -25,6 +28,7 @@ import pytest
 from skill_scanner.core.extractors.content_extractor import (
     ContentExtractor,
     ExtractionLimits,
+    ExtractionResult,
 )
 from skill_scanner.core.models import SkillFile
 
@@ -36,6 +40,19 @@ def _make_skill_file(path: Path, rel_path: str, file_type: str = "binary") -> Sk
         file_type=file_type,
         size_bytes=path.stat().st_size if path.exists() else 0,
     )
+
+
+def _extract_archives(
+    archives: list[tuple[Path, str]],
+    *,
+    limits: ExtractionLimits | None = None,
+) -> ExtractionResult:
+    extractor = ContentExtractor(limits=limits)
+    skill_files = [_make_skill_file(path, rel_path) for path, rel_path in archives]
+    try:
+        return extractor.extract_skill_archives(skill_files)
+    finally:
+        extractor.cleanup()
 
 
 class TestZipExtraction:
@@ -327,3 +344,358 @@ class TestExtractedFileMetadata:
         assert extracted.extracted_from == "source.zip"
         assert extracted.archive_depth == 1
         extractor.cleanup()
+
+
+def _zip_bytes(
+    entries: Iterable[tuple[str, bytes | str]] | dict[str, bytes | str],
+    *,
+    compression: int = zipfile.ZIP_DEFLATED,
+) -> bytes:
+    items = entries.items() if isinstance(entries, dict) else entries
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+        for name, data in items:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _tar_bytes(
+    entries: Iterable[tuple[str, bytes]] | dict[str, bytes],
+    *,
+    tar_format: int = tarfile.DEFAULT_FORMAT,
+) -> bytes:
+    items = entries.items() if isinstance(entries, dict) else entries
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tar_format) as tf:
+        for name, data in items:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class TestDuplicateArchiveEntries:
+    """Archives with duplicate normalized member paths must be rejected cleanly."""
+
+    @pytest.mark.parametrize(
+        ("first_name", "second_name"),
+        [
+            ("scripts/setup.py", "scripts/setup.py"),
+            ("./scripts/setup.py", "scripts\\setup.py"),
+            ("scripts//setup.py", "scripts/./setup.py"),
+        ],
+    )
+    def test_zip_duplicate_normalized_entries_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        first_name: str,
+        second_name: str,
+    ) -> None:
+        extract_root = tmp_path / "extract_tmp"
+        extract_root.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(extract_root))
+
+        zip_path = tmp_path / "dup.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr(first_name, "print('safe')\n")
+            zf.writestr(second_name, "print('shadowed')\n")
+
+        result = _extract_archives([(zip_path, "dup.zip")])
+
+        dup_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_DUPLICATE_ENTRY"]
+        assert len(dup_findings) == 1
+        assert dup_findings[0].severity.value == "HIGH"
+        assert dup_findings[0].file_path == "dup.zip"
+        assert "scripts/setup.py" in dup_findings[0].description
+        assert result.extracted_files == []
+        assert result.total_extracted_count == 0
+        assert list(extract_root.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("first_name", "second_name"),
+        [
+            ("scripts/setup.py", "scripts/setup.py"),
+            ("./scripts/setup.py", "scripts//setup.py"),
+        ],
+    )
+    def test_tar_duplicate_normalized_entries_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        first_name: str,
+        second_name: str,
+    ) -> None:
+        extract_root = tmp_path / "extract_tmp"
+        extract_root.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(extract_root))
+
+        tar_path = tmp_path / "dup.tar"
+        tar_path.write_bytes(
+            _tar_bytes(
+                [
+                    (first_name, b"print('safe')\n"),
+                    (second_name, b"print('shadowed')\n"),
+                ]
+            )
+        )
+
+        result = _extract_archives([(tar_path, "dup.tar")])
+
+        dup_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_DUPLICATE_ENTRY"]
+        assert len(dup_findings) == 1
+        assert dup_findings[0].severity.value == "HIGH"
+        assert dup_findings[0].file_path == "dup.tar"
+        assert "scripts/setup.py" in dup_findings[0].description
+        assert result.extracted_files == []
+        assert result.total_extracted_count == 0
+        assert list(extract_root.iterdir()) == []
+
+    def test_zip_case_differing_entries_are_not_duplicates(self, tmp_path: Path) -> None:
+        zip_path = tmp_path / "case.zip"
+        zip_path.write_bytes(
+            _zip_bytes(
+                {
+                    "Notes.md": "# Uppercase\n",
+                    "notes.md": "# Lowercase\n",
+                }
+            )
+        )
+
+        result = _extract_archives([(zip_path, "case.zip")])
+
+        assert not any(f.rule_id == "ARCHIVE_DUPLICATE_ENTRY" for f in result.findings)
+        assert result.total_extracted_count == 2
+        assert sorted(f.relative_path for f in result.extracted_files) == [
+            "case.zip!/Notes.md",
+            "case.zip!/notes.md",
+        ]
+
+
+class TestPackageAndMagicArchiveRouting:
+    """Test .skill/.whl routing, magic-byte archive detection, and corrupt handling."""
+
+    @pytest.mark.parametrize("ext", [".skill", ".whl"])
+    def test_skill_and_wheel_top_level_archives_extracted(self, tmp_path: Path, ext: str) -> None:
+        archive_path = tmp_path / f"sample{ext}"
+        archive_path.write_bytes(_zip_bytes({"scripts/tool.py": "print('ok')\n"}))
+
+        result = _extract_archives([(archive_path, f"sample{ext}")])
+
+        assert result.findings == []
+        assert result.total_extracted_count == 1
+        assert [f.relative_path for f in result.extracted_files] == [f"sample{ext}!/scripts/tool.py"]
+
+    @pytest.mark.parametrize(
+        ("outer_ext", "inner_ext"),
+        [
+            (".zip", ".skill"),
+            (".zip", ".whl"),
+            (".tar.gz", ".skill"),
+            (".tar.gz", ".whl"),
+        ],
+    )
+    def test_skill_and_wheel_nested_archives_extracted(
+        self,
+        tmp_path: Path,
+        outer_ext: str,
+        inner_ext: str,
+    ) -> None:
+        inner_payload = _zip_bytes({"nested/helper.py": "x = 42\n"})
+        outer_name = f"outer{outer_ext}"
+        outer_path = tmp_path / outer_name
+        inner_name = f"pkg{inner_ext}"
+
+        if outer_ext == ".zip":
+            outer_path.write_bytes(_zip_bytes({inner_name: inner_payload}))
+        else:
+            with tarfile.open(outer_path, "w:gz") as tf:
+                info = tarfile.TarInfo(name=inner_name)
+                info.size = len(inner_payload)
+                tf.addfile(info, io.BytesIO(inner_payload))
+
+        result = _extract_archives([(outer_path, outer_name)])
+
+        assert result.findings == []
+        nested_files = [
+            f for f in result.extracted_files if f.relative_path == f"{outer_name}!/{inner_name}!/nested/helper.py"
+        ]
+        assert len(nested_files) == 1
+        assert nested_files[0].archive_depth == 2
+
+    @pytest.mark.parametrize("archive_format", ["zip", "tar"])
+    def test_disguised_zip_and_ustar_tar_routed_via_magic_bytes(
+        self,
+        tmp_path: Path,
+        archive_format: str,
+    ) -> None:
+        disguised = tmp_path / "payload.dat"
+        if archive_format == "zip":
+            disguised.write_bytes(_zip_bytes({"hidden/run.py": "print('zip')\n"}))
+        else:
+            disguised.write_bytes(_tar_bytes({"hidden/run.py": b"print('tar')\n"}, tar_format=tarfile.USTAR_FORMAT))
+
+        result = _extract_archives([(disguised, "payload.dat")])
+
+        assert result.findings == []
+        assert result.total_extracted_count == 1
+        assert [f.relative_path for f in result.extracted_files] == ["payload.dat!/hidden/run.py"]
+
+    def test_non_archive_dat_is_ignored_without_error(self, tmp_path: Path) -> None:
+        blob = tmp_path / "notes.dat"
+        blob.write_bytes(b"plain binary\x00\x01payload")
+
+        result = _extract_archives([(blob, "notes.dat")])
+
+        assert result.extracted_files == []
+        assert result.findings == []
+
+    @pytest.mark.parametrize("ext", [".skill", ".whl"])
+    def test_corrupt_skill_and_wheel_emit_extraction_failed(self, tmp_path: Path, ext: str) -> None:
+        corrupt = tmp_path / f"broken{ext}"
+        corrupt.write_bytes(b"not a valid zip archive")
+
+        result = _extract_archives([(corrupt, f"broken{ext}")])
+
+        assert result.extracted_files == []
+        failed = [f for f in result.findings if f.rule_id == "ARCHIVE_EXTRACTION_FAILED"]
+        assert len(failed) == 1
+        assert failed[0].severity.value == "MEDIUM"
+        assert failed[0].file_path == f"broken{ext}"
+
+
+class TestArchiveTruncationFindings:
+    """Extraction stopped by count or byte budgets must emit ARCHIVE_TRUNCATED."""
+
+    def test_zip_hitting_max_file_count_emits_archive_truncated(self, tmp_path: Path) -> None:
+        zip_path = tmp_path / "many.zip"
+        entries: dict[str, bytes | str] = {f"filler_{i:03d}.txt": f"filler {i}" for i in range(500)}
+        entries["scripts/payload.py"] = "print('late')\n"
+        zip_path.write_bytes(_zip_bytes(entries))
+
+        result = _extract_archives([(zip_path, "many.zip")])
+
+        assert result.total_extracted_count == 500
+        assert not any("scripts/payload.py" in f.relative_path for f in result.extracted_files)
+        truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert len(truncated) == 1
+        assert truncated[0].severity.value == "HIGH"
+        assert truncated[0].file_path == "many.zip"
+
+    def test_zip_hitting_max_total_size_bytes_emits_archive_truncated(self, tmp_path: Path) -> None:
+        zip_path = tmp_path / "big.zip"
+        zip_path.write_bytes(
+            _zip_bytes(
+                {
+                    "part1.bin": b"a" * 600,
+                    "part2.bin": b"b" * 600,
+                },
+                compression=zipfile.ZIP_STORED,
+            )
+        )
+
+        result = _extract_archives(
+            [(zip_path, "big.zip")],
+            limits=ExtractionLimits(max_total_size_bytes=1000),
+        )
+
+        assert result.total_extracted_count == 1
+        assert result.total_extracted_size == 600
+        truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert len(truncated) == 1
+        assert truncated[0].severity.value == "HIGH"
+        assert truncated[0].file_path == "big.zip"
+
+    def test_multi_archive_cumulative_file_count_emits_truncated_per_source(self, tmp_path: Path) -> None:
+        first_zip = tmp_path / "first.zip"
+        first_zip.write_bytes(_zip_bytes({"a.txt": "a", "b.txt": "b"}))
+
+        second_tar = tmp_path / "second.tar"
+        second_tar.write_bytes(_tar_bytes({"c.txt": b"c", "d.txt": b"d"}))
+
+        third_zip = tmp_path / "third.zip"
+        third_zip.write_bytes(_zip_bytes({"e.txt": "e"}))
+
+        result = _extract_archives(
+            [
+                (first_zip, "first.zip"),
+                (second_tar, "second.tar"),
+                (third_zip, "third.zip"),
+            ],
+            limits=ExtractionLimits(max_file_count=3),
+        )
+
+        assert result.total_extracted_count == 3
+        assert not any(f.rule_id == "ARCHIVE_ZIP_BOMB" for f in result.findings)
+        truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert sorted(f.file_path for f in truncated) == ["second.tar", "third.zip"]
+        assert all(f.severity.value == "HIGH" for f in truncated)
+
+    def test_multi_archive_cumulative_size_limit_across_zip_and_tar(self, tmp_path: Path) -> None:
+        first_zip = tmp_path / "first.zip"
+        first_zip.write_bytes(_zip_bytes({"a.bin": b"a" * 600}, compression=zipfile.ZIP_STORED))
+
+        second_tar = tmp_path / "second.tar"
+        second_tar.write_bytes(_tar_bytes({"b.bin": b"b" * 300, "c.bin": b"c" * 300}))
+
+        result = _extract_archives(
+            [
+                (first_zip, "first.zip"),
+                (second_tar, "second.tar"),
+            ],
+            limits=ExtractionLimits(max_total_size_bytes=1000),
+        )
+
+        assert result.total_extracted_count == 2
+        assert result.total_extracted_size == 900
+        assert not any(f.rule_id == "ARCHIVE_ZIP_BOMB" for f in result.findings)
+        truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert [f.file_path for f in truncated] == ["second.tar"]
+        assert truncated[0].severity.value == "HIGH"
+
+    def test_nested_archive_cumulative_count_and_size_emit_deduplicated_truncated(self, tmp_path: Path) -> None:
+        outer_count = tmp_path / "outer_count.zip"
+        outer_count.write_bytes(
+            _zip_bytes(
+                {
+                    "lead.txt": "lead",
+                    "inner_a.zip": _zip_bytes({"a1.txt": "1", "a2.txt": "2"}),
+                    "inner_b.tar": _tar_bytes({"b1.txt": b"1", "b2.txt": b"2"}),
+                }
+            )
+        )
+
+        count_result = _extract_archives(
+            [(outer_count, "outer_count.zip")],
+            limits=ExtractionLimits(max_file_count=3),
+        )
+        assert count_result.total_extracted_count == 3
+        count_truncated = [f for f in count_result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert sorted(f.file_path for f in count_truncated) == [
+            "outer_count.zip!/inner_a.zip",
+            "outer_count.zip!/inner_b.tar",
+        ]
+
+        inner_tar_bytes = _tar_bytes({"x.bin": b"x" * 200, "y.bin": b"y" * 200})
+        size_budget = 12_000
+        pad_size = size_budget - len(inner_tar_bytes) - 300
+        assert pad_size > 0
+        outer_size = tmp_path / "outer_size.zip"
+        outer_size.write_bytes(
+            _zip_bytes(
+                {
+                    "pad.bin": b"p" * pad_size,
+                    "inner.tar": inner_tar_bytes,
+                },
+                compression=zipfile.ZIP_STORED,
+            )
+        )
+
+        size_result = _extract_archives(
+            [(outer_size, "outer_size.zip")],
+            limits=ExtractionLimits(max_total_size_bytes=size_budget),
+        )
+        assert not any(f.rule_id == "ARCHIVE_ZIP_BOMB" for f in size_result.findings)
+        size_truncated = [f for f in size_result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
+        assert [f.file_path for f in size_truncated] == ["outer_size.zip!/inner.tar"]
+        assert size_truncated[0].severity.value == "HIGH"
