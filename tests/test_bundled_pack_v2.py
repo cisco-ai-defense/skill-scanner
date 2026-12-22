@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from skill_scanner.core import rule_registry
 from skill_scanner.core.models import Severity, ThreatCategory
 from skill_scanner.core.python_rule_inventory import BundledPythonImplementation
 from skill_scanner.core.rule_registry import PackLoader, RuleDefinition
@@ -86,6 +87,102 @@ def test_all_bundled_manifests_are_strict_v2_without_promotion_blockers() -> Non
             assert definition.source_type in {"signature", "yara", "python"}
             assert definition.category in {category.value for category in ThreatCategory}
             assert definition.default_severity in {severity.value for severity in Severity}
+
+
+def test_bundled_pack_parses_each_yaml_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pack = _write_pack(tmp_path / "pack", _minimal_manifest(), [_minimal_signature()])
+    parsed: list[str] = []
+    load_strict_yaml = rule_registry._load_strict_yaml
+
+    def record(path: Path):
+        parsed.append(path.name)
+        return load_strict_yaml(path)
+
+    monkeypatch.setattr(rule_registry, "_load_strict_yaml", record)
+
+    loaded = PackLoader().load_bundled_pack(pack)
+
+    assert sorted(parsed) == ["pack.yaml", "signatures.yaml"]
+    assert [rule["id"] for rule in loaded.signature_rules] == ["TEST_RULE"]
+
+
+def test_strict_yaml_matches_pure_python_loader_on_bundled_packs() -> None:
+    class PurePythonLoader(yaml.SafeLoader):
+        pass
+
+    PurePythonLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        rule_registry._construct_unique_mapping,
+    )
+    pack_files = sorted(PackLoader._BUILT_IN_PACKS_DIR.rglob("*.yaml"))
+
+    assert pack_files
+    for path in pack_files:
+        expected = yaml.load(path.read_text(encoding="utf-8"), Loader=PurePythonLoader)
+        assert rule_registry._load_strict_yaml(path) == expected, path
+
+
+def test_only_built_in_packs_use_the_fast_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built_in = tmp_path / "built_in"
+    custom = tmp_path / "custom"
+    monkeypatch.setattr(PackLoader, "_BUILT_IN_PACKS_DIR", built_in)
+    loaders: list[type] = []
+    yaml_load = yaml.load
+
+    def record(stream, Loader):
+        loaders.append(Loader)
+        return yaml_load(stream, Loader=Loader)
+
+    monkeypatch.setattr(rule_registry.yaml, "load", record)
+
+    for directory in (built_in, custom):
+        directory.mkdir()
+        pack_file = directory / "pack.yaml"
+        pack_file.write_text("name: one\nname: two\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="duplicate YAML key: 'name'"):
+            rule_registry._load_strict_yaml(pack_file)
+
+    assert loaders == [rule_registry._BuiltInPackLoader, rule_registry._DuplicateKeySafeLoader]
+    assert issubclass(rule_registry._BuiltInPackLoader, getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
+@pytest.mark.parametrize("with_libyaml", [True, False])
+def test_missing_libyaml_warns_once(
+    with_libyaml: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(PackLoader, "_BUILT_IN_PACKS_DIR", tmp_path)
+    monkeypatch.setattr(rule_registry, "_BUILT_IN_PACK_SNAPSHOT", None)
+    monkeypatch.setattr(yaml, "__with_libyaml__", with_libyaml)
+
+    with caplog.at_level("WARNING", logger=rule_registry.logger.name):
+        rule_registry._get_validated_built_in_packs()
+        rule_registry._get_validated_built_in_packs()
+
+    messages = [record.message for record in caplog.records if "libyaml" in record.message]
+    assert len(messages) == (0 if with_libyaml else 1)
+
+
+def test_strict_yaml_reports_a_symlink_loop_as_invalid(tmp_path: Path) -> None:
+    pack_file = tmp_path / "pack.yaml"
+    try:
+        pack_file.symlink_to(pack_file)
+    except OSError:
+        pytest.skip("symlinks are not available")
+
+    with pytest.raises(ValueError, match="Invalid rule-pack YAML"):
+        rule_registry._load_strict_yaml(pack_file)
+
+
+def test_custom_pack_yaml_does_not_depend_on_libyaml(tmp_path: Path) -> None:
+    pack_file = tmp_path / "pack.yaml"
+
+    # libyaml reads this scalar as "" and accepts the trailing tab below.
+    pack_file.write_text("description: !\n", encoding="utf-8")
+    assert rule_registry._load_strict_yaml(pack_file) == {"description": None}
+
+    pack_file.write_text("description: text\t\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid rule-pack YAML"):
+        rule_registry._load_strict_yaml(pack_file)
 
 
 def test_category_normalization_changes_no_atr_or_promptguard_runtime_rule_behavior() -> None:
