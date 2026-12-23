@@ -235,6 +235,7 @@ _DESTRUCTIVE_COMMANDS = {
 }
 _PRIVILEGE_COMMANDS = {"chmod", "chown", "chgrp", "doas", "su", "sudo"}
 _COMMAND_WRAPPERS = {"command", "doas", "env", "nice", "nohup", "sudo", "time"}
+_ENVIRONMENT_PRINTERS = {"env", "printenv"}
 _ARCHIVE_COMMANDS = {"7z", "tar", "unrar", "unzip"}
 
 # A URL immediately following an unknown switch is treated as option metadata,
@@ -564,8 +565,9 @@ class PipelineAnalyzer(BaseAnalyzer):
                 node.is_source = True
                 node.output_taints = set(_SOURCE_PATTERNS[cmd])
 
-                # Check for sensitive file arguments (policy-configurable)
-                args_str = " ".join(args)
+                # Check for sensitive file arguments (policy-configurable).
+                # env and printenv also print what a wrapper put in the environment.
+                args_str = " ".join(tokens if cmd in _ENVIRONMENT_PRINTERS else args)
                 for pattern in self._sensitive_file_patterns:
                     if pattern.search(args_str):
                         node.output_taints.add(TaintType.SENSITIVE_DATA)
