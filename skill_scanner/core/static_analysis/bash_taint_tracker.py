@@ -729,10 +729,17 @@ _ASSIGN_PREFIX = (
     r"^(?:export\s+|(?P<declaration>(?:local|declare|typeset|readonly)\s+(?:[-+][A-Za-z]+\s+)*(?:--\s+)?))?"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)="
 )
-_VAR_ASSIGN_CMD_SUB = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)\$\((?P<command>.*)\)(?P=quote)\s*$')
-_VAR_ASSIGN_BACKTICK = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)`(?P<command>.*)`(?P=quote)\s*$')
+# A comment may follow the value.
+_ASSIGN_END = r"(?:\s+#.*)?\s*$"
+_VAR_ASSIGN_CMD_SUB = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)\$\((?P<command>.*)\)(?P=quote)' + _ASSIGN_END)
+_VAR_ASSIGN_BACKTICK = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)`(?P<command>.*)`(?P=quote)' + _ASSIGN_END)
 _VAR_ASSIGN_SIMPLE = re.compile(_ASSIGN_PREFIX + r"(?P<value>.+)$")
 _ASSIGN_START = re.compile(_ASSIGN_PREFIX)
+# A declaration that gives its names no value: ``local a b`` or ``declare -i n``.
+_BARE_DECLARATION = re.compile(
+    r"^(?P<declaration>(?:local|declare|typeset)\s+(?:[-+][A-Za-z]+\s+)*(?:--\s+)?)"
+    r"(?P<names>[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*)\s*$"
+)
 # A backtick behind a backslash is nested in the substitution and does not end it.
 _UNESCAPED_BACKTICK = re.compile(r"(?<!\\)(?:\\\\)*`")
 
@@ -757,6 +764,9 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
     """
     flows: list[BashTaintFlow] = []
     tainted_vars: dict[str, TaintedVariable] = {}
+    # Names a function may hold as locals. An assignment to one of them can
+    # change the local and leave the enclosing value as it was.
+    local_names: set[str] = set()
 
     lines = content.split("\n")
 
@@ -782,7 +792,12 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
             opens_line = opens_line and bool(start)
             name = start.group("name") if start else ""
             old = tainted_vars.get(name)
-            _track_variable_assignment(command, line_num, tainted_vars, conditional or not opens_line, only_assignments)
+            writes_a_local = (
+                start is not None and name in local_names and "g" not in _declaration(start.group("declaration"))[1]
+            )
+            may_not_replace = conditional or not opens_line or writes_a_local
+            _track_variable_assignment(command, line_num, tainted_vars, may_not_replace, only_assignments)
+            local_names.update(_declared_locals(command))
             # A command can send its own variable before or after assigning it.
             own = _carried_along(old, tainted_vars[name]) if old else None
             for ref_match in _TAINT_VAR_REF.finditer(command):
@@ -929,6 +944,35 @@ def _spans_several_substitutions(match: re.Match[str]) -> bool:
     return any(mark == ")" for _, mark in _top_level_marks(command))
 
 
+def _declaration(text: str | None) -> tuple[str, str]:
+    """Give the builtin in front of an assignment and the options it switches on."""
+    words = (text or "").split()
+    return (words[0] if words else ""), "".join(word[1:] for word in words[1:] if word.startswith("-"))
+
+
+def _assigns_nothing(builtin: str, options: str) -> bool:
+    """Tell whether the options make the builtin print variables or name functions.
+
+    ``declare -p NAME=value`` and ``readonly -f NAME=value`` fail and leave
+    ``NAME`` as it was. ``readonly -p NAME=value`` still assigns.
+    """
+    return bool(set(options) & set("f" if builtin == "readonly" else "fFp"))
+
+
+def _makes_local(builtin: str, options: str) -> bool:
+    """Tell whether a declaration inside a function makes its names local."""
+    return builtin in {"local", "declare", "typeset"} and "g" not in options and not _assigns_nothing(builtin, options)
+
+
+def _declared_locals(command: str) -> set[str]:
+    """Name the variables a command may make local to a function."""
+    match = _BARE_DECLARATION.match(command)
+    names = match.group("names").split() if match else []
+    if not match and (match := _ASSIGN_START.match(command)):
+        names = [match.group("name")]
+    return set(names) if match and _makes_local(*_declaration(match.group("declaration"))) else set()
+
+
 def _record_assignment(
     match: re.Match[str],
     taints: set[BashTaintType],
@@ -940,16 +984,16 @@ def _record_assignment(
     """Store what an assignment gives its variable."""
     name = match.group("name")
     previous = tainted_vars.get(name)
-    declaration = (match.group("declaration") or "").split()
-    may_be_local = declaration[:1] not in ([], ["readonly"]) and not any(
-        flag.startswith("-") and "g" in flag for flag in declaration[1:]
-    )
-    if previous and (may_be_local or conditional):
+    builtin, options = _declaration(match.group("declaration"))
+    if _assigns_nothing(builtin, options):
+        return
+    if previous and (_makes_local(builtin, options) or conditional):
         # Inside a function local, declare and typeset make a local, and the
         # enclosing value is back once the function returns. Where a function
         # ends cannot be told line by line, so the variable keeps what it
         # carried before. So does one behind && or ||, in a pipeline or in the
-        # background, which may not change it.
+        # background, which may not change it, and one that may write to a
+        # local declared earlier.
         if _names_another_source(taints, previous.taints):
             # A credential read here is the source worth reporting.
             if BashTaintType.CREDENTIAL in taints - previous.taints:
