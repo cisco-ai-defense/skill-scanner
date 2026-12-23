@@ -2033,6 +2033,101 @@ def _yaml_inline_comment(line: str) -> str:
     return ""
 
 
+_PY_EVAL_CALL_RE = re.compile(r"(?<!['\"])\beval\s*\(")
+_PY_EVAL_DEF_PREFIX_RE = re.compile(r"\bdef\s+$")
+_PY_EVAL_DOT_PREFIX_RE = re.compile(r"\.\s*$")
+_PY_EVAL_BUILTINS_PREFIX_RE = re.compile(r"(?<![\w.])(?:builtins|__builtins__)\s*\.\s*$")
+
+
+def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] | None:
+    """Return ``(builtin_eval_lines, non_builtin_eval_lines)`` from the Python AST.
+
+    Returns ``None`` when ``content`` cannot be parsed as Python so callers can
+    fall back to regex inspection.
+    """
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+    builtin_eval_lines: set[int] = set()
+    non_builtin_eval_lines: set[int] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "eval":
+            non_builtin_eval_lines.add(node.lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "eval":
+                builtin_eval_lines.add(func.lineno)
+                if func.end_lineno is not None:
+                    builtin_eval_lines.add(func.end_lineno)
+            elif isinstance(func, ast.Attribute) and func.attr == "eval":
+                target = (
+                    builtin_eval_lines
+                    if isinstance(func.value, ast.Name) and func.value.id in ("builtins", "__builtins__")
+                    else non_builtin_eval_lines
+                )
+                target.add(func.lineno)
+                if func.end_lineno is not None:
+                    target.add(func.end_lineno)
+
+    return builtin_eval_lines, non_builtin_eval_lines
+
+
+def _is_python_eval_method_or_definition_regex(lines: tuple[str, ...], line_number: int) -> bool:
+    """Fallback check when a Python file does not parse with ``ast.parse``.
+
+    Returns True only when every ``eval(`` occurrence on ``line_number`` is a
+    method call (excluding ``builtins.eval(`` / ``__builtins__.eval(``) or a
+    ``def eval(`` definition.
+    """
+    line = lines[line_number - 1]
+    occurrences = list(_PY_EVAL_CALL_RE.finditer(line))
+    if not occurrences:
+        return False
+    for occ in occurrences:
+        before = line[: occ.start()]
+        is_def = bool(_PY_EVAL_DEF_PREFIX_RE.search(before))
+        is_method = bool(_PY_EVAL_DOT_PREFIX_RE.search(before)) and not _PY_EVAL_BUILTINS_PREFIX_RE.search(before)
+        if not is_def and not is_method:
+            return False
+    return True
+
+
+def _filter_python_eval_matches(
+    content: str,
+    lines: tuple[str, ...],
+    matches: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop Python COMMAND_INJECTION_EVAL regex matches that are only method calls or definitions.
+
+    Uses ``ast.parse`` when the file is valid Python so comments ending in ``.`` and lines
+    containing both ``obj.eval(`` and builtin ``eval(`` are handled accurately. Falls back
+    to line-level regex inspection when the file does not parse as Python.
+    """
+    if not matches:
+        return matches
+
+    ast_lines = _classify_python_eval_lines_ast(content)
+    filtered: list[dict[str, Any]] = []
+    for match in matches:
+        if match.get("pattern_index") is None or not str(match.get("matched_text", "")).startswith("eval"):
+            filtered.append(match)
+            continue
+        line_number = match.get("line_number")
+        if not isinstance(line_number, int) or not 1 <= line_number <= len(lines):
+            filtered.append(match)
+            continue
+        if ast_lines is not None:
+            builtin_eval_lines, non_builtin_eval_lines = ast_lines
+            if line_number in builtin_eval_lines or line_number not in non_builtin_eval_lines:
+                filtered.append(match)
+        elif not _is_python_eval_method_or_definition_regex(lines, line_number):
+            filtered.append(match)
+    return filtered
+
+
 class StaticAnalyzer(BaseAnalyzer):
     """Static pattern-based security analyzer."""
 
@@ -2689,6 +2784,10 @@ class StaticAnalyzer(BaseAnalyzer):
                                 "polarity": polarity,
                             }
                         )
+                if rule.id == "COMMAND_INJECTION_EVAL" and skill_file.file_type == "python":
+                    # Keep flagging .eval( in JavaScript/TypeScript, but in Python drop
+                    # method calls and definitions named eval, which are not the builtin.
+                    matches = _filter_python_eval_matches(content, scan_context.lines, matches)
                 for match in matches:
                     if rule.id == "RESOURCE_ABUSE_INFINITE_LOOP" and skill_file.file_type == "python":
                         if self._python_loop_has_exit(content, match["line_number"]):
@@ -3460,6 +3559,8 @@ class StaticAnalyzer(BaseAnalyzer):
                         display_path,
                         scan_context=scan_context,
                     )
+                    if rule.id == "COMMAND_INJECTION_EVAL" and suffix == ".py":
+                        matches = _filter_python_eval_matches(content, scan_context.lines, matches)
                     for match in matches:
                         finding = self._create_finding_from_match(rule, match)
                         finding.metadata["reference_depth"] = current_depth
