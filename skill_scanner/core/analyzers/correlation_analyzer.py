@@ -83,6 +83,8 @@ _SENSITIVE_PATH_PARTS = (
     "id_rsa",
 )
 
+_PATH_CLASSES = frozenset({"Path", "PosixPath", "PurePath", "PurePosixPath"})
+
 _NETWORK_CALLS = frozenset(
     {
         "aiohttp.ClientSession.delete",
@@ -914,18 +916,38 @@ def _literal_fragments(node: ast.AST) -> list[str]:
 
 
 def _joined_path(node: ast.AST) -> str | None:
-    """Join the literals of a ``pathlib`` ``a / b / c`` chain; None for any other node."""
+    """Join the literal segments of a ``pathlib`` ``a / b / c`` chain; None for any other node."""
     if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)):
         return None
-    fragments: list[str] = []
+    segments: list[str] = []
     pending: list[ast.AST] = [node]
     while pending:
         part = pending.pop()
-        if isinstance(part, ast.BinOp) and isinstance(part.op, ast.Div):
+        call = part if isinstance(part, ast.Call) else None
+        func = call.func if call else None
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            # As in pathlib, an absolute segment discards everything before it.
+            if part.value.startswith("/"):
+                segments.clear()
+            segments.append(part.value)
+        elif isinstance(part, ast.JoinedStr):
+            # The text of an f-string still names the path; its placeholders are unknown.
+            text = [
+                item.value for item in part.values if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            ]
+            segments.append("".join(text))
+        elif isinstance(part, ast.BinOp) and isinstance(part.op, ast.Div):
             pending.extend((part.right, part.left))
+        elif call and isinstance(func, ast.Attribute) and func.attr in {"absolute", "expanduser", "resolve"}:
+            pending.append(func.value)
+        elif call and isinstance(func, ast.Attribute) and func.attr == "joinpath":
+            pending.extend((*reversed(call.args), func.value))
+        elif call and _dotted_name(call.func).rsplit(".", 1)[-1] in _PATH_CLASSES:
+            pending.extend(reversed(call.args))
         else:
-            fragments.extend(_literal_fragments(part))
-    return "/".join(fragments)
+            # Any other operand is unknown: it keeps its place and adds no text.
+            segments.append("")
+    return "/".join(segments)
 
 
 def _is_literal_expr(node: ast.AST) -> bool:
@@ -2322,7 +2344,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             return True
         path_expression: ast.AST | None = None
         if callee == "open":
-            path_expression = node.args[0] if node.args else None
+            path_expression = (
+                node.args[0]
+                if node.args
+                else next((keyword.value for keyword in node.keywords if keyword.arg == "file"), None)
+            )
         elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_bytes", "read_text"}:
             path_expression = node.func.value
         joined = None if path_expression is None else _joined_path(path_expression)

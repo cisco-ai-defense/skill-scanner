@@ -1944,6 +1944,13 @@ def test_credential_sent_elsewhere_or_as_payload_is_still_flagged(tmp_path: Path
         "(Path.home() / '.aws' / 'credentials').read_text()",
         "open(Path.home() / '.aws' / 'credentials').read()",
         "(Path('~') / '.kube' / 'config').read_text()",
+        "open(file=Path.home() / '.aws' / 'credentials').read()",
+        "(Path.home().joinpath('.aws') / 'credentials').read_text()",
+        "(Path('/home/user', '.aws').expanduser() / 'credentials').read_text()",
+        "(Path('/tmp') / '/home/user/.aws' / 'credentials').read_text()",
+        "(Path.home() / '.ssh' / f'id_{kind}').read_text()",
+        "(Path.home() / '.aws' / f'credentials{suffix}').read_text()",
+        "(Path.home() / '.ssh' / name).read_text()",
     ],
 )
 def test_sensitive_path_built_with_division_operator_is_a_credential_source(
@@ -1974,6 +1981,11 @@ def test_sensitive_path_built_with_division_operator_is_a_credential_source(
         "open(Path.home() / '.aws' / 'config').read()",
         "(Path('a') / 'b').read_text()",
         "(total / count).read_text()",
+        "(Path('/home/user') / '.aws' / 'credentials'.replace('credentials', 'config')).read_text()",
+        "(Path('/home/user') / '.ssh' / '/tmp' / 'report.txt').read_text()",
+        "(Path('/home/user') / '.ssh' / '/tmp' / 'report.txt').read_bytes()",
+        "open(Path('/home/user') / '.ssh' / '/tmp' / 'report.txt').read()",
+        "(Path.home() / '.aws' / name).read_text()",
     ],
 )
 def test_harmless_division_path_is_not_a_credential_source(tmp_path: Path, read_expression: str) -> None:
