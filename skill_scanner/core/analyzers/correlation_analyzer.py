@@ -832,9 +832,10 @@ def _network_destination_class(
         return "suspicious"
     if configured:
         return "configured_service"
-    declared = declared_domains or set()
+    declared = {domain.lower().rstrip(".") for domain in (declared_domains or set()) if domain.rstrip(".")}
     if any(
-        (host := str(url.get("host", ""))) and any(host == domain or host.endswith(f".{domain}") for domain in declared)
+        (host := str(url.get("host", "")).lower().rstrip("."))
+        and any(host == domain or host.endswith(f".{domain}") for domain in declared)
         for url in urls
     ):
         return "declared_service"
@@ -1817,8 +1818,21 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 for fragment in self._resolved_literal_fragments(node)
                 for url in extract_urls(fragment)
             )
+            target_node = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
+            if target_node is None:
+                target_idx = 1 if callee.endswith(".request") else 0
+                target_node = node.args[target_idx] if len(node.args) > target_idx else None
+            target_urls = (
+                tuple(
+                    _url_fact(url, self.signals.path, method=method)
+                    for fragment in self._resolved_literal_fragments(target_node)
+                    for url in extract_urls(fragment)
+                )
+                if target_node is not None
+                else ()
+            )
             destination_class = _network_destination_class(
-                provisional_urls,
+                target_urls,
                 configured=False,
                 declared_domains=self.declared_domains,
             )
