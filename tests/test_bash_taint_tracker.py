@@ -17,8 +17,10 @@ Also includes false-positive regression tests for benign scripts.
 import pytest
 
 from skill_scanner.core.static_analysis.bash_taint_tracker import (
+    BashDecodedExecution,
     BashTaintFlow,
     BashTaintType,
+    analyze_bash_decoded_execution,
     analyze_bash_script,
 )
 
@@ -292,3 +294,40 @@ cp app.py /opt/app/$VERSION/
 """
         flows = analyze_bash_script(script, "install.sh")
         assert len(flows) == 0
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        ("base64 -d sample.txt > ./stage.sh\nbash stage.sh\n", BashDecodedExecution(1, 2)),
+        ('dest="build/stage.sh"\ngzip -dc sample.gz > "$dest"\nsource "$dest"\n', BashDecodedExecution(2, 3)),
+        ("gzip -dc sample.gz | bash\n", BashDecodedExecution(1, 1)),
+        ("xz --decompress --stdout sample.xz | python3 -\n", BashDecodedExecution(1, 1)),
+        ("bzip2 -dc sample.bz2 > stage.sh\nsh < stage.sh\n", BashDecodedExecution(1, 2)),
+    ],
+)
+def test_decoded_shell_artifact_reaches_execution(source: str, expected: BashDecodedExecution) -> None:
+    assert analyze_bash_decoded_execution(source) == [expected]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "base64 -d sample.txt > ./stage.sh\ncat stage.sh\n",
+        "base64 -d sample.txt > ./stage.sh\nchmod +x stage.sh\n",
+        "base64 -d sample.txt > config.txt\nbash ./stage.sh\n",
+        "base64 -d sample.txt > ./stage.sh\nprintf harmless > stage.sh\nbash ./stage.sh\n",
+        "base64 -d sample.txt > ./stage.sh\ncd another-dir\nbash ./stage.sh\n",
+        "base64 -d sample.txt > ./stage.sh\nrm stage.sh\nbash ./stage.sh\n",
+        "base64 -d sample.txt 2> ./stage.sh\nbash ./stage.sh\n",
+        "./base64 -d sample.txt > ./stage.sh\nbash ./stage.sh\n",
+        "gzip -dc sample.gz > ignored | bash\n",
+        "gzip -dc sample.gz | bash < safe.sh\n",
+        "gzip -dc sample.gz | printf trusted | bash\n",
+        "gzip -dc sample.gz | python3 -m json.tool\n",
+        """gzip -dc sample.gz | bash -c 'eval "printf safe"'\n""",
+        "gzip -c sample.gz | bash\n",
+    ],
+)
+def test_decoding_without_proven_shell_execution_has_no_flow(source: str) -> None:
+    assert analyze_bash_decoded_execution(source) == []

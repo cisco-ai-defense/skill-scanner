@@ -14,26 +14,21 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded same-file JavaScript/TypeScript source-to-sink analysis.
+"""Bounded JavaScript/TypeScript source-to-sink analysis.
 
-The extractor is intentionally smaller than a JavaScript runtime or a general
-type checker.  It follows exact lexical values through declarations, simple
-assignments, member access, reviewed value-preserving calls, and reviewed
-security APIs.  It never imports modules, resolves package dependencies, or
-executes source.  Unsupported syntax produces no invented provenance; lexical
-and resource-limit failures return an incomplete, empty result so existing
-primitive detectors remain the fail-open coverage.
-
-Callback/event provenance for ``node:http(s)``, XMLHttpRequest, and WebSocket,
-module-to-module dataflow, and dynamic computed request shapes remain explicit
-gaps. They require richer control-flow and callback binding; this extractor
-does not approximate them through co-occurrence.
+The extractor follows lexical values through declarations, simple assignments,
+member access, and reviewed APIs. For package scans it can also follow decoded
+values through named ES exports and relative imports of scanned source files.
+It does not execute code or resolve external packages. Unsupported syntax
+produces no invented provenance, and incomplete results contain no partial facts.
 """
 
 from __future__ import annotations
 
+import posixpath
 import re
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 
@@ -53,6 +48,9 @@ MAX_JAVASCRIPT_DATAFLOW_FLOWS = 64
 MAX_VALUE_ORIGINS = 8
 MAX_VALUE_PROPERTIES = 32
 MAX_VALUE_STRINGS = 8
+_MAX_PACKAGE_MODULES = 128
+_MAX_PACKAGE_SOURCE_CHARS = 4 * 1024 * 1024
+_MAX_PACKAGE_IMPORT_DEPTH = 8
 
 SensitiveSourceClass = Literal["credential_file", "sensitive_environment"]
 SourceClass = Literal["credential_file", "environment_reference", "sensitive_environment"]
@@ -224,12 +222,13 @@ class JavascriptTransformFact:
 
 @dataclass(frozen=True, slots=True)
 class JavascriptFlowFact:
-    """One exact same-file source-to-sink connection."""
+    """One exact source-to-sink connection."""
 
     source_class: FlowSourceClass
     sink_class: Literal["network", "code_execution", "filesystem_write"]
     transforms: tuple[Literal["decode"], ...]
     line: int
+    source_modules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +252,7 @@ class _Origin:
     line: int
     hops: int = 0
     providers: tuple[str, ...] = ()
+    modules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,8 +476,14 @@ def _dedupe(values: list[_T]) -> tuple[_T, ...]:
 class _JavascriptDataflowExtractor:
     """One bounded abstract interpretation of a complete token stream."""
 
-    def __init__(self, tokens: tuple[JavascriptToken, ...]) -> None:
+    def __init__(
+        self,
+        tokens: tuple[JavascriptToken, ...],
+        resolve_import: Callable[[str], _Value] | None = None,
+    ) -> None:
         self.tokens = tokens
+        self.resolve_import = resolve_import
+        self.exports: dict[str, str] = {}
         self.pairs: dict[int, int] = {}
         self.scope_at: list[int] = [0] * len(tokens)
         self.brace_scope: dict[int, int] = {}
@@ -667,6 +673,14 @@ class _JavascriptDataflowExtractor:
             if token.value == "import":
                 index = self._process_import(index)
                 continue
+            if (
+                self.resolve_import is not None
+                and token.kind == "identifier"
+                and token.value == "export"
+                and self.scope_at[index] == 0
+            ):
+                index = self._process_export(index)
+                continue
             if token.value in {"const", "let", "var"}:
                 index = self._process_declaration(index)
                 continue
@@ -723,6 +737,8 @@ class _JavascriptDataflowExtractor:
         if module_token is None:
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
         namespace = self._module_value(module_token.value)
+        if not namespace.identities and self.resolve_import is not None and self.scope_at[start] == 0:
+            namespace = self.resolve_import(module_token.value)
         if not namespace.identities:
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
 
@@ -731,7 +747,8 @@ class _JavascriptDataflowExtractor:
         if position < end and self.tokens[position].value == "type":
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
         if position < end and self.tokens[position].kind == "identifier":
-            self._set_binding(scope, self.tokens[position].value, self._module_default(module_token.value, namespace))
+            default = self._module_default(module_token.value, namespace)
+            self._set_binding(scope, self.tokens[position].value, default)
         star = next((pos for pos in range(start + 1, end) if self.tokens[pos].value == "*"), None)
         if star is not None and star + 2 < end and self.tokens[star + 1].value == "as":
             self._set_binding(scope, self.tokens[star + 2].value, namespace)
@@ -744,6 +761,16 @@ class _JavascriptDataflowExtractor:
                 if imported.kind != "identifier":
                     position += 1
                     continue
+                if (
+                    imported.value == "type"
+                    and position + 1 < closing
+                    and self.tokens[position + 1].kind == "identifier"
+                    and self.tokens[position + 1].value != "as"
+                ):
+                    position += 2
+                    if position + 1 < closing and self.tokens[position].value == "as":
+                        position += 2
+                    continue
                 local = imported.value
                 if position + 2 < closing and self.tokens[position + 1].value == "as":
                     local = self.tokens[position + 2].value
@@ -751,6 +778,40 @@ class _JavascriptDataflowExtractor:
                 self._set_binding(scope, local, self._member(namespace, imported.value, imported.line))
                 position += 1
         return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
+
+    def _process_export(self, start: int) -> int:
+        """Record explicit named exports without executing module initialization."""
+
+        following = start + 1
+        if following >= len(self.tokens):
+            return following
+        if self.tokens[following].value == "const" and following + 1 < len(self.tokens):
+            name = self.tokens[following + 1]
+            if name.kind == "identifier":
+                self.exports[name.value] = name.value
+            return following
+
+        if self.tokens[following].value == "{" and following in self.pairs:
+            closing = self.pairs[following]
+            if closing + 1 == len(self.tokens) or self.tokens[closing + 1].value != "from":
+                for first, end in self._argument_spans(following + 1, closing):
+                    parts = self.tokens[first:end]
+                    if len(parts) == 1 and parts[0].kind == "identifier":
+                        self.exports[parts[0].value] = parts[0].value
+                    elif len(parts) == 3 and parts[0].kind == parts[2].kind == "identifier" and parts[1].value == "as":
+                        self.exports[parts[2].value] = parts[0].value
+            return closing + 1
+        return following
+
+    def exported_namespace(self, module: str) -> _Value:
+        if len(self.exports) > MAX_VALUE_PROPERTIES:
+            return _Value()
+        properties = tuple(
+            (export, _exported_value(self._resolve(0, local), module)) for export, local in self.exports.items()
+        )
+        if not any(value.origins for _, value in properties):
+            return _Value()
+        return _Value(identities=frozenset({"local_module"}), properties=properties)
 
     def _process_declaration(self, start: int) -> int:
         end = self._statement_end(start + 1)
@@ -1170,9 +1231,12 @@ class _JavascriptDataflowExtractor:
             self.executions,
             JavascriptExecutionFact(api_class, line, bool(consumed.origins), source_classes),
         )
-        for source_class in source_classes:
+        source_paths = {(origin.source_class, origin.modules) for origin in consumed.origins}
+        for source_class, modules in sorted(source_paths):
+            if source_class not in source_class_values:
+                continue
             transforms: tuple[Literal["decode"], ...] = ("decode",) if source_class == "obfuscation" else ()
-            self._append_flow(JavascriptFlowFact(source_class, "code_execution", transforms, line))
+            self._append_flow(JavascriptFlowFact(source_class, "code_execution", transforms, line, modules))
 
     def _record_filesystem_write(self, method: str, line: int, args: list[_Value]) -> None:
         if len(args) < 2:
@@ -1205,6 +1269,8 @@ class _JavascriptDataflowExtractor:
         exact = value.property(name)
         if exact is not None:
             return exact
+        if value.identities & {"local_module", "local_object"}:
+            return _Value()
         identities: set[str] = set()
         for identity in value.identities:
             if identity == "process" and name == "env":
@@ -1321,6 +1387,8 @@ class _JavascriptDataflowExtractor:
     def _module_default(module: str, namespace: _Value) -> _Value:
         if module in _FETCH_MODULES:
             return _Value(identities=frozenset({"network:fetch"}))
+        if "local_module" in namespace.identities:
+            return namespace.property("default") or _Value()
         return namespace
 
     def _set_binding(self, scope: int, name: str, value: _Value) -> None:
@@ -1329,9 +1397,7 @@ class _JavascriptDataflowExtractor:
         self.scopes[scope].bindings[name] = value
 
     def _advance(self, value: _Value) -> _Value:
-        origins = tuple(
-            _Origin(origin.source_class, origin.line, origin.hops + 1, origin.providers) for origin in value.origins
-        )
+        origins = tuple(replace(origin, hops=origin.hops + 1) for origin in value.origins)
         if any(origin.hops > MAX_JAVASCRIPT_DATAFLOW_HOPS for origin in origins):
             raise _AnalysisLimit("JS_DATAFLOW_HOP_LIMIT")
         properties = tuple((key, self._advance(item)) for key, item in value.properties)
@@ -1479,14 +1545,30 @@ class _JavascriptDataflowExtractor:
             raise _AnalysisLimit("JS_DATAFLOW_DEPTH_LIMIT")
 
 
+def _exported_value(value: _Value, module: str) -> _Value:
+    """Pass origins and field precision across modules without exporting API identities."""
+
+    origins = tuple(
+        replace(origin, modules=(*origin.modules, module))
+        for origin in value.origins
+        if origin.source_class == "obfuscation" and module not in origin.modules
+    )
+    properties = tuple((key, _exported_value(prop, module)) for key, prop in value.properties)
+    identities = frozenset({"local_object"}) if properties else frozenset()
+    return _Value(origins=origins, identities=identities, properties=properties)
+
+
 def analyze_javascript_dataflow(source: str) -> JavascriptDataflowResult:
-    """Extract bounded same-file JS/TS source, sink, and flow facts.
+    """Extract bounded same-file JS/TS facts without partial results on failure."""
 
-    Any lexical, structural, or resource-limit failure returns no partial
-    facts. Existing signature and YARA candidates therefore remain available
-    as fail-open coverage to callers.
-    """
+    return _analyze_javascript(source)[0]
 
+
+def _analyze_javascript(
+    source: str,
+    module: str = "",
+    resolve_import: Callable[[str], _Value] | None = None,
+) -> tuple[JavascriptDataflowResult, _Value]:
     encoded_size = len(source.encode("utf-8", errors="ignore"))
     # Packed loaders can have a large string but few tokens. Raise only the byte
     # cap for likely packed VM loaders; token and complexity caps still apply.
@@ -1495,37 +1577,83 @@ def analyze_javascript_dataflow(source: str) -> JavascriptDataflowResult:
         or not any(method in source for method in _VM_METHODS)
         or not any(method in source for method in _ZLIB_UNPACK_METHODS)
     ):
-        return JavascriptDataflowResult(
-            complete=False,
-            error_codes=("JS_DATAFLOW_FILE_LIMIT",),
-        )
+        return JavascriptDataflowResult(complete=False, error_codes=("JS_DATAFLOW_FILE_LIMIT",)), _Value()
     expanded_source, template_error = _expand_template_literals(source)
     if template_error is not None:
-        return JavascriptDataflowResult(
-            complete=False,
-            error_codes=(template_error,),
-        )
+        return JavascriptDataflowResult(complete=False, error_codes=(template_error,)), _Value()
     tokenization = tokenize_javascript(expanded_source, max_tokens=MAX_JAVASCRIPT_DATAFLOW_TOKENS)
     if not tokenization.complete:
-        return JavascriptDataflowResult(
-            complete=False,
-            error_codes=tuple(f"JS_DATAFLOW_{code.removeprefix('JS_')}" for code in tokenization.error_codes),
-            tokens_processed=len(tokenization.tokens),
+        return (
+            JavascriptDataflowResult(
+                complete=False,
+                error_codes=tuple(f"JS_DATAFLOW_{code.removeprefix('JS_')}" for code in tokenization.error_codes),
+                tokens_processed=len(tokenization.tokens),
+            ),
+            _Value(),
         )
     try:
-        return _JavascriptDataflowExtractor(tokenization.tokens).extract()
+        extractor = _JavascriptDataflowExtractor(tokenization.tokens, resolve_import)
+        result = extractor.extract()
+        return result, extractor.exported_namespace(module)
     except (MemoryError, RecursionError):
-        return JavascriptDataflowResult(
-            complete=False,
-            error_codes=("JS_DATAFLOW_RUNTIME_LIMIT",),
-            tokens_processed=len(tokenization.tokens),
-        )
+        error_code = "JS_DATAFLOW_RUNTIME_LIMIT"
     except _AnalysisLimit as error:
-        return JavascriptDataflowResult(
+        error_code = error.code
+    return (
+        JavascriptDataflowResult(
             complete=False,
-            error_codes=(error.code,),
+            error_codes=(error_code,),
             tokens_processed=len(tokenization.tokens),
-        )
+        ),
+        _Value(),
+    )
+
+
+def analyze_javascript_package(sources: Mapping[str, str]) -> dict[str, JavascriptDataflowResult]:
+    """Resolve literal relative ES imports to exact paths already loaded from the skill.
+
+    Only explicit named exports transmit decoded values. Resource limits and
+    circular imports leave the independent file analysis available.
+    """
+
+    if len(sources) > _MAX_PACKAGE_MODULES or sum(map(len, sources.values())) > _MAX_PACKAGE_SOURCE_CHARS:
+        return {path: analyze_javascript_dataflow(content) for path, content in sources.items()}
+
+    cache: dict[str, tuple[JavascriptDataflowResult, _Value]] = {}
+    active: list[str] = []
+    cyclic: set[str] = set()
+
+    def analyze(module: str) -> tuple[JavascriptDataflowResult, _Value]:
+        if module not in cache:
+            active.append(module)
+            try:
+                result, exports = _analyze_javascript(sources[module], module, lambda spec: resolve(module, spec))
+                if module in cyclic or not result.complete:
+                    result = analyze_javascript_dataflow(sources[module])
+                    exports = _Value()
+                cache[module] = result, exports
+            finally:
+                active.pop()
+        return cache[module]
+
+    def resolve(module: str, specifier: str) -> _Value:
+        if (
+            not specifier.startswith(("./", "../"))
+            or specifier.endswith("/")
+            or any(character in specifier for character in "?#%\\\x00")
+        ):
+            return _Value()
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(module), specifier))
+        if target.startswith(("../", "/")) or target not in sources:
+            return _Value()
+        if target in active:
+            cyclic.update(active[active.index(target) :])
+            return _Value()
+        if len(active) >= _MAX_PACKAGE_IMPORT_DEPTH:
+            return _Value()
+        return analyze(target)[1]
+
+    return {module: analyze(module)[0] for module in sorted(sources)}
 
 
 __all__ = [
@@ -1547,4 +1675,5 @@ __all__ = [
     "MAX_JAVASCRIPT_DATAFLOW_SCOPES",
     "MAX_JAVASCRIPT_DATAFLOW_TOKENS",
     "analyze_javascript_dataflow",
+    "analyze_javascript_package",
 ]

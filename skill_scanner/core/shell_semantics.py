@@ -49,14 +49,15 @@ _INLINE_EXECUTES_RE = re.compile(
 )
 
 
-def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -> bool:
+def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str], *, allow_inline: bool = True) -> bool:
     """Whether a piped interpreter runs its standard input as a program.
 
     ``curl URL | bash`` and ``| python -`` execute what was fetched. ``| python -m
     json.tool``, ``| python script.py`` and ``| node -e '...'`` do not: the program comes
     from a module, a file or the command line, and stdin is only the data it reads. On a
     labelled benchmark 18 of 31 benign network-to-execution flags were ``curl ... |
-    python -m json.tool``.
+    python -m json.tool``. Callers that need an explicit stdin program can
+    disable the heuristic for inline commands.
     """
 
     inline = _INLINE_PROGRAM_OPTIONS.get(executable)
@@ -86,7 +87,7 @@ def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -
                 and any(option[1] in argument[1:] for option in inline if len(option) == 2)
             ):
                 program = arguments[index + 1] if argument in inline and index + 1 < len(arguments) else ""
-                return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
+                return allow_inline and bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
             if argument in _INTERPRETER_VALUE_OPTIONS:
                 index += 2
                 continue

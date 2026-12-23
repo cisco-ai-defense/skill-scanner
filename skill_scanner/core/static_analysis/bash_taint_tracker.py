@@ -31,10 +31,36 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
 from urllib.parse import urlsplit
+
+from ..shell_semantics import interpreter_reads_stdin_program
+
+SHELL_DECOMPRESSORS = frozenset({"gzip", "bzip2", "xz", "zstd"})
+_SHELL_PACKED_DECODERS = SHELL_DECOMPRESSORS | {"base64"}
+
+
+def shell_decompresses_to_stdout(executable: str, arguments: tuple[str, ...]) -> bool:
+    """Recognize supported decompressor modes that write decoded bytes to stdout."""
+    if executable not in SHELL_DECOMPRESSORS:
+        return False
+    flags: set[str] = set()
+    for argument in arguments:
+        if argument == "--":
+            break
+        if argument in {"--decompress", "--uncompress"}:
+            flags.add("d")
+        elif argument == "--stdout":
+            flags.add("c")
+        elif argument.startswith("-") and argument != "-":
+            short = set(argument[1:])
+            if not short <= {"c", "d", "k", "q", "v"}:
+                return False
+            flags.update(short)
+    return {"c", "d"} <= flags
 
 
 class BashTaintType(Enum):
@@ -220,6 +246,8 @@ class _DownloadRedirections:
     stdin: str | None = None
     stdout: str | None = None
     truncated: set[str] = field(default_factory=set)
+    stdin_redirected: bool = False
+    stdout_redirected: bool = False
 
 
 def _download_redirects(command: list[str], expansion: _DownloadExpansion) -> _DownloadRedirections:
@@ -274,6 +302,8 @@ def _download_redirects(command: list[str], expansion: _DownloadExpansion) -> _D
         index += 2
     result.stdin = descriptors.get("0", unknown)[0]
     result.stdout = descriptors.get("1", unknown)[1]
+    result.stdin_redirected = "0" in descriptors
+    result.stdout_redirected = "1" in descriptors
     return result
 
 
@@ -604,17 +634,17 @@ def _download_heredocs(tokens: list[str]) -> list[tuple[str, bool]]:
     return heredocs
 
 
-def analyze_bash_downloads(content: str) -> list[BashDownloadedExecutable]:
-    """Match simple shell download destinations with later execution intent.
+@dataclass
+class _ShellArtifactCommand:
+    line: int
+    separator: str
+    redirects: _DownloadRedirections
+    expansion: _DownloadExpansion
 
-    This is a line-based heuristic, not a shell interpreter or a control-flow
-    proof. Variables retain unresolved placeholders; no environment is read.
-    """
+
+def _iter_shell_artifact_commands(content: str) -> Iterator[_ShellArtifactCommand]:
+    """Resolve leading assignments and file-backed streams without running shell code."""
     variables: dict[str, str] = {}
-    downloads: dict[str, tuple[str, int, int]] = {}
-    reported: set[int] = set()
-    download_index = 0
-    findings: list[BashDownloadedExecutable] = []
     pending: list[str] = []
     quote = ""
     in_word = False
@@ -658,40 +688,134 @@ def analyze_bash_downloads(content: str) -> list[BashDownloadedExecutable]:
             except _DownloadExpansionLimit:
                 command = []
                 continue
-            for path in redirects.truncated:
-                downloads.pop(path, None)
             command = redirects.args
             while command and command[0] in {"then", "do", "else", "command", "if", "elif", "while", "until", "!"}:
                 command.pop(0)
-            if not command:
-                continue
-            if command[0] == "export" and len(command) == 2:
-                command = command[1:]
-            if len(command) == 1 and (assignment := _DOWNLOAD_ASSIGNMENT.fullmatch(command[0])):
+            assignment_words = command[1:] if len(command) == 2 and command[0] == "export" else command
+            if len(assignment_words) == 1 and (assignment := _DOWNLOAD_ASSIGNMENT.fullmatch(assignment_words[0])):
                 variables[assignment[1]] = _download_value(assignment[2], variables)
-            else:
-                if command[0].strip("\"'") in {"cd", "pushd", "popd"}:
-                    downloads = {path: download for path, download in downloads.items() if posixpath.isabs(path)}
-                try:
-                    download = _download_target(command, expansion, redirects.stdout)
-                    targets = _download_sink(command, expansion, redirects.stdin)
-                except _DownloadExpansionLimit:
-                    command = []
-                    continue
-                if download:
-                    url, destination = download
-                    download_index += 1
-                    downloads[destination] = (url, start_line, download_index)
-                for destination in targets:
-                    if destination not in downloads:
-                        continue
-                    url, download_line, identity = downloads[destination]
-                    if identity in reported:
-                        continue
-                    findings.append(BashDownloadedExecutable(url, destination, download_line, start_line, identity))
-                    reported.add(identity)
+                redirects.args = []
+            yield _ShellArtifactCommand(start_line, token, redirects, expansion)
             command = []
+
+
+def analyze_bash_downloads(content: str) -> list[BashDownloadedExecutable]:
+    """Match simple shell download destinations with later execution intent.
+
+    This is a line-based heuristic, not a shell interpreter or a control-flow
+    proof. Variables retain unresolved placeholders; no environment is read.
+    """
+    downloads: dict[str, tuple[str, int, int]] = {}
+    reported: set[int] = set()
+    download_index = 0
+    findings: list[BashDownloadedExecutable] = []
+    for event in _iter_shell_artifact_commands(content):
+        redirects = event.redirects
+        for path in redirects.truncated:
+            downloads.pop(path, None)
+        command = redirects.args
+        if not command:
+            continue
+        if command[0].strip("\"'") in {"cd", "pushd", "popd"}:
+            downloads = {path: download for path, download in downloads.items() if posixpath.isabs(path)}
+        try:
+            download = _download_target(command, event.expansion, redirects.stdout)
+            targets = _download_sink(command, event.expansion, redirects.stdin)
+        except _DownloadExpansionLimit:
+            continue
+        if download:
+            url, destination = download
+            download_index += 1
+            downloads[destination] = (url, event.line, download_index)
+        for destination in targets:
+            if destination not in downloads:
+                continue
+            url, download_line, identity = downloads[destination]
+            if identity in reported:
+                continue
+            findings.append(BashDownloadedExecutable(url, destination, download_line, event.line, identity))
+            reported.add(identity)
     return findings
+
+
+@dataclass(frozen=True, order=True)
+class BashDecodedExecution:
+    """A decoder's stdout consumed as code, directly or through a file."""
+
+    decode_line: int
+    sink_line: int
+
+
+_STDIN_CODE_INTERPRETERS = frozenset({"bash", "sh", "zsh", "python", "python3", "node", "perl", "ruby"})
+_MAX_DECODED_ARTIFACTS = 256
+
+
+def _known_decoded_destination(path: str) -> bool:
+    return (
+        path not in {".", "..", "/"}
+        and not path.startswith(("../", "/dev/", "/proc/", "/sys/"))
+        and not any(character in path for character in "$`~*?[]{}\x00")
+    )
+
+
+def analyze_bash_decoded_execution(content: str) -> list[BashDecodedExecution]:
+    """Follow supported decoding stdout into interpreter input or a literal staged file."""
+    if not any(decoder in content for decoder in _SHELL_PACKED_DECODERS):
+        return []
+    staged: dict[str, int] = {}
+    decompression_pipe_line: int | None = None
+    findings: set[BashDecodedExecution] = set()
+    for event in _iter_shell_artifact_commands(content):
+        previous_pipe_line, decompression_pipe_line = decompression_pipe_line, None
+        redirects = event.redirects
+        for path in redirects.truncated:
+            staged.pop(path, None)
+        command = redirects.args
+        if not command:
+            continue
+        expansion = event.expansion
+        try:
+            executable = expansion.value(command[0])
+            name = posixpath.basename(executable)
+            if name in {"cd", "popd", "pushd"}:
+                staged = {path: line for path, line in staged.items() if posixpath.isabs(path)}
+            if name in {"cp", "install", "mv", "rm", "truncate"} and staged:
+                for argument in command[1:]:
+                    path = expansion.value(argument)
+                    if path:
+                        staged.pop(posixpath.normpath(path), None)
+            supported_invocation = executable in {name, "/bin/" + name, "/usr/bin/" + name}
+            writer = name in _SHELL_PACKED_DECODERS and supported_invocation
+            if supported_invocation and name in _STDIN_CODE_INTERPRETERS:
+                source_line = staged.get(redirects.stdin) if redirects.stdin is not None else None
+                if not redirects.stdin_redirected and previous_pipe_line == event.line:
+                    source_line = previous_pipe_line
+                if source_line is not None:
+                    args = tuple(expansion.value(argument) for argument in command[1:])
+                    if interpreter_reads_stdin_program(name, args, allow_inline=False):
+                        findings.add(BashDecodedExecution(source_line, event.line))
+            if name != "chmod" and staged:
+                for destination in _download_sink(command, expansion, redirects.stdin):
+                    if destination in staged:
+                        findings.add(BashDecodedExecution(staged[destination], event.line))
+            if not writer:
+                continue
+
+            args = tuple(expansion.value(argument) for argument in command[1:])
+            decompresses = shell_decompresses_to_stdout(name, args)
+            if decompresses and event.separator == "|" and not redirects.stdout_redirected:
+                decompression_pipe_line = event.line
+            options = args[: args.index("--")] if "--" in args else args
+            base64_decode = name == "base64" and bool({"-d", "-D", "--decode"} & set(options))
+            if base64_decode and {"--help", "--version"} & set(options):
+                base64_decode = False
+            if (decompresses or base64_decode) and redirects.stdout and _known_decoded_destination(redirects.stdout):
+                if len(staged) >= _MAX_DECODED_ARTIFACTS:
+                    staged.clear()
+                staged[redirects.stdout] = event.line
+        except _DownloadExpansionLimit:
+            continue
+    return sorted(findings)
 
 
 # Patterns that introduce taint via command substitution
