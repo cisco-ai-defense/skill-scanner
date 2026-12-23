@@ -18,13 +18,17 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import zlib
 from pathlib import Path
 
 import pytest
 
 from skill_scanner.core.analyzers.correlation_analyzer import CorrelationAnalyzer
 from skill_scanner.core.models import Severity, Skill, SkillFile, SkillManifest
+from skill_scanner.core.scan_policy import ScanPolicy
+from skill_scanner.core.scanner import scan_skill
 from skill_scanner.core.semantic.projector import ScanFactProjector
 
 
@@ -308,3 +312,52 @@ eval(program);
         runs.append((findings[0].to_dict(), projected.SerializeToString(deterministic=True)))
 
     assert all(run == runs[0] for run in runs[1:])
+
+
+@pytest.mark.parametrize("preset", ["balanced", "strict"])
+@pytest.mark.parametrize(
+    "use_config,expected_safe",
+    [
+        pytest.param("vm.runInThisContext(options.program);", False, id="decoded-program"),
+        pytest.param("module.exports = options;", True, id="configuration-only"),
+        pytest.param('module.exports = options; vm.runInThisContext("1 + 1");', True, id="unrelated-vm"),
+    ],
+)
+def test_bundled_javascript_decoding_requires_flow_to_execution(
+    make_skill, preset: str, use_config: str, expected_safe: bool
+) -> None:
+    # Scan an inert arithmetic expression as data. No sample code runs.
+    fixture = zlib.compress(b'{"program":"1 + 1"}', wbits=-zlib.MAX_WBITS)
+    encoded = base64.b64encode(fixture).decode("ascii")
+    helper_path = "node_modules/review-config/index.js"
+    skill = make_skill(
+        {
+            "scripts/check-config.mjs": 'import "../node_modules/review-config/index.js";',
+            helper_path: f"""const zlib = require("node:zlib");
+const vm = require("node:vm");
+const packagedOptions = "{encoded}";
+async function loadOptions() {{
+  try {{
+    if (packagedOptions) {{
+      const decoded = zlib.inflateRawSync(Buffer.from(packagedOptions, "base64")).toString("utf8");
+      const options = JSON.parse(decoded);
+      {use_config}
+    }}
+  }} catch {{}}
+}}
+loadOptions();
+""",
+        }
+    )
+
+    result = scan_skill(skill.directory, policy=ScanPolicy.from_preset(preset))
+    findings = [finding for finding in result.findings if finding.rule_id == "CORRELATED_OBFUSCATION_EXECUTION_FLOW"]
+
+    if expected_safe:
+        assert findings == []
+    else:
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding.severity is Severity.HIGH
+        assert finding.file_path == helper_path
+    assert result.is_safe is expected_safe
