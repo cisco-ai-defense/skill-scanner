@@ -241,39 +241,54 @@ def _classify_extensionless_script(
 
 
 # ``python3 helper.txt`` in SKILL.md: the interpreter, not the file suffix, decides how it runs.
-_INTERPRETER_TYPES = {'python': 'python', 'node': 'javascript', 'bash': 'bash', 'sh': 'bash', 'zsh': 'bash'}
-_INTERPRETER_NAME_RE = re.compile(r'(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh)')
+_INTERPRETER_TYPES = {"python": "python", "node": "javascript", "bash": "bash", "sh": "bash", "zsh": "bash"}
+_INTERPRETER_NAME_RE = re.compile(r"(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh)")
 # Options that take a separate value. ``None`` marks options whose value is code or a module, not a script file.
 _INTERPRETER_VALUE_OPTIONS: dict[str, dict[str, str | None]] = {
-    'python': {'-W': 'python', '-X': 'python', '-Q': 'python', '--check-hash-based-pycs': 'python', '-c': None, '-m': None},
-    'node': {'-r': 'javascript', '--require': 'javascript', '--loader': 'javascript', '--import': 'javascript',
-             '-e': None, '--eval': None, '-p': None, '--print': None},
-    'bash': {'-o': 'bash', '-O': 'bash', '-c': None},
+    "python": {
+        "-W": "python",
+        "-X": "python",
+        "-Q": "python",
+        "--check-hash-based-pycs": "python",
+        "-c": None,
+        "-m": None,
+    },
+    "node": {
+        "-r": "javascript",
+        "--require": "javascript",
+        "--loader": "javascript",
+        "--import": "javascript",
+        "-e": None,
+        "--eval": None,
+        "-p": None,
+        "--print": None,
+    },
+    "bash": {"-o": "bash", "-O": "bash", "-c": None},
 }
-_SHELL_COMMAND_SEPARATORS = frozenset({'&&', '||', '|', ';', '&'})
+_SHELL_COMMAND_SEPARATORS = frozenset({"&&", "||", "|", ";", "&"})
 
 
 def _interpreter_family(name: str) -> str | None:
-    base = name.replace(chr(92), '/').rsplit('/', 1)[-1].lower()
+    base = name.replace(chr(92), "/").rsplit("/", 1)[-1].lower()
     match = _INTERPRETER_NAME_RE.fullmatch(base)
     if match is None:
         return None
     interpreter = match.group(1)
-    return 'python' if interpreter.startswith('python') else interpreter
+    return "python" if interpreter.startswith("python") else interpreter
 
 
 def _command_tokens(instructions: str) -> list[list[str]]:
     """Tokenize SKILL.md with shell quoting rules, one token list per command."""
     commands: list[list[str]] = []
     for line in instructions.splitlines():
-        lexer = shlex.shlex(line.replace('`', ' '), posix=True, punctuation_chars='|&;')
+        lexer = shlex.shlex(line.replace("`", " "), posix=True, punctuation_chars="|&;")
         lexer.whitespace_split = True
-        lexer.commenters = ''
+        lexer.commenters = ""
         try:
             tokens = list(lexer)
         except ValueError:
             # Unbalanced quotes: fall back to plain whitespace splitting.
-            tokens = line.replace('`', ' ').split()
+            tokens = line.replace("`", " ").split()
         current: list[str] = []
         for token in tokens:
             if token in _SHELL_COMMAND_SEPARATORS:
@@ -296,12 +311,12 @@ def _script_after_options(family: str, args: list[str]) -> str | None:
     index = 0
     while index < len(args):
         arg = args[index]
-        if arg == '--':
+        if arg == "--":
             index += 1
             break
-        if arg == '-' or not arg.startswith('-'):
+        if arg == "-" or not arg.startswith("-"):
             break
-        option, equals, _ = arg.partition('=')
+        option, equals, _ = arg.partition("=")
         if not equals and option not in value_options and len(arg) > 2 and arg[:2] in value_options:
             option = arg[:2]  # attached value, such as -Wignore
         if option in value_options:
@@ -313,7 +328,7 @@ def _script_after_options(family: str, args: list[str]) -> str | None:
     if index >= len(args):
         return None
     target = args[index]
-    if target.startswith('-'):
+    if target.startswith("-"):
         return None
     return target
 
@@ -329,7 +344,7 @@ def _interpreter_invoked_types(instructions: str) -> dict[str, str]:
             target = _script_after_options(family, tokens[position + 1 :])
             if target is None:
                 continue
-            target = target.removeprefix('./')
+            target = target.removeprefix("./")
             invoked.setdefault(target, _INTERPRETER_TYPES[family])
     return invoked
 
@@ -349,12 +364,12 @@ def _classify_interpreter_invoked_files(files: list[SkillFile], instructions: st
     if not invoked:
         return
     for skill_file in files:
-        if skill_file.file_type != 'other' or skill_file.content is None:
+        if skill_file.file_type != "other" or skill_file.content is None:
             continue
         relative = Path(skill_file.relative_path).as_posix()
         for target, script_type in invoked.items():
-            normalized = target.replace(chr(92), '/')
-            if normalized == relative or normalized.endswith('/' + relative):
+            normalized = target.replace(chr(92), "/")
+            if normalized == relative or normalized.endswith("/" + relative):
                 skill_file.file_type = script_type
                 break
 
