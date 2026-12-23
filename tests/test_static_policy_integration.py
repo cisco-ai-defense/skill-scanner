@@ -277,6 +277,9 @@ class TestSkipInDocsExecutableFiles:
         analyzer = StaticAnalyzer(policy=ScanPolicy.default())
         assert analyzer._is_doc_file("examples/helper.js") is False
         assert analyzer._is_doc_file("examples/guide.md") is True
+        assert analyzer._is_doc_file("docs/README") is True
+        assert analyzer._is_doc_file("docs/LICENSE") is True
+        assert analyzer._is_doc_file("docs/run") is False
 
         skill = _make_skill(skill_dir, [_sf(helper_js, "examples/helper.js", "javascript")])
         findings = analyzer.analyze(skill)

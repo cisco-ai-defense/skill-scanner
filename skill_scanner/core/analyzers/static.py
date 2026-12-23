@@ -2362,6 +2362,9 @@ class StaticAnalyzer(BaseAnalyzer):
         return False
 
     _DOC_EXTENSIONS = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
+    _DOC_BASENAMES = frozenset(
+        {"authors", "changelog", "changes", "contributing", "copying", "history", "licence", "license", "notice", "readme"}
+    )
 
     def _is_doc_file(self, rel_path: str) -> bool:
         """Check if a file is in a documentation directory or is an educational file.
@@ -2369,11 +2372,13 @@ class StaticAnalyzer(BaseAnalyzer):
         Uses ``doc_path_indicators`` and ``doc_filename_patterns`` from the
         active scan policy to determine if a given relative path belongs to a
         documentation or example area (e.g. ``docs/``, ``examples/``).
-        Only prose/documentation extensions are treated as documentation so
-        executable scripts placed under doc directories remain scanned.
+        Only prose/documentation extensions and known extensionless prose
+        filenames are treated as documentation so executable scripts placed
+        under doc directories remain scanned.
         """
         path_obj = Path(rel_path)
-        if path_obj.suffix.lower() not in self._DOC_EXTENSIONS:
+        suffix = path_obj.suffix.lower()
+        if suffix not in self._DOC_EXTENSIONS and not (not suffix and path_obj.name.lower() in self._DOC_BASENAMES):
             return False
         parts = path_obj.parts
         doc_indicators = self.policy.rule_scoping.doc_path_indicators
