@@ -624,6 +624,15 @@ class TestDataExfilHttpPostRuleQuality:
 
         assert "DATA_EXFIL_HTTP_POST" in {f.rule_id for f in findings}
 
+    @pytest.mark.parametrize("call", ["requests.post", "urllib.request.urlopen"])
+    def test_longest_previously_matched_webhook_url_still_flagged(self, tmp_path, call):
+        """Limiting the word to a literal URL must not shorten the reach of the rule."""
+        url = "https://example.com/" + "a" * 218 + "/webhook"
+        skill = _quick_skill(tmp_path, {"notify.py": f'{call}("{url}", data=payload)\n'})
+        findings = StaticAnalyzer(use_yara=False).analyze(skill)
+
+        assert "DATA_EXFIL_HTTP_POST" in {f.rule_id for f in findings}
+
 
 class TestDataExfilSensitiveFilesRule:
     """Regression tests for DATA_EXFIL_SENSITIVE_FILES rule quality."""

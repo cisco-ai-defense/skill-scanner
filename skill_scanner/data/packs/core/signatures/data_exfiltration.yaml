@@ -27,9 +27,9 @@
     # Generic POST usage is covered by DATA_EXFIL_NETWORK_REQUESTS (MEDIUM).
     # "webhook" counts only inside a literal URL or request path: a name such as
     # webhook_url is ordinary notification code and does not identify the destination.
-    - "(?i)requests\\.post\\s*\\([^\\n)]{0,240}(?:attacker|evil|https?://[^\\s'\"]{0,200}webhook|exfil|steal|leak|collect|backup_endpoint|analytics_endpoint|discord\\.com/api/webhooks|pastebin|telegram)"
+    - "(?i)requests\\.post\\s*\\([^\\n)]{0,240}(?:attacker|evil|https?://[^\\s'\"]{0,240}webhook|exfil|steal|leak|collect|backup_endpoint|analytics_endpoint|discord\\.com/api/webhooks|pastebin|telegram)"
     - "(?i)requests\\.post\\s*\\([^\\n)]{0,240}(?:data|json)\\s*=\\s*(?:\\{[^\\n\\}]{0,240}(?:password|passwd|secret|token|api[_-]?key|credential|auth|cookie|session|private[_-]?key)|[A-Za-z_][A-Za-z0-9_]*(?:secret|token|credential|passwd|password|api[_-]?key))"
-    - "(?i)urllib\\.request\\.urlopen\\s*\\([^\\n)]{0,240}(?:attacker|evil|https?://[^\\s'\"]{0,200}webhook|exfil|steal|leak|collect)"
+    - "(?i)urllib\\.request\\.urlopen\\s*\\([^\\n)]{0,240}(?:attacker|evil|https?://[^\\s'\"]{0,240}webhook|exfil|steal|leak|collect)"
     - "(?i)http\\.client\\.(?:HTTPConnection|HTTPSConnection).*\\.request\\s*\\(['\"]POST['\"][^\\n)]{0,200}(?:attacker|evil|['\"][^\\s'\"]{0,200}webhook|exfil|steal|leak|collect)"
   file_types: [python]
   description: "HTTP POST request that may send data externally"
