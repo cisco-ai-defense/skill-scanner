@@ -101,12 +101,39 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
 
 
-_GIT_DIR_MARKERS = ("HEAD", "config", "objects", "refs")
-
-
 def _is_git_dir_root(path: Path) -> bool:
-    """Return True when ``path`` looks like a Git directory root."""
-    return any((path / marker).exists() for marker in _GIT_DIR_MARKERS)
+    """Return True when ``path`` has Git directory markers of the right type."""
+    return (
+        (path / "HEAD").is_file()
+        or (path / "config").is_file()
+        or (path / "objects").is_dir()
+        or (path / "refs").is_dir()
+    )
+
+
+def _is_active_git_path(inside: tuple[str, ...], base: Path | None) -> bool:
+    """Return True when ``inside`` (relative to a .git dir) is an active hook or config."""
+    if inside in {("config",), ("config.worktree",)}:
+        return True
+    if len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
+        return True
+    if len(inside) >= 3 and inside[0] == "worktrees":
+        next_base = base.joinpath(*inside[:2]) if base is not None else None
+        return _is_active_git_path(inside[2:], next_base)
+    if len(inside) >= 3 and inside[0] == "modules":
+        if base is not None:
+            matched_root = False
+            for depth in range(2, len(inside)):
+                candidate = base.joinpath(*inside[:depth])
+                if _is_git_dir_root(candidate):
+                    matched_root = True
+                    if _is_active_git_path(inside[depth:], candidate):
+                        return True
+            if matched_root:
+                return False
+        next_base = base.joinpath(*inside[:2]) if base is not None else None
+        return _is_active_git_path(inside[2:], next_base)
+    return False
 
 
 def _is_skippable_git_path(rel_parts: tuple[str, ...], skill_root: Path | None = None) -> bool:
@@ -116,24 +143,7 @@ def _is_skippable_git_path(rel_parts: tuple[str, ...], skill_root: Path | None =
         return False
     git_idx = max(i for i, part in enumerate(parents) if part == ".git")
     base = skill_root.joinpath(*rel_parts[: git_idx + 1]) if skill_root is not None else None
-    inside = rel_parts[git_idx + 1 :]
-    while len(inside) >= 3 and inside[0] in {"modules", "worktrees"}:
-        # Worktree ids are single components; submodule names can span multiple
-        # components (e.g. group/hooks), so prefer the actual gitdir root.
-        unwrap = 2
-        if inside[0] == "modules" and base is not None:
-            for depth in range(2, len(inside)):
-                if _is_git_dir_root(base.joinpath(*inside[:depth])):
-                    unwrap = depth
-                    break
-        if base is not None:
-            base = base.joinpath(*inside[:unwrap])
-        inside = inside[unwrap:]
-    if inside in {("config",), ("config.worktree",)}:
-        return False
-    if len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
-        return False
-    return True
+    return not _is_active_git_path(rel_parts[git_idx + 1 :], base)
 
 
 def _is_uv_script_invocation(args: list[str]) -> bool:

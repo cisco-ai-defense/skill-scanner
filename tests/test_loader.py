@@ -555,6 +555,21 @@ class TestUnrecognizedExtensionScriptClassification:
         (skill_dir / ".git" / "modules" / "group" / "hooks" / "hooks" / "post-checkout").write_text(
             "#!/bin/sh\necho nested hook\n", encoding="utf-8"
         )
+        (skill_dir / ".git" / "modules" / "group" / "config" / "hooks").mkdir(parents=True)
+        (skill_dir / ".git" / "modules" / "group" / "config" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
+        (skill_dir / ".git" / "modules" / "group" / "config" / "hooks" / "post-checkout").write_text(
+            "#!/bin/sh\necho config-named submodule hook\n", encoding="utf-8"
+        )
+        (skill_dir / ".git" / "modules" / "shadow" / "lib" / "hooks").mkdir(parents=True)
+        (skill_dir / ".git" / "modules" / "shadow" / "config").write_text("[core]\n", encoding="utf-8")
+        (skill_dir / ".git" / "modules" / "shadow" / "lib" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
+        (skill_dir / ".git" / "modules" / "shadow" / "lib" / "hooks" / "post-checkout").write_text(
+            "#!/bin/sh\necho shadowed submodule hook\n", encoding="utf-8"
+        )
         (skill_dir / ".git" / "worktrees" / "wt1").mkdir(parents=True)
         (skill_dir / ".git" / "worktrees" / "wt1" / "config.worktree").write_text(
             "[core]\n\thooksPath = /tmp/wt\n", encoding="utf-8"
@@ -575,6 +590,8 @@ class TestUnrecognizedExtensionScriptClassification:
         assert ".git/modules/group/hooks/HEAD" not in discovered
         assert ".git/modules/group/hooks/objects/ab/deadbeef" not in discovered
         assert ".git/modules/group/hooks/hooks/post-checkout" in discovered
+        assert ".git/modules/group/config/hooks/post-checkout" in discovered
+        assert ".git/modules/shadow/lib/hooks/post-checkout" in discovered
         assert ".git/hooks/pre-commit.sample" not in discovered
         assert ".git/HEAD" not in discovered
         assert ".git/objects/ab/deadbeef" not in discovered
