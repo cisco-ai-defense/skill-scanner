@@ -250,7 +250,7 @@ rule_scoping:
     - "DATA_EXFIL_JS_FS_ACCESS"
     - "DATA_EXFIL_ENV_DUMP"
 
-  # Rules that only fire on code files (python, bash), not markdown/configs
+  # Rules that only fire on code files (python, bash, javascript, typescript), not markdown/configs
   code_only:
     - "prompt_injection_unicode_steganography"
     - "sql_injection_generic"
