@@ -21,18 +21,30 @@ Handles parsing of LLM responses, extracting JSON from various formats.
 """
 
 import json
+import re
 from typing import Any
 
 _ANALYSIS_KEYS = ("findings", "overall_assessment", "verdict", "primary_threats")
+# An analysis key in JSON text: followed by a colon, or the last thing before the text breaks.
+_ANALYSIS_KEY = re.compile(rf"""(?<!\\)"(?:{"|".join(_ANALYSIS_KEYS)})"\s*(?::|\Z)""")
 
 
 def _is_broken_analysis(content: str, start: int, error: json.JSONDecodeError) -> bool:
     """Tell whether the object at ``start``, which does not decode, can be an analysis."""
-    if any(f'"{key}"' in content[start : error.pos] for key in _ANALYSIS_KEYS):
+    if _ANALYSIS_KEY.search(content[start : error.pos]):
         return True
     # The reply ends inside the object, before or within a key.
     rest = content[error.pos :].strip()
     return not rest or (rest[0] == '"' and any(key.startswith(rest[1:]) for key in _ANALYSIS_KEYS))
+
+
+def _first_fence(content: str, objects: list[tuple[int, int]]) -> int:
+    """Find the first code fence, ```json before any other, that is not inside a decoded object."""
+    for marker in ("```json", "```"):
+        for match in re.finditer(marker, content):
+            if not any(start < match.start() < end for start, end in objects):
+                return match.start()
+    return -1
 
 
 class ResponseParser:
@@ -73,6 +85,7 @@ class ResponseParser:
         # strings (e.g. quoted SKILL.md code) do not matter.
         decoder = json.JSONDecoder()
         analyses: list[tuple[int, dict[str, Any]]] = []
+        objects: list[tuple[int, int]] = []
         unreadable = False
         position = 0
         while (start := response_content.find("{", position)) != -1:
@@ -82,6 +95,7 @@ class ResponseParser:
             except json.JSONDecodeError as error:
                 unreadable = unreadable or _is_broken_analysis(response_content, start, error)
                 continue
+            objects.append((start, end))
             if isinstance(parsed.get("findings"), list):
                 analyses.append((end, parsed))
                 position = end
@@ -94,7 +108,7 @@ class ResponseParser:
         # Merging them is not safe: one invalid example finding rejects the reply.
         reported = [(end, a) for end, a in analyses if a["findings"] or a.get("verdict", "SAFE") != "SAFE"]
         if reported:
-            fence = max(response_content.find("```json"), response_content.find("```"))
+            fence = _first_fence(response_content, objects)
             return next((a for end, a in reported if end > fence), reported[0][1])
         if analyses and not unreadable:
             return analyses[-1][1]

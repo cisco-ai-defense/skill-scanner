@@ -455,12 +455,22 @@ class TestJSONParsing:
 
         assert analyzer.response_parser.parse(response) == json.loads(self.ANALYSIS_WITH_FENCE)
 
+    @pytest.mark.parametrize("marker", ["```json", "```"])
+    def test_parse_json_ignores_fence_inside_example(self, marker):
+        """A fence quoted inside an example is not where the fenced analysis starts."""
+        analyzer = LLMAnalyzer(api_key="test-key")
+        example = self.LOW_EXAMPLE.replace("low example", f"wrap the reply in {marker}")
+        response = f"A low finding gives {example}\nThis one:\n{marker}\n{self.ANALYSIS_WITH_FENCE}\n```"
+
+        assert analyzer.response_parser.parse(response) == json.loads(self.ANALYSIS_WITH_FENCE)
+
     @pytest.mark.parametrize(
         "partial",
         [
             '{"verdict": "MALICIOUS"}',
             '{"primary_threats": ["prompt injection"]}',
             '{"status": "ok", "findings": [',
+            '{"status": "ok", "findings" : [tru',
             '{"status": "ok", "fin',
             '{"fin',
             "{",
@@ -481,6 +491,7 @@ class TestJSONParsing:
             f"{SAFE_EXAMPLE.replace('example', '``` sample')} Note: {{NAME}} is a placeholder.",
             f'The skill sets {{"debug": true}}.\n{SAFE_EXAMPLE}',
             f'The skill sets {{"debug": tru.\n{SAFE_EXAMPLE}',
+            f'{SAFE_EXAMPLE}\nNote: {{"label": "findings", "debug": tru}}',
         ],
     )
     def test_parse_json_ignores_unrelated_fences_and_braces(self, response):
