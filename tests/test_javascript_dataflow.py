@@ -27,6 +27,7 @@ from skill_scanner.core.static_analysis.javascript_dataflow import (
     MAX_JAVASCRIPT_DATAFLOW_BYTES,
     JavascriptFlowFact,
     analyze_javascript_dataflow,
+    analyze_javascript_package,
 )
 
 
@@ -567,3 +568,41 @@ eval(program);
     assert result.flows == ()
     assert result.tokens_processed == 12_500
     assert elapsed < 3.0
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'import {code} from "./local/data.mjs";',
+        'import {code} from "../data.mjs";',
+        'import {type code} from "./data.mjs";',
+        'import {code} from "./data.mjs/";',
+        'import {code} from "./data.mjs?demo";',
+        'import("./data.mjs");',
+    ],
+    ids=["different_module", "escapes_skill_root", "type_only", "directory", "query", "dynamic_import"],
+)
+def test_javascript_package_does_not_infer_unproven_relative_import(statement: str) -> None:
+    results = analyze_javascript_package(
+        {
+            "data.mjs": 'export const code = Buffer.from("MSsy", "base64");',
+            "data.mjs?demo": 'export const code = Buffer.from("MSsy", "base64");',
+            "local/data.mjs": 'export const code = "safe";',
+            "main.mts": statement + '\nimport {runInThisContext} from "node:vm"; runInThisContext(code);',
+        }
+    )
+    assert results["main.mts"].complete
+    assert results["main.mts"].flows == ()
+
+
+def test_javascript_package_cycle_preserves_independent_file_analysis() -> None:
+    results = analyze_javascript_package(
+        {
+            "a.mjs": 'import {b} from "./b.mjs"; export const a = Buffer.from("MSsy", "base64");',
+            "b.mjs": 'import {a} from "./a.mjs"; export const b = a; eval(a);',
+            "c.mjs": 'eval(Buffer.from("MSsy", "base64").toString("utf8"));',
+        }
+    )
+    assert results["b.mjs"].complete
+    assert results["b.mjs"].flows == ()
+    assert results["c.mjs"].flows == (JavascriptFlowFact("obfuscation", "code_execution", ("decode",), 1),)

@@ -81,14 +81,15 @@ def _next_shell_operand(arguments: Sequence[str], start: int) -> str:
     return ""
 
 
-def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -> bool:
+def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str], *, allow_inline: bool = True) -> bool:
     """Whether a piped interpreter runs its standard input as a program.
 
     ``curl URL | bash`` and ``| python -`` execute what was fetched. ``| python -m
     json.tool``, ``| python script.py`` and ``| node -e '...'`` do not: the program comes
     from a module, a file or the command line, and stdin is only the data it reads. On a
     labelled benchmark 18 of 31 benign network-to-execution flags were ``curl ... |
-    python -m json.tool``.
+    python -m json.tool``. Callers that need an explicit stdin program can
+    disable the heuristic for inline commands.
     """
 
     inline = _INLINE_PROGRAM_OPTIONS.get(executable)
@@ -119,7 +120,7 @@ def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -
                         # still pass the command string as the next operand.
                         next_start = index + 2 if short_flags[-1] in {"o", "O"} else index + 1
                         program = _next_shell_operand(arguments, next_start)
-                        return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
+                        return allow_inline and bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
                     if "s" in short_flags:
                         return True
                     if short_flags[-1] in {"o", "O"}:
@@ -128,11 +129,11 @@ def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -
             else:
                 if argument in inline:
                     program = arguments[index + 1] if index + 1 < len(arguments) else ""
-                    return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
+                    return allow_inline and bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
                 if argument.startswith("--") and "=" in argument:
                     option_name, _, attached = argument.partition("=")
                     if option_name in inline:
-                        return bool(attached) and _INLINE_EXECUTES_RE.search(attached) is not None
+                        return allow_inline and bool(attached) and _INLINE_EXECUTES_RE.search(attached) is not None
                 # Combined short flags (``python -uc 'exec(...)'``) or attached value
                 # (``python -mjson.tool``, ``python -c'exec(...)'``).
                 if argument.startswith("-") and not argument.startswith("--") and len(argument) > 1:
@@ -142,7 +143,7 @@ def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -
                             program = (
                                 attached if attached else (arguments[index + 1] if index + 1 < len(arguments) else "")
                             )
-                            return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
+                            return allow_inline and bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
             if argument in _INTERPRETER_VALUE_OPTIONS:
                 index += 2
                 continue

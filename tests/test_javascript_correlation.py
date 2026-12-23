@@ -361,3 +361,50 @@ loadOptions();
         assert finding.severity is Severity.HIGH
         assert finding.file_path == helper_path
     assert result.is_safe is expected_safe
+
+
+@pytest.mark.parametrize(
+    ("expression", "should_find"),
+    [("shared.program.code", True), ("shared.program.label", False), ('"ready"', False)],
+    ids=["imported_code", "benign_sibling", "independent_expression"],
+)
+def test_javascript_decoded_export_reaches_vm_across_bundled_files(make_skill, expression, should_find) -> None:
+    skill = make_skill(
+        {
+            "lib/pack.mjs": """
+import {inflateRawSync} from "node:zlib";
+const code = inflateRawSync(Buffer.from("M9Q2AgA=", "base64")).toString("utf8");
+const payload = {code, label: "ready"};
+export {payload as packageData};
+""",
+            "scripts/bridge.mjs": """
+import {packageData as config} from "../lib/pack.mjs";
+export const program = config;
+""",
+            "scripts/check.mjs": f"""
+import * as shared from "./bridge.mjs";
+import {{runInThisContext}} from "node:vm";
+runInThisContext({expression});
+""",
+        }
+    )
+
+    result = scan_skill(skill.directory, policy=ScanPolicy.from_preset("balanced"))
+    findings = [finding for finding in result.findings if finding.rule_id == "CORRELATED_OBFUSCATION_EXECUTION_FLOW"]
+    if not should_find:
+        assert findings == []
+        return
+
+    (finding,) = findings
+    assert finding.severity is Severity.HIGH
+    assert finding.file_path == "scripts/check.mjs"
+    assert finding.line_number == 4
+    assert finding.metadata["files_involved"] == ["lib/pack.mjs", "scripts/bridge.mjs", "scripts/check.mjs"]
+    assert finding.metadata["semantic_facts"]["candidate_flow"] == {
+        "source_class": "obfuscation",
+        "sink_class": "code_execution",
+        "transforms": ["decode"],
+        "cross_file": True,
+        "source_path": "lib/pack.mjs",
+        "sink_path": "scripts/check.mjs",
+    }
