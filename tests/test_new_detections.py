@@ -633,6 +633,22 @@ class TestDataExfilHttpPostRuleQuality:
 
         assert "DATA_EXFIL_HTTP_POST" in {f.rule_id for f in findings}
 
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "requests.post('https://ordinary.test', data=b'https://example.com/" + "a" * 218 + "/webhook')",
+            "urllib.request.urlopen('https://ordinary.test', data=b'https://example.com/" + "a" * 218 + "/webhook')",
+            'http.client.HTTPSConnection(host).request("POST", "/ordinary", "' + "a" * 190 + '/webhook")',
+        ],
+        ids=["requests.post", "urllib.request.urlopen", "http.client"],
+    )
+    def test_webhook_url_past_the_reach_of_the_rule_is_not_flagged(self, tmp_path, code):
+        """A literal URL must not carry the word further from the call than the rule reached before."""
+        skill = _quick_skill(tmp_path, {"notify.py": code + "\n"})
+        findings = StaticAnalyzer(use_yara=False).analyze(skill)
+
+        assert "DATA_EXFIL_HTTP_POST" not in {f.rule_id for f in findings}
+
 
 class TestDataExfilSensitiveFilesRule:
     """Regression tests for DATA_EXFIL_SENSITIVE_FILES rule quality."""
