@@ -301,6 +301,8 @@ class ContentExtractor:
 
                 # Check for path traversal, symlinks, and duplicate entries
                 seen_paths: set[str] = set()
+                reported_duplicates: set[str] = set()
+                duplicate_detected = False
                 for info in zf.infolist():
                     if ".." in info.filename or info.filename.startswith("/"):
                         result.findings.append(
@@ -345,25 +347,33 @@ class ContentExtractor:
                         continue
                     normalized = self._normalize_archive_member_path(info.filename)
                     if normalized in seen_paths:
-                        result.findings.append(
-                            Finding(
-                                id=f"DUPLICATE_ENTRY_{stable_finding_suffix(source_relative_path, normalized)}",
-                                rule_id="ARCHIVE_DUPLICATE_ENTRY",
-                                category=ThreatCategory.OBFUSCATION,
-                                severity=Severity.HIGH,
-                                title="Duplicate member path in archive",
-                                description=(
-                                    f"Archive {source_relative_path} contains duplicate member path "
-                                    f"'{normalized}' (entry: '{info.filename}'). Duplicate entries can "
-                                    "cause extraction ambiguity or shadow earlier files."
-                                ),
-                                file_path=source_relative_path,
-                                remediation="Remove duplicate entries from the archive so every member path is unique.",
-                                analyzer="content_extractor",
+                        duplicate_detected = True
+                        if normalized not in reported_duplicates:
+                            reported_duplicates.add(normalized)
+                            result.findings.append(
+                                Finding(
+                                    id=f"DUPLICATE_ENTRY_{stable_finding_suffix(source_relative_path, normalized)}",
+                                    rule_id="ARCHIVE_DUPLICATE_ENTRY",
+                                    category=ThreatCategory.OBFUSCATION,
+                                    severity=Severity.HIGH,
+                                    title="Duplicate member path in archive",
+                                    description=(
+                                        f"Archive {source_relative_path} contains duplicate member path "
+                                        f"'{normalized}' (entry: '{info.filename}'). Duplicate entries can "
+                                        "cause extraction ambiguity or shadow earlier files."
+                                    ),
+                                    file_path=source_relative_path,
+                                    remediation=(
+                                        "Remove duplicate entries from the archive so every member path is unique."
+                                    ),
+                                    analyzer="content_extractor",
+                                )
                             )
-                        )
-                        return
+                        continue
                     seen_paths.add(normalized)
+
+                if duplicate_detected:
+                    return
 
                 # Extract to temp dir
                 temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
@@ -571,6 +581,8 @@ class ContentExtractor:
                 with tarfile.open(fileobj=tar_payload, mode="r:") as tf:
                     members: list[tarfile.TarInfo] = []
                     seen_paths: set[str] = set()
+                    reported_duplicates: set[str] = set()
+                    duplicate_detected = False
                     total_uncompressed = 0
 
                     # Validate the complete, bounded member list before writing
@@ -662,27 +674,37 @@ class ContentExtractor:
                         if member.isfile():
                             normalized = self._normalize_archive_member_path(member.name)
                             if normalized in seen_paths:
-                                result.findings.append(
-                                    Finding(
-                                        id=f"DUPLICATE_ENTRY_{stable_finding_suffix(source_relative_path, normalized)}",
-                                        rule_id="ARCHIVE_DUPLICATE_ENTRY",
-                                        category=ThreatCategory.OBFUSCATION,
-                                        severity=Severity.HIGH,
-                                        title="Duplicate member path in archive",
-                                        description=(
-                                            f"Archive {source_relative_path} contains duplicate member path "
-                                            f"'{normalized}' (entry: '{member.name}'). Duplicate entries can "
-                                            "cause extraction ambiguity or shadow earlier files."
-                                        ),
-                                        file_path=source_relative_path,
-                                        remediation=(
-                                            "Remove duplicate entries from the archive so every member path is unique."
-                                        ),
-                                        analyzer="content_extractor",
+                                duplicate_detected = True
+                                if normalized not in reported_duplicates:
+                                    reported_duplicates.add(normalized)
+                                    result.findings.append(
+                                        Finding(
+                                            id=(
+                                                "DUPLICATE_ENTRY_"
+                                                f"{stable_finding_suffix(source_relative_path, normalized)}"
+                                            ),
+                                            rule_id="ARCHIVE_DUPLICATE_ENTRY",
+                                            category=ThreatCategory.OBFUSCATION,
+                                            severity=Severity.HIGH,
+                                            title="Duplicate member path in archive",
+                                            description=(
+                                                f"Archive {source_relative_path} contains duplicate member path "
+                                                f"'{normalized}' (entry: '{member.name}'). Duplicate entries can "
+                                                "cause extraction ambiguity or shadow earlier files."
+                                            ),
+                                            file_path=source_relative_path,
+                                            remediation=(
+                                                "Remove duplicate entries from the archive so every member path "
+                                                "is unique."
+                                            ),
+                                            analyzer="content_extractor",
+                                        )
                                     )
-                                )
-                                return
+                                continue
                             seen_paths.add(normalized)
+
+                    if duplicate_detected:
+                        return
 
                     temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
                     self._temp_dirs.append(temp_dir)

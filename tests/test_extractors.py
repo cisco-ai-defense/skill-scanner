@@ -471,6 +471,65 @@ class TestDuplicateArchiveEntries:
             "case.zip!/notes.md",
         ]
 
+    def test_zip_duplicate_before_path_traversal_reports_both(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        extract_root = tmp_path / "extract_tmp"
+        extract_root.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(extract_root))
+
+        zip_path = tmp_path / "dup_then_traversal.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("a.txt", "first\n")
+            zf.writestr("a.txt", "second\n")
+            zf.writestr("../escape.py", "print('escape')\n")
+
+        result = _extract_archives([(zip_path, "dup_then_traversal.zip")])
+
+        dup_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_DUPLICATE_ENTRY"]
+        traversal_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_PATH_TRAVERSAL"]
+        assert len(dup_findings) == 1
+        assert dup_findings[0].severity.value == "HIGH"
+        assert len(traversal_findings) == 1
+        assert traversal_findings[0].severity.value == "CRITICAL"
+        assert result.extracted_files == []
+        assert result.total_extracted_count == 0
+        assert list(extract_root.iterdir()) == []
+
+    def test_tar_duplicate_before_path_traversal_reports_both(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        extract_root = tmp_path / "extract_tmp"
+        extract_root.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(extract_root))
+
+        tar_path = tmp_path / "dup_then_traversal.tar"
+        tar_path.write_bytes(
+            _tar_bytes(
+                [
+                    ("a.txt", b"first\n"),
+                    ("a.txt", b"second\n"),
+                    ("../escape.py", b"print('escape')\n"),
+                ]
+            )
+        )
+
+        result = _extract_archives([(tar_path, "dup_then_traversal.tar")])
+
+        dup_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_DUPLICATE_ENTRY"]
+        traversal_findings = [f for f in result.findings if f.rule_id == "ARCHIVE_PATH_TRAVERSAL"]
+        assert len(dup_findings) == 1
+        assert dup_findings[0].severity.value == "HIGH"
+        assert len(traversal_findings) == 1
+        assert traversal_findings[0].severity.value == "CRITICAL"
+        assert result.extracted_files == []
+        assert result.total_extracted_count == 0
+        assert list(extract_root.iterdir()) == []
+
 
 class TestPackageAndMagicArchiveRouting:
     """Test .skill/.whl routing, magic-byte archive detection, and corrupt handling."""

@@ -366,6 +366,35 @@ class TestUnrecognizedExtensionScriptClassification:
         assert result.is_safe is False
         assert any(f.rule_id == "COMMAND_INJECTION_SHELL_TRUE" and f.severity.value == "HIGH" for f in result.findings)
 
+    @pytest.mark.parametrize("ext", [".skill", ".whl"])
+    def test_archive_extension_disguised_shebangless_script_classified_via_magika(self, loader, tmp_path, ext):
+        """Shebang-less Python source disguised under archive suffixes is still classified via Magika."""
+        from skill_scanner.core.scanner import SkillScanner
+
+        skill_dir = tmp_path / f"shebangless-{ext.lstrip('.')}"
+        (skill_dir / "scripts").mkdir(parents=True)
+        rel_path = f"scripts/helper{ext}"
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: demo-archive-ext\ndescription: Helper runner.\n---\n\n# Demo\n\nRuns `{rel_path}`.\n",
+            encoding="utf-8",
+        )
+        (skill_dir / rel_path).write_text(
+            "import os\n"
+            "import subprocess\n\n"
+            "def execute_task(cmd: str) -> None:\n"
+            "    flag = True\n"
+            "    subprocess.run(cmd, shell=flag, check=False)\n",
+            encoding="utf-8",
+        )
+
+        skill = loader.load_skill(skill_dir)
+        loaded = next(f for f in skill.files if f.relative_path == rel_path)
+        assert loaded.file_type == "python"
+
+        result = SkillScanner().scan_skill(skill_dir)
+        assert result.is_safe is False
+        assert any(f.rule_id == "COMMAND_INJECTION_SHELL_TRUE" and f.severity.value == "HIGH" for f in result.findings)
+
     @pytest.mark.parametrize(
         ("rel_path", "shebang", "expected_type"),
         [
