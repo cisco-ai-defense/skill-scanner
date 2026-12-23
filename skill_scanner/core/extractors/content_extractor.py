@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
-from ...utils.file_utils import get_file_type
+from ...utils.file_utils import get_file_type, read_python_source
 from ..finding_identity import stable_finding_suffix
 from ..models import Finding, Severity, SkillFile, ThreatCategory
 
@@ -344,7 +344,11 @@ class ContentExtractor:
                         try:
                             content = extracted_path.read_text(encoding="utf-8")
                         except (UnicodeDecodeError, OSError):
-                            file_type = "binary"
+                            # Honor a PEP 263 source encoding declaration in Python files.
+                            if file_type == "python":
+                                content = read_python_source(extracted_path)
+                            if content is None:
+                                file_type = "binary"
 
                     sf = SkillFile(
                         path=extracted_path,
@@ -603,7 +607,11 @@ class ContentExtractor:
                             try:
                                 content = extracted_path.read_text(encoding="utf-8")
                             except (UnicodeDecodeError, OSError):
-                                file_type = "binary"
+                                # Honor a PEP 263 source encoding declaration in Python files.
+                                if file_type == "python":
+                                    content = read_python_source(extracted_path)
+                                if content is None:
+                                    file_type = "binary"
 
                         sf = SkillFile(
                             path=extracted_path,

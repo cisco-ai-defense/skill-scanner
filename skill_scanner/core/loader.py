@@ -33,6 +33,7 @@ import yaml
 from ..utils.file_utils import (
     FileValidationError,
     get_file_type,
+    read_python_source,
     read_text_strict,
     resolve_path_within_root,
 )
@@ -657,8 +658,13 @@ class SkillLoader:
                         root=skill_root,
                     )
                 except (FileValidationError, OSError, UnicodeDecodeError):
-                    # Treat as binary if can't read as text
-                    file_type = "binary"
+                    # A Python file may declare a non-UTF-8 source encoding (PEP 263).
+                    # Decode it the way Python does before treating it as binary.
+                    if file_type == "python":
+                        content = read_python_source(resolved)
+                    if content is None:
+                        # Treat as binary if can't read as text
+                        file_type = "binary"
 
             if content is not None and file_type == "other":
                 file_type = _classify_extensionless_script(resolved, file_type, content=content)

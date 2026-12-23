@@ -20,6 +20,7 @@ File utility functions.
 
 import os
 import stat
+import tokenize
 from pathlib import Path
 
 
@@ -133,6 +134,30 @@ def read_text_strict(
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError as e:
         raise FileValidationError(f"{path.name} is not valid UTF-8: {path} ({e})") from e
+
+
+def read_python_source(path: Path) -> str | None:
+    """Decode a Python source file using the encoding Python itself would use.
+
+    Python reads source as UTF-8 unless a PEP 263 declaration (for example
+    ``# -*- coding: latin-1 -*-``) on the first or second line names another
+    encoding. Returns ``None`` when the file cannot be read or decoded that way,
+    when the decoded text contains NUL bytes, or when the decoded text cannot be
+    encoded back to UTF-8 (for example lone surrogates produced by a
+    ``unicode_escape`` declaration), so such files stay binary.
+    """
+    try:
+        with path.open("rb") as handle:
+            encoding, _ = tokenize.detect_encoding(handle.readline)
+            handle.seek(0)
+            raw = handle.read()
+        text = raw.decode(encoding)
+        text.encode("utf-8")
+    except (OSError, SyntaxError, UnicodeError, LookupError):
+        return None
+    if "\x00" in text:
+        return None
+    return text
 
 
 def read_file_safe(file_path: Path, max_size_mb: int = 10) -> str | None:
