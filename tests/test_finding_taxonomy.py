@@ -168,6 +168,7 @@ def test_only_operational_rules_are_not_applicable(bundled_registry):
         "SKILL_LOAD_FAILED",
         "FINDING_OUTPUT_NORMALIZATION",
         "BEHAVIOR_DATAFLOW_ANALYSIS_INCOMPLETE",
+        "CORRELATED_ANALYSIS_INCOMPLETE",
         "LLM_CONTEXT_BUDGET_EXCEEDED",
         "LLM_ANALYSIS_FAILED",
         "AIDEFENSE_ANALYSIS_FAILED",
