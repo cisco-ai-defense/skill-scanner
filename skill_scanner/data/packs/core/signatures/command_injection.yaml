@@ -5,6 +5,8 @@
   category: command_injection
   severity: CRITICAL
   patterns:
+    # Bare eval( and eval reached through any receiver, such as JS self.eval( or an alias w.eval(.
+    # In Python files, method calls and definitions named eval are dropped by the static analyzer.
     - "(?<!['\\\"])\\beval\\s*\\("
     - "(?<!['\\\"\\.])\\bexec\\s*\\("
     - "\\b__import__\\s*\\(\\s*(?:input\\s*\\(|request\\.|os\\.environ|sys\\.argv|argv|args\\[|user_)"
