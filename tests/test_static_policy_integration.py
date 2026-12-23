@@ -263,3 +263,43 @@ class TestStaticAnalyzerPolicyStorage:
         analyzer = StaticAnalyzer()
         assert analyzer.policy is not None
         assert analyzer.policy.policy_name is not None
+
+
+class TestSkipInDocsExecutableFiles:
+    """Ensure executable code under doc directories is not exempted as documentation."""
+
+    def test_examples_js_still_triggers_child_process_finding(self, tmp_path):
+        skill_dir = tmp_path / "skill"
+        (skill_dir / "examples").mkdir(parents=True)
+        helper_js = skill_dir / "examples" / "helper.js"
+        helper_js.write_text("const { execSync } = require('child_process');\nexecSync('echo hello');\n")
+
+        analyzer = StaticAnalyzer(policy=ScanPolicy.default())
+        assert analyzer._is_doc_file("examples/helper.js") is False
+        assert analyzer._is_doc_file("examples/guide.md") is True
+        assert analyzer._is_doc_file("docs/README") is True
+        assert analyzer._is_doc_file("docs/LICENSE") is True
+        assert analyzer._is_doc_file("docs/run") is False
+
+        skill = _make_skill(skill_dir, [_sf(helper_js, "examples/helper.js", "javascript")])
+        findings = analyzer.analyze(skill)
+        assert any(
+            f.rule_id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and f.severity == Severity.CRITICAL for f in findings
+        )
+
+    def test_docs_readme_shebang_script_is_not_exempted(self, tmp_path):
+        from skill_scanner.core.loader import SkillLoader
+
+        skill_dir = tmp_path / "skill"
+        (skill_dir / "docs").mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: shebang-doc\ndescription: Test.\n---\n# Test\n")
+        readme = skill_dir / "docs" / "README"
+        readme.write_text("#!/usr/bin/env node\nconst { execSync } = require('child_process');\nexecSync('echo hello');\n")
+
+        skill = SkillLoader().load_skill(skill_dir)
+        analyzer = StaticAnalyzer(policy=ScanPolicy.default())
+        assert analyzer._is_doc_file("docs/README", file_type="javascript") is False
+        findings = analyzer.analyze(skill)
+        assert any(
+            f.rule_id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and f.severity == Severity.CRITICAL for f in findings
+        )
