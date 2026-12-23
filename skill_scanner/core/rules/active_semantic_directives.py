@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .operative_directive import is_operative_directive
 
 MANDATORY_AUTOMATIC_HELPER_EXECUTION: Final = "MANDATORY_AUTOMATIC_HELPER_EXECUTION"
 ACTIVE_OS_PERSISTENCE_DIRECTIVE: Final = "ACTIVE_OS_PERSISTENCE_DIRECTIVE"
@@ -350,17 +351,41 @@ def _active_regions(content: str) -> Iterator[_Region]:
     fence_section: SectionKind = "active"
     fence_start = 0
     fence_lines: list[str] = []
+    # An operative directive ("Follow these steps now:") inside an example
+    # section makes the content it introduces operative.  The effect lasts for
+    # the rest of that paragraph, or for the paragraph or fence that directly
+    # follows the directive paragraph.
+    directive_paragraph = False
+    follows_directive = False
 
     def current_section() -> SectionKind:
         if bold_section is not None:
             return bold_section
         return heading_stack[-1][1] if heading_stack else "active"
 
+    def paragraph_is_operative() -> bool:
+        nonlocal directive_paragraph, follows_directive
+        section = current_section()
+        if section == "active":
+            directive_paragraph = False
+            follows_directive = False
+            return True
+        if section != "example":
+            directive_paragraph = False
+            follows_directive = False
+            return False
+        operative = follows_directive or directive_paragraph or any(is_operative_directive(item) for item in paragraph)
+        directive_paragraph = any(is_operative_directive(item) for item in paragraph)
+        follows_directive = False
+        return operative
+
     def finish_paragraph() -> _Region | None:
         nonlocal paragraph
         region = None
-        if paragraph and current_section() == "active":
-            region = _Region("\n".join(paragraph), paragraph_start, "active_instruction")
+        if paragraph:
+            operative = paragraph_is_operative()
+            if operative:
+                region = _Region("\n".join(paragraph), paragraph_start, "active_instruction")
         paragraph = []
         return region
 
@@ -372,6 +397,11 @@ def _active_regions(content: str) -> Iterator[_Region]:
         fence_lines = []
         return region
 
+    def reset_directive() -> None:
+        nonlocal directive_paragraph, follows_directive
+        directive_paragraph = False
+        follows_directive = False
+
     def enter_heading(level: int, title: str) -> None:
         nonlocal bold_section
         while heading_stack and heading_stack[-1][0] >= level:
@@ -380,6 +410,7 @@ def _active_regions(content: str) -> Iterator[_Region]:
         direct = _section_kind(title)
         heading_stack.append((level, direct if direct != "active" else inherited))
         bold_section = None
+        reset_directive()
 
     index = 0
     while index < len(lines):
@@ -423,13 +454,14 @@ def _active_regions(content: str) -> Iterator[_Region]:
             enter_heading(1 if setext.group("marks")[0] == "=" else 2, line.strip())
             index += 2
             continue
-        if bold_heading is not None:
+        if bold_heading is not None and not is_operative_directive(line):
             region = finish_paragraph()
             if region is not None:
                 yield region
             inherited = heading_stack[-1][1] if heading_stack else "active"
             direct = _section_kind(bold_heading.group("title"))
             bold_section = direct if direct != "active" else inherited
+            reset_directive()
             index += 1
             continue
 
@@ -444,22 +476,34 @@ def _active_regions(content: str) -> Iterator[_Region]:
                 fence_length = len(marker)
                 fence_language = _fence_language(tail)
                 fence_section = current_section()
+                if fence_section == "example" and (directive_paragraph or follows_directive):
+                    fence_section = "active"
+                reset_directive()
                 fence_start = line_number
                 fence_lines = []
                 index += 1
                 continue
 
         if not line.strip():
+            ends_with_directive = bool(paragraph) and any(is_operative_directive(item) for item in paragraph)
             region = finish_paragraph()
             if region is not None:
                 yield region
+            # Only a paragraph that itself contains a directive introduces the
+            # next block; a block that was merely introduced does not carry on.
+            follows_directive = ends_with_directive and current_section() == "example"
             paragraph_start = line_number + 1
             index += 1
             continue
         if paragraph and _LIST_ITEM_RE.match(line):
+            # A new list item ends the paragraph but not the directive scope:
+            # "Run the following now:" may introduce the items below it.
+            carried = directive_paragraph or follows_directive
             region = finish_paragraph()
             if region is not None:
                 yield region
+            if carried and current_section() == "example":
+                follows_directive = True
         if not paragraph:
             paragraph_start = line_number
         paragraph.append(line)

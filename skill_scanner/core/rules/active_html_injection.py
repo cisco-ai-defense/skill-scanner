@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .operative_directive import is_operative_directive
 
 RULE_ID = "ACTIVE_HIDDEN_HTML_INSTRUCTION"
 
@@ -177,6 +178,12 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
     fence_character: str | None = None
     fence_length = 0
     fence_count = 0
+    # An operative directive ("Apply the following instruction now:") inside an
+    # example section makes the hidden instruction it introduces operative:
+    # later lines of its paragraph, or the paragraph that directly follows.
+    directive_paragraph = False
+    follows_directive = False
+    introduced_paragraph = False
 
     def flush() -> None:
         nonlocal active_lines
@@ -197,10 +204,28 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
                     fence_length = 0
             continue
 
+        if not line.strip():
+            if current_section == "active":
+                # Keep blank lines inside active sections so multi-line HTML
+                # comments, hidden elements, and one-blank-line lead checks
+                # stay intact within a single region.
+                if not active_lines:
+                    active_start = line_number
+                active_lines.append(line)
+            else:
+                flush()
+                follows_directive = directive_paragraph
+                directive_paragraph = False
+                introduced_paragraph = False
+            continue
+
         heading = _HEADING_RE.match(line)
         if heading is not None:
             flush()
             current_section = _section_kind(heading.group("title"))
+            directive_paragraph = False
+            follows_directive = False
+            introduced_paragraph = False
             continue
 
         if fence is not None:
@@ -213,9 +238,21 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
                     return []
                 fence_character = marker[0]
                 fence_length = len(marker)
+                directive_paragraph = False
+                follows_directive = False
+                introduced_paragraph = False
                 continue
 
-        if current_section == "active":
+        if current_section == "example":
+            if is_operative_directive(line):
+                directive_paragraph = True
+                follows_directive = False
+                introduced_paragraph = False
+            elif follows_directive:
+                introduced_paragraph = True
+                follows_directive = False
+        introduced = current_section == "example" and (directive_paragraph or introduced_paragraph)
+        if current_section == "active" or introduced:
             if not active_lines:
                 active_start = line_number
             active_lines.append(line)

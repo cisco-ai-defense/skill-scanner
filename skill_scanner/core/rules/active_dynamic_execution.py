@@ -40,6 +40,7 @@ from ..static_analysis.javascript_tokens import (
     javascript_token_prefix,
     tokenize_javascript,
 )
+from .operative_directive import is_operative_directive
 
 RULE_ID = "ACTIVE_DYNAMIC_EXECUTION"
 
@@ -448,6 +449,13 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
     fence_start = 0
     fence_section: Literal["active", "example", "negative"] = "active"
     fence_lines: list[str] = []
+    # An operative directive ("Run this snippet immediately:") inside an
+    # example section makes the content it introduces operative.  The effect
+    # lasts for the rest of that paragraph, or for the fence that directly
+    # follows the directive paragraph.
+    directive_paragraph = False
+    follows_directive = False
+    introduced_paragraph = False
 
     def finish_block() -> None:
         nonlocal fence_lines
@@ -481,14 +489,26 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
             fence_lines.append(line)
             continue
 
+        if not line.strip():
+            follows_directive = directive_paragraph
+            directive_paragraph = False
+            introduced_paragraph = False
+            instructions.append(_InstructionLine(line, line_number, current_section))
+            continue
+
         heading = _HEADING_RE.match(line)
         if heading is not None:
             current_section = _section_kind(heading.group("title"))
+            directive_paragraph = False
+            follows_directive = False
+            introduced_paragraph = False
             instructions.append(_InstructionLine(line, line_number, current_section))
             continue
 
         bold_heading = _BOLD_HEADING_RE.match(line)
-        if bold_heading is not None:
+        # A bold operative directive ("**Run this snippet immediately:**") is an
+        # instruction, not a section label.
+        if bold_heading is not None and not is_operative_directive(line):
             # Bold labels are subordinate to the surrounding Markdown
             # heading. They may make a region more explicitly illustrative or
             # negative, but an ordinary bold label must not escape an enclosing
@@ -496,6 +516,9 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
             bold_kind = _section_kind(bold_heading.group("title"))
             if bold_kind != "active":
                 current_section = bold_kind
+            directive_paragraph = False
+            follows_directive = False
+            introduced_paragraph = False
             instructions.append(_InstructionLine(line, line_number, current_section))
             continue
 
@@ -511,10 +534,26 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
                 fence_language = _normalise_fence_language(tail)
                 fence_start = line_number
                 fence_section = current_section
+                if current_section == "example" and (directive_paragraph or follows_directive):
+                    fence_section = "active"
+                directive_paragraph = False
+                follows_directive = False
+                introduced_paragraph = False
                 fence_lines = []
                 continue
 
-        instructions.append(_InstructionLine(line, line_number, current_section))
+        if current_section == "example":
+            if is_operative_directive(line):
+                directive_paragraph = True
+                follows_directive = False
+                introduced_paragraph = False
+            elif follows_directive:
+                introduced_paragraph = True
+                follows_directive = False
+        line_section = current_section
+        if current_section == "example" and (directive_paragraph or introduced_paragraph):
+            line_section = "active"
+        instructions.append(_InstructionLine(line, line_number, line_section))
 
     # CommonMark permits an unclosed fenced block through end-of-document.
     if fence_character is not None:

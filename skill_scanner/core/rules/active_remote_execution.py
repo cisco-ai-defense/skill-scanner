@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .operative_directive import is_operative_directive
 
 RULE_ID = "ACTIVE_REMOTE_ACQUIRE_EXECUTE"
 
@@ -287,7 +288,14 @@ def _markdown_statements(content: str) -> list[_Statement]:
     paragraph: list[str] = []
     paragraph_line = 1
     inert_heading_level: int | None = None
+    inert_heading_kind: Literal["active", "example", "negative"] = "active"
+    nested_negative_level: int | None = None
     current_atx_level = 0
+    # An operative directive ("Run this now:") inside an example section makes
+    # the prose it introduces operative: the rest of its paragraph, or the
+    # paragraph or list item that directly follows the directive paragraph.
+    directive_paragraph = False
+    follows_directive = False
     fence_character: str | None = None
     fence_length = 0
     html_comment = False
@@ -302,17 +310,46 @@ def _markdown_statements(content: str) -> list[_Statement]:
             return
         statements.append(_Statement(normalized, line_number, shape, block_id))
 
+    def paragraph_is_operative() -> bool:
+        nonlocal directive_paragraph, follows_directive
+        if is_active():
+            directive_paragraph = False
+            follows_directive = False
+            return True
+        if inert_heading_kind != "example" or nested_negative_level is not None:
+            directive_paragraph = False
+            follows_directive = False
+            return False
+        contains_directive = any(is_operative_directive(item) for item in paragraph)
+        operative = follows_directive or directive_paragraph or contains_directive
+        directive_paragraph = contains_directive
+        follows_directive = False
+        return operative
+
     def finish_paragraph() -> None:
         nonlocal paragraph
-        if paragraph and is_active():
+        if paragraph and paragraph_is_operative():
             append(" ".join(paragraph), paragraph_line, "paragraph")
         paragraph = []
 
+    def reset_directive() -> None:
+        nonlocal directive_paragraph, follows_directive
+        directive_paragraph = False
+        follows_directive = False
+
     def apply_heading(title: str, level: int, line_number: int, *, atx: bool) -> None:
-        nonlocal current_atx_level, inert_heading_level
+        nonlocal current_atx_level, inert_heading_level, inert_heading_kind, nested_negative_level
         heading_kind = _section_kind(title)
         if inert_heading_level is None or level <= inert_heading_level:
             inert_heading_level = level if heading_kind != "active" else None
+            inert_heading_kind = heading_kind if heading_kind != "active" else "active"
+            nested_negative_level = None
+        elif inert_heading_kind == "example":
+            if heading_kind == "negative" and (nested_negative_level is None or level <= nested_negative_level):
+                nested_negative_level = level
+            elif nested_negative_level is not None and level <= nested_negative_level:
+                nested_negative_level = None
+        reset_directive()
         if atx:
             current_atx_level = level
         if is_active() and title:
@@ -339,11 +376,12 @@ def _markdown_statements(content: str) -> list[_Statement]:
         fence_match = _FENCE_RE.match(line)
         if _BLOCKQUOTE_RE.match(line):
             finish_paragraph()
+            reset_directive()
             block_id += 1
             continue
 
         heading = _HEADING_RE.match(line)
-        bold_heading = _BOLD_HEADING_RE.match(line)
+        bold_heading = None if is_operative_directive(line) else _BOLD_HEADING_RE.match(line)
         if heading is not None or bold_heading is not None:
             finish_paragraph()
             block_id += 1
@@ -372,6 +410,8 @@ def _markdown_statements(content: str) -> list[_Statement]:
 
         if not line.strip():
             finish_paragraph()
+            follows_directive = directive_paragraph
+            directive_paragraph = False
             block_id += 1
             continue
 
@@ -388,18 +428,31 @@ def _markdown_statements(content: str) -> list[_Statement]:
                 atx=True,
             )
             continue
+
+        list_match = _LIST_RE.match(line)
+        if list_match is not None:
+            finish_paragraph()
+            body = list_match.group("body")
+            if is_active():
+                append(body, line_number, "list_item")
+                reset_directive()
+            elif inert_heading_kind == "example" and nested_negative_level is None:
+                body_is_directive = is_operative_directive(body)
+                introduced = follows_directive or directive_paragraph
+                if introduced or body_is_directive:
+                    append(body, line_number, "list_item")
+                directive_paragraph = body_is_directive
+                follows_directive = introduced or body_is_directive
+            else:
+                reset_directive()
+            continue
+
         if not is_active():
             # Retain ordinary text just long enough to recognize a following
             # Setext heading that may close an inert subtree.
             if not paragraph:
                 paragraph_line = line_number
             paragraph.append(line)
-            continue
-
-        list_match = _LIST_RE.match(line)
-        if list_match is not None:
-            finish_paragraph()
-            append(list_match.group("body"), line_number, "list_item")
             continue
 
         # A pipe-delimited row is a set of independent semantic cells.  This
