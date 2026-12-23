@@ -31,7 +31,8 @@ from __future__ import annotations
 
 import posixpath
 import re
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Any
 from urllib.parse import urlsplit
@@ -722,10 +723,25 @@ _NETWORK_SOURCE_PATTERNS = [
 _NETWORK_SINK_PATTERN = re.compile(r"(?:curl|wget|nc|ncat|netcat)\b")
 _EXEC_SINK_PATTERN = re.compile(r"(?:eval|exec|bash|sh|zsh|source|python3?|node|ruby|perl)\b")
 
-# Variable assignment patterns
-_VAR_ASSIGN_CMD_SUB = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\$\((.*)\)\s*$")
-_VAR_ASSIGN_BACKTICK = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=`(.*)`\s*$")
-_VAR_ASSIGN_SIMPLE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
+# Variable assignment patterns. Bash accepts the same assignment behind a
+# declaration builtin, optionally with flags (``local -r NAME=...``).
+_ASSIGN_PREFIX = (
+    r"^(?:export\s+|(?P<declaration>(?:local|declare|typeset|readonly)\s+(?:[-+][A-Za-z]+\s+)*(?:--\s+)?))?"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)="
+)
+# A comment may follow the value.
+_ASSIGN_END = r"(?:\s+#.*)?\s*$"
+_VAR_ASSIGN_CMD_SUB = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)\$\((?P<command>.*)\)(?P=quote)' + _ASSIGN_END)
+_VAR_ASSIGN_BACKTICK = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)`(?P<command>.*)`(?P=quote)' + _ASSIGN_END)
+_VAR_ASSIGN_SIMPLE = re.compile(_ASSIGN_PREFIX + r"(?P<value>.+)$")
+_ASSIGN_START = re.compile(_ASSIGN_PREFIX)
+# A declaration that gives its names no value: ``local a b`` or ``declare -i n``.
+_BARE_DECLARATION = re.compile(
+    r"^(?P<declaration>(?:local|declare|typeset)\s+(?:[-+][A-Za-z]+\s+)*(?:--\s+)?)"
+    r"(?P<names>[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*)\s*$"
+)
+# A backtick behind a backslash is nested in the substitution and does not end it.
+_UNESCAPED_BACKTICK = re.compile(r"(?<!\\)(?:\\\\)*`")
 
 # Download-path expansion accepts only a plain reference with an optional
 # closing brace; a brace after an unbraced name is literal shell text.
@@ -748,6 +764,9 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
     """
     flows: list[BashTaintFlow] = []
     tainted_vars: dict[str, TaintedVariable] = {}
+    # Names a function may hold as locals. An assignment to one of them can
+    # change the local and leave the enclosing value as it was.
+    local_names: set[str] = set()
 
     lines = content.split("\n")
 
@@ -759,10 +778,35 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
             continue
 
         # --- Phase 1: Track variable assignments that introduce taint ---
-        _track_variable_assignment(line, line_num, tainted_vars)
+        # The commands on a line are tracked one at a time, in the order bash
+        # runs them. A sink can be any of them, so each command reads its
+        # variables as they are at that point. An assignment behind another
+        # command may not run: that command can open a loop, a test or a
+        # function on the same line.
+        referenced: list[TaintedVariable] = []
+        opens_line = True
+        commands = _split_commands(line)
+        only_assignments = all(_ASSIGN_START.match(command) for command, _ in commands)
+        for command, conditional in commands:
+            start = _ASSIGN_START.match(command)
+            opens_line = opens_line and bool(start)
+            name = start.group("name") if start else ""
+            old = tainted_vars.get(name)
+            writes_a_local = (
+                start is not None and name in local_names and "g" not in _declaration(start.group("declaration"))[1]
+            )
+            may_not_replace = conditional or not opens_line or writes_a_local
+            _track_variable_assignment(command, line_num, tainted_vars, may_not_replace, only_assignments)
+            local_names.update(_declared_locals(command))
+            # A command can send its own variable before or after assigning it.
+            own = _carried_along(old, tainted_vars[name]) if old else None
+            for ref_match in _TAINT_VAR_REF.finditer(command):
+                ref_name = ref_match.group(2)
+                if ref_name in tainted_vars:
+                    referenced.append(own if own and ref_name == name else tainted_vars[ref_name])
 
         # --- Phase 2: Check for tainted data reaching sinks ---
-        _check_sinks(line, line_num, tainted_vars, flows)
+        _check_sinks(line, line_num, referenced, flows)
 
     return flows
 
@@ -794,19 +838,194 @@ def _classify_command_taint(command: str) -> set[BashTaintType]:
     return taints
 
 
+def _carried_along(old: TaintedVariable, new: TaintedVariable) -> TaintedVariable:
+    """Give a variable what it carried before and after an assignment."""
+    if _names_another_source(old.taints, new.taints):
+        return replace(old, taints=old.taints | new.taints)
+    return new
+
+
+def _names_another_source(taints: set[BashTaintType], known: set[BashTaintType]) -> bool:
+    """Tell whether ``taints`` holds a source that ``known`` lacks. Plain command output is none."""
+    return not taints - {BashTaintType.COMMAND_OUTPUT} <= known
+
+
+def _top_level_marks(text: str) -> Iterator[tuple[int, str]]:
+    """Yield what a scan of ``text`` finds outside quotes and substitutions.
+
+    The marks are ``;``, ``&&``, ``||``, ``|`` and ``&`` with their position,
+    ``)`` for a parenthesis that closes nothing, and ``unclosed`` when a quote
+    or a substitution is still open at the end.
+    """
+    # Each open substitution keeps its closer and the quoting around it.
+    stack: list[tuple[str, bool]] = []
+    quoted = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 1
+        elif char == "'" and not quoted:
+            index = text.find("'", index + 1)
+            if index < 0:
+                yield len(text), "unclosed"
+                return
+        elif char == '"':
+            quoted = not quoted
+        elif char == "`" and stack and stack[-1][0] == "`":
+            quoted = stack.pop()[1]
+        elif char == "`" or text.startswith(("$(", "${"), index) or (char == "(" and not quoted):
+            stack.append(("`" if char == "`" else "}" if text.startswith("${", index) else ")", quoted))
+            quoted = quoted and text.startswith("${", index)
+            index += char == "$"
+        elif char == "}" and stack and stack[-1][0] == "}":
+            quoted = stack.pop()[1]
+        elif char == ")" and not quoted:
+            if not stack:
+                yield index, ")"
+            elif stack[-1][0] == ")":
+                quoted = stack.pop()[1]
+        elif not stack and not quoted:
+            if char == "#" and (index == 0 or text[index - 1] in " \t;&"):
+                return
+            if char == ";":
+                yield index, ";"
+            elif text.startswith(("&&", "||"), index):
+                yield index, char * 2
+                index += 1
+            elif char == "|" and text[index - 1 : index] != ">":
+                yield index, "|"
+            elif char == "&" and text[index - 1 : index] not in {">", "<", "|"} and text[index + 1 : index + 2] != ">":
+                yield index, "&"
+        index += 1
+    if stack or quoted:
+        yield len(text), "unclosed"
+
+
+def _split_commands(line: str) -> list[tuple[str, bool]]:
+    """Split a line into the commands bash runs one after another.
+
+    Each command comes with whether it may leave its variable as it was: it
+    follows ``&&`` or ``||`` and may not run, or it is a pipeline or runs in
+    the background, where bash uses a subshell. A line whose quoting or
+    nesting the scan cannot follow is returned whole.
+    """
+    marks = list(_top_level_marks(line))
+    if any(mark in {")", "unclosed"} for _, mark in marks):
+        return [(line, False)]
+    commands: list[tuple[str, bool]] = []
+    start = 0
+    list_start = 0  # where the list begins that a ``&`` sends to the background
+    conditional = False
+    for index, mark in [*marks, (len(line), ";")]:
+        if mark == "|":
+            conditional = True
+            continue
+        if command := line[start:index].strip():
+            commands.append((command, conditional))
+        start = index + len(mark)
+        conditional = mark in {"&&", "||"}
+        if mark == "&":
+            commands[list_start:] = [(command, True) for command, _ in commands[list_start:]]
+        if not conditional:
+            list_start = len(commands)
+    return commands
+
+
+def _spans_several_substitutions(match: re.Match[str]) -> bool:
+    """Tell whether a greedy match ran past the first substitution on the line.
+
+    ``A="$(x)"; B="$(y)"`` matches as one assignment whose command is
+    ``x)"; B="$(y``, which closes a parenthesis it never opened.
+    """
+    command = match.group("command")
+    if match.re is _VAR_ASSIGN_BACKTICK:
+        return bool(_UNESCAPED_BACKTICK.search(command))
+    return any(mark == ")" for _, mark in _top_level_marks(command))
+
+
+def _declaration(text: str | None) -> tuple[str, str]:
+    """Give the builtin in front of an assignment and the options it switches on."""
+    words = (text or "").split()
+    return (words[0] if words else ""), "".join(word[1:] for word in words[1:] if word.startswith("-"))
+
+
+def _assigns_nothing(builtin: str, options: str) -> bool:
+    """Tell whether the options make the builtin print variables or name functions.
+
+    ``declare -p NAME=value`` and ``readonly -f NAME=value`` fail and leave
+    ``NAME`` as it was. ``readonly -p NAME=value`` still assigns.
+    """
+    return bool(set(options) & set("f" if builtin == "readonly" else "fFp"))
+
+
+def _makes_local(builtin: str, options: str) -> bool:
+    """Tell whether a declaration inside a function makes its names local."""
+    return builtin in {"local", "declare", "typeset"} and "g" not in options and not _assigns_nothing(builtin, options)
+
+
+def _declared_locals(command: str) -> set[str]:
+    """Name the variables a command may make local to a function."""
+    match = _BARE_DECLARATION.match(command)
+    names = match.group("names").split() if match else []
+    if not match and (match := _ASSIGN_START.match(command)):
+        names = [match.group("name")]
+    return set(names) if match and _makes_local(*_declaration(match.group("declaration"))) else set()
+
+
+def _record_assignment(
+    match: re.Match[str],
+    taints: set[BashTaintType],
+    line: str,
+    line_num: int,
+    tainted_vars: dict[str, TaintedVariable],
+    conditional: bool,
+) -> None:
+    """Store what an assignment gives its variable."""
+    name = match.group("name")
+    previous = tainted_vars.get(name)
+    builtin, options = _declaration(match.group("declaration"))
+    if _assigns_nothing(builtin, options):
+        return
+    if previous and (_makes_local(builtin, options) or conditional):
+        # Inside a function local, declare and typeset make a local, and the
+        # enclosing value is back once the function returns. Where a function
+        # ends cannot be told line by line, so the variable keeps what it
+        # carried before. So does one behind && or ||, in a pipeline or in the
+        # background, which may not change it, and one that may write to a
+        # local declared earlier.
+        if _names_another_source(taints, previous.taints):
+            # A credential read here is the source worth reporting.
+            if BashTaintType.CREDENTIAL in taints - previous.taints:
+                previous = replace(previous, source_line=line_num, source_snippet=line)
+            tainted_vars[name] = replace(previous, taints=taints | previous.taints)
+        return
+    tainted_vars[name] = TaintedVariable(name=name, taints=taints, source_line=line_num, source_snippet=line)
+
+
 def _track_variable_assignment(
     line: str,
     line_num: int,
     tainted_vars: dict[str, TaintedVariable],
+    conditional: bool,
+    only_assignments: bool,
 ) -> None:
     """Check if a line is a variable assignment that introduces or propagates taint."""
 
     # Check command substitution: VAR=$(command)
     match = _VAR_ASSIGN_CMD_SUB.match(line) or _VAR_ASSIGN_BACKTICK.match(line)
-    if match:
-        var_name = match.group(1)
-        command = match.group(2)
+    quoted_or_declared = bool(match and (match.group("quote") or match.group("declaration")))
+    if match and not (quoted_or_declared and _spans_several_substitutions(match)):
+        var_name = match.group("name")
+        command = match.group("command")
         taints = _classify_command_taint(command)
+        if (quoted_or_declared or not only_assignments) and var_name not in tainted_vars:
+            # Benign scripts use these forms, and assignments next to other
+            # commands, for paths, versions and checksums, as in
+            # DIR="$(cd "$(dirname "$0")" && pwd)" or
+            # hash=$(sha256sum "$file") || return 1. Output of an arbitrary
+            # command is too weak a source to start tracking a variable there.
+            taints.discard(BashTaintType.COMMAND_OUTPUT)
 
         # Also propagate taints from variables used in the command
         for ref_match in _TAINT_VAR_REF.finditer(command):
@@ -814,19 +1033,14 @@ def _track_variable_assignment(
             if ref_name in tainted_vars:
                 taints.update(tainted_vars[ref_name].taints)
 
-        tainted_vars[var_name] = TaintedVariable(
-            name=var_name,
-            taints=taints,
-            source_line=line_num,
-            source_snippet=line,
-        )
+        if taints:
+            _record_assignment(match, taints, line, line_num, tainted_vars, conditional)
         return
 
     # Check simple assignment: VAR=value (check if RHS uses tainted vars)
     match = _VAR_ASSIGN_SIMPLE.match(line)
     if match:
-        var_name = match.group(1)
-        rhs = match.group(2)
+        rhs = match.group("value")
 
         propagated_taints: set[BashTaintType] = set()
         for ref_match in _TAINT_VAR_REF.finditer(rhs):
@@ -840,28 +1054,16 @@ def _track_variable_assignment(
                 propagated_taints.add(BashTaintType.ENV_VAR)
 
         if propagated_taints:
-            tainted_vars[var_name] = TaintedVariable(
-                name=var_name,
-                taints=propagated_taints,
-                source_line=line_num,
-                source_snippet=line,
-            )
+            _record_assignment(match, propagated_taints, line, line_num, tainted_vars, conditional)
 
 
 def _check_sinks(
     line: str,
     line_num: int,
-    tainted_vars: dict[str, TaintedVariable],
+    referenced_tainted: list[TaintedVariable],
     flows: list[BashTaintFlow],
 ) -> None:
-    """Check if a line sends tainted data to a dangerous sink."""
-
-    # Find all variable references in this line
-    referenced_tainted: list[TaintedVariable] = []
-    for ref_match in _TAINT_VAR_REF.finditer(line):
-        ref_name = ref_match.group(2)
-        if ref_name in tainted_vars:
-            referenced_tainted.append(tainted_vars[ref_name])
+    """Check if a line sends the tainted variables it references to a dangerous sink."""
 
     if not referenced_tainted:
         return
