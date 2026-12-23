@@ -170,6 +170,8 @@ _EXTENSION_FAMILY: dict[str, str] = {
     ".jar": "archive",
     ".war": "archive",
     ".apk": "archive",
+    ".skill": "archive",
+    ".whl": "archive",
     # Documents (ZIP-based Office formats)
     ".docx": "archive",
     ".docm": "archive",
