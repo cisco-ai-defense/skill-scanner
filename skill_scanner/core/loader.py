@@ -103,37 +103,49 @@ _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqli
 
 def _is_git_dir_root(path: Path) -> bool:
     """Return True when ``path`` has Git directory markers of the right type."""
-    return (
-        (path / "HEAD").is_file()
-        or (path / "config").is_file()
-        or (path / "objects").is_dir()
-        or (path / "refs").is_dir()
-    )
+    for name, is_dir in (("HEAD", False), ("config", False), ("objects", True), ("refs", True)):
+        try:
+            marker = path / name
+            if marker.is_dir() if is_dir else marker.is_file():
+                return True
+        except OSError:
+            continue
+    return False
 
 
-def _is_active_git_path(inside: tuple[str, ...], base: Path | None) -> bool:
+def _is_active_git_path(
+    inside: tuple[str, ...],
+    base: Path | None,
+    memo: dict[tuple[str, ...], bool] | None = None,
+) -> bool:
     """Return True when ``inside`` (relative to a .git dir) is an active hook or config."""
+    if memo is not None and inside in memo:
+        return memo[inside]
+    result = False
     if inside in {("config",), ("config.worktree",)}:
-        return True
-    if len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
-        return True
-    if len(inside) >= 3 and inside[0] == "worktrees":
+        result = True
+    elif len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
+        result = True
+    elif len(inside) >= 3 and inside[0] == "worktrees":
         next_base = base.joinpath(*inside[:2]) if base is not None else None
-        return _is_active_git_path(inside[2:], next_base)
-    if len(inside) >= 3 and inside[0] == "modules":
+        result = _is_active_git_path(inside[2:], next_base, memo)
+    elif len(inside) >= 3 and inside[0] == "modules":
         if base is not None:
             matched_root = False
             for depth in range(2, len(inside)):
                 candidate = base.joinpath(*inside[:depth])
                 if _is_git_dir_root(candidate):
                     matched_root = True
-                    if _is_active_git_path(inside[depth:], candidate):
-                        return True
-            if matched_root:
-                return False
-        next_base = base.joinpath(*inside[:2]) if base is not None else None
-        return _is_active_git_path(inside[2:], next_base)
-    return False
+                    if _is_active_git_path(inside[depth:], candidate, memo):
+                        result = True
+                        break
+            if not matched_root:
+                result = _is_active_git_path(inside[2:], base.joinpath(*inside[:2]), memo)
+        else:
+            result = _is_active_git_path(inside[2:], None, memo)
+    if memo is not None:
+        memo[inside] = result
+    return result
 
 
 def _is_skippable_git_path(rel_parts: tuple[str, ...], skill_root: Path | None = None) -> bool:
@@ -143,7 +155,7 @@ def _is_skippable_git_path(rel_parts: tuple[str, ...], skill_root: Path | None =
         return False
     git_idx = max(i for i, part in enumerate(parents) if part == ".git")
     base = skill_root.joinpath(*rel_parts[: git_idx + 1]) if skill_root is not None else None
-    return not _is_active_git_path(rel_parts[git_idx + 1 :], base)
+    return not _is_active_git_path(rel_parts[git_idx + 1 :], base, {})
 
 
 def _is_uv_script_invocation(args: list[str]) -> bool:

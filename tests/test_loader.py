@@ -604,4 +604,26 @@ class TestUnrecognizedExtensionScriptClassification:
         assert hook_file.file_type == "bash"
 
         findings = PipelineAnalyzer().analyze(skill) + CorrelationAnalyzer().analyze(skill)
-        assert any(f.severity == Severity.HIGH for f in findings)
+        assert any(
+            f.severity == Severity.HIGH
+            and f.file_path is not None
+            and f.file_path.replace("\\", "/") == ".git/hooks/post-checkout"
+            for f in findings
+        )
+
+    def test_deep_nested_submodule_metadata_skips_in_linear_time(self, tmp_path):
+        from skill_scanner.core.loader import _is_git_dir_root, _is_skippable_git_path
+
+        skill_dir = tmp_path / "deep"
+        cur = skill_dir / ".git"
+        parts = [".git"]
+        for _ in range(12):
+            cur = cur / "modules" / "s"
+            cur.mkdir(parents=True)
+            (cur / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            parts.extend(["modules", "s"])
+        parts.extend(["objects", "pack", "blob"])
+        assert _is_skippable_git_path(tuple(parts), skill_root=skill_dir) is True
+
+        # Long/invalid path probe must return False instead of raising OSError.
+        assert _is_git_dir_root(skill_dir / ("a" * 300)) is False
