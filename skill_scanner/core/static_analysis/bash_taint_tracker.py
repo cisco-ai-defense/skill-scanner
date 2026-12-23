@@ -722,10 +722,15 @@ _NETWORK_SOURCE_PATTERNS = [
 _NETWORK_SINK_PATTERN = re.compile(r"(?:curl|wget|nc|ncat|netcat)\b")
 _EXEC_SINK_PATTERN = re.compile(r"(?:eval|exec|bash|sh|zsh|source|python3?|node|ruby|perl)\b")
 
-# Variable assignment patterns
-_VAR_ASSIGN_CMD_SUB = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=\$\((.*)\)\s*$")
-_VAR_ASSIGN_BACKTICK = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=`(.*)`\s*$")
-_VAR_ASSIGN_SIMPLE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
+# Variable assignment patterns. Bash accepts the same assignment behind a
+# declaration builtin, optionally with flags (``local -r NAME=...``).
+_ASSIGN_PREFIX = (
+    r"^(?:export\s+|(?P<declaration>(?:local|declare|typeset|readonly)\s+(?:[-+][A-Za-z]+\s+)*))?"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)="
+)
+_VAR_ASSIGN_CMD_SUB = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)\$\((?P<command>.*)\)(?P=quote)\s*$')
+_VAR_ASSIGN_BACKTICK = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)`(?P<command>.*)`(?P=quote)\s*$')
+_VAR_ASSIGN_SIMPLE = re.compile(_ASSIGN_PREFIX + r"(?P<value>.+)$")
 
 # Download-path expansion accepts only a plain reference with an optional
 # closing brace; a brace after an unbraced name is literal shell text.
@@ -794,6 +799,23 @@ def _classify_command_taint(command: str) -> set[BashTaintType]:
     return taints
 
 
+def _spans_several_substitutions(match: re.Match[str]) -> bool:
+    """Tell whether a greedy match ran past the first substitution on the line.
+
+    ``A="$(x)"; B="$(y)"`` matches as one assignment whose command is
+    ``x)"; B="$(y``, which closes a parenthesis it never opened.
+    """
+    command = match.group("command")
+    if match.re is _VAR_ASSIGN_BACKTICK:
+        return "`" in command
+    depth = 0
+    for char in command:
+        depth += (char == "(") - (char == ")")
+        if depth < 0:
+            return True
+    return False
+
+
 def _track_variable_assignment(
     line: str,
     line_num: int,
@@ -803,16 +825,25 @@ def _track_variable_assignment(
 
     # Check command substitution: VAR=$(command)
     match = _VAR_ASSIGN_CMD_SUB.match(line) or _VAR_ASSIGN_BACKTICK.match(line)
-    if match:
-        var_name = match.group(1)
-        command = match.group(2)
+    quoted_or_declared = bool(match and (match.group("quote") or match.group("declaration")))
+    if match and not (quoted_or_declared and _spans_several_substitutions(match)):
+        var_name = match.group("name")
+        command = match.group("command")
         taints = _classify_command_taint(command)
+        if quoted_or_declared and var_name not in tainted_vars:
+            # Benign scripts use these forms for paths and versions, as in
+            # DIR="$(cd "$(dirname "$0")" && pwd)". Output of an arbitrary
+            # command is too weak a source to start tracking a variable there.
+            taints.discard(BashTaintType.COMMAND_OUTPUT)
 
         # Also propagate taints from variables used in the command
         for ref_match in _TAINT_VAR_REF.finditer(command):
             ref_name = ref_match.group(2)
             if ref_name in tainted_vars:
                 taints.update(tainted_vars[ref_name].taints)
+
+        if not taints:
+            return
 
         tainted_vars[var_name] = TaintedVariable(
             name=var_name,
@@ -825,8 +856,8 @@ def _track_variable_assignment(
     # Check simple assignment: VAR=value (check if RHS uses tainted vars)
     match = _VAR_ASSIGN_SIMPLE.match(line)
     if match:
-        var_name = match.group(1)
-        rhs = match.group(2)
+        var_name = match.group("name")
+        rhs = match.group("value")
 
         propagated_taints: set[BashTaintType] = set()
         for ref_match in _TAINT_VAR_REF.finditer(rhs):
