@@ -235,6 +235,15 @@ _DESTRUCTIVE_COMMANDS = {
 }
 _PRIVILEGE_COMMANDS = {"chmod", "chown", "chgrp", "doas", "su", "sudo"}
 _COMMAND_WRAPPERS = {"command", "doas", "env", "nice", "nohup", "sudo", "time"}
+_ENVIRONMENT_PRINTERS = {"env", "printenv"}
+# Wrapper options that take their value as the next word.
+_WRAPPER_VALUE_OPTIONS = {
+    "doas": {"-u", "-g", "-h", "-p", "-C", "-T"},
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "nice": {"-n", "--adjustment"},
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-T"},
+    "time": {"-f", "--format", "-o", "--output"},
+}
 _ARCHIVE_COMMANDS = {"7z", "tar", "unrar", "unzip"}
 
 # A URL immediately following an unknown switch is treated as option metadata,
@@ -552,8 +561,10 @@ class PipelineAnalyzer(BaseAnalyzer):
             if not tokens:
                 continue
 
-            cmd = self._normalize_command(tokens[0])
-            args = tokens[1:]
+            cmd, args, _ = self._unwrap_command(tokens)
+            if not cmd:
+                # A wrapper with nothing to run, such as a bare ``env``.
+                cmd, args = self._normalize_command(tokens[0]), tokens[1:]
 
             node = CommandNode(raw=part, command=cmd, arguments=args)
 
@@ -562,8 +573,9 @@ class PipelineAnalyzer(BaseAnalyzer):
                 node.is_source = True
                 node.output_taints = set(_SOURCE_PATTERNS[cmd])
 
-                # Check for sensitive file arguments (policy-configurable)
-                args_str = " ".join(args)
+                # Check for sensitive file arguments (policy-configurable).
+                # env and printenv also print what a wrapper put in the environment.
+                args_str = " ".join(tokens if cmd in _ENVIRONMENT_PRINTERS else args)
                 for pattern in self._sensitive_file_patterns:
                     if pattern.search(args_str):
                         node.output_taints.add(TaintType.SENSITIVE_DATA)
@@ -1151,18 +1163,21 @@ class PipelineAnalyzer(BaseAnalyzer):
                 break
             index += 1
 
-            if wrapper == "env":
-                while index < len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[index]):
+            options_start = index
+            value_options = _WRAPPER_VALUE_OPTIONS.get(wrapper, ())
+            while index < len(tokens):
+                token = tokens[index]
+                if token.startswith("-"):
                     index += 1
-            elif wrapper in {"doas", "sudo"}:
-                while index < len(tokens) and tokens[index].startswith("-"):
-                    option = tokens[index]
-                    index += 1
-                    if option in {"-u", "-g", "-h", "-p", "-C", "-T"} and index < len(tokens):
+                    if token in value_options and index < len(tokens):
                         index += 1
-            elif wrapper in {"command", "nice", "time"}:
-                while index < len(tokens) and tokens[index].startswith("-"):
+                elif wrapper == "env" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
                     index += 1
+                else:
+                    break
+            if wrapper == "command" and any(set(option[1:]) & {"v", "V"} for option in tokens[options_start:index]):
+                # ``command -v name`` reports where name is found and runs nothing.
+                return wrapper, tokens[options_start:], privilege_change
 
         if index >= len(tokens):
             return "", [], privilege_change
