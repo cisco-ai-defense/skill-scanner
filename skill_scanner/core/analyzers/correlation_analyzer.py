@@ -2427,6 +2427,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 self._extract_shell(block.content, file_signals, known_paths, declared_domains)
             signals = {file_signals.path: file_signals}
             findings.extend(self._flow_findings(signals, {file_signals.path: set()}))
+            findings.extend(self._analysis_truncated_findings(signals))
         return findings
 
     @staticmethod
@@ -2634,17 +2635,28 @@ class CorrelationAnalyzer(BaseAnalyzer):
     ) -> None:
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
+        except RecursionError:
+            # On CPython 3.11 (and for even deeper inputs on 3.12+), ast.parse
+            # itself can hit RecursionError before our bounded extractor runs.
+            # Report incomplete correlation instead of silently dropping it.
+            signals.analysis_truncated = True
             return
+        except (SyntaxError, ValueError, TypeError, MemoryError):
+            return
+        tracker: _BoundedNetworkFileWriteTracker | None = None
         try:
             _PythonSignalExtractor(signals, known_paths, declared_provider_labels).extract(tree)
             if signals.context_kind == "code" and all(marker in content for marker in _NETWORK_WRITE_PREFILTER_MARKERS):
-                signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
+                tracker = _BoundedNetworkFileWriteTracker(signals)
+                tracker.extract(tree)
         except RecursionError:
             # Safety net for any other recursive walk over a hostile tree (#381):
             # keep the signals collected so far and let the scan continue.  The
             # file is reported through analysis_truncated.
             signals.analysis_truncated = True
+        finally:
+            if tracker is not None and tracker.flows:
+                signals.flows.extend(tracker.flows)
 
     @staticmethod
     def _extract_javascript(
