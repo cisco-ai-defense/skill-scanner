@@ -240,12 +240,14 @@ _ARCHIVE_COMMANDS = {"7z", "tar", "unrar", "unzip"}
 # A URL immediately following an unknown switch is treated as option metadata,
 # not the remote object downloaded by curl/wget. Only common no-argument
 # switches are allowed immediately before a positional URL.
-_CURL_NO_ARGUMENT_SHORT_OPTIONS = frozenset("fIkKLMNqSsV")
+_CURL_NO_ARGUMENT_SHORT_OPTIONS = frozenset("fgIiKkLMNqSsVv")
 _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
     "--compressed",
     "--fail",
     "--fail-with-body",
+    "--globoff",
     "--https-only",
+    "--insecure",
     "--location",
     "--no-check-certificate",
     "--no-clobber",
@@ -253,6 +255,7 @@ _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
     "--quiet",
     "--show-error",
     "--silent",
+    "--verbose",
     "-nv",
     "-q",
 }
@@ -647,6 +650,89 @@ class PipelineAnalyzer(BaseAnalyzer):
         """Match one parsed URL against exact/subdomain installer endpoints."""
         return url_matches_known_installer(raw_url, self.policy.pipeline.known_installer_domains)
 
+    @staticmethod
+    def _strip_shell_quotes(token: str) -> str:
+        """Join quoted and unquoted shell word fragments into one literal string."""
+        out: list[str] = []
+        quote: str | None = None
+        i = 0
+        length = len(token)
+        while i < length:
+            ch = token[i]
+            if quote is None:
+                if ch in {"'", '"'}:
+                    quote = ch
+                elif ch == "\\" and i + 1 < length:
+                    i += 1
+                    out.append(token[i])
+                else:
+                    out.append(ch)
+            elif ch == quote:
+                quote = None
+            elif quote == '"' and ch == "\\" and i + 1 < length and token[i + 1] in {'"', "\\", "$", "`"}:
+                i += 1
+                out.append(token[i])
+            else:
+                out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @classmethod
+    def _is_instructional_url_token(cls, token: str, *, allow_schemeless: bool) -> bool:
+        """Return whether a shell token is a scheme-prefixed or scheme-less URL."""
+        unquoted = cls._strip_shell_quotes(token)
+        lower = unquoted.lower()
+        if lower.startswith(("http://", "https://", "ftp://")):
+            return True
+        if not allow_schemeless or not unquoted:
+            return False
+        if unquoted.startswith(("/", "./", "../", "~", "$", "#", "-")):
+            return False
+        if any(ch.isspace() for ch in unquoted):
+            return False
+        if "/" not in unquoted and re.search(r":\d+(?:[?#]|$)", unquoted) is None:
+            return False
+        return cls._parse_http_endpoint(f"http://{unquoted}") is not None
+
+    def _strip_urls_for_instructional_check(self, chain: PipelineChain) -> str:
+        """Remove URLs while preserving shell-separated comments and prose."""
+        token_re = re.compile(r"""(?:\\.|[^\s;|&<>()`'"\\]|'[^']*'|"(?:\\.|[^"\\])*")+|[;|&<>()`]+""")
+        comment_url_re = re.compile(r"(?:https?|ftp)://\S+", re.IGNORECASE)
+        download_commands = {cmd for cmd, taints in _SOURCE_PATTERNS.items() if TaintType.NETWORK_DATA in taints}
+        kept: list[str] = []
+        for node in chain.nodes:
+            is_download = node.command.lower() in download_commands
+            prev = ""
+            for match in token_re.finditer(node.raw):
+                token = match.group(0)
+                if token[0] in ";&<>()`" and token[0] not in {"'", '"'}:
+                    kept.append(token)
+                    prev = ""
+                    continue
+                if token.startswith("#"):
+                    kept.append(comment_url_re.sub("", node.raw[match.start() :]))
+                    break
+                allow_schemeless = is_download and (
+                    prev == ""
+                    or not prev.startswith("-")
+                    or prev.lower() in {"--url", "-uri"}
+                    or self._option_allows_positional_url(node.command, prev)
+                )
+                if self._is_instructional_url_token(token, allow_schemeless=allow_schemeless):
+                    prev = token
+                    continue
+                if "=" in token and not token.startswith(("'", '"')):
+                    opt, value = token.split("=", 1)
+                    allow_opt_schemeless = is_download and opt.lower() in {"--url", "-uri"}
+                    if self._is_instructional_url_token(value, allow_schemeless=allow_opt_schemeless):
+                        if not self._is_instructional_url_token(opt, allow_schemeless=False):
+                            kept.append(opt)
+                        prev = token
+                        continue
+                kept.append(token)
+                prev = token
+        return " ".join(kept).lower()
+
     def _is_instructional_skillmd_pipeline(self, chain: PipelineChain) -> bool:
         """Heuristic for installation examples embedded in SKILL.md."""
         if Path(chain.source_file).name != "SKILL.md":
@@ -655,7 +741,9 @@ class PipelineAnalyzer(BaseAnalyzer):
         has_execution_sink = any(TaintType.CODE_EXECUTION in self._sink_taints(node.command) for node in chain.nodes)
         if not has_remote_source or not has_execution_sink:
             return False
-        raw = chain.raw.lower()
+        # Ignore URL text (e.g. /install.ps1, ?setup=1, or scheme-less host/install.ps1)
+        # while preserving non-URL instructional text and comments after shell boundaries.
+        raw = self._strip_urls_for_instructional_check(chain)
         instructional_markers = (
             "install",
             "setup",
@@ -1221,6 +1309,8 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _option_allows_positional_url(executable: str, option: str) -> bool:
         """Return whether ``option`` is known not to consume the next URL."""
         if option in _DOWNLOAD_NO_ARGUMENT_OPTIONS:
+            return True
+        if executable == "curl" and option == "--include":
             return True
         if executable == "curl" and option.startswith("-") and not option.startswith("--"):
             return len(option) > 1 and all(character in _CURL_NO_ARGUMENT_SHORT_OPTIONS for character in option[1:])
