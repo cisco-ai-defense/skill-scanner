@@ -231,7 +231,8 @@ def _classify_extensionless_script(
         return shebang_type
 
     suffix = path.suffix.lower()
-    if suffix and (get_extension_family(suffix) is not None or suffix in _KNOWN_NON_SCRIPT_SUFFIXES):
+    ext_family = get_extension_family(suffix) if suffix else None
+    if suffix and ((ext_family is not None and ext_family != "archive") or suffix in _KNOWN_NON_SCRIPT_SUFFIXES):
         return file_type
 
     magic = detect_magic(path)

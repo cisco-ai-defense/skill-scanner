@@ -774,6 +774,10 @@ class TestGetExtensionFamily:
         assert get_extension_family(".json") == "text"
         assert get_extension_family(".md") == "text"
 
+    def test_package_archive_extensions(self):
+        assert get_extension_family(".skill") == "archive"
+        assert get_extension_family(".whl") == "archive"
+
     def test_audio_video_extensions(self):
         assert get_extension_family(".mp3") == "audio"
         assert get_extension_family(".mp4") == "video"
