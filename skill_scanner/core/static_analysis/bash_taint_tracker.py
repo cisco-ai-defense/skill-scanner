@@ -31,8 +31,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections import ChainMap
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Any
@@ -734,6 +733,8 @@ _VAR_ASSIGN_CMD_SUB = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)\$\((?P<command
 _VAR_ASSIGN_BACKTICK = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)`(?P<command>.*)`(?P=quote)\s*$')
 _VAR_ASSIGN_SIMPLE = re.compile(_ASSIGN_PREFIX + r"(?P<value>.+)$")
 _ASSIGN_START = re.compile(_ASSIGN_PREFIX)
+# A backtick behind a backslash is nested in the substitution and does not end it.
+_UNESCAPED_BACKTICK = re.compile(r"(?<!\\)(?:\\\\)*`")
 
 # Download-path expansion accepts only a plain reference with an optional
 # closing brace; a brace after an unbraced name is literal shell text.
@@ -768,20 +769,23 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
 
         # --- Phase 1: Track variable assignments that introduce taint ---
         # Assignments that open a line are tracked one at a time, in the order
-        # bash runs them.
-        along: dict[str, TaintedVariable] = {}
+        # bash runs them. A sink can run in any part of the line, so each part
+        # reads its variables as they are at that point.
+        referenced: list[TaintedVariable] = []
         for command, conditional in _split_assignments(line):
             start = _ASSIGN_START.match(command)
             name = start.group("name") if start else ""
-            old = along.get(name) or tainted_vars.get(name)
+            old = tainted_vars.get(name)
             _track_variable_assignment(command, line_num, tainted_vars, conditional)
-            if old:
-                along[name] = _carried_along(old, tainted_vars[name])
+            # A part can send its own variable before or after assigning it.
+            own = _carried_along(old, tainted_vars[name]) if old else None
+            for ref_match in _TAINT_VAR_REF.finditer(command):
+                ref_name = ref_match.group(2)
+                if ref_name in tainted_vars:
+                    referenced.append(own if own and ref_name == name else tainted_vars[ref_name])
 
         # --- Phase 2: Check for tainted data reaching sinks ---
-        # A sink can run between any of the line's assignments, so a variable
-        # assigned here is checked with everything it carried along the way.
-        _check_sinks(line, line_num, ChainMap(along, tainted_vars), flows)
+        _check_sinks(line, line_num, referenced, flows)
 
     return flows
 
@@ -828,8 +832,8 @@ def _names_another_source(taints: set[BashTaintType], known: set[BashTaintType])
 def _top_level_marks(text: str) -> Iterator[tuple[int, str]]:
     """Yield what a scan of ``text`` finds outside quotes and substitutions.
 
-    The marks are ``;`` and ``&&`` with their position, ``)`` for a
-    parenthesis that closes nothing, and ``unclosed`` when a quote or a
+    The marks are ``;``, ``&&`` and the pipe ``|`` with their position, ``)``
+    for a parenthesis that closes nothing, and ``unclosed`` when a quote or a
     substitution is still open at the end.
     """
     # Each open substitution keeps its closer and the quoting around it.
@@ -865,9 +869,12 @@ def _top_level_marks(text: str) -> Iterator[tuple[int, str]]:
                 return
             if char == ";":
                 yield index, ";"
-            elif text.startswith("&&", index):
-                yield index, "&&"
+            elif text.startswith(("&&", "||"), index):
+                if char == "&":
+                    yield index, "&&"
                 index += 1
+            elif char == "|" and text[index - 1 : index] != ">":
+                yield index, "|"
         index += 1
     if stack or quoted:
         yield len(text), "unclosed"
@@ -877,8 +884,10 @@ def _split_assignments(line: str) -> list[tuple[str, bool]]:
     """Split a line into the assignments that open it and whatever follows them.
 
     ``A="$(x)"; B="$(y)"; run`` gives the two assignments and ``run``. Each
-    part comes with whether it follows ``&&`` and so may not run. A line whose
-    quoting or nesting the scan cannot follow is returned whole.
+    part comes with whether it may leave its variable as it was: it follows
+    ``&&`` and may not run, or it is a pipeline, whose commands run in
+    subshells. A line whose quoting or nesting the scan cannot follow is
+    returned whole.
     """
     marks = list(_top_level_marks(line))
     if any(mark in {")", "unclosed"} for _, mark in marks):
@@ -887,6 +896,9 @@ def _split_assignments(line: str) -> list[tuple[str, bool]]:
     start = 0
     conditional = False
     for index, mark in marks:
+        if mark == "|":
+            conditional = True
+            continue
         command = line[start:index].strip()
         if not _ASSIGN_START.match(command):
             break
@@ -905,7 +917,7 @@ def _spans_several_substitutions(match: re.Match[str]) -> bool:
     """
     command = match.group("command")
     if match.re is _VAR_ASSIGN_BACKTICK:
-        return "`" in command
+        return bool(_UNESCAPED_BACKTICK.search(command))
     return any(mark == ")" for _, mark in _top_level_marks(command))
 
 
@@ -928,7 +940,8 @@ def _record_assignment(
         # Inside a function local, declare and typeset make a local, and the
         # enclosing value is back once the function returns. Where a function
         # ends cannot be told line by line, so the variable keeps what it
-        # carried before. So does one behind &&, which may not run.
+        # carried before. So does one behind && or in a pipeline, which may
+        # not change it.
         if _names_another_source(taints, previous.taints):
             # A credential read here is the source worth reporting.
             if BashTaintType.CREDENTIAL in taints - previous.taints:
@@ -992,17 +1005,10 @@ def _track_variable_assignment(
 def _check_sinks(
     line: str,
     line_num: int,
-    tainted_vars: Mapping[str, TaintedVariable],
+    referenced_tainted: list[TaintedVariable],
     flows: list[BashTaintFlow],
 ) -> None:
-    """Check if a line sends tainted data to a dangerous sink."""
-
-    # Find all variable references in this line
-    referenced_tainted: list[TaintedVariable] = []
-    for ref_match in _TAINT_VAR_REF.finditer(line):
-        ref_name = ref_match.group(2)
-        if ref_name in tainted_vars:
-            referenced_tainted.append(tainted_vars[ref_name])
+    """Check if a line sends the tainted variables it references to a dangerous sink."""
 
     if not referenced_tainted:
         return
