@@ -96,6 +96,10 @@ from .npm_manifest import (
 
 logger = logging.getLogger(__name__)
 
+# File types the loader classifies as executable code. ``code_only`` YARA rules
+# fire on these and are skipped for markdown, configs and other data files.
+_CODE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
+
 
 # Pre-compiled regex patterns for file operation checks
 _READ_PATTERNS = [
@@ -5461,7 +5465,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 prompt_in_scope = not (
                     (prompt_rule in _SKILLMD_AND_SCRIPTS_ONLY and not _is_skillmd_or_script(skill_file))
                     or (is_doc and prompt_rule in _SCRIPT_ONLY_YARA_RULES)
-                    or (skill_file.file_type not in ("python", "bash") and prompt_rule in _CODE_ONLY_YARA_RULES)
+                    or (skill_file.file_type not in _CODE_FILE_TYPES and prompt_rule in _CODE_ONLY_YARA_RULES)
                 )
 
                 yara_matches, incomplete = self._scan_yara_text_with_zh_rescue(
@@ -5484,7 +5488,7 @@ class StaticAnalyzer(BaseAnalyzer):
                         continue
 
                     # Skip code-only YARA rules for non-script files (markdown, configs)
-                    is_non_script = skill_file.file_type not in ("python", "bash")
+                    is_non_script = skill_file.file_type not in _CODE_FILE_TYPES
                     if is_non_script and rule_name in _CODE_ONLY_YARA_RULES:
                         # Hidden Unicode remains actionable in readable OOXML
                         # members, including document/slide/sheet content,
