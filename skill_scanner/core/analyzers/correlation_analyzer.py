@@ -1442,10 +1442,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         signals: _FileSignals,
         known_paths: set[str],
         declared_provider_labels: set[str] | None = None,
+        declared_domains: set[str] | None = None,
     ) -> None:
         self.signals = signals
         self.known_paths = known_paths
         self.declared_provider_labels = frozenset(declared_provider_labels or ())
+        self.declared_domains = set(declared_domains or ())
         self._environments: list[dict[str, set[str]]] = [{}]
         self._object_types: list[dict[str, str]] = [{}]
         self._file_handles: list[dict[str, str]] = [{}]
@@ -1815,7 +1817,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 for fragment in self._resolved_literal_fragments(node)
                 for url in extract_urls(fragment)
             )
-            destination_class = _network_destination_class(provisional_urls, configured=False)
+            destination_class = _network_destination_class(
+                provisional_urls,
+                configured=False,
+                declared_domains=self.declared_domains,
+            )
             providers = self._credential_providers(argument_taints)
             normal_authentication = credential_use == "authentication" and (
                 self._authentication_destination_matches(providers, provisional_urls)
@@ -2352,7 +2358,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
             content = skill_file.read_content()
             if content:
                 if skill_file.file_type == "python":
-                    self._extract_python(content, file_signals, known_paths, declared_provider_labels)
+                    self._extract_python(
+                        content,
+                        file_signals,
+                        known_paths,
+                        declared_provider_labels,
+                        declared_domains,
+                    )
                 elif skill_file.file_type == "bash":
                     self._extract_shell(content, file_signals, known_paths, declared_domains)
                 elif skill_file.file_type in {"javascript", "typescript"}:
@@ -2394,7 +2406,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
             if block.file_type == "python":
                 if not any(marker in block.content for marker in _PYTHON_FENCE_FLOW_MARKERS):
                     continue
-                self._extract_python(block.content, file_signals, known_paths, declared_provider_labels)
+                self._extract_python(
+                    block.content,
+                    file_signals,
+                    known_paths,
+                    declared_provider_labels,
+                    declared_domains,
+                )
             else:
                 if not self._shell_fence_may_flow(block.content):
                     continue
@@ -2605,12 +2623,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
         signals: _FileSignals,
         known_paths: set[str],
         declared_provider_labels: set[str] | None = None,
+        declared_domains: set[str] | None = None,
     ) -> None:
         try:
             tree = ast.parse(content)
         except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
             return
-        _PythonSignalExtractor(signals, known_paths, declared_provider_labels).extract(tree)
+        _PythonSignalExtractor(signals, known_paths, declared_provider_labels, declared_domains).extract(tree)
         if signals.context_kind == "code" and all(marker in content for marker in _NETWORK_WRITE_PREFILTER_MARKERS):
             signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
 
