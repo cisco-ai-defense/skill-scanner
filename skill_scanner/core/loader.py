@@ -103,6 +103,63 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
 
 
+def _is_git_dir_root(path: Path) -> bool:
+    """Return True when ``path`` has Git directory markers of the right type."""
+    for name, is_dir in (("HEAD", False), ("config", False), ("objects", True), ("refs", True)):
+        try:
+            marker = path / name
+            if marker.is_dir() if is_dir else marker.is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_active_git_path(
+    inside: tuple[str, ...],
+    base: Path | None,
+    memo: dict[tuple[str, ...], bool] | None = None,
+) -> bool:
+    """Return True when ``inside`` (relative to a .git dir) is an active hook or config."""
+    if memo is not None and inside in memo:
+        return memo[inside]
+    result = False
+    if inside in {("config",), ("config.worktree",)}:
+        result = True
+    elif len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
+        result = True
+    elif len(inside) >= 3 and inside[0] == "worktrees":
+        next_base = base.joinpath(*inside[:2]) if base is not None else None
+        result = _is_active_git_path(inside[2:], next_base, memo)
+    elif len(inside) >= 3 and inside[0] == "modules":
+        if base is not None:
+            matched_root = False
+            for depth in range(2, len(inside)):
+                candidate = base.joinpath(*inside[:depth])
+                if _is_git_dir_root(candidate):
+                    matched_root = True
+                    if _is_active_git_path(inside[depth:], candidate, memo):
+                        result = True
+                        break
+            if not matched_root:
+                result = _is_active_git_path(inside[2:], base.joinpath(*inside[:2]), memo)
+        else:
+            result = _is_active_git_path(inside[2:], None, memo)
+    if memo is not None:
+        memo[inside] = result
+    return result
+
+
+def _is_skippable_git_path(rel_parts: tuple[str, ...], skill_root: Path | None = None) -> bool:
+    """Skip internal .git metadata while keeping executable hooks and config."""
+    parents = rel_parts[:-1]
+    if ".git" not in parents:
+        return False
+    git_idx = max(i for i, part in enumerate(parents) if part == ".git")
+    base = skill_root.joinpath(*rel_parts[: git_idx + 1]) if skill_root is not None else None
+    return not _is_active_git_path(rel_parts[git_idx + 1 :], base, {})
+
+
 def _is_uv_script_invocation(args: list[str]) -> bool:
     """Return True when ``uv`` arguments represent a ``uv run ... (-s|--script)`` invocation."""
     if not args or args[0] != "run":
@@ -633,14 +690,14 @@ class SkillLoader:
             except (FileValidationError, OSError, ValueError):
                 continue
 
-            # Skip .git/ directory only (version control metadata, not an attack vector).
-            # All other hidden files and __pycache__ are now discovered so they can be
-            # flagged and scanned by downstream analyzers.
+            # Skip internal .git/ metadata (objects, refs, index, logs, hook samples),
+            # but still discover active .git/hooks/* and .git/config* because they can
+            # execute commands (e.g. post-checkout hooks or core.fsmonitor).
             #
             # Important: Skills may live under hidden parent directories like `.claude/skills/`.
-            # We only want to skip .git *inside* the skill package, not its parents.
+            # We only examine `.git` segments *inside* the skill package, not its parents.
             rel_parts = path.relative_to(skill_directory).parts
-            if ".git" in rel_parts[:-1]:
+            if _is_skippable_git_path(rel_parts, skill_root=skill_directory):
                 continue
 
             relative_path = str(resolved.relative_to(skill_root))
