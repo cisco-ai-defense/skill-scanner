@@ -93,8 +93,16 @@ class PipelineChain:
 
 
 _SHELL_CODE_BLOCK_PATTERN = re.compile(
-    r"```(?:bash|sh|shell|zsh|powershell|pwsh|ps1)?[ \t]*\r?\n(.*?)```",
-    re.DOTALL | re.IGNORECASE,
+    # CommonMark fenced code blocks use either backticks or tildes, so both fence
+    # styles are extracted. Fences are runs of 3 or more fence characters and may
+    # be indented by up to 3 spaces. A closing fence must use the same character,
+    # be at least as long as the opening fence, and sit on its own line, so a
+    # fence sequence inside a command such as ``echo "~~~"`` does not end the block.
+    r"^(?P<indent> {0,3})(?P<fence>(?P<fence_char>`|~)(?P=fence_char){2,})"
+    r"(?:bash|sh|shell|zsh|powershell|pwsh|ps1)?[ \t]*\r?\n"
+    r"(?P<body>.*?)"
+    r"^ {0,3}(?P=fence)(?P=fence_char)*[ \t]*\r?$",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
 )
 
 # Patterns for extracting pipelines from text
@@ -355,9 +363,13 @@ class PipelineAnalyzer(BaseAnalyzer):
 
         for pattern in _PIPELINE_PATTERNS:
             for match in pattern.finditer(content):
-                group = 1 if match.lastindex else 0
-                raw = match.group(group)
-                first_line = line_of(match.start(group))
+                if pattern is _SHELL_CODE_BLOCK_PATTERN:
+                    raw = match.group("body")
+                    first_line = line_of(match.start("body"))
+                else:
+                    group = 1 if match.lastindex else 0
+                    raw = match.group(group)
+                    first_line = line_of(match.start(group))
                 # Split into individual lines for multi-line blocks
                 for index, line in enumerate(raw.split("\n")):
                     line = line.strip()
@@ -1745,7 +1757,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         def add_fenced(source_file: str, content: str, line_offset: int = 0) -> None:
             line_of = _line_locator(content, line_offset)
             for match in code_block_re.finditer(content):
-                add(source_file, match.group(1), line_of(match.start(1)))
+                add(source_file, match.group("body"), line_of(match.start("body")))
 
         # Extract from SKILL.md instruction body
         add_fenced("SKILL.md", skill.instruction_body, skill.instruction_body_line_offset)
