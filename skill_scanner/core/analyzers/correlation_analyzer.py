@@ -509,6 +509,7 @@ class _FileSignals:
     archive_operations: dict[str, int] = field(default_factory=dict)
     function_parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sink_parameters: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    sink_parameter_lines: dict[str, dict[str, dict[str, list[int]]]] = field(default_factory=dict)
     calls: list[_CallEvent] = field(default_factory=list)
     urls: list[dict[str, Any]] = field(default_factory=list)
     config_urls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -832,9 +833,10 @@ def _network_destination_class(
         return "suspicious"
     if configured:
         return "configured_service"
-    declared = declared_domains or set()
+    declared = {domain.lower().rstrip(".") for domain in (declared_domains or set()) if domain.rstrip(".")}
     if any(
-        (host := str(url.get("host", ""))) and any(host == domain or host.endswith(f".{domain}") for domain in declared)
+        (host := str(url.get("host", "")).lower().rstrip("."))
+        and any(host == domain or host.endswith(f".{domain}") for domain in declared)
         for url in urls
     ):
         return "declared_service"
@@ -1442,10 +1444,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         signals: _FileSignals,
         known_paths: set[str],
         declared_provider_labels: set[str] | None = None,
+        declared_domains: set[str] | None = None,
     ) -> None:
         self.signals = signals
         self.known_paths = known_paths
         self.declared_provider_labels = frozenset(declared_provider_labels or ())
+        self.declared_domains = set(declared_domains or ())
         self._environments: list[dict[str, set[str]]] = [{}]
         self._object_types: list[dict[str, str]] = [{}]
         self._file_handles: list[dict[str, str]] = [{}]
@@ -1815,7 +1819,30 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 for fragment in self._resolved_literal_fragments(node)
                 for url in extract_urls(fragment)
             )
-            destination_class = _network_destination_class(provisional_urls, configured=False)
+            target_node = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
+            if target_node is None:
+                for kw in node.keywords:
+                    if kw.arg is None and isinstance(kw.value, ast.Dict):
+                        for key, val in zip(kw.value.keys, kw.value.values, strict=False):
+                            if isinstance(key, ast.Constant) and key.value == "url":
+                                target_node = val
+            if target_node is None:
+                target_idx = 1 if callee.endswith(".request") else 0
+                target_node = node.args[target_idx] if len(node.args) > target_idx else None
+            target_urls = (
+                tuple(
+                    _url_fact(url, self.signals.path, method=method)
+                    for fragment in self._resolved_literal_fragments(target_node)
+                    for url in extract_urls(fragment)
+                )
+                if target_node is not None
+                else ()
+            )
+            destination_class = _network_destination_class(
+                target_urls,
+                configured=False,
+                declared_domains=self.declared_domains,
+            )
             providers = self._credential_providers(argument_taints)
             normal_authentication = credential_use == "authentication" and (
                 self._authentication_destination_matches(providers, provisional_urls)
@@ -2068,6 +2095,13 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 continue
             parameter = taint.removeprefix(prefix)
             self.signals.sink_parameters.setdefault(scope, {}).setdefault(sink_class, {}).setdefault(parameter, line)
+            lines = (
+                self.signals.sink_parameter_lines.setdefault(scope, {})
+                .setdefault(sink_class, {})
+                .setdefault(parameter, [])
+            )
+            if line not in lines:
+                lines.append(line)
 
     def _record_local_sink_flows(
         self,
@@ -2352,7 +2386,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
             content = skill_file.read_content()
             if content:
                 if skill_file.file_type == "python":
-                    self._extract_python(content, file_signals, known_paths, declared_provider_labels)
+                    self._extract_python(
+                        content,
+                        file_signals,
+                        known_paths,
+                        declared_provider_labels,
+                        declared_domains,
+                    )
                 elif skill_file.file_type == "bash":
                     self._extract_shell(content, file_signals, known_paths, declared_domains)
                 elif skill_file.file_type in {"javascript", "typescript"}:
@@ -2394,7 +2434,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
             if block.file_type == "python":
                 if not any(marker in block.content for marker in _PYTHON_FENCE_FLOW_MARKERS):
                     continue
-                self._extract_python(block.content, file_signals, known_paths, declared_provider_labels)
+                self._extract_python(
+                    block.content,
+                    file_signals,
+                    known_paths,
+                    declared_provider_labels,
+                    declared_domains,
+                )
             else:
                 if not self._shell_fence_may_flow(block.content):
                     continue
@@ -2605,12 +2651,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
         signals: _FileSignals,
         known_paths: set[str],
         declared_provider_labels: set[str] | None = None,
+        declared_domains: set[str] | None = None,
     ) -> None:
         try:
             tree = ast.parse(content)
         except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
             return
-        _PythonSignalExtractor(signals, known_paths, declared_provider_labels).extract(tree)
+        _PythonSignalExtractor(signals, known_paths, declared_provider_labels, declared_domains).extract(tree)
         if signals.context_kind == "code" and all(marker in content for marker in _NETWORK_WRITE_PREFILTER_MARKERS):
             signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
 
@@ -3038,7 +3085,12 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     min(event.line for event in consuming_network_events),
                     True,
                 )
-                severity = Severity.HIGH if self._has_suspicious_url(sink) else Severity.MEDIUM
+                severity = (
+                    Severity.HIGH
+                    if self._has_suspicious_url(sink)
+                    or any(event.destination_class == "external" for event in consuming_network_events)
+                    else Severity.MEDIUM
+                )
                 findings.append(self._make_flow_finding(flow, severity, self._flow_spec(flow), signals, graph))
 
         for source in downloads:
@@ -3132,7 +3184,20 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             True,
                             (caller.path,),
                         )
-                        severity = Severity.HIGH if self._has_suspicious_url(target) else Severity.MEDIUM
+                        param_lines = set(
+                            target.sink_parameter_lines.get(call.target_symbol, {})
+                            .get("network", {})
+                            .get(parameter, [sink_line])
+                        )
+                        severity = (
+                            Severity.HIGH
+                            if self._has_suspicious_url(target)
+                            or any(
+                                event.line in param_lines and event.destination_class == "external"
+                                for event in target.networks
+                            )
+                            else Severity.MEDIUM
+                        )
                         findings.append(self._make_flow_finding(flow, severity, self._flow_spec(flow), signals, graph))
                 execution_parameters = target.sink_parameters.get(call.target_symbol, {}).get("code_execution", {})
                 for parameter, sink_line in execution_parameters.items():
