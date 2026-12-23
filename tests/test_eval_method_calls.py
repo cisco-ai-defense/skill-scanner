@@ -98,3 +98,48 @@ def test_python_eval_definition_with_extra_spaces_or_async_is_not_flagged(tmp_pa
 def test_python_method_call_named_eval_is_not_flagged_but_builtins_is(tmp_path: Path) -> None:
     assert _eval_lines(tmp_path / "a", "run.py", "result = compiler.eval(user_input)\n") == []
     assert _eval_lines(tmp_path / "b", "run.py", "__builtins__.eval(x)\n") == [1]
+
+
+def test_python_builtin_eval_after_comment_ending_in_period_is_flagged(tmp_path: Path) -> None:
+    source = "def run(x):\n    # Evaluate the input.\n    return eval(x)\n"
+    assert _eval_lines(tmp_path, "run.py", source) == [3]
+
+
+def test_python_method_eval_and_builtin_eval_on_same_line_is_flagged(tmp_path: Path) -> None:
+    source = "compiler.eval(x); eval(x)\n"
+    assert _eval_lines(tmp_path, "run.py", source) == [1]
+
+
+def test_python_method_eval_in_script_referenced_from_skill_md_is_not_flagged(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "skill"
+    (skill_dir / "scripts").mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: repro-skill\n"
+        "description: Repro for a referenced Python script with a method named eval.\n"
+        "---\n\n"
+        "# Repro\n\n"
+        "See [helper](scripts/helper.py) for compilation.\n"
+    )
+    (skill_dir / "scripts" / "helper.py").write_text(
+        "def compile_doc(compiler, expr):\n    return compiler.eval(expr)\n"
+    )
+    skill = SkillLoader().load_skill(skill_dir)
+    eval_findings = [f for f in StaticAnalyzer().analyze(skill) if f.rule_id == "COMMAND_INJECTION_EVAL"]
+    assert eval_findings == []
+
+
+def test_python_typst_compiler_eval_class_method_is_not_flagged(tmp_path: Path) -> None:
+    source = "import typst\nresult = typst.Compiler.eval(expr)\nCompiler.eval(expr)\n"
+    assert _eval_lines(tmp_path, "run.py", source) == []
+
+
+def test_unparseable_python_falls_back_to_regex_filter(tmp_path: Path) -> None:
+    method_only = "def broken(:\n    compiler.eval(x)\n"
+    assert _eval_lines(tmp_path / "a", "run.py", method_only) == []
+
+    mixed_line = "def broken(:\n    compiler.eval(x); eval(x)\n"
+    assert _eval_lines(tmp_path / "b", "run.py", mixed_line) == [2]
+
+    after_comment = "def broken(:\n    # Evaluate the input.\n    eval(x)\n"
+    assert _eval_lines(tmp_path / "c", "run.py", after_comment) == [3]
