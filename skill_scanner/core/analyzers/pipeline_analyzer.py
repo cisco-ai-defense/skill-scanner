@@ -697,31 +697,28 @@ class PipelineAnalyzer(BaseAnalyzer):
 
     def _strip_urls_for_instructional_check(self, chain: PipelineChain) -> str:
         """Remove URLs while preserving shell-separated comments and prose."""
-        token_re = re.compile(r"""(?:\\.|[^\s;|&<>()`'"\\]|'[^']*'|"[^"]*")+|[;|&<>()`]+""")
-        comment_url_re = re.compile(r"(?:https?|ftp)://[^\s;|&<>()`'\"]+", re.IGNORECASE)
+        token_re = re.compile(r"""(?:\\.|[^\s;|&<>()`'"\\]|'[^']*'|"(?:\\.|[^"\\])*")+|[;|&<>()`]+""")
+        comment_url_re = re.compile(r"(?:https?|ftp)://\S+", re.IGNORECASE)
         download_commands = {cmd for cmd, taints in _SOURCE_PATTERNS.items() if TaintType.NETWORK_DATA in taints}
         kept: list[str] = []
         for node in chain.nodes:
             is_download = node.command.lower() in download_commands
             prev = ""
-            in_comment = False
             for match in token_re.finditer(node.raw):
                 token = match.group(0)
-                if not in_comment and token[0] in ";&<>()`" and token[0] not in {"'", '"'}:
+                if token[0] in ";&<>()`" and token[0] not in {"'", '"'}:
                     kept.append(token)
                     prev = ""
                     continue
-                if not in_comment and token.startswith("#"):
-                    in_comment = True
-                if in_comment:
-                    cleaned = comment_url_re.sub("", token)
-                    if cleaned:
-                        kept.append(cleaned)
-                    continue
+                if token.startswith("#"):
+                    kept.append(comment_url_re.sub("", node.raw[match.start() :]))
+                    break
                 if "=" in token and not token.startswith(("'", '"')):
                     opt, value = token.split("=", 1)
                     allow_opt_schemeless = is_download and opt.lower() in {"--url", "-uri"}
                     if self._is_instructional_url_token(value, allow_schemeless=allow_opt_schemeless):
+                        if not self._is_instructional_url_token(opt, allow_schemeless=False):
+                            kept.append(opt)
                         prev = token
                         continue
                 allow_schemeless = is_download and (
