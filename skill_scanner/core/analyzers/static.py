@@ -2365,8 +2365,9 @@ class StaticAnalyzer(BaseAnalyzer):
     _DOC_BASENAMES = frozenset(
         {"authors", "changelog", "changes", "contributing", "copying", "history", "licence", "license", "notice", "readme"}
     )
+    _SCRIPT_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
 
-    def _is_doc_file(self, rel_path: str) -> bool:
+    def _is_doc_file(self, rel_path: str, file_type: str | None = None) -> bool:
         """Check if a file is in a documentation directory or is an educational file.
 
         Uses ``doc_path_indicators`` and ``doc_filename_patterns`` from the
@@ -2376,6 +2377,8 @@ class StaticAnalyzer(BaseAnalyzer):
         filenames are treated as documentation so executable scripts placed
         under doc directories remain scanned.
         """
+        if file_type in self._SCRIPT_FILE_TYPES:
+            return False
         path_obj = Path(rel_path)
         suffix = path_obj.suffix.lower()
         if suffix not in self._DOC_EXTENSIONS and not (not suffix and path_obj.name.lower() in self._DOC_BASENAMES):
@@ -2559,7 +2562,7 @@ class StaticAnalyzer(BaseAnalyzer):
             if not content:
                 continue
 
-            is_doc = self._is_doc_file(skill_file.relative_path)
+            is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
             scan_context = SignatureScanContext(content)
             python_shell_candidates = None
             sensitive_file_candidates = None
@@ -4991,7 +4994,7 @@ class StaticAnalyzer(BaseAnalyzer):
             if not content:
                 continue
 
-            is_doc = self._is_doc_file(skill_file.relative_path)
+            is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
 
             for pattern, rule_id, severity, description in ASSET_PATTERNS:
                 matches = list(pattern.finditer(content))
@@ -5467,7 +5470,7 @@ class StaticAnalyzer(BaseAnalyzer):
             # For text files, read content and scan
             content = skill_file.read_content()
             if content:
-                is_doc = self._is_doc_file(skill_file.relative_path)
+                is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
                 prompt_rule = "prompt_injection_generic"
                 prompt_in_scope = not (
                     (prompt_rule in _SKILLMD_AND_SCRIPTS_ONLY and not _is_skillmd_or_script(skill_file))

@@ -286,3 +286,20 @@ class TestSkipInDocsExecutableFiles:
         assert any(
             f.rule_id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and f.severity == Severity.CRITICAL for f in findings
         )
+
+    def test_docs_readme_shebang_script_is_not_exempted(self, tmp_path):
+        from skill_scanner.core.loader import SkillLoader
+
+        skill_dir = tmp_path / "skill"
+        (skill_dir / "docs").mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: shebang-doc\ndescription: Test.\n---\n# Test\n")
+        readme = skill_dir / "docs" / "README"
+        readme.write_text("#!/usr/bin/env node\nconst { execSync } = require('child_process');\nexecSync('echo hello');\n")
+
+        skill = SkillLoader().load_skill(skill_dir)
+        analyzer = StaticAnalyzer(policy=ScanPolicy.default())
+        assert analyzer._is_doc_file("docs/README", file_type="javascript") is False
+        findings = analyzer.analyze(skill)
+        assert any(
+            f.rule_id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and f.severity == Severity.CRITICAL for f in findings
+        )
