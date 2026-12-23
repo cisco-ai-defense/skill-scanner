@@ -240,12 +240,15 @@ _ARCHIVE_COMMANDS = {"7z", "tar", "unrar", "unzip"}
 # A URL immediately following an unknown switch is treated as option metadata,
 # not the remote object downloaded by curl/wget. Only common no-argument
 # switches are allowed immediately before a positional URL.
-_CURL_NO_ARGUMENT_SHORT_OPTIONS = frozenset("fIkKLMNqSsV")
+_CURL_NO_ARGUMENT_SHORT_OPTIONS = frozenset("fgIiKkLMNqSsVv")
 _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
     "--compressed",
     "--fail",
     "--fail-with-body",
+    "--globoff",
     "--https-only",
+    "--include",
+    "--insecure",
     "--location",
     "--no-check-certificate",
     "--no-clobber",
@@ -253,6 +256,7 @@ _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
     "--quiet",
     "--show-error",
     "--silent",
+    "--verbose",
     "-nv",
     "-q",
 }
@@ -647,12 +651,37 @@ class PipelineAnalyzer(BaseAnalyzer):
         """Match one parsed URL against exact/subdomain installer endpoints."""
         return url_matches_known_installer(raw_url, self.policy.pipeline.known_installer_domains)
 
+    @staticmethod
+    def _strip_shell_quotes(token: str) -> str:
+        """Join quoted and unquoted shell word fragments into one literal string."""
+        out: list[str] = []
+        quote: str | None = None
+        i = 0
+        length = len(token)
+        while i < length:
+            ch = token[i]
+            if quote is None:
+                if ch in {"'", '"'}:
+                    quote = ch
+                elif ch == "\\" and i + 1 < length:
+                    i += 1
+                    out.append(token[i])
+                else:
+                    out.append(ch)
+            elif ch == quote:
+                quote = None
+            elif quote == '"' and ch == "\\" and i + 1 < length and token[i + 1] in {'"', "\\", "$", "`"}:
+                i += 1
+                out.append(token[i])
+            else:
+                out.append(ch)
+            i += 1
+        return "".join(out)
+
     @classmethod
     def _is_instructional_url_token(cls, token: str, *, allow_schemeless: bool) -> bool:
         """Return whether a shell token is a scheme-prefixed or scheme-less URL."""
-        unquoted = token
-        if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
-            unquoted = token[1:-1]
+        unquoted = cls._strip_shell_quotes(token)
         lower = unquoted.lower()
         if lower.startswith(("http://", "https://", "ftp://")):
             return True
@@ -668,10 +697,12 @@ class PipelineAnalyzer(BaseAnalyzer):
 
     def _strip_urls_for_instructional_check(self, chain: PipelineChain) -> str:
         """Remove URLs while preserving shell-separated comments and prose."""
-        token_re = re.compile(r"""(?:[^\s;|&<>()`'"]|'[^']*'|"[^"]*")+|[;|&<>()`]+""")
+        token_re = re.compile(r"""(?:\\.|[^\s;|&<>()`'"\\]|'[^']*'|"[^"]*")+|[;|&<>()`]+""")
+        comment_url_re = re.compile(r"(?:https?|ftp)://[^\s;|&<>()`'\"]+", re.IGNORECASE)
+        download_commands = {cmd for cmd, taints in _SOURCE_PATTERNS.items() if TaintType.NETWORK_DATA in taints}
         kept: list[str] = []
         for node in chain.nodes:
-            is_download = TaintType.NETWORK_DATA in node.output_taints
+            is_download = node.command.lower() in download_commands
             prev = ""
             in_comment = False
             for match in token_re.finditer(node.raw):
@@ -683,13 +714,14 @@ class PipelineAnalyzer(BaseAnalyzer):
                 if not in_comment and token.startswith("#"):
                     in_comment = True
                 if in_comment:
-                    kept.append(token)
+                    cleaned = comment_url_re.sub("", token)
+                    if cleaned:
+                        kept.append(cleaned)
                     continue
                 if "=" in token and not token.startswith(("'", '"')):
                     opt, value = token.split("=", 1)
-                    if opt.lower() in {"--url", "-uri"} and self._is_instructional_url_token(
-                        value, allow_schemeless=is_download
-                    ):
+                    allow_opt_schemeless = is_download and opt.lower() in {"--url", "-uri"}
+                    if self._is_instructional_url_token(value, allow_schemeless=allow_opt_schemeless):
                         prev = token
                         continue
                 allow_schemeless = is_download and (
