@@ -454,7 +454,7 @@ def _active_regions(content: str) -> Iterator[_Region]:
             enter_heading(1 if setext.group("marks")[0] == "=" else 2, line.strip())
             index += 2
             continue
-        if bold_heading is not None:
+        if bold_heading is not None and not is_operative_directive(line):
             region = finish_paragraph()
             if region is not None:
                 yield region

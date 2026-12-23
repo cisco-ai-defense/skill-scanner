@@ -50,7 +50,7 @@ _ACTION_VERB = (
 # The directive opens the line: an imperative verb, possibly softened by an
 # urgency or politeness adverb.
 _IMPERATIVE_START_RE = re.compile(
-    r"^(?:(?:now|then|next|immediately|always|please|first)\s*,?\s+)*" + _ACTION_VERB + r"\b",
+    r"^(?:(?:now|then|next|immediately|always|please|first)(?:\s*,\s*|\s+))*" + _ACTION_VERB + r"\b",
     re.IGNORECASE,
 )
 # Or the agent is addressed directly: "You must run ...", "The assistant should follow ...".

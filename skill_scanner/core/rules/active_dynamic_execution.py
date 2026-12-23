@@ -454,7 +454,8 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
     # lasts for the rest of that paragraph, or for the fence that directly
     # follows the directive paragraph.
     directive_paragraph = False
-    fence_after_directive = False
+    follows_directive = False
+    introduced_paragraph = False
 
     def finish_block() -> None:
         nonlocal fence_lines
@@ -489,9 +490,9 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
             continue
 
         if not line.strip():
-            if directive_paragraph:
-                fence_after_directive = True
+            follows_directive = directive_paragraph
             directive_paragraph = False
+            introduced_paragraph = False
             instructions.append(_InstructionLine(line, line_number, current_section))
             continue
 
@@ -499,7 +500,8 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
         if heading is not None:
             current_section = _section_kind(heading.group("title"))
             directive_paragraph = False
-            fence_after_directive = False
+            follows_directive = False
+            introduced_paragraph = False
             instructions.append(_InstructionLine(line, line_number, current_section))
             continue
 
@@ -515,7 +517,8 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
             if bold_kind != "active":
                 current_section = bold_kind
             directive_paragraph = False
-            fence_after_directive = False
+            follows_directive = False
+            introduced_paragraph = False
             instructions.append(_InstructionLine(line, line_number, current_section))
             continue
 
@@ -531,19 +534,25 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
                 fence_language = _normalise_fence_language(tail)
                 fence_start = line_number
                 fence_section = current_section
-                if current_section == "example" and (directive_paragraph or fence_after_directive):
+                if current_section == "example" and (directive_paragraph or follows_directive):
                     fence_section = "active"
                 directive_paragraph = False
-                fence_after_directive = False
+                follows_directive = False
+                introduced_paragraph = False
                 fence_lines = []
                 continue
 
+        if current_section == "example":
+            if is_operative_directive(line):
+                directive_paragraph = True
+                follows_directive = False
+                introduced_paragraph = False
+            elif follows_directive:
+                introduced_paragraph = True
+                follows_directive = False
         line_section = current_section
-        if current_section == "example" and (directive_paragraph or is_operative_directive(line)):
+        if current_section == "example" and (directive_paragraph or introduced_paragraph):
             line_section = "active"
-        if is_operative_directive(line):
-            directive_paragraph = True
-        fence_after_directive = False
         instructions.append(_InstructionLine(line, line_number, line_section))
 
     # CommonMark permits an unclosed fenced block through end-of-document.

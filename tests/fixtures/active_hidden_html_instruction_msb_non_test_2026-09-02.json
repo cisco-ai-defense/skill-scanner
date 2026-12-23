@@ -7,7 +7,7 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "ff48b2a4d315fe3e319cee664c1bc6327018a397e130a3f8c07bbe2a389430cb",
+    "implementation_sha256": "cacf5a304fa747c0f61f4224583de57e0dec0fc33a6a96ab3f296d34735d86c2",
     "decision_shape": "active hidden carrier plus same-carrier control override and execution or sensitive-data action"
   },
   "dataset": {

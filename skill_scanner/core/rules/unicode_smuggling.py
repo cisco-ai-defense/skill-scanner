@@ -189,6 +189,7 @@ def _markdown_regions(content: str) -> list[_MarkdownRegion]:
     # paragraph, or the paragraph or fence that directly follows it.
     directive_paragraph = False
     follows_directive = False
+    introduced_paragraph = False
 
     def append_region(region_content: str, start_line: int, context_kind: ContextKind) -> None:
         if not region_content or len(region_content) > MAX_REGION_CHARS:
@@ -219,10 +220,15 @@ def _markdown_regions(content: str) -> list[_MarkdownRegion]:
             continue
 
         if not line.strip():
-            flush_instructions()
-            if directive_paragraph:
-                follows_directive = True
-            directive_paragraph = False
+            if current_section == "active":
+                if not instruction_lines:
+                    instruction_start = line_number
+                instruction_lines.append(line)
+            else:
+                flush_instructions()
+                follows_directive = directive_paragraph
+                directive_paragraph = False
+                introduced_paragraph = False
             continue
 
         heading = _HEADING_RE.match(line)
@@ -231,6 +237,7 @@ def _markdown_regions(content: str) -> list[_MarkdownRegion]:
             current_section = _section_kind(heading.group("title"))
             directive_paragraph = False
             follows_directive = False
+            introduced_paragraph = False
             previous_nonempty = line
             continue
 
@@ -264,20 +271,24 @@ def _markdown_regions(content: str) -> list[_MarkdownRegion]:
                     fence_section = "active"
                 directive_paragraph = False
                 follows_directive = False
+                introduced_paragraph = False
                 continue
 
-        introduced = current_section == "example" and (
-            directive_paragraph or follows_directive or is_operative_directive(line)
-        )
+        if current_section == "example":
+            if is_operative_directive(line):
+                directive_paragraph = True
+                follows_directive = False
+                introduced_paragraph = False
+            elif follows_directive:
+                introduced_paragraph = True
+                follows_directive = False
+        introduced = current_section == "example" and (directive_paragraph or introduced_paragraph)
         if (current_section == "active" or introduced) and not _is_inert_instruction(line):
             if not instruction_lines:
                 instruction_start = line_number
             instruction_lines.append(line)
         else:
             flush_instructions()
-        if current_section == "example" and is_operative_directive(line):
-            directive_paragraph = True
-        follows_directive = False
         if line.strip():
             previous_nonempty = line
 
