@@ -47,8 +47,14 @@ import yaml
 from ..models import Finding, Severity, Skill, SkillFile, ThreatCategory
 from ..scan_policy import ScanPolicy
 from ..shell_semantics import interpreter_reads_stdin_program
-from ..static_analysis.bash_taint_tracker import BashTaintType, analyze_bash_script
-from ..static_analysis.javascript_dataflow import analyze_javascript_dataflow
+from ..static_analysis.bash_taint_tracker import (
+    SHELL_DECOMPRESSORS,
+    BashTaintType,
+    analyze_bash_decoded_execution,
+    analyze_bash_script,
+    shell_decompresses_to_stdout,
+)
+from ..static_analysis.javascript_dataflow import JavascriptDataflowResult, analyze_javascript_package
 from ..static_analysis.url_classifier import classify_url, extract_urls
 from .base import BaseAnalyzer
 from .pipeline_analyzer import url_matches_known_installer
@@ -141,10 +147,14 @@ _EXECUTION_CALLS = frozenset(
     }
 )
 _OBFUSCATION_CALLS = {
+    "base64.a85decode": "base85_decode",
+    "base64.b85decode": "base85_decode",
     "base64.b64decode": "base64_decode",
     "base64.urlsafe_b64decode": "base64_decode",
     "binascii.a2b_base64": "base64_decode",
+    "bz2.decompress": "decompression",
     "codecs.decode": "codec_decode",
+    "compression.zstd.decompress": "decompression",
     "gzip.decompress": "decompression",
     "lzma.decompress": "decompression",
     "marshal.loads": "marshal_decode",
@@ -319,7 +329,9 @@ _PYTHON_FENCE_FLOW_MARKERS = (
     "aiohttp",
     "base64",
     "binascii",
+    "bz2",
     "codecs",
+    "compression",
     "gzip",
     "http.client",
     "httpx",
@@ -334,7 +346,7 @@ _PYTHON_FENCE_FLOW_MARKERS = (
     "urllib3",
     "zlib",
 )
-_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION))
+_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION | SHELL_DECOMPRESSORS))
 
 # The network-to-file-write extractor below is deliberately narrower than the
 # general Python taint tracker.  Its only purpose is to prove one short,
@@ -1764,7 +1776,24 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             selector = node.args[0].value
             if isinstance(selector, (str, int)):
                 receiver_taints = _append_reference_selector(receiver_taints, str(selector))
-        positional_taints = [self._expr_taints(argument) for argument in node.args]
+        subprocess_argv = (
+            node.args[0]
+            if len(node.args) == 1
+            and callee in _EXECUTION_CALLS
+            and callee.startswith("subprocess.")
+            and all(
+                keyword.arg not in {None, "executable", "shell"}
+                or (keyword.arg == "shell" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False)
+                for keyword in node.keywords
+            )
+            else None
+        )
+        argv_taints: list[set[str]] = []
+        if isinstance(subprocess_argv, (ast.List, ast.Tuple)):
+            argv_taints = [self._expr_taints(item) for item in subprocess_argv.elts]
+            positional_taints = [set().union(*argv_taints)]
+        else:
+            positional_taints = [self._expr_taints(argument) for argument in node.args]
         keyword_taints: dict[str, set[str]] = {}
         for keyword in node.keywords:
             if keyword.arg is None:
@@ -1857,6 +1886,16 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         if callee in _EXECUTION_CALLS:
             for value in _literal_fragments(node):
                 argument_taints.update(self._artifact_taints.get(_normalise_path(value), set()))
+            if isinstance(subprocess_argv, (ast.List, ast.Tuple)):
+                code_index = self._interpreter_code_operand(subprocess_argv.elts)
+                if code_index is not None:
+                    code_taints = argv_taints[0] | argv_taints[code_index]
+                    for operand in (subprocess_argv.elts[0], subprocess_argv.elts[code_index]):
+                        for value in _literal_fragments(operand):
+                            code_taints.update(self._artifact_taints.get(_normalise_path(value), set()))
+                    if "obfuscation" not in code_taints:
+                        # Later argv elements are input to the script rather than code operands.
+                        argument_taints.discard("obfuscation")
             dynamic = bool(argument_taints) or any(not _is_literal_expr(arg) for arg in node.args)
             executable = callee.rsplit(".", 1)[-1]
             self.signals.executions.append(
@@ -1969,6 +2008,19 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if transport in {"httpx.ASGITransport", "httpx.MockTransport", "httpx.WSGITransport"}:
                 return True
         return False
+
+    def _interpreter_code_operand(self, argv: list[ast.expr]) -> int | None:
+        """Identify direct shell or Python invocations with an explicit script operand."""
+        if len(argv) < 2 or any(isinstance(item, ast.Starred) for item in argv):
+            return None
+        executable = PurePosixPath(self._resolved_string(argv[0]) or "").name
+        python = re.fullmatch(r"python(?:3(?:\.\d+)?)?", executable) is not None
+        if not python and executable not in {"bash", "sh", "zsh"}:
+            return None
+        mode = self._resolved_string(argv[1])
+        if mode == "-c" or (python and mode == "-m") or mode == "--":
+            return 2 if len(argv) > 2 else None
+        return 1 if mode is not None and not mode.startswith("-") else None
 
     def _resolved_string(self, node: ast.AST | None) -> str | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -2338,6 +2390,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         declared_domains = _declared_service_domains(skill)
         declared_provider_labels = _declared_provider_labels(skill)
         signals: dict[str, _FileSignals] = {}
+        javascript_sources: dict[str, str] = {}
 
         for skill_file in skill.files:
             path = _normalise_path(skill_file.relative_path)
@@ -2356,7 +2409,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 elif skill_file.file_type == "bash":
                     self._extract_shell(content, file_signals, known_paths, declared_domains)
                 elif skill_file.file_type in {"javascript", "typescript"}:
-                    self._extract_javascript(content, file_signals, declared_domains)
+                    javascript_sources[path] = content
                 elif PurePosixPath(path).suffix.lower() in _CONFIG_SUFFIXES:
                     file_signals.config_parsed, file_signals.config_urls = _parse_config_urls(content, path)
                     if file_signals.config_urls:
@@ -2366,6 +2419,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             _url_fact(url, path) for url in extract_urls(content[:1_000_000])[:_MAX_CONFIG_URL_FACTS]
                         )
             signals[path] = file_signals
+        for path, result in analyze_javascript_package(javascript_sources).items():
+            self._extract_javascript(result, signals[path], declared_domains)
         return signals
 
     def _fenced_code_findings(self, skill: Skill) -> list[Finding]:
@@ -2438,7 +2493,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     execution = True
                 elif "/" in command.raw_executable and executable not in _SHELL_READERS | _SHELL_NETWORK:
                     direct_path_execution = True
-                if executable in _SHELL_OBFUSCATION and _is_shell_decode(command):
+                if _is_shell_decode(command) or shell_decompresses_to_stdout(executable, arguments):
                     obfuscation = True
                 if executable in {"env", "printenv"}:
                     sensitive = True
@@ -2446,7 +2501,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     _is_sensitive_path(argument) for argument in arguments
                 ):
                     sensitive = True
-        return (network and (execution or direct_path_execution or sensitive)) or (obfuscation and execution)
+        return (network and (execution or direct_path_execution or sensitive)) or (
+            obfuscation and (execution or direct_path_execution)
+        )
 
     @classmethod
     def _extract_fenced_code(cls, skill: Skill) -> list[_FencedCodeBlock]:
@@ -2616,7 +2673,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
 
     @staticmethod
     def _extract_javascript(
-        content: str,
+        result: JavascriptDataflowResult,
         signals: _FileSignals,
         declared_domains: set[str] | None = None,
     ) -> None:
@@ -2627,7 +2684,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
         fail-open coverage.
         """
 
-        result = analyze_javascript_dataflow(content)
         if not result.complete:
             return
 
@@ -2688,9 +2744,11 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 source_class=flow.source_class,
                 sink_class=flow.sink_class,
                 transforms=flow.transforms,
-                source_path=signals.path,
+                source_path=flow.source_modules[0] if flow.source_modules else signals.path,
                 sink_path=signals.path,
                 line=flow.line,
+                cross_file=bool(flow.source_modules),
+                via_paths=flow.source_modules[1:],
             )
             for flow in result.flows
         )
@@ -2970,6 +3028,12 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             line_number,
                         )
                     )
+
+        for flow in analyze_bash_decoded_execution(content):
+            signals.obfuscations.setdefault("shell_decode", flow.decode_line)
+            signals.flows.append(
+                _Flow("obfuscation", "code_execution", ("decode",), signals.path, signals.path, flow.sink_line)
+            )
 
         # Reuse the existing variable-aware shell tracker for explicit flows,
         # discarding its raw source/sink snippets at this boundary.

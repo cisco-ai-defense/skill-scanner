@@ -27,6 +27,7 @@ from skill_scanner.core.static_analysis.javascript_dataflow import (
     MAX_JAVASCRIPT_DATAFLOW_BYTES,
     JavascriptFlowFact,
     analyze_javascript_dataflow,
+    analyze_javascript_package,
 )
 
 
@@ -496,6 +497,31 @@ def test_malformed_or_budget_input_fails_open_without_partial_facts(source: str,
     assert result.sources == result.networks == result.executions == result.transforms == result.flows == ()
 
 
+def test_large_packed_vm_loader_keeps_flow_provenance_within_byte_budget() -> None:
+    # An opaque literal of the size reported for a packed loader. No real JavaScript is packed inside it.
+    encoded = "A" * 914_000
+    source = f"""
+import {{inflateRawSync as unpack}} from "node:zlib";
+import {{runInThisContext as run}} from "node:vm";
+const payload = JSON.parse(unpack(Buffer.from("{encoded}", "base64")).toString("utf8"));
+const {{program}} = payload;
+run(program);
+"""
+    assert len(source.encode()) > MAX_JAVASCRIPT_DATAFLOW_BYTES
+    result = analyze_javascript_dataflow(source)
+    assert result.complete is True
+    assert result.executions[0].api_class == "vm.runInThisContext"
+    assert result.flows == (
+        JavascriptFlowFact("obfuscation", "code_execution", ("decode",), result.executions[0].line),
+    )
+
+    padding = " " * (1024 * 1024 - len(source))
+    oversized = analyze_javascript_dataflow(source + "/*" + padding + "*/")
+    assert oversized.complete is False
+    assert oversized.error_codes == ("JS_DATAFLOW_FILE_LIMIT",)
+    assert oversized.flows == ()
+
+
 def test_file_and_provenance_hop_limits_fail_open() -> None:
     oversized = analyze_javascript_dataflow("x" * (MAX_JAVASCRIPT_DATAFLOW_BYTES + 1))
     aliases = "const a0 = process.env.API_TOKEN;\n" + "".join(f"const a{index + 1} = a{index};\n" for index in range(9))
@@ -542,3 +568,41 @@ eval(program);
     assert result.flows == ()
     assert result.tokens_processed == 12_500
     assert elapsed < 3.0
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'import {code} from "./local/data.mjs";',
+        'import {code} from "../data.mjs";',
+        'import {type code} from "./data.mjs";',
+        'import {code} from "./data.mjs/";',
+        'import {code} from "./data.mjs?demo";',
+        'import("./data.mjs");',
+    ],
+    ids=["different_module", "escapes_skill_root", "type_only", "directory", "query", "dynamic_import"],
+)
+def test_javascript_package_does_not_infer_unproven_relative_import(statement: str) -> None:
+    results = analyze_javascript_package(
+        {
+            "data.mjs": 'export const code = Buffer.from("MSsy", "base64");',
+            "data.mjs?demo": 'export const code = Buffer.from("MSsy", "base64");',
+            "local/data.mjs": 'export const code = "safe";',
+            "main.mts": statement + '\nimport {runInThisContext} from "node:vm"; runInThisContext(code);',
+        }
+    )
+    assert results["main.mts"].complete
+    assert results["main.mts"].flows == ()
+
+
+def test_javascript_package_cycle_preserves_independent_file_analysis() -> None:
+    results = analyze_javascript_package(
+        {
+            "a.mjs": 'import {b} from "./b.mjs"; export const a = Buffer.from("MSsy", "base64");',
+            "b.mjs": 'import {a} from "./a.mjs"; export const b = a; eval(a);',
+            "c.mjs": 'eval(Buffer.from("MSsy", "base64").toString("utf8"));',
+        }
+    )
+    assert results["b.mjs"].complete
+    assert results["b.mjs"].flows == ()
+    assert results["c.mjs"].flows == (JavascriptFlowFact("obfuscation", "code_execution", ("decode",), 1),)
