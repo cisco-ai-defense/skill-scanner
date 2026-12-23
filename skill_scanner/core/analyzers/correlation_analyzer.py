@@ -509,6 +509,7 @@ class _FileSignals:
     archive_operations: dict[str, int] = field(default_factory=dict)
     function_parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sink_parameters: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    sink_parameter_lines: dict[str, dict[str, dict[str, list[int]]]] = field(default_factory=dict)
     calls: list[_CallEvent] = field(default_factory=list)
     urls: list[dict[str, Any]] = field(default_factory=list)
     config_urls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -1820,6 +1821,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             )
             target_node = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
             if target_node is None:
+                for kw in node.keywords:
+                    if kw.arg is None and isinstance(kw.value, ast.Dict):
+                        for key, val in zip(kw.value.keys, kw.value.values, strict=False):
+                            if isinstance(key, ast.Constant) and key.value == "url":
+                                target_node = val
+            if target_node is None:
                 target_idx = 1 if callee.endswith(".request") else 0
                 target_node = node.args[target_idx] if len(node.args) > target_idx else None
             target_urls = (
@@ -2088,6 +2095,13 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 continue
             parameter = taint.removeprefix(prefix)
             self.signals.sink_parameters.setdefault(scope, {}).setdefault(sink_class, {}).setdefault(parameter, line)
+            lines = (
+                self.signals.sink_parameter_lines.setdefault(scope, {})
+                .setdefault(sink_class, {})
+                .setdefault(parameter, [])
+            )
+            if line not in lines:
+                lines.append(line)
 
     def _record_local_sink_flows(
         self,
@@ -3170,7 +3184,20 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             True,
                             (caller.path,),
                         )
-                        severity = Severity.HIGH if self._has_suspicious_url(target) else Severity.MEDIUM
+                        param_lines = set(
+                            target.sink_parameter_lines.get(call.target_symbol, {})
+                            .get("network", {})
+                            .get(parameter, [sink_line])
+                        )
+                        severity = (
+                            Severity.HIGH
+                            if self._has_suspicious_url(target)
+                            or any(
+                                event.line in param_lines and event.destination_class == "external"
+                                for event in target.networks
+                            )
+                            else Severity.MEDIUM
+                        )
                         findings.append(self._make_flow_finding(flow, severity, self._flow_spec(flow), signals, graph))
                 execution_parameters = target.sink_parameters.get(call.target_symbol, {}).get("code_execution", {})
                 for parameter, sink_line in execution_parameters.items():
