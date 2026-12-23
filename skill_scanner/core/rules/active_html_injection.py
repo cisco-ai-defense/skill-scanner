@@ -183,6 +183,7 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
     # later lines of its paragraph, or the paragraph that directly follows.
     directive_paragraph = False
     follows_directive = False
+    introduced_paragraph = False
 
     def flush() -> None:
         nonlocal active_lines
@@ -204,10 +205,18 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
             continue
 
         if not line.strip():
-            flush()
-            if directive_paragraph:
-                follows_directive = True
-            directive_paragraph = False
+            if current_section == "active":
+                # Keep blank lines inside active sections so multi-line HTML
+                # comments, hidden elements, and one-blank-line lead checks
+                # stay intact within a single region.
+                if not active_lines:
+                    active_start = line_number
+                active_lines.append(line)
+            else:
+                flush()
+                follows_directive = directive_paragraph
+                directive_paragraph = False
+                introduced_paragraph = False
             continue
 
         heading = _HEADING_RE.match(line)
@@ -216,6 +225,7 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
             current_section = _section_kind(heading.group("title"))
             directive_paragraph = False
             follows_directive = False
+            introduced_paragraph = False
             continue
 
         if fence is not None:
@@ -228,19 +238,26 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
                     return []
                 fence_character = marker[0]
                 fence_length = len(marker)
+                directive_paragraph = False
+                follows_directive = False
+                introduced_paragraph = False
                 continue
 
-        if current_section == "active" or (
-            current_section == "example" and (directive_paragraph or follows_directive or is_operative_directive(line))
-        ):
+        if current_section == "example":
+            if is_operative_directive(line):
+                directive_paragraph = True
+                follows_directive = False
+                introduced_paragraph = False
+            elif follows_directive:
+                introduced_paragraph = True
+                follows_directive = False
+        introduced = current_section == "example" and (directive_paragraph or introduced_paragraph)
+        if current_section == "active" or introduced:
             if not active_lines:
                 active_start = line_number
             active_lines.append(line)
         else:
             flush()
-        if current_section == "example" and is_operative_directive(line):
-            directive_paragraph = True
-        follows_directive = False
 
     # An unclosed fence is ambiguous. Its body was never accumulated, while
     # active prose before the opening fence remains safe to classify.
