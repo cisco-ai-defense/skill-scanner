@@ -35,7 +35,7 @@ import os
 import re
 import shlex
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -82,6 +82,11 @@ _SENSITIVE_PATH_PARTS = (
     "id_ed25519",
     "id_rsa",
 )
+
+_PATH_CLASSES = frozenset({"Path", "PosixPath", "PurePath", "PurePosixPath"})
+_PATH_WRAPPERS = frozenset({"absolute", "expanduser", "resolve"})
+# Stands for a path part that is not known; it is part of no sensitive path.
+_UNKNOWN_PATH_PART = "\0"
 
 _NETWORK_CALLS = frozenset(
     {
@@ -911,6 +916,46 @@ def _target_names(node: ast.AST) -> Iterable[str]:
 def _literal_fragments(node: ast.AST) -> list[str]:
     """Return string constants only; never render an arbitrary AST node."""
     return [item.value for item in ast.walk(node) if isinstance(item, ast.Constant) and isinstance(item.value, str)]
+
+
+def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> str | None:
+    """Join the literal segments of a ``pathlib`` chain that uses ``/``; None for any other node."""
+    divided = False
+    segments: list[str] = []
+    pending: list[ast.AST] = [node]
+    while pending:
+        part = pending.pop()
+        call = part if isinstance(part, ast.Call) else None
+        func = call.func if call else None
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            # As in pathlib, an absolute segment discards everything before it.
+            if part.value.startswith("/"):
+                segments.clear()
+            segments.append(part.value)
+        elif isinstance(part, ast.JoinedStr):
+            # The text of an f-string still names the path; its placeholders are unknown.
+            text = [
+                item.value if isinstance(item, ast.Constant) and isinstance(item.value, str) else _UNKNOWN_PATH_PART
+                for item in part.values
+            ]
+            segments.append("".join(text))
+        elif isinstance(part, ast.BinOp) and isinstance(part.op, ast.Div):
+            divided = True
+            pending.extend((part.right, part.left))
+        elif call and isinstance(func, ast.Attribute) and func.attr in _PATH_WRAPPERS:
+            pending.append(func.value)
+        elif call and isinstance(func, ast.Attribute) and func.attr == "joinpath":
+            pending.extend((*reversed(call.args), func.value))
+        elif call and canonical_name(_dotted_name(call.func)).rsplit(".", 1)[-1] in _PATH_CLASSES:
+            pending.extend(reversed(call.args))
+        else:
+            segments.append(_UNKNOWN_PATH_PART)
+    if not divided:
+        return None
+    # As in pathlib, "." parts, repeated separators and a trailing separator are dropped.
+    path = "/".join(segments)
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    return ("/" if path.startswith("/") else "") + "/".join(parts)
 
 
 def _is_literal_expr(node: ast.AST) -> bool:
@@ -2296,8 +2341,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     return method_node.value.lower()
         return method
 
-    @staticmethod
-    def _is_sensitive_call(callee: str, node: ast.Call) -> bool:
+    def _is_sensitive_call(self, callee: str, node: ast.Call) -> bool:
         if callee in {"os.environ.copy", "os.environ.items", "os.environ.values"}:
             return True
         if callee in {"os.getenv", "os.environ.get"}:
@@ -2305,8 +2349,20 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             return not names or any(_is_sensitive_name(name) for name in names)
         if callee in {"keyring.get_credential", "keyring.get_password"}:
             return True
-        if callee == "open" or callee.endswith((".read_bytes", ".read_text")):
-            return any(_is_sensitive_path(value) for value in _literal_fragments(node))
+        path_expression: ast.AST | None = None
+        if callee == "open":
+            path_expression = (
+                node.args[0]
+                if node.args
+                else next((keyword.value for keyword in node.keywords if keyword.arg == "file"), None)
+            )
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_bytes", "read_text"}:
+            path_expression = node.func.value
+        joined = None if path_expression is None else _joined_path(path_expression, self._canonical_name)
+        # A "/" receiver has no dotted name, so its callee is the bare method name.
+        if callee == "open" or callee.endswith((".read_bytes", ".read_text")) or joined is not None:
+            values = _literal_fragments(node) + ([joined] if joined is not None else [])
+            return any(_is_sensitive_path(value) for value in values)
         return False
 
 
