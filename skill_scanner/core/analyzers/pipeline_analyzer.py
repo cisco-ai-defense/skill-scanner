@@ -1163,8 +1163,13 @@ class PipelineAnalyzer(BaseAnalyzer):
                     if option in {"-u", "-g", "-h", "-p", "-C", "-T"} and index < len(tokens):
                         index += 1
             elif wrapper in {"command", "nice", "time"}:
+                options_start = index
                 while index < len(tokens) and tokens[index].startswith("-"):
                     index += 1
+                options = tokens[options_start:index]
+                if wrapper == "command" and any(set(option[1:]) & {"v", "V"} for option in options):
+                    # ``command -v name`` reports where name is found and runs nothing.
+                    return wrapper, tokens[options_start:], privilege_change
 
         if index >= len(tokens):
             return "", [], privilege_change
