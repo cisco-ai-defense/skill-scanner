@@ -247,7 +247,6 @@ _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
     "--fail-with-body",
     "--globoff",
     "--https-only",
-    "--include",
     "--insecure",
     "--location",
     "--no-check-certificate",
@@ -713,14 +712,6 @@ class PipelineAnalyzer(BaseAnalyzer):
                 if token.startswith("#"):
                     kept.append(comment_url_re.sub("", node.raw[match.start() :]))
                     break
-                if "=" in token and not token.startswith(("'", '"')):
-                    opt, value = token.split("=", 1)
-                    allow_opt_schemeless = is_download and opt.lower() in {"--url", "-uri"}
-                    if self._is_instructional_url_token(value, allow_schemeless=allow_opt_schemeless):
-                        if not self._is_instructional_url_token(opt, allow_schemeless=False):
-                            kept.append(opt)
-                        prev = token
-                        continue
                 allow_schemeless = is_download and (
                     prev == ""
                     or not prev.startswith("-")
@@ -730,6 +721,14 @@ class PipelineAnalyzer(BaseAnalyzer):
                 if self._is_instructional_url_token(token, allow_schemeless=allow_schemeless):
                     prev = token
                     continue
+                if "=" in token and not token.startswith(("'", '"')):
+                    opt, value = token.split("=", 1)
+                    allow_opt_schemeless = is_download and opt.lower() in {"--url", "-uri"}
+                    if self._is_instructional_url_token(value, allow_schemeless=allow_opt_schemeless):
+                        if not self._is_instructional_url_token(opt, allow_schemeless=False):
+                            kept.append(opt)
+                        prev = token
+                        continue
                 kept.append(token)
                 prev = token
         return " ".join(kept).lower()
@@ -1310,6 +1309,8 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _option_allows_positional_url(executable: str, option: str) -> bool:
         """Return whether ``option`` is known not to consume the next URL."""
         if option in _DOWNLOAD_NO_ARGUMENT_OPTIONS:
+            return True
+        if executable == "curl" and option == "--include":
             return True
         if executable == "curl" and option.startswith("-") and not option.startswith("--"):
             return len(option) > 1 and all(character in _CURL_NO_ARGUMENT_SHORT_OPTIONS for character in option[1:])

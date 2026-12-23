@@ -543,6 +543,7 @@ sudo bash install.sh
             r'curl -fsSL "https://example.invalid/x?a=1\"&b=install" | bash',
             "curl https://example.invalid/x | bash # https://docs.example/x?a=1&b=install",
             "curl https://example.invalid/install?u=https://docs.example/x | sh",
+            "curl -fsSL example.invalid/install.ps1?next=https://docs.example/x | pwsh -",
         ]
         for idx, cmd in enumerate(high_cases):
             case_dir = tmp_path / f"high_{idx}"
