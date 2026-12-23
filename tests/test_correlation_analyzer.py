@@ -1957,6 +1957,9 @@ def test_credential_sent_elsewhere_or_as_payload_is_still_flagged(tmp_path: Path
         "(P('/home/user', '.aws') / 'credentials').read_text()",
         "(Path.home() / '.aws/' / 'credentials').read_text()",
         "(Path.home() / '.aws').joinpath('credentials').read_text()",
+        "(Path.home() / '.aws' / '.' / 'credentials').read_text()",
+        "(Path.home() / '.aws' / '.' / 'credentials').read_bytes()",
+        "open(Path.home() / '.aws' / './credentials').read()",
     ],
 )
 def test_sensitive_path_built_with_division_operator_is_a_credential_source(
@@ -1998,6 +2001,7 @@ def test_sensitive_path_built_with_division_operator_is_a_credential_source(
         "(Path.home() / '.aws' / f'{profile}/credentials').read_text()",
         "(Path.home() / '.aws' / name / 'credentials').read_text()",
         "(Path.home() / '.ssh' / '').read_text()",
+        "(Path.home() / '.ssh' / '.').read_text()",
     ],
 )
 def test_harmless_division_path_is_not_a_credential_source(tmp_path: Path, read_expression: str) -> None:

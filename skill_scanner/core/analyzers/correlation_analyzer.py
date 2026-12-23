@@ -950,8 +950,12 @@ def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> str | N
             pending.extend(reversed(call.args))
         else:
             segments.append(_UNKNOWN_PATH_PART)
-    # As in pathlib, repeated separators count as one and a trailing one is dropped.
-    return re.sub("/{2,}", "/", "/".join(segments)).rstrip("/") if divided else None
+    if not divided:
+        return None
+    # As in pathlib, "." parts, repeated separators and a trailing separator are dropped.
+    path = "/".join(segments)
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    return ("/" if path.startswith("/") else "") + "/".join(parts)
 
 
 def _is_literal_expr(node: ast.AST) -> bool:
