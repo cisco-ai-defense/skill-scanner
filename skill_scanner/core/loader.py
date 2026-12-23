@@ -101,16 +101,34 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
 
 
-def _is_skippable_git_path(rel_parts: tuple[str, ...]) -> bool:
+_GIT_DIR_MARKERS = ("HEAD", "config", "objects", "refs")
+
+
+def _is_git_dir_root(path: Path) -> bool:
+    """Return True when ``path`` looks like a Git directory root."""
+    return any((path / marker).exists() for marker in _GIT_DIR_MARKERS)
+
+
+def _is_skippable_git_path(rel_parts: tuple[str, ...], skill_root: Path | None = None) -> bool:
     """Skip internal .git metadata while keeping executable hooks and config."""
     parents = rel_parts[:-1]
     if ".git" not in parents:
         return False
     git_idx = max(i for i, part in enumerate(parents) if part == ".git")
+    base = skill_root.joinpath(*rel_parts[: git_idx + 1]) if skill_root is not None else None
     inside = rel_parts[git_idx + 1 :]
     while len(inside) >= 3 and inside[0] in {"modules", "worktrees"}:
-        # Unwrap submodule (.git/modules/<sub>/...) and worktree (.git/worktrees/<id>/...) dirs.
-        inside = inside[2:]
+        # Worktree ids are single components; submodule names can span multiple
+        # components (e.g. group/hooks), so prefer the actual gitdir root.
+        unwrap = 2
+        if inside[0] == "modules" and base is not None:
+            for depth in range(2, len(inside)):
+                if _is_git_dir_root(base.joinpath(*inside[:depth])):
+                    unwrap = depth
+                    break
+        if base is not None:
+            base = base.joinpath(*inside[:unwrap])
+        inside = inside[unwrap:]
     if inside in {("config",), ("config.worktree",)}:
         return False
     if len(inside) >= 2 and inside[0] == "hooks" and not inside[-1].endswith(".sample"):
@@ -655,7 +673,7 @@ class SkillLoader:
             # Important: Skills may live under hidden parent directories like `.claude/skills/`.
             # We only examine `.git` segments *inside* the skill package, not its parents.
             rel_parts = path.relative_to(skill_directory).parts
-            if _is_skippable_git_path(rel_parts):
+            if _is_skippable_git_path(rel_parts, skill_root=skill_directory):
                 continue
 
             relative_path = str(resolved.relative_to(skill_root))

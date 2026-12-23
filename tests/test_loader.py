@@ -544,6 +544,17 @@ class TestUnrecognizedExtensionScriptClassification:
         )
         (skill_dir / ".git" / "modules" / "sub" / "config").write_text("[core]\n\tfsmonitor = true\n", encoding="utf-8")
         (skill_dir / ".git" / "modules" / "sub" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (skill_dir / ".git" / "modules" / "group" / "hooks" / "objects" / "ab").mkdir(parents=True)
+        (skill_dir / ".git" / "modules" / "group" / "hooks" / "hooks").mkdir(parents=True)
+        (skill_dir / ".git" / "modules" / "group" / "hooks" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
+        (skill_dir / ".git" / "modules" / "group" / "hooks" / "objects" / "ab" / "deadbeef").write_bytes(
+            b"\x78\x9c\x00\x01"
+        )
+        (skill_dir / ".git" / "modules" / "group" / "hooks" / "hooks" / "post-checkout").write_text(
+            "#!/bin/sh\necho nested hook\n", encoding="utf-8"
+        )
         (skill_dir / ".git" / "worktrees" / "wt1").mkdir(parents=True)
         (skill_dir / ".git" / "worktrees" / "wt1" / "config.worktree").write_text(
             "[core]\n\thooksPath = /tmp/wt\n", encoding="utf-8"
@@ -561,6 +572,9 @@ class TestUnrecognizedExtensionScriptClassification:
         assert ".git/modules/sub/config" in discovered
         assert ".git/worktrees/wt1/config.worktree" in discovered
         assert ".git/modules/sub/HEAD" not in discovered
+        assert ".git/modules/group/hooks/HEAD" not in discovered
+        assert ".git/modules/group/hooks/objects/ab/deadbeef" not in discovered
+        assert ".git/modules/group/hooks/hooks/post-checkout" in discovered
         assert ".git/hooks/pre-commit.sample" not in discovered
         assert ".git/HEAD" not in discovered
         assert ".git/objects/ab/deadbeef" not in discovered
