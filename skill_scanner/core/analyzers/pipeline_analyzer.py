@@ -552,8 +552,10 @@ class PipelineAnalyzer(BaseAnalyzer):
             if not tokens:
                 continue
 
-            cmd = self._normalize_command(tokens[0])
-            args = tokens[1:]
+            cmd, args, _ = self._unwrap_command(tokens)
+            if not cmd:
+                # A wrapper with nothing to run, such as a bare ``env``.
+                cmd, args = self._normalize_command(tokens[0]), tokens[1:]
 
             node = CommandNode(raw=part, command=cmd, arguments=args)
 
