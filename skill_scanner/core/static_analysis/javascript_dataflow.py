@@ -41,6 +41,7 @@ from .javascript_tokens import JavascriptToken, tokenize_javascript
 from .url_classifier import classify_url
 
 MAX_JAVASCRIPT_DATAFLOW_BYTES = 512 * 1024
+_MAX_PACKED_VM_FILE_BYTES = 1024 * 1024
 MAX_JAVASCRIPT_DATAFLOW_TOKENS = 16_384
 MAX_JAVASCRIPT_DATAFLOW_DEPTH = 64
 MAX_JAVASCRIPT_DATAFLOW_SCOPES = 1_024
@@ -118,6 +119,8 @@ _SENSITIVE_PATH_PARTS = (
 )
 _CHILD_PROCESS_MODULES = frozenset({"child_process", "node:child_process"})
 _CHILD_PROCESS_METHODS = frozenset({"exec", "execFile", "execFileSync", "execSync", "spawn", "spawnSync"})
+_VM_METHODS = frozenset({"runInContext", "runInNewContext", "runInThisContext"})
+_ZLIB_UNPACK_METHODS = frozenset({"brotliDecompressSync", "gunzipSync", "inflateRawSync", "inflateSync", "unzipSync"})
 _FS_MODULES = frozenset({"fs", "node:fs"})
 _FS_PROMISE_MODULES = frozenset({"fs/promises", "node:fs/promises"})
 _FS_READ_METHODS = frozenset({"readFile", "readFileSync"})
@@ -679,6 +682,18 @@ class _JavascriptDataflowExtractor:
                 if body is not None:
                     index = body + 1
                     continue
+            if token.value == "{" and token.kind == "punctuation" and index:
+                previous = index - 1
+                if self.tokens[previous].value == ")" and previous in self.pairs:
+                    previous = self.pairs[previous] - 1
+                # Walk statements in these blocks instead of parsing them as object literals.
+                if (
+                    previous >= 0
+                    and self.tokens[previous].kind == "identifier"
+                    and self.tokens[previous].value in {"if", "try", "else", "finally"}
+                ):
+                    index += 1
+                    continue
             if token.kind == "identifier" or token.value in {"(", "[", "{"}:
                 _value, following = self._parse_atom(index, count, self.scope_at[index], 0)
                 if following > index:
@@ -1013,6 +1028,13 @@ class _JavascriptDataflowExtractor:
             consumed = args[0] if args else _Value()
             self._record_execution("eval" if "builtin_eval" in identities else "Function", line, consumed)
             return _Value()
+        vm_methods = sorted(identity.removeprefix("vm:") for identity in identities if identity.startswith("vm:"))
+        if vm_methods:
+            self._record_execution(f"vm.{vm_methods[0]}", line, args[0] if args else _Value())
+            return _Value()
+        if args and ("zlib_unpack" in identities or ("json_parse" in identities and len(args) == 1)):
+            # Parsed or unpacked bytes retain their origin, not the input literal or API identity.
+            return _Value(origins=args[0].origins)
         child_methods = sorted(
             identity.removeprefix("child_process:") for identity in identities if identity.startswith("child_process:")
         )
@@ -1212,6 +1234,10 @@ class _JavascriptDataflowExtractor:
                 identities.add("builtin_buffer")
             elif identity == "child_process_namespace" and name in _CHILD_PROCESS_METHODS:
                 identities.add(f"child_process:{name}")
+            elif identity == "vm_namespace" and name in _VM_METHODS:
+                identities.add(f"vm:{name}")
+            elif identity == "zlib_namespace" and name in _ZLIB_UNPACK_METHODS:
+                identities.add("zlib_unpack")
             elif identity in {"fs_namespace", "fs_promises_namespace"} and name in _FS_READ_METHODS:
                 prefix = "fs_promises" if identity == "fs_promises_namespace" else "fs"
                 identities.add(f"{prefix}:read")
@@ -1227,8 +1253,8 @@ class _JavascriptDataflowExtractor:
                 identities.add("network:undici.request")
             elif identity == "navigator" and name == "sendBeacon":
                 identities.add("network:navigator.sendBeacon")
-            elif identity == "json_namespace" and name == "stringify":
-                identities.add("json_stringify")
+            elif identity == "json_namespace" and name in {"parse", "stringify"}:
+                identities.add(f"json_{name}")
             elif identity == "path_namespace" and name in {"join", "resolve"}:
                 identities.add("value_preserving")
             elif identity == "network_response" and name in _RESPONSE_METHODS:
@@ -1271,6 +1297,10 @@ class _JavascriptDataflowExtractor:
     def _module_value(self, module: str) -> _Value:
         if module in _CHILD_PROCESS_MODULES:
             return _Value(identities=frozenset({"child_process_namespace"}))
+        if module in {"vm", "node:vm"}:
+            return _Value(identities=frozenset({"vm_namespace"}))
+        if module in {"zlib", "node:zlib"}:
+            return _Value(identities=frozenset({"zlib_namespace"}))
         if module in _FS_MODULES:
             return _Value(identities=frozenset({"fs_namespace"}))
         if module in _FS_PROMISE_MODULES:
@@ -1458,7 +1488,13 @@ def analyze_javascript_dataflow(source: str) -> JavascriptDataflowResult:
     """
 
     encoded_size = len(source.encode("utf-8", errors="ignore"))
-    if encoded_size > MAX_JAVASCRIPT_DATAFLOW_BYTES:
+    # Packed loaders can have a large string but few tokens. Raise only the byte
+    # cap for likely packed VM loaders; token and complexity caps still apply.
+    if encoded_size > MAX_JAVASCRIPT_DATAFLOW_BYTES and (
+        encoded_size > _MAX_PACKED_VM_FILE_BYTES
+        or not any(method in source for method in _VM_METHODS)
+        or not any(method in source for method in _ZLIB_UNPACK_METHODS)
+    ):
         return JavascriptDataflowResult(
             complete=False,
             error_codes=("JS_DATAFLOW_FILE_LIMIT",),

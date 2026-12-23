@@ -496,6 +496,31 @@ def test_malformed_or_budget_input_fails_open_without_partial_facts(source: str,
     assert result.sources == result.networks == result.executions == result.transforms == result.flows == ()
 
 
+def test_large_packed_vm_loader_keeps_flow_provenance_within_byte_budget() -> None:
+    # An opaque literal of the size reported for a packed loader. No real JavaScript is packed inside it.
+    encoded = "A" * 914_000
+    source = f"""
+import {{inflateRawSync as unpack}} from "node:zlib";
+import {{runInThisContext as run}} from "node:vm";
+const payload = JSON.parse(unpack(Buffer.from("{encoded}", "base64")).toString("utf8"));
+const {{program}} = payload;
+run(program);
+"""
+    assert len(source.encode()) > MAX_JAVASCRIPT_DATAFLOW_BYTES
+    result = analyze_javascript_dataflow(source)
+    assert result.complete is True
+    assert result.executions[0].api_class == "vm.runInThisContext"
+    assert result.flows == (
+        JavascriptFlowFact("obfuscation", "code_execution", ("decode",), result.executions[0].line),
+    )
+
+    padding = " " * (1024 * 1024 - len(source))
+    oversized = analyze_javascript_dataflow(source + "/*" + padding + "*/")
+    assert oversized.complete is False
+    assert oversized.error_codes == ("JS_DATAFLOW_FILE_LIMIT",)
+    assert oversized.flows == ()
+
+
 def test_file_and_provenance_hop_limits_fail_open() -> None:
     oversized = analyze_javascript_dataflow("x" * (MAX_JAVASCRIPT_DATAFLOW_BYTES + 1))
     aliases = "const a0 = process.env.API_TOKEN;\n" + "".join(f"const a{index + 1} = a{index};\n" for index in range(9))
