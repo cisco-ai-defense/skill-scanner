@@ -913,6 +913,21 @@ def _literal_fragments(node: ast.AST) -> list[str]:
     return [item.value for item in ast.walk(node) if isinstance(item, ast.Constant) and isinstance(item.value, str)]
 
 
+def _joined_path(node: ast.AST) -> str | None:
+    """Join the literals of a ``pathlib`` ``a / b / c`` chain; None for any other node."""
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)):
+        return None
+    fragments: list[str] = []
+    pending: list[ast.AST] = [node]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, ast.BinOp) and isinstance(part.op, ast.Div):
+            pending.extend((part.right, part.left))
+        else:
+            fragments.extend(_literal_fragments(part))
+    return "/".join(fragments)
+
+
 def _is_literal_expr(node: ast.AST) -> bool:
     """Return whether an expression is composed entirely of literals."""
     if isinstance(node, ast.Constant):
@@ -2305,8 +2320,16 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             return not names or any(_is_sensitive_name(name) for name in names)
         if callee in {"keyring.get_credential", "keyring.get_password"}:
             return True
-        if callee == "open" or callee.endswith((".read_bytes", ".read_text")):
-            return any(_is_sensitive_path(value) for value in _literal_fragments(node))
+        path_expression: ast.AST | None = None
+        if callee == "open":
+            path_expression = node.args[0] if node.args else None
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_bytes", "read_text"}:
+            path_expression = node.func.value
+        joined = None if path_expression is None else _joined_path(path_expression)
+        # A "/" receiver has no dotted name, so its callee is the bare method name.
+        if callee == "open" or callee.endswith((".read_bytes", ".read_text")) or joined is not None:
+            values = _literal_fragments(node) + ([joined] if joined is not None else [])
+            return any(_is_sensitive_path(value) for value in values)
         return False
 
 
