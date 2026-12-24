@@ -33,6 +33,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
 from skill_scanner.core.models import Finding, ScanResult, Severity, Skill, SkillFile, SkillManifest, ThreatCategory
 from skill_scanner.core.scan_policy import LLMAnalysisPolicy, ScanPolicy
 
@@ -493,6 +494,22 @@ class TestMetaAnalyzerInit:
             with pytest.raises(ValueError, match="Meta-Analyzer LLM API key not configured"):
                 MetaAnalyzer(api_key=None, **kwargs)
 
+    @pytest.mark.usefixtures("mock_litellm")
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"model": "vertex_ai/gemini-2.5-flash", "provider": "orcarouter"},
+            {"model": "orcarouter/vertex_ai/gemini-2.5-flash"},
+        ],
+    )
+    def test_orcarouter_vertex_overlap_without_api_key_still_raises(self, kwargs):
+        """OrcaRouter routes require a key even when the model also matches Vertex."""
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        with patch.dict(os.environ, {}, clear=True):
+            with pytest.raises(ValueError, match="Meta-Analyzer LLM API key not configured"):
+                MetaAnalyzer(api_key=None, **kwargs)
+
 
 class TestApplyMetaAnalysis:
     """Tests for apply_meta_analysis_to_results function."""
@@ -927,6 +944,17 @@ class TestMetaDropParams:
         kwargs = mock_acompletion.call_args.kwargs
         assert kwargs["model"] == "vertex_ai/gemini-2.5-flash"
         assert "api_key" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_vertex_explicit_api_key_request_forwards_api_key(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock) as completion,
+        ):
+            completion.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content="{}"))])
+            await MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="k")._make_llm_request("s", "u")
+            assert "GEMINI_API_KEY" not in os.environ
+        assert completion.call_args.kwargs["api_key"] == "k"
 
     @pytest.mark.asyncio
     async def test_openai_user_param_sent_for_openai_model(self):
