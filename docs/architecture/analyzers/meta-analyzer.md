@@ -54,7 +54,7 @@ skill-scanner scan /path/to/skill --use-llm --enable-meta --format json
 
 **Requirements:**
 - **Analyzer count**: CLI enforces at least 2 analyzers for meta-analysis (`_build_meta_analyzer` guard). API endpoints expose `enable_meta` and apply meta-analysis when findings exist; using multiple analyzers is still recommended for correlation quality.
-- **LLM credentials**: Configure `SKILL_SCANNER_META_LLM_API_KEY` / `SKILL_SCANNER_LLM_API_KEY`, or use a `bedrock/...` model with AWS credentials/IAM
+- **LLM credentials**: Configure `SKILL_SCANNER_META_LLM_API_KEY` / `SKILL_SCANNER_LLM_API_KEY`, use a `bedrock/...` model with AWS credentials/IAM, or use a `vertex_ai/...` model with Google Cloud Application Default Credentials (ADC)
 - **If you enable it**, pair it with `--use-llm`, as LLM findings provide the semantic understanding the meta-analyzer relies on
 
 > [!WARNING]
@@ -126,6 +126,7 @@ export SKILL_SCANNER_META_LLM_REASONING_EFFORT="minimal"
 | Provider | Auth Method | Notes |
 |----------|-------------|-------|
 | Bedrock (`bedrock/...` model) | AWS credentials/IAM **or** API key | API key is optional when Bedrock auth is available |
+| Vertex AI (`vertex_ai/...` model) | Google Cloud ADC or `GOOGLE_APPLICATION_CREDENTIALS` | No API key required; uses ambient credentials such as a GCE/Cloud Run service account or Workload Identity. |
 | Ollama (`ollama/...` model) | None | Uses the local Ollama endpoint; no API key is required. Scanner requests disable the hidden thinking channel so the bounded output contains parseable JSON. |
 | Apple Foundation Models (`apple-fm/system`) | None | On-device. No API key. Install `apple-fm-sdk` (needs full Xcode) on macOS 26+ with Apple Intelligence. Semantic and meta scans only; behavioral alignment prompts exceed the on-device context window. |
 | Other models | `SKILL_SCANNER_META_LLM_API_KEY` or `SKILL_SCANNER_LLM_API_KEY` | Required for API-key-based providers |

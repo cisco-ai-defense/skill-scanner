@@ -33,6 +33,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
 from skill_scanner.core.models import Finding, ScanResult, Severity, Skill, SkillFile, SkillManifest, ThreatCategory
 from skill_scanner.core.scan_policy import LLMAnalysisPolicy, ScanPolicy
 
@@ -452,6 +453,63 @@ class TestMetaAnalyzerInit:
             assert analyzer.api_key == "test-explicit-key-for-testing"
             assert analyzer.model == "explicit-model"
 
+    @pytest.mark.usefixtures("mock_litellm")
+    def test_init_vertex_without_api_key_uses_adc(self):
+        """Vertex AI models use ambient Application Default Credentials, not an API key."""
+        with patch.dict(os.environ, {}, clear=True):
+            from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+            analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key=None)
+
+        assert analyzer.is_vertex
+        assert analyzer.provider_config is not None
+        assert analyzer.provider_config.is_vertex
+        assert analyzer.api_key is None
+        assert "api_key" not in analyzer.provider_config.get_request_params()
+
+    @pytest.mark.usefixtures("mock_litellm")
+    def test_init_vertex_env_without_api_key_uses_adc(self):
+        """MetaAnalyzer reads a vertex_ai/ model from env without requiring an API key."""
+        with patch.dict(os.environ, {"SKILL_SCANNER_LLM_MODEL": "vertex_ai/gemini-2.5-flash"}, clear=True):
+            from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+            analyzer = MetaAnalyzer()
+
+        assert analyzer.is_vertex
+        assert analyzer.api_key is None
+
+    @pytest.mark.usefixtures("mock_litellm")
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"model": "gpt-4o"},
+            {"model": "vertex_ai/gemini-2.5-flash", "provider": "openai-compatible"},
+        ],
+    )
+    def test_non_vertex_without_api_key_still_raises(self, kwargs):
+        """Non-Vertex and explicit OpenAI-compatible routes still require an API key."""
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        with patch.dict(os.environ, {}, clear=True):
+            with pytest.raises(ValueError, match="Meta-Analyzer LLM API key not configured"):
+                MetaAnalyzer(api_key=None, **kwargs)
+
+    @pytest.mark.usefixtures("mock_litellm")
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"model": "vertex_ai/gemini-2.5-flash", "provider": "orcarouter"},
+            {"model": "orcarouter/vertex_ai/gemini-2.5-flash"},
+        ],
+    )
+    def test_orcarouter_vertex_overlap_without_api_key_still_raises(self, kwargs):
+        """OrcaRouter routes require a key even when the model also matches Vertex."""
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        with patch.dict(os.environ, {}, clear=True):
+            with pytest.raises(ValueError, match="Meta-Analyzer LLM API key not configured"):
+                MetaAnalyzer(api_key=None, **kwargs)
+
 
 class TestApplyMetaAnalysis:
     """Tests for apply_meta_analysis_to_results function."""
@@ -864,6 +922,39 @@ class TestMetaDropParams:
         call_kwargs = mock_acompletion.call_args
         kwargs = call_kwargs.kwargs if call_kwargs.kwargs else call_kwargs[1]
         assert kwargs.get("drop_params") is True, f"acompletion must be called with drop_params=True, got: {kwargs}"
+
+    @pytest.mark.asyncio
+    async def test_vertex_adc_request_omits_api_key(self):
+        """Vertex ADC meta requests do not send an api_key parameter."""
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        with patch.dict(os.environ, {}, clear=True):
+            analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key=None)
+
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = '{"validated_findings": [], "false_positives": []}'
+
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.return_value = mock_response
+            await analyzer._make_llm_request("system prompt", "user prompt")
+
+        kwargs = mock_acompletion.call_args.kwargs
+        assert kwargs["model"] == "vertex_ai/gemini-2.5-flash"
+        assert "api_key" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_vertex_explicit_api_key_request_forwards_api_key(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock) as completion,
+        ):
+            completion.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content="{}"))])
+            await MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="k")._make_llm_request("s", "u")
+            assert "GEMINI_API_KEY" not in os.environ
+        assert completion.call_args.kwargs["api_key"] == "k"
 
     @pytest.mark.asyncio
     async def test_openai_user_param_sent_for_openai_model(self):
