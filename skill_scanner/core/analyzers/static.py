@@ -1447,7 +1447,8 @@ def _is_safe_cleanup_target(target: str, safe_cleanup_dirs: set[str]) -> bool:
 
     The allowlist is matched on whole path components, never as a substring:
     ``/etc/*-tmp-important`` is not a temp-directory cleanup just because its
-    file name contains ``tmp``.
+    file name contains ``tmp``. An entry also has to start the path, so
+    ``/etc/tmp`` and ``/*/tmp`` are not cleanups of ``tmp``.
     """
 
     def _components(value: str) -> tuple[str, ...]:
@@ -1464,8 +1465,7 @@ def _is_safe_cleanup_target(target: str, safe_cleanup_dirs: set[str]) -> bool:
             safe_parts = safe_parts[:-1]
         if not safe_parts:
             continue
-        width = len(safe_parts)
-        if any(parts[i : i + width] == safe_parts for i in range(len(parts) - width + 1)):
+        if parts[: len(safe_parts)] == safe_parts:
             return True
     return False
 
