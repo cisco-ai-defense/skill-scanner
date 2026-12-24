@@ -911,6 +911,7 @@ class MetaAnalyzer(BaseAnalyzer):
             or self.provider == "bedrock-mantle"
             or self.model.lower().startswith("bedrock-mantle/")
             or (not _openai_compatible and (self.provider == "apple-fm" or self.model.lower().startswith("apple-fm/")))
+            or (not _openai_compatible and self.model.lower().startswith("vertex_ai/"))
         )
         if _wants_provider_config:
             self.provider_config = ProviderConfig(
@@ -929,6 +930,10 @@ class MetaAnalyzer(BaseAnalyzer):
             self.provider = self.provider_config.provider
 
         self.is_bedrock = bool(self.model and "bedrock/" in self.model)
+        self.is_vertex = bool(getattr(self.provider_config, "is_vertex", False))
+        self.is_orcarouter = bool(getattr(self.provider_config, "is_orcarouter", False))
+        if self.provider_config is not None and self.is_vertex and not self.is_orcarouter:
+            self.provider_config.is_gemini = False
         # The mantle route is OpenAI-compatible but authenticates with SigV4, so it
         # has no API key. "bedrock/" is not a substring of "bedrock-mantle/", so
         # without this it would be treated as a keyed provider and rejected.
@@ -962,6 +967,7 @@ class MetaAnalyzer(BaseAnalyzer):
             and not self.is_bedrock_mantle
             and not self.is_ollama
             and not self.is_apple_fm
+            and not (self.is_vertex and not self.is_orcarouter)
         ):
             raise ValueError(
                 "Meta-Analyzer LLM API key not configured. "
