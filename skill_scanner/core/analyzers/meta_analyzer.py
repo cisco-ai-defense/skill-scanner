@@ -588,20 +588,31 @@ acompletion: Any = None
 
 def _parse_missed_threat_location(location: str, skill: Skill) -> tuple[str | None, int | None]:
     """Resolve a model-reported ``path:line`` to a file of the skill and a line inside it."""
-    path, _, suffix = location.strip().partition(":")
-    candidate = path.strip().replace("\\", "/").lstrip("/")
-    for file in skill.files:
-        if file.relative_path.replace("\\", "/") != candidate:
+    parts = location.strip().split(":")
+
+    def normalize(value: str) -> str:
+        return value.replace("\\", "/").lstrip("/")
+
+    # A file name may contain ":", so try the longest path first.
+    for end in range(len(parts), 0, -1):
+        path = ":".join(parts[:end]).strip()
+        matches = [file for file in skill.files if file.relative_path == path.lstrip("/")] or [
+            file for file in skill.files if normalize(file.relative_path) == normalize(path)
+        ]
+        if not matches:
             continue
-        # The line may be a range ("12-15") or carry a column ("12:5").
-        start = re.split(r"[-:]", suffix, maxsplit=1)[0].strip()
+        if len(matches) > 1:
+            break
+        # The part after the path is the line, possibly a range ("12-15").
+        start = parts[end].split("-")[0].strip() if end < len(parts) else ""
         line_number = None
         if start.isdecimal():
             with suppress(ValueError):
                 line_number = int(start) or None
-        if line_number and file.content is not None and line_number > len(file.content.splitlines()):
+        content = matches[0].content
+        if line_number and (content is None or line_number > len(content.splitlines())):
             line_number = None
-        return file.relative_path, line_number
+        return matches[0].relative_path, line_number
     return None, None
 
 

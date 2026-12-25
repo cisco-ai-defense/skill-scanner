@@ -40,6 +40,7 @@ from skill_scanner.core.analyzers.meta_analyzer import (
     _meta_evidence_id,
     _meta_request_sha256,
     _ollama_meta_response_format,
+    _parse_missed_threat_location,
     _sha256_text,
     apply_meta_analysis_to_results,
     meta_contract_repair_policy_identity,
@@ -1014,6 +1015,33 @@ def test_meta_reports_missed_threat_location(
     assert (missed.file_path, missed.line_number) == (str(Path(file_path)) if file_path else None, line_number)
     assert missed.snippet is None
     assert missed.remediation is None
+
+
+@pytest.mark.parametrize(
+    ("location", "file_path", "line_number"),
+    [
+        ("scripts/a:b.py:2", "scripts/a:b.py", 2),
+        ("scripts/a:b.py", "scripts/a:b.py", None),
+        (r"scripts\a:b.py:2", "scripts/a:b.py", 2),
+        ("scripts/c.py:2", "scripts/c.py", 2),
+        (r"scripts\c.py:2", r"scripts\c.py", 2),
+        ("big.py:2", "big.py", None),
+        ("x/y/z.py:2", None, None),
+        ("scripts/d:e.py:2", r"scripts\d:e.py", 2),
+    ],
+)
+def test_missed_threat_location_resolves_unusual_files(
+    location: str, file_path: str | None, line_number: int | None
+) -> None:
+    # Built in memory: these names cannot all exist on every filesystem.
+    names = ["scripts/a", "scripts/a:b.py", r"scripts\c.py", "scripts/c.py", "big.py"]
+    names += [r"x\y/z.py", r"x/y\z.py", "scripts/d", r"scripts\d:e.py"]
+    files = [
+        SkillFile(Path(name), name, "python", content=None if name == "big.py" else "pass\n" * 3) for name in names
+    ]
+    skill = Skill(Path("."), SkillManifest(name="s", description="d"), Path("SKILL.md"), "", files)
+
+    assert _parse_missed_threat_location(location, skill) == (file_path, line_number)
 
 
 def test_meta_schema_and_parser_accept_chain_delta() -> None:
