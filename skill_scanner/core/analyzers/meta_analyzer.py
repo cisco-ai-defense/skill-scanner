@@ -44,6 +44,7 @@ import os
 import re
 import secrets
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -585,6 +586,25 @@ def _meta_evidence_id(finding: Finding) -> str:
 acompletion: Any = None
 
 
+def _parse_missed_threat_location(location: str, skill: Skill) -> tuple[str | None, int | None]:
+    """Resolve a model-reported ``path:line`` to a file of the skill and a line inside it."""
+    path, _, suffix = location.strip().partition(":")
+    candidate = path.strip().replace("\\", "/").lstrip("/")
+    for file in skill.files:
+        if file.relative_path.replace("\\", "/") != candidate:
+            continue
+        # The line may be a range ("12-15") or carry a column ("12:5").
+        start = re.split(r"[-:]", suffix, maxsplit=1)[0].strip()
+        line_number = None
+        if start.isdecimal():
+            with suppress(ValueError):
+                line_number = int(start) or None
+        if line_number and file.content is not None and line_number > len(file.content.splitlines()):
+            line_number = None
+        return file.relative_path, line_number
+    return None, None
+
+
 @dataclass
 class MetaAnalysisResult:
     """Result of meta-analysis on security findings.
@@ -739,6 +759,12 @@ class MetaAnalysisResult:
                 except ValueError:
                     category = ThreatCategory.POLICY_VIOLATION
 
+                file_path = threat_data.get("file_path")
+                line_number = threat_data.get("line_number")
+                location = threat_data.get("location")
+                if isinstance(location, str) and location.strip():
+                    file_path, line_number = _parse_missed_threat_location(location, skill)
+
                 finding = Finding(
                     id=f"meta_missed_{skill.name}_{idx}",
                     rule_id=meta_detected_rule_id(category),
@@ -746,8 +772,8 @@ class MetaAnalysisResult:
                     severity=severity,
                     title=threat_data.get("title", "Threat detected by meta-analysis"),
                     description=threat_data.get("description", ""),
-                    file_path=threat_data.get("file_path"),
-                    line_number=threat_data.get("line_number"),
+                    file_path=file_path,
+                    line_number=line_number,
                     snippet=threat_data.get("evidence"),
                     remediation=threat_data.get("remediation"),
                     analyzer="meta",

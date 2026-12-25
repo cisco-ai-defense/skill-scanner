@@ -126,6 +126,8 @@ class TestMetaAnalysisResult:
                     "title": "Missed Prompt Injection",
                     "description": "Detected by meta-analysis",
                     "detection_reason": "Semantic analysis",
+                    "file_path": "SKILL.md",
+                    "line_number": 3,
                 }
             ]
         )
@@ -135,6 +137,8 @@ class TestMetaAnalysisResult:
         assert len(findings) == 1
         assert findings[0].severity == Severity.HIGH
         assert findings[0].title == "Missed Prompt Injection"
+        assert findings[0].file_path == "SKILL.md"
+        assert findings[0].line_number == 3
         assert findings[0].analyzer == "meta"
         assert findings[0].metadata.get("meta_detected") is True
         assert findings[0].rule_id == "META_DETECTED_PROMPT_INJECTION"
