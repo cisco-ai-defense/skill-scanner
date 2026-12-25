@@ -29,6 +29,7 @@ confidently say it's safe.
 
 from __future__ import annotations
 
+import codecs
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -105,6 +106,49 @@ _INERT_EXTENSIONS = {
     ".eot",
 }
 
+# Text-format entries above are inert only while their content really is that
+# format: `.svg` is XML text, so an opaque payload renamed to `.svg` must stay
+# unanalyzable instead of being trusted by its extension alone.
+_CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg"}
+
+
+# Only this much of a content-validated file is read, so a huge file cannot
+# slow the scan down or use a lot of memory. The second size is only read when
+# the first one ends before the root element, after a long comment or doctype.
+_CONTENT_CHECK_PREFIX_BYTES = (4096, 65536)
+
+
+def _read_text_prefix(sf: SkillFile, size: int) -> str:
+    """Decode the start of a file, honouring a UTF-8 or UTF-16 byte order mark."""
+    # read_content() leaves "" for text it could not decode as UTF-8 (UTF-16 included),
+    # so only non-empty loaded content is trusted; otherwise read the bytes again.
+    if sf.content:
+        return sf.content[:size]
+    try:
+        with open(sf.path, "rb") as f:
+            raw = f.read(size)
+    except OSError:
+        return ""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    # Undecodable bytes stay visible, so opaque data before the markup is not skipped over.
+    return raw.decode(encoding, errors="replace")
+
+
+def _inert_content_matches_format(sf: SkillFile) -> bool:
+    """True when a content-validated inert file holds its format's text."""
+    if sf.path.suffix.lower() == ".svg":
+        # An SVG document starts with markup (an XML declaration, comment,
+        # doctype or the root element) and contains an <svg element.
+        for size in _CONTENT_CHECK_PREFIX_BYTES:
+            text = _read_text_prefix(sf, size).lstrip("\ufeff \t\r\n")
+            if text.startswith("<") and "<svg" in text.lower():
+                return True
+        return False
+    return True
+
 
 def _is_inert_embedded_ooxml_asset(sf: SkillFile) -> bool:
     """Recognize non-executable font resources by container role, not vendor."""
@@ -159,9 +203,13 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
             fa.analysis_methods = ["office_asset_role", "extension_validation"]
 
         elif ext in _INERT_EXTENSIONS:
-            # Inert files are "analyzable" (nothing executable to inspect).
-            fa.is_analyzable = True
-            fa.analysis_methods = ["magic_byte_check", "extension_validation"]
+            if ext in _CONTENT_VALIDATED_INERT_EXTENSIONS and not _inert_content_matches_format(sf):
+                fa.is_analyzable = False
+                fa.skip_reason = f"Binary file ({ext}) - content does not match the extension"
+            else:
+                # Inert files are "analyzable" (nothing executable to inspect).
+                fa.is_analyzable = True
+                fa.analysis_methods = ["magic_byte_check", "extension_validation"]
 
         elif sf.file_type in _ANALYZABLE_TYPES:
             content = sf.read_content()
