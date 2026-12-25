@@ -3,10 +3,12 @@
 
 """Tests for fail-closed analyzability scoring (Feature #10)."""
 
+import io
 from pathlib import Path
 
 import pytest
 
+from skill_scanner.core import analyzability
 from skill_scanner.core.analyzability import compute_analyzability
 from skill_scanner.core.models import Skill, SkillFile, SkillManifest
 
@@ -199,6 +201,18 @@ class TestAnalyzabilityScoring:
         self._add_svg(skill, b"<" + bytes(range(256)) * 8)
         assert self._svg_detail(skill).is_analyzable is False
 
+    def test_opaque_bytes_before_the_root_are_not_inert(self, tmp_path):
+        """Bytes that are not text must not be skipped to reach an <svg element."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, b"\xff" * 512 + b"<svg/>")
+        assert self._svg_detail(skill).is_analyzable is False
+
+    def test_latin1_svg_stays_inert(self, tmp_path):
+        """An SVG in another encoding is still text around its markup."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, '<?xml version="1.0" encoding="iso-8859-1"?><!-- café --><svg/>'.encode("latin-1"))
+        assert self._svg_detail(skill).is_analyzable is True
+
     def test_large_svg_reads_only_a_prefix(self, tmp_path, monkeypatch):
         """Validating an SVG never reads the whole file."""
         skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
@@ -210,8 +224,17 @@ class TestAnalyzabilityScoring:
                 pytest.fail("read the whole .svg file")
             return read_content(sf)
 
+        sizes = []
+
+        class RecordingFile(io.FileIO):
+            def read(self, size=-1):
+                sizes.append(size)
+                return super().read(size)
+
         monkeypatch.setattr(SkillFile, "read_content", guarded_read_content)
+        monkeypatch.setattr(analyzability, "open", RecordingFile, raising=False)
         assert self._svg_detail(skill).is_analyzable is True
+        assert sizes == [4096]
 
     def test_javascript_is_analyzable(self, tmp_path):
         """JS/TS files are scanned (static JS rule sets + LLM), so they must not

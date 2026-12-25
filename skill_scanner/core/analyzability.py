@@ -133,7 +133,8 @@ def _read_text_prefix(sf: SkillFile, size: int) -> str:
         encoding = "utf-16"
     else:
         encoding = "utf-8-sig"
-    return raw.decode(encoding, errors="ignore")
+    # Undecodable bytes stay visible, so opaque data before the markup is not skipped over.
+    return raw.decode(encoding, errors="replace")
 
 
 def _inert_content_matches_format(sf: SkillFile) -> bool:
