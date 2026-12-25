@@ -17,8 +17,8 @@
 """Conservative positive evidence for reviewed Python execution sinks.
 
 The signature pack already detects literal ``shell=True``, ``os.system``, and
-``exec`` spelling. This module supplements those patterns with exact named
-boolean flags, import-resolved ``os.system`` aliases, and the issue-#204
+``exec`` spelling. This module supplements those patterns with known truthy
+shell flags, import-resolved ``os.system`` aliases, and the issue-#204
 literal-join construction of ``builtins.exec``. It never executes source and
 shares hard resource limits across outer and embedded syntax trees.
 """
@@ -49,7 +49,7 @@ MAX_PYTHON_SHELL_EAGER_EXPR_NODES = 4_096
 
 _SHELL_RULE_ID = "COMMAND_INJECTION_SHELL_TRUE"
 _EVAL_RULE_ID = "COMMAND_INJECTION_EVAL"
-_SUBPROCESS_METHODS = frozenset({"Popen", "call", "run"})
+_SUBPROCESS_METHODS = frozenset({"Popen", "call", "check_call", "check_output", "run"})
 _SUBPROCESS_CALL_IDENTITIES = frozenset(f"callable:subprocess.{method}" for method in _SUBPROCESS_METHODS)
 _PYTHON_C_BASE_KEYWORDS = frozenset({"args", "shell"})
 _PYTHON_C_RUN_KEYWORDS = _PYTHON_C_BASE_KEYWORDS | {"check"}
@@ -89,7 +89,7 @@ class _InertAbruptExit(Enum):
 
 @dataclass(frozen=True, slots=True)
 class PythonShellBoolCandidate:
-    """A syntactic subprocess call whose named shell flag is exactly true."""
+    """A syntactic subprocess call whose named shell flag is known to be truthy."""
 
     line_number: int
     start_column: int
@@ -117,7 +117,7 @@ class PythonShellBoolCandidate:
 
 
 class PythonShellLiteralCandidate(PythonShellBoolCandidate):
-    """A resolved subprocess call whose shell flag is literal ``True``."""
+    """A resolved subprocess call whose shell flag is a truthy literal."""
 
     __slots__ = ()
 
@@ -131,7 +131,7 @@ class PythonShellLiteralCandidate(PythonShellBoolCandidate):
     def evidence(self) -> str:
         """Return bounded evidence without retaining attacker-controlled source."""
 
-        return f"subprocess.{self.method_name}(..., shell=True)"
+        return f"subprocess.{self.method_name}(..., shell={self.variable_name})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,11 +198,21 @@ class PythonDynamicExecCandidate:
 PythonShellCandidate = PythonShellBoolCandidate | PythonOsSystemCandidate | PythonDynamicExecCandidate
 
 
+@dataclass(frozen=True, slots=True)
+class _TruthBinding:
+    truth: bool
+    is_boolean: bool
+    is_mutable: bool = False
+
+
+_CapturedValue = tuple[_TruthBinding | None, str | None, int]
+
+
 @dataclass(slots=True)
 class _ExpressionScanState:
     """Mutable facts shared while one expression is evaluated in order."""
 
-    bool_bindings: dict[str, bool]
+    bool_bindings: dict[str, _TruthBinding]
     identities: dict[str, str]
     poisoned_modules: set[str]
     external_names: set[str]
@@ -358,7 +368,10 @@ class _DynamicExecPlainTargetBinding:
 def find_python_shell_candidates(source: str) -> tuple[PythonShellCandidate, ...]:
     """Find bounded positive evidence for reviewed execution sinks.
 
-    Literal values remain the regex signature's responsibility.  Invalid,
+    Named shell flags are tracked in straight-line code at module level and
+    inside functions. A delayed function does not inherit module-level facts:
+    the binding may change before the function runs. Direct truthy literals
+    require a resolved subprocess callable. Invalid,
     binary-like, oversized, or structurally complex input simply produces no
     additional candidates.
     """
@@ -462,12 +475,73 @@ def _is_guaranteed_inert_value(expression: ast.expr, state: _DynamicExecState) -
     return _guaranteed_inert_value_node_count(expression, state) is not None
 
 
-def _exact_bool(expression: ast.expr, bindings: dict[str, bool]) -> bool | None:
-    if isinstance(expression, ast.Constant) and type(expression.value) is bool:
-        return expression.value
+def _truth_binding(expression: ast.expr, bindings: dict[str, _TruthBinding]) -> _TruthBinding | None:
+    """Resolve a bounded value using Python's truthiness semantics.
+
+    ``subprocess`` passes ``shell`` through ``bool()``.  Keep the proof
+    limited to builtin literals and containers so arbitrary user code is not
+    evaluated or treated as a guaranteed value.
+    """
+
+    def resolve_literal(node: ast.expr, depth: int) -> _TruthBinding | None:
+        if depth > MAX_PYTHON_SHELL_SCOPE_DEPTH:
+            return None
+        if isinstance(node, ast.Constant):
+            value = node.value
+            if value is None or value is Ellipsis or type(value) in {bool, bytes, complex, float, int, str}:
+                return _TruthBinding(bool(value), type(value) is bool)
+            return None
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            operand = node.operand
+            if isinstance(operand, ast.Constant) and type(operand.value) in {bool, complex, float, int}:
+                return _TruthBinding(bool(operand.value), False)
+            return None
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            if any(isinstance(element, ast.Starred) for element in node.elts):
+                return None
+            if isinstance(node, ast.Set) and not all(_has_inert_literal_hash(element) for element in node.elts):
+                return None
+            if any(resolve_literal(element, depth + 1) is None for element in node.elts):
+                return None
+            return _TruthBinding(bool(node.elts), False, isinstance(node, (ast.List, ast.Set)))
+        if isinstance(node, ast.Dict):
+            if not all(key is not None and _has_inert_literal_hash(key) for key in node.keys):
+                return None
+            if any(resolve_literal(value, depth + 1) is None for value in node.values):
+                return None
+            return _TruthBinding(bool(node.keys), False, True)
+        return None
+
+    negated = False
+    negation_nodes = 0
+    while isinstance(expression, ast.UnaryOp) and isinstance(expression.op, ast.Not):
+        negated = not negated
+        negation_nodes += 1
+        if negation_nodes >= MAX_PYTHON_SHELL_EAGER_EXPR_NODES:
+            return None
+        expression = expression.operand
+
     if isinstance(expression, ast.Name):
-        return bindings.get(expression.id)
-    return None
+        result = bindings.get(expression.id)
+    elif isinstance(expression, ast.UnaryOp) and isinstance(expression.op, (ast.UAdd, ast.USub)):
+        numeric_operand = expression.operand
+        if isinstance(numeric_operand, ast.Constant) and type(numeric_operand.value) in {bool, complex, float, int}:
+            result = _TruthBinding(bool(numeric_operand.value), False)
+        else:
+            return None
+    else:
+        result = resolve_literal(expression, 0)
+
+    if result is None:
+        return None
+    if negation_nodes:
+        return _TruthBinding(not result.truth if negated else result.truth, True)
+    return result
+
+
+def _exact_bool(expression: ast.expr, bindings: dict[str, _TruthBinding]) -> bool | None:
+    binding = _truth_binding(expression, bindings)
+    return None if binding is None else binding.truth
 
 
 def _guaranteed_literal_truth(expression: ast.expr, state: _DynamicExecState) -> bool | None:
@@ -693,14 +767,21 @@ def _literal_base64_decode_completes(expression: ast.expr, state: _DynamicExecSt
 def _has_inert_literal_hash(expression: ast.expr) -> bool:
     """Return whether hashing this literal cannot dispatch user code."""
 
-    return isinstance(expression, ast.Constant) and type(expression.value) in (
-        bool,
-        bytes,
-        complex,
-        float,
-        int,
-        str,
-        type(None),
+    if isinstance(expression, ast.Constant):
+        return type(expression.value) in (
+            bool,
+            bytes,
+            complex,
+            float,
+            int,
+            str,
+            type(None),
+        )
+    return (
+        isinstance(expression, ast.UnaryOp)
+        and isinstance(expression.op, (ast.UAdd, ast.USub))
+        and isinstance(expression.operand, ast.Constant)
+        and type(expression.operand.value) in {bool, complex, float, int}
     )
 
 
@@ -784,7 +865,7 @@ class _StraightLineShellScanner:
         evidence_anchor: ast.expr | None,
         equivalent_regex_spans: tuple[tuple[int, int, int], ...],
         embedded_method_name: str | None,
-        initial_bool_bindings: dict[str, bool] | None = None,
+        initial_bool_bindings: dict[str, _TruthBinding] | None = None,
         initial_identities: dict[str, str] | None = None,
         poisoned_modules: set[str] | None = None,
     ) -> _BodyScanResult:
@@ -962,7 +1043,7 @@ class _StraightLineShellScanner:
                 continue
 
             if isinstance(statement, ast.Assign):
-                value = _exact_bool(statement.value, bool_bindings)
+                value = _truth_binding(statement.value, bool_bindings)
                 identity_value = self._resolve_identity(statement.value, identities)
                 expression_is_safe = self._scan_expression(statement.value, expression_state)
                 for target in statement.targets:
@@ -983,7 +1064,7 @@ class _StraightLineShellScanner:
                 continue
 
             if isinstance(statement, ast.AnnAssign):
-                value = _exact_bool(statement.value, bool_bindings) if statement.value is not None else None
+                value = _truth_binding(statement.value, bool_bindings) if statement.value is not None else None
                 identity_value = (
                     self._resolve_identity(statement.value, identities) if statement.value is not None else None
                 )
@@ -2438,12 +2519,12 @@ class _StraightLineShellScanner:
         cls,
         pattern: ast.pattern,
         subject: ast.expr,
-        bool_bindings: dict[str, bool],
+        bool_bindings: dict[str, _TruthBinding],
     ) -> bool | None:
         if isinstance(subject, ast.Constant):
             subject_value: object = subject.value
-        elif isinstance(subject, ast.Name) and subject.id in bool_bindings:
-            subject_value = bool_bindings[subject.id]
+        elif isinstance(subject, ast.Name) and subject.id in bool_bindings and bool_bindings[subject.id].is_boolean:
+            subject_value = bool_bindings[subject.id].truth
         else:
             return None
         if isinstance(pattern, ast.MatchAs) and pattern.pattern is None:
@@ -2471,7 +2552,7 @@ class _StraightLineShellScanner:
     def _body_preserves_facts(
         self,
         body: list[ast.stmt],
-        bool_bindings: dict[str, bool],
+        bool_bindings: dict[str, _TruthBinding],
         identities: dict[str, str],
         *,
         require_deterministic_control_flow: bool = False,
@@ -2616,9 +2697,9 @@ class _StraightLineShellScanner:
     def _seed_zero_arg_function_defaults(
         self,
         statement: ast.FunctionDef,
-        source_bools: dict[str, bool],
+        source_bools: dict[str, _TruthBinding],
         source_identities: dict[str, str],
-        body_bools: dict[str, bool],
+        body_bools: dict[str, _TruthBinding],
         body_identities: dict[str, str],
     ) -> None:
         positional = [*statement.args.posonlyargs, *statement.args.args]
@@ -2632,7 +2713,7 @@ class _StraightLineShellScanner:
             ),
         ]
         for parameter, default in defaults:
-            exact_bool = _exact_bool(default, source_bools)
+            exact_bool = _truth_binding(default, source_bools)
             exact_identity = self._resolve_identity(default, source_identities)
             if exact_bool is not None:
                 body_bools[parameter.arg] = exact_bool
@@ -2715,7 +2796,7 @@ class _StraightLineShellScanner:
         if isinstance(expression, (ast.Constant, ast.Name)):
             return True
         if isinstance(expression, ast.NamedExpr):
-            exact_value = _exact_bool(expression.value, state.bool_bindings)
+            exact_value = _truth_binding(expression.value, state.bool_bindings)
             identity_value = self._resolve_identity(expression.value, state.identities)
             is_safe = scan(expression.value)
             name = expression.target.id
@@ -2745,32 +2826,49 @@ class _StraightLineShellScanner:
             return all_safe
         if isinstance(expression, ast.Set):
             has_unpack = any(isinstance(element, ast.Starred) for element in expression.elts)
+            all_safe = True
             for element in expression.elts:
-                scan(element.value if isinstance(element, ast.Starred) else element)
+                all_safe = scan(element.value if isinstance(element, ast.Starred) else element) and all_safe
                 if has_unpack:
                     # SET_UPDATE can dispatch before a later display segment.
                     self._clear_expression_facts(state)
+            if not has_unpack and all(_has_inert_literal_hash(element) for element in expression.elts):
+                return all_safe
             if expression.elts and not has_unpack:
                 # BUILD_SET hashes only after every element expression ran.
                 self._clear_expression_facts(state)
-            return not expression.elts
+            return False
         if isinstance(expression, ast.Dict):
             has_unpack = any(key is None for key in expression.keys)
+            all_safe = True
             for key, value in zip(expression.keys, expression.values, strict=True):
                 if key is not None:
-                    scan(key)
-                scan(value)
+                    all_safe = scan(key) and all_safe
+                all_safe = scan(value) and all_safe
                 if has_unpack:
                     # DICT_UPDATE can dispatch before a later display segment.
                     self._clear_expression_facts(state)
+            if not has_unpack and all(key is not None and _has_inert_literal_hash(key) for key in expression.keys):
+                return all_safe
             if expression.values and not has_unpack:
                 # BUILD_MAP hashes only after every key/value expression ran.
                 self._clear_expression_facts(state)
-            return not expression.values
+            return False
         if isinstance(expression, ast.UnaryOp) and isinstance(expression.op, ast.Not):
             truth = self._known_truth(expression, state.bool_bindings)
             operand_is_safe = scan(expression.operand)
-            return truth is not None and operand_is_safe
+            if truth is None:
+                self._clear_expression_facts(state)
+                return False
+            return operand_is_safe
+        if isinstance(expression, ast.UnaryOp) and isinstance(expression.op, (ast.UAdd, ast.USub)):
+            if isinstance(expression.operand, ast.Constant) and type(expression.operand.value) in {
+                bool,
+                complex,
+                float,
+                int,
+            }:
+                return scan(expression.operand)
         if isinstance(expression, ast.BoolOp):
             all_safe = True
             for index, bool_value in enumerate(expression.values):
@@ -2796,29 +2894,66 @@ class _StraightLineShellScanner:
         if isinstance(expression, ast.Call):
             function_identity = self._resolve_identity(expression.func, state.identities)
             reviewed_spelling = function_identity is not None or self._is_reviewed_call_spelling(expression.func)
-            function_is_safe = reviewed_spelling or scan(expression.func)
+            effect_epoch = 0
+            captures: dict[ast.expr, _CapturedValue] = {}
+
+            def capture(value: ast.expr, is_safe: bool) -> None:
+                if not is_safe:
+                    captures[value] = (None, None, effect_epoch)
+                    return
+                if isinstance(value, ast.NamedExpr) and isinstance(value.target, ast.Name):
+                    captures[value] = (
+                        state.bool_bindings.get(value.target.id),
+                        state.identities.get(value.target.id),
+                        effect_epoch,
+                    )
+                    return
+                captures[value] = (
+                    _truth_binding(value, state.bool_bindings),
+                    self._resolve_identity(value, state.identities),
+                    effect_epoch,
+                )
+
+            if isinstance(expression.func, ast.Lambda):
+                function_is_safe = True
+                for default in [*expression.func.args.defaults, *expression.func.args.kw_defaults]:
+                    if default is None:
+                        continue
+                    default_is_safe = scan(default)
+                    if not default_is_safe:
+                        effect_epoch += 1
+                    capture(default, default_is_safe)
+                    function_is_safe = default_is_safe and function_is_safe
+            else:
+                function_is_safe = reviewed_spelling or scan(expression.func)
             arguments_are_safe = True
             invocation_is_possible = True
             for call_value in expression.args:
-                arguments_are_safe = (
-                    scan(call_value.value if isinstance(call_value, ast.Starred) else call_value) and arguments_are_safe
-                )
+                argument_is_safe = scan(call_value.value if isinstance(call_value, ast.Starred) else call_value)
+                if not argument_is_safe:
+                    effect_epoch += 1
+                capture(call_value, argument_is_safe)
+                arguments_are_safe = argument_is_safe and arguments_are_safe
                 if isinstance(call_value, ast.Starred):
                     if self._starred_expansion_definitely_fails(call_value.value):
                         invocation_is_possible = False
                     self._clear_expression_facts(state)
                     arguments_are_safe = False
-            shell_binding: tuple[str, bool | None] | None = None
+                    effect_epoch += 1
+            shell_binding: tuple[str, _TruthBinding | None, int] | None = None
             keyword_names: set[str] = set()
             for keyword in expression.keywords:
                 keyword_is_safe = scan(keyword.value)
+                if not keyword_is_safe:
+                    effect_epoch += 1
+                capture(keyword.value, keyword_is_safe)
                 arguments_are_safe = keyword_is_safe and arguments_are_safe
                 if (
                     keyword.arg == "shell"
                     and isinstance(keyword.value, ast.Name)
                     and len(keyword.value.id) <= MAX_PYTHON_SHELL_IDENTIFIER_CHARS
                 ):
-                    shell_binding = (keyword.value.id, state.bool_bindings.get(keyword.value.id))
+                    shell_binding = (keyword.value.id, _truth_binding(keyword.value, state.bool_bindings), effect_epoch)
                 if keyword.arg is None:
                     unpacked_names = self._literal_keyword_names(keyword.value)
                     if unpacked_names is None or not keyword_names.isdisjoint(unpacked_names):
@@ -2827,6 +2962,7 @@ class _StraightLineShellScanner:
                         keyword_names.update(unpacked_names)
                     self._clear_expression_facts(state)
                     arguments_are_safe = False
+                    effect_epoch += 1
                 elif keyword.arg in keyword_names:
                     invocation_is_possible = False
                 else:
@@ -2850,7 +2986,9 @@ class _StraightLineShellScanner:
                 if state.evidence_anchor is None:
                     self._record_literal_shell_flag(expression, function_identity)
                 if shell_binding is not None:
-                    self._record_named_shell_flag(expression, shell_binding)
+                    name, binding, capture_epoch = shell_binding
+                    if binding is not None and (not binding.is_mutable or capture_epoch == effect_epoch):
+                        self._record_named_shell_flag(expression, (name, binding.truth))
             if reviewed_spelling and function_is_safe and arguments_are_safe:
                 preserves_facts = self._record_call(
                     expression,
@@ -2862,7 +3000,7 @@ class _StraightLineShellScanner:
                 if preserves_facts:
                     return True
             if isinstance(expression.func, ast.Lambda) and self._lambda_call_binds(expression):
-                lambda_state = self._lambda_body_state(state, expression.func, expression)
+                lambda_state = self._lambda_body_state(state, expression.func, expression, captures, effect_epoch)
                 self._scan_expression(expression.func.body, lambda_state, expression_depth + 1)
             self._clear_expression_facts(state)
             return False
@@ -2943,7 +3081,7 @@ class _StraightLineShellScanner:
         return False
 
     @staticmethod
-    def _known_truth(expression: ast.expr, bindings: dict[str, bool]) -> bool | None:
+    def _known_truth(expression: ast.expr, bindings: dict[str, _TruthBinding]) -> bool | None:
         exact = _exact_bool(expression, bindings)
         if exact is not None:
             return exact
@@ -3055,6 +3193,8 @@ class _StraightLineShellScanner:
         state: _ExpressionScanState,
         expression: ast.Lambda,
         call: ast.Call,
+        captures: dict[ast.expr, _CapturedValue],
+        effect_epoch: int,
     ) -> _ExpressionScanState:
         bool_bindings = dict(state.bool_bindings)
         identities = dict(state.identities)
@@ -3071,14 +3211,21 @@ class _StraightLineShellScanner:
                 identities.pop(parameter.arg, None)
         positional = [*expression.args.posonlyargs, *expression.args.args]
         bound_names: set[str] = set()
-        for parameter, argument in zip(positional, call.args, strict=False):
-            bound_names.add(parameter.arg)
-            exact_value = _exact_bool(argument, state.bool_bindings)
-            exact_identity = _StraightLineShellScanner._resolve_identity(argument, state.identities)
+
+        def bind(parameter: ast.arg, value: ast.expr) -> None:
+            exact_value, exact_identity, captured_epoch = captures.get(value, (None, None, effect_epoch))
+            if captured_epoch != effect_epoch:
+                if exact_value is not None and exact_value.is_mutable:
+                    exact_value = None
+                exact_identity = None
             if exact_value is not None:
                 bool_bindings[parameter.arg] = exact_value
             elif exact_identity is not None:
                 identities[parameter.arg] = exact_identity
+
+        for parameter, argument in zip(positional, call.args, strict=False):
+            bound_names.add(parameter.arg)
+            bind(parameter, argument)
         keyword_parameters = {
             parameter.arg: parameter for parameter in [*expression.args.args, *expression.args.kwonlyargs]
         }
@@ -3086,31 +3233,16 @@ class _StraightLineShellScanner:
             if keyword.arg is None or keyword.arg not in keyword_parameters:
                 continue
             bound_names.add(keyword.arg)
-            exact_value = _exact_bool(keyword.value, state.bool_bindings)
-            exact_identity = _StraightLineShellScanner._resolve_identity(keyword.value, state.identities)
-            if exact_value is not None:
-                bool_bindings[keyword.arg] = exact_value
-            elif exact_identity is not None:
-                identities[keyword.arg] = exact_identity
+            bind(keyword_parameters[keyword.arg], keyword.value)
         default_parameters = positional[len(positional) - len(expression.args.defaults) :]
         for parameter, positional_default in zip(default_parameters, expression.args.defaults, strict=True):
             if parameter.arg in bound_names:
                 continue
-            exact_value = _exact_bool(positional_default, state.bool_bindings)
-            exact_identity = _StraightLineShellScanner._resolve_identity(positional_default, state.identities)
-            if exact_value is not None:
-                bool_bindings[parameter.arg] = exact_value
-            elif exact_identity is not None:
-                identities[parameter.arg] = exact_identity
+            bind(parameter, positional_default)
         for parameter, keyword_default in zip(expression.args.kwonlyargs, expression.args.kw_defaults, strict=True):
             if parameter.arg in bound_names or keyword_default is None:
                 continue
-            exact_value = _exact_bool(keyword_default, state.bool_bindings)
-            exact_identity = _StraightLineShellScanner._resolve_identity(keyword_default, state.identities)
-            if exact_value is not None:
-                bool_bindings[parameter.arg] = exact_value
-            elif exact_identity is not None:
-                identities[parameter.arg] = exact_identity
+            bind(parameter, keyword_default)
         return _ExpressionScanState(
             bool_bindings,
             identities,
@@ -3161,7 +3293,7 @@ class _StraightLineShellScanner:
     def _record_call(
         self,
         call: ast.Call,
-        bool_bindings: dict[str, bool],
+        bool_bindings: dict[str, _TruthBinding],
         function_identity: str | None,
         *,
         depth: int,
@@ -3218,7 +3350,7 @@ class _StraightLineShellScanner:
         if len(shell_keywords) != 1 or any(keyword.arg is None for keyword in call.keywords):
             return
         value = shell_keywords[0].value
-        if not isinstance(value, ast.Constant) or type(value.value) is not bool or value.value is not True:
+        if _exact_bool(value, {}) is not True:
             return
         span = self._source_span(call.func)
         if span is None:
@@ -3230,7 +3362,7 @@ class _StraightLineShellScanner:
                 start_column=start_column,
                 end_column=end_column,
                 method_name=function_identity.rsplit(".", 1)[-1],
-                variable_name="True",
+                variable_name="True" if isinstance(value, ast.Constant) and value.value is True else "<truthy literal>",
             )
         )
 
@@ -3414,7 +3546,9 @@ class _StraightLineShellScanner:
         )
 
     @staticmethod
-    def _call_arguments_are_side_effect_free(call: ast.Call, bool_bindings: dict[str, bool] | None = None) -> bool:
+    def _call_arguments_are_side_effect_free(
+        call: ast.Call, bool_bindings: dict[str, _TruthBinding] | None = None
+    ) -> bool:
         bindings = bool_bindings or {}
         return all(
             _StraightLineShellScanner._is_inert_call_value(argument, bindings) for argument in call.args
@@ -3424,7 +3558,7 @@ class _StraightLineShellScanner:
         )
 
     @staticmethod
-    def _is_inert_call_value(expression: ast.expr, bool_bindings: dict[str, bool]) -> bool:
+    def _is_inert_call_value(expression: ast.expr, bool_bindings: dict[str, _TruthBinding]) -> bool:
         if isinstance(expression, ast.Constant):
             return True
         if isinstance(expression, ast.Name):
@@ -3557,7 +3691,7 @@ class _StraightLineShellScanner:
     @classmethod
     def _enforce_binding_limit(
         cls,
-        bindings: dict[str, bool],
+        bindings: dict[str, _TruthBinding],
         identities: dict[str, str],
         poisoned_modules: set[str],
     ) -> None:
