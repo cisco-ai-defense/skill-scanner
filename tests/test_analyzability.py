@@ -178,6 +178,21 @@ class TestAnalyzabilityScoring:
         self._add_svg(skill, b'<?xml version="1.0"?>\n<!-- logo -->\n<svg xmlns="http://www.w3.org/2000/svg"/>')
         assert self._svg_detail(skill).is_analyzable is True
 
+    @pytest.mark.parametrize("loaded", [False, True])
+    def test_svg_with_a_long_comment_stays_inert(self, tmp_path, loaded):
+        """The root element may come after more than one small prefix of comments."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, b"<!--" + b"x" * 4096 + b'--><svg xmlns="http://www.w3.org/2000/svg"/>')
+        if loaded:
+            skill.files[-1].read_content()
+        assert self._svg_detail(skill).is_analyzable is True
+
+    def test_svg_root_is_only_looked_for_near_the_start(self, tmp_path):
+        """A comment cannot make the check read on without a limit."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, b"<!--" + b"x" * 65536 + b"--><svg/>")
+        assert self._svg_detail(skill).is_analyzable is False
+
     def test_angle_bracket_then_binary_is_not_inert(self, tmp_path):
         """A '<' followed by opaque bytes is not an SVG document."""
         skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
