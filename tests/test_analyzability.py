@@ -136,6 +136,31 @@ class TestAnalyzabilityScoring:
         unanalyzable = {fd.relative_path for fd in report.file_details if not fd.is_analyzable}
         assert unanalyzable == {"data/blob.bin"}
 
+    def test_empty_files_dont_reduce_score(self, tmp_path):
+        """Empty files such as __init__.py have nothing to hide, so they are not opaque."""
+        skill = _make_skill(
+            tmp_path,
+            {
+                "scripts/main.py": ("python", "print('hello')"),
+                "scripts/__init__.py": ("python", ""),
+                "scripts/lib/__init__.py": ("python", ""),
+                "assets/.gitkeep": ("other", ""),
+                "assets/empty.bin": ("binary", ""),
+            },
+        )
+        report = compute_analyzability(skill)
+        assert report.score == 100.0
+        assert report.unanalyzable_files == 0
+        assert report.risk_level == "LOW"
+
+    def test_claimed_size_does_not_make_a_file_empty(self, tmp_path):
+        """An archive header can claim a size of 0 for a member that has content."""
+        skill = _make_skill(tmp_path, {"data/blob.bin": ("binary", None)})
+        skill.files[0].size_bytes = 0
+        report = compute_analyzability(skill)
+        assert report.unanalyzable_files == 1
+        assert report.risk_level == "HIGH"
+
     def test_empty_skill_100_percent(self, tmp_path):
         """Skill with no files should be 100%."""
         skill = _make_skill(tmp_path, {})

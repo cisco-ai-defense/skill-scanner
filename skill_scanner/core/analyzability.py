@@ -118,6 +118,19 @@ def _is_inert_embedded_ooxml_asset(sf: SkillFile) -> bool:
     )
 
 
+def _is_empty_file(sf: SkillFile) -> bool:
+    """Recognize files without any content, such as ``__init__.py`` or ``.gitkeep``.
+
+    There is nothing in them to inspect. The size on disk decides, because
+    ``size_bytes`` of an archive member is what the archive's header claims.
+    """
+
+    try:
+        return sf.path.stat().st_size == 0
+    except OSError:
+        return False
+
+
 def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> AnalyzabilityReport:
     """
     Compute the analyzability score for a skill.
@@ -154,7 +167,11 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
 
         ext = sf.path.suffix.lower()
 
-        if _is_inert_embedded_ooxml_asset(sf):
+        if _is_empty_file(sf):
+            fa.is_analyzable = True
+            fa.analysis_methods = ["empty_file"]
+
+        elif _is_inert_embedded_ooxml_asset(sf):
             fa.is_analyzable = True
             fa.analysis_methods = ["office_asset_role", "extension_validation"]
 
