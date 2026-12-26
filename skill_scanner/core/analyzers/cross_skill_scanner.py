@@ -436,10 +436,14 @@ class CrossSkillScanner(BaseAnalyzer):
         return re.findall(url_pattern, content)
 
     def _extract_domain(self, url: str) -> str:
-        """Extract domain from URL."""
-        match = re.match(r"https?://([^/]+)", url)
+        """Extract domain from URL, without credentials, port, path, query or fragment.
+
+        A URL in inline code (`https://example.com`) is matched with its closing
+        backtick, and other Markdown or code can leave punctuation at the end.
+        """
+        match = re.match(r"https?://(?:[^/?#\\]*@)?(\[[0-9a-fA-F:.]+\]|[^/?#:\\`]+)", url)
         if match:
-            return match.group(1).lower()
+            return match.group(1).lower().rstrip("*;,|.")
         return ""
 
     def _is_common_domain(self, domain: str) -> bool:
