@@ -3,11 +3,14 @@
 
 """Tests for fail-closed analyzability scoring (Feature #10)."""
 
+import warnings
+import zipfile
 from pathlib import Path
 
 import pytest
 
 from skill_scanner.core.analyzability import compute_analyzability
+from skill_scanner.core.extractors.content_extractor import ContentExtractor
 from skill_scanner.core.models import Skill, SkillFile, SkillManifest
 
 
@@ -135,6 +138,57 @@ class TestAnalyzabilityScoring:
         report = compute_analyzability(skill)
         unanalyzable = {fd.relative_path for fd in report.file_details if not fd.is_analyzable}
         assert unanalyzable == {"data/blob.bin"}
+
+    def test_empty_files_dont_reduce_score(self, tmp_path):
+        """Empty files such as __init__.py have nothing to hide, so they are not opaque."""
+        skill = _make_skill(
+            tmp_path,
+            {
+                "scripts/main.py": ("python", "print('hello')"),
+                "scripts/__init__.py": ("python", ""),
+                "scripts/lib/__init__.py": ("python", ""),
+                "assets/.gitkeep": ("other", ""),
+                "assets/empty.bin": ("binary", ""),
+            },
+        )
+        report = compute_analyzability(skill)
+        assert report.score == 100.0
+        assert report.unanalyzable_files == 0
+        assert report.risk_level == "LOW"
+
+    def test_empty_files_dont_raise_score(self, tmp_path):
+        """Padding a skill with empty files must not hide an opaque binary."""
+        files = {"main.py": ("python", "print('hello')"), "blob.bin": ("binary", None)}
+        score = compute_analyzability(_make_skill(tmp_path, files)).score
+        files.update({f"pad/{i}.txt": ("other", "") for i in range(100)})
+        report = compute_analyzability(_make_skill(tmp_path, files))
+        assert report.score == score
+        assert report.risk_level != "LOW"
+
+    def test_only_empty_files_100_percent(self, tmp_path):
+        """A skill with only empty files has nothing opaque in it."""
+        report = compute_analyzability(_make_skill(tmp_path, {"__init__.py": ("python", "")}))
+        assert report.score == 100.0
+        assert report.risk_level == "LOW"
+
+    def test_overwritten_archive_member_is_not_empty(self, tmp_path):
+        """An empty member with the same name must not hide the binary before it."""
+        archive = tmp_path / "data.zip"
+        with warnings.catch_warnings(), zipfile.ZipFile(archive, "w") as zf:
+            warnings.simplefilter("ignore", UserWarning)
+            zf.writestr("blob.bin", b"\x00\x01" * 50)
+            zf.writestr("blob.bin", b"")
+        skill = _make_skill(tmp_path, {})
+        extractor = ContentExtractor()
+        try:
+            skill.files = extractor.extract_skill_archives(
+                [SkillFile(path=archive, relative_path="data.zip", file_type="binary", size_bytes=200)]
+            ).extracted_files
+            report = compute_analyzability(skill)
+        finally:
+            extractor.cleanup()
+        assert report.unanalyzable_files == 2
+        assert report.risk_level == "HIGH"
 
     def test_empty_skill_100_percent(self, tmp_path):
         """Skill with no files should be 100%."""
