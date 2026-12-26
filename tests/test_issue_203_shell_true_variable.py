@@ -156,6 +156,12 @@ def test_unresolved_shadowed_subprocess_is_not_a_literal_finding(make_skill):
     assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
 
 
+def test_unresolved_shadowed_subprocess_is_not_a_named_finding(make_skill):
+    source = "def launch():\n    subprocess = object()\n    enabled = 1\n    subprocess.run(['echo'], shell=enabled)\n"
+
+    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+
 def test_user_objects_in_command_container_invalidate_shell_facts(make_skill):
     skill = make_skill(
         {

@@ -220,6 +220,7 @@ class _ExpressionScanState:
     evidence_anchor: ast.expr | None
     equivalent_regex_spans: tuple[tuple[int, int, int], ...]
     embedded_method_name: str | None
+    shadowed_names: set[str]
 
 
 @dataclass(slots=True)
@@ -868,6 +869,9 @@ class _StraightLineShellScanner:
         initial_bool_bindings: dict[str, _TruthBinding] | None = None,
         initial_identities: dict[str, str] | None = None,
         poisoned_modules: set[str] | None = None,
+        shadowed_names: set[str] | None = None,
+        function_local_names: set[str] | None = None,
+        enclosing_function_shadows: bool = False,
     ) -> _BodyScanResult:
         if poisoned_modules is None:
             poisoned_modules = set()
@@ -888,8 +892,10 @@ class _StraightLineShellScanner:
             evidence_anchor=evidence_anchor,
             equivalent_regex_spans=equivalent_regex_spans,
             embedded_method_name=embedded_method_name,
+            shadowed_names=shadowed_names if shadowed_names is not None else set(),
         )
         dynamic_exec_state = _DynamicExecState(enabled=depth == 0 and evidence_anchor is None)
+        pending_nested_shadows: set[str] = set()
 
         def scan_nested_body(
             nested_body: list[ast.stmt],
@@ -899,8 +905,9 @@ class _StraightLineShellScanner:
             shadow_names: set[str] | None = None,
             isolate_poison: bool = False,
         ) -> _BodyScanResult:
+            shadowed_target_names = self._target_names(shadow_target) if shadow_target is not None else set()
+            nested_poison = set(poisoned_modules) if isolate_poison else poisoned_modules
             if not nested_body:
-                nested_poison = set(poisoned_modules) if isolate_poison else poisoned_modules
                 return _BodyScanResult(nested_poison)
             nested_bools = dict(bool_bindings) if inherit_facts else None
             nested_identities = dict(identities) if inherit_facts else None
@@ -912,7 +919,8 @@ class _StraightLineShellScanner:
                 for name in shadow_names:
                     nested_bools.pop(name, None)
                     nested_identities.pop(name, None)
-            return self._scan_body(
+            nested_shadows = set(expression_state.shadowed_names) | shadowed_target_names | (shadow_names or set())
+            result = self._scan_body(
                 nested_body,
                 depth=depth + 1,
                 scope_kind=scope_kind,
@@ -921,10 +929,22 @@ class _StraightLineShellScanner:
                 embedded_method_name=embedded_method_name,
                 initial_bool_bindings=nested_bools,
                 initial_identities=nested_identities,
-                poisoned_modules=set(poisoned_modules) if isolate_poison else poisoned_modules,
+                poisoned_modules=nested_poison,
+                shadowed_names=nested_shadows,
+                function_local_names=function_local_names,
+                enclosing_function_shadows=enclosing_function_shadows,
             )
+            # Alternative suites must not affect each other, but their possible
+            # bindings need to remain conservative after the statement.
+            if isolate_poison:
+                pending_nested_shadows.update(nested_shadows)
+            else:
+                expression_state.shadowed_names.update(nested_shadows)
+            return result
 
         for statement_index, statement in enumerate(body):
+            expression_state.shadowed_names.update(pending_nested_shadows)
+            pending_nested_shadows.clear()
             if len(self.candidates) >= MAX_PYTHON_SHELL_CANDIDATES:
                 return _BodyScanResult(poisoned_modules)
 
@@ -935,6 +955,15 @@ class _StraightLineShellScanner:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self._scan_definition_expressions(statement, expression_state)
                 definition_is_inert = self._plain_function_definition_is_inert(statement)
+                local_names = self._function_shadowed_names(statement)
+                child_enclosing_shadows = enclosing_function_shadows or (
+                    scope_kind == "function" and "subprocess" in (function_local_names or set())
+                )
+                if "subprocess" in self._function_global_names(statement):
+                    child_enclosing_shadows = False
+                child_shadows = set(local_names)
+                if child_enclosing_shadows:
+                    child_shadows.add("subprocess")
                 # Delayed scopes receive no outer identities: a module alias
                 # may be rebound before the function is ever called.
                 if evidence_anchor is None:
@@ -946,6 +975,9 @@ class _StraightLineShellScanner:
                         equivalent_regex_spans=(),
                         embedded_method_name=None,
                         poisoned_modules=set(poisoned_modules),
+                        shadowed_names=child_shadows,
+                        function_local_names=local_names,
+                        enclosing_function_shadows=child_enclosing_shadows,
                     )
                 elif (
                     isinstance(statement, ast.FunctionDef)
@@ -955,7 +987,7 @@ class _StraightLineShellScanner:
                 ):
                     invoked_bools = dict(bool_bindings)
                     invoked_identities = dict(identities)
-                    for name in self._function_shadowed_names(statement):
+                    for name in local_names:
                         invoked_bools.pop(name, None)
                         invoked_identities.pop(name, None)
                     self._seed_zero_arg_function_defaults(
@@ -975,6 +1007,9 @@ class _StraightLineShellScanner:
                         initial_bool_bindings=invoked_bools,
                         initial_identities=invoked_identities,
                         poisoned_modules=poisoned_modules,
+                        shadowed_names=child_shadows,
+                        function_local_names=local_names,
+                        enclosing_function_shadows=child_enclosing_shadows,
                     )
                 # Defaults, annotations, and decorators may run while the
                 # definition is evaluated, so outer facts do not cross it.
@@ -985,17 +1020,19 @@ class _StraightLineShellScanner:
                     self._poison_known_modules(identities, poisoned_modules)
                     bool_bindings.clear()
                     identities.clear()
+                if statement.name == "subprocess":
+                    expression_state.shadowed_names.add(statement.name)
                 continue
 
             if isinstance(statement, ast.Import):
                 bool_bindings.clear()
-                self._apply_import(statement, identities, poisoned_modules)
+                self._apply_import(statement, identities, poisoned_modules, expression_state.shadowed_names)
                 self._enforce_binding_limit(bool_bindings, identities, poisoned_modules)
                 continue
 
             if isinstance(statement, ast.ImportFrom):
                 bool_bindings.clear()
-                self._apply_import_from(statement, identities, poisoned_modules)
+                self._apply_import_from(statement, identities, poisoned_modules, expression_state.shadowed_names)
                 self._enforce_binding_limit(bool_bindings, identities, poisoned_modules)
                 continue
 
@@ -1032,6 +1069,9 @@ class _StraightLineShellScanner:
                     initial_bool_bindings=bool_bindings if inherit_class_facts else None,
                     initial_identities=identities if inherit_class_facts else None,
                     poisoned_modules=poisoned_modules,
+                    shadowed_names=set(expression_state.shadowed_names),
+                    enclosing_function_shadows=enclosing_function_shadows
+                    or (scope_kind == "function" and "subprocess" in (function_local_names or set())),
                 )
                 if inherit_class_facts and self._body_is_inert(statement.body):
                     bool_bindings.pop(statement.name, None)
@@ -1040,6 +1080,8 @@ class _StraightLineShellScanner:
                     self._poison_known_modules(identities, poisoned_modules)
                     bool_bindings.clear()
                     identities.clear()
+                if statement.name == "subprocess":
+                    expression_state.shadowed_names.add(statement.name)
                 continue
 
             if isinstance(statement, ast.Assign):
@@ -1050,6 +1092,12 @@ class _StraightLineShellScanner:
                     expression_is_safe = self._scan_assignment_target(target, expression_state) and expression_is_safe
                 self._poison_module_targets(statement.targets, identities, poisoned_modules)
                 targets = _name_targets(statement.targets)
+                expression_state.shadowed_names.update(
+                    node.id
+                    for target in statement.targets
+                    for node in ast.walk(target)
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "subprocess"
+                )
                 if targets is None or not expression_is_safe:
                     self._clear_expression_facts(expression_state)
                     continue
@@ -1073,6 +1121,12 @@ class _StraightLineShellScanner:
                     self._scan_assignment_target(statement.target, expression_state) and expression_is_safe
                 )
                 self._poison_module_targets([statement.target], identities, poisoned_modules)
+                if (
+                    statement.value is not None
+                    and isinstance(statement.target, ast.Name)
+                    and statement.target.id == "subprocess"
+                ):
+                    expression_state.shadowed_names.add(statement.target.id)
                 if not isinstance(statement.target, ast.Name):
                     if not expression_is_safe:
                         self._clear_expression_facts(expression_state)
@@ -1127,6 +1181,8 @@ class _StraightLineShellScanner:
                     targets_are_safe = self._scan_assignment_target(target, expression_state) and targets_are_safe
                 self._poison_module_targets(statement.targets, identities, poisoned_modules)
                 targets = _name_targets(statement.targets)
+                if targets is not None and "subprocess" in targets:
+                    expression_state.shadowed_names.add("subprocess")
                 if targets is None or not targets_are_safe:
                     bool_bindings.clear()
                     identities.clear()
@@ -1255,10 +1311,12 @@ class _StraightLineShellScanner:
                         else_result = scan_nested_body(statement.orelse)
                 elif iterable_is_empty is None:
                     branch_results = [
-                        scan_nested_body(statement.body, isolate_poison=True),
+                        scan_nested_body(statement.body, shadow_target=statement.target, isolate_poison=True),
                         scan_nested_body(statement.orelse, isolate_poison=True),
                     ]
                     poisoned_modules.update(*(result.poisoned_modules for result in branch_results))
+                if iterable_is_empty is not True and "subprocess" in self._target_names(statement.target):
+                    expression_state.shadowed_names.add("subprocess")
                 protected_names = bool_bindings.keys() | identities.keys()
                 preserves_after_inert_iteration = bool(
                     iterable_is_empty is False
@@ -1287,6 +1345,8 @@ class _StraightLineShellScanner:
                     # Context-manager entry can change later name resolution.
                     self._clear_expression_facts(expression_state)
                     self._scan_assignment_target(item.optional_vars, expression_state)
+                    if item.optional_vars is not None and "subprocess" in self._target_names(item.optional_vars):
+                        expression_state.shadowed_names.add("subprocess")
                 scan_nested_body(statement.body)
                 self._poison_known_modules(identities, poisoned_modules)
                 bool_bindings.clear()
@@ -1332,6 +1392,7 @@ class _StraightLineShellScanner:
                             scan_nested_body(
                                 handler.body,
                                 inherit_facts=handler is guaranteed_handler,
+                                shadow_names={handler.name} if handler.name else None,
                                 isolate_poison=True,
                             )
                         )
@@ -1339,13 +1400,31 @@ class _StraightLineShellScanner:
                             break
                 elif body_result.flow == "terminal":
                     for handler in statement.handlers:
-                        alternative_results.append(scan_nested_body(handler.body, isolate_poison=True))
+                        alternative_results.append(
+                            scan_nested_body(
+                                handler.body,
+                                shadow_names={handler.name} if handler.name else None,
+                                isolate_poison=True,
+                            )
+                        )
                 elif body_result.flow == "raise":
                     for handler in statement.handlers:
-                        alternative_results.append(scan_nested_body(handler.body, isolate_poison=True))
+                        alternative_results.append(
+                            scan_nested_body(
+                                handler.body,
+                                shadow_names={handler.name} if handler.name else None,
+                                isolate_poison=True,
+                            )
+                        )
                 elif body_result.flow not in {"return", "break", "continue", "halt"} and not safe_normal_body:
                     for handler in statement.handlers:
-                        alternative_results.append(scan_nested_body(handler.body, isolate_poison=True))
+                        alternative_results.append(
+                            scan_nested_body(
+                                handler.body,
+                                shadow_names={handler.name} if handler.name else None,
+                                isolate_poison=True,
+                            )
+                        )
                     alternative_results.append(
                         scan_nested_body(
                             statement.orelse,
@@ -1362,6 +1441,8 @@ class _StraightLineShellScanner:
                     )
                 if alternative_results:
                     poisoned_modules.update(*(result.poisoned_modules for result in alternative_results))
+                    expression_state.shadowed_names.update(pending_nested_shadows)
+                    pending_nested_shadows.clear()
                 handler_is_inert = guaranteed_handler is not None and all(
                     isinstance(item, ast.Pass) for item in guaranteed_handler.body
                 )
@@ -1440,10 +1521,12 @@ class _StraightLineShellScanner:
                         evidence_anchor=evidence_anchor,
                         equivalent_regex_spans=equivalent_regex_spans,
                         embedded_method_name=embedded_method_name,
+                        shadowed_names=set(expression_state.shadowed_names) | bound_names,
                     )
                     guard_truth = self._known_truth(case.guard, guard_bools) if case.guard is not None else True
                     guard_is_safe = self._scan_expression(case.guard, guard_state)
                     poisoned_modules.update(guard_poison)
+                    pending_nested_shadows.update(guard_state.shadowed_names)
                     if guard_truth is False:
                         continue
                     case_result = scan_nested_body(
@@ -1452,7 +1535,7 @@ class _StraightLineShellScanner:
                         and subject_is_safe
                         and guard_is_safe
                         and guard_truth is True,
-                        shadow_names=bound_names,
+                        shadow_names=guard_state.shadowed_names,
                         isolate_poison=True,
                     )
                     case_results.append(case_result)
@@ -1487,6 +1570,8 @@ class _StraightLineShellScanner:
                 self._scan_assignment_target(statement.target, expression_state, load_before_store=True)
                 self._scan_expression(statement.value, expression_state)
                 self._poison_module_targets([statement.target], identities, poisoned_modules)
+                if isinstance(statement.target, ast.Name) and statement.target.id == "subprocess":
+                    expression_state.shadowed_names.add("subprocess")
 
             # Calls hidden in unsupported expressions, augmented assignments,
             # and unsupported statements are hard boundaries. Processing
@@ -1496,6 +1581,7 @@ class _StraightLineShellScanner:
             bool_bindings.clear()
             identities.clear()
 
+        expression_state.shadowed_names.update(pending_nested_shadows)
         return _BodyScanResult(poisoned_modules)
 
     def _scan_dynamic_exec_statement(
@@ -2664,7 +2750,7 @@ class _StraightLineShellScanner:
         return True
 
     @staticmethod
-    def _function_shadowed_names(statement: ast.FunctionDef) -> set[str]:
+    def _function_shadowed_names(statement: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
         names = {
             parameter.arg
             for parameter in (
@@ -2677,6 +2763,7 @@ class _StraightLineShellScanner:
             names.add(statement.args.vararg.arg)
         if statement.args.kwarg is not None:
             names.add(statement.args.kwarg.arg)
+        external_names: set[str] = set()
         pending: list[ast.AST] = list(statement.body)
         while pending:
             node = pending.pop()
@@ -2685,12 +2772,43 @@ class _StraightLineShellScanner:
                 continue
             if isinstance(node, ast.Lambda):
                 continue
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                external_names.update(node.names)
+                continue
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if isinstance(node, ast.DictComp):
+                    pending.extend((node.key, node.value))
+                else:
+                    pending.append(node.elt)
+                for generator in node.generators:
+                    pending.append(generator.iter)
+                    pending.extend(generator.ifs)
+                continue
             if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
                 names.add(node.id)
+            elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+                names.add(node.name)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+                names.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+                names.add(node.rest)
             elif isinstance(node, ast.Import):
                 names.update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 names.update(alias.asname or alias.name for alias in node.names if alias.name != "*")
+            pending.extend(ast.iter_child_nodes(node))
+        return names - external_names
+
+    @staticmethod
+    def _function_global_names(statement: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        names: set[str] = set()
+        pending: list[ast.AST] = list(statement.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.Global):
+                names.update(node.names)
             pending.extend(ast.iter_child_nodes(node))
         return names
 
@@ -2800,6 +2918,8 @@ class _StraightLineShellScanner:
             identity_value = self._resolve_identity(expression.value, state.identities)
             is_safe = scan(expression.value)
             name = expression.target.id
+            if name == "subprocess":
+                state.shadowed_names.add(name)
             state.bool_bindings.pop(name, None)
             state.identities.pop(name, None)
             if is_safe and exact_value is not None and name not in state.external_names:
@@ -2893,6 +3013,7 @@ class _StraightLineShellScanner:
             return scan(expression.body if truth else expression.orelse) and test_is_safe
         if isinstance(expression, ast.Call):
             function_identity = self._resolve_identity(expression.func, state.identities)
+            function_shadowed = "subprocess" in state.shadowed_names or "subprocess" in state.poisoned_modules
             reviewed_spelling = function_identity is not None or self._is_reviewed_call_spelling(expression.func)
             effect_epoch = 0
             captures: dict[ast.expr, _CapturedValue] = {}
@@ -2988,7 +3109,12 @@ class _StraightLineShellScanner:
                 if shell_binding is not None:
                     name, binding, capture_epoch = shell_binding
                     if binding is not None and (not binding.is_mutable or capture_epoch == effect_epoch):
-                        self._record_named_shell_flag(expression, (name, binding.truth))
+                        self._record_named_shell_flag(
+                            expression,
+                            (name, binding.truth),
+                            function_identity,
+                            function_shadowed,
+                        )
             if reviewed_spelling and function_is_safe and arguments_are_safe:
                 preserves_facts = self._record_call(
                     expression,
@@ -3252,6 +3378,7 @@ class _StraightLineShellScanner:
             state.evidence_anchor,
             state.equivalent_regex_spans,
             state.embedded_method_name,
+            set(state.shadowed_names) | {parameter.arg for parameter in parameters if parameter is not None},
         )
 
     @staticmethod
@@ -3269,10 +3396,12 @@ class _StraightLineShellScanner:
     def _comprehension_state(state: _ExpressionScanState, target: ast.expr) -> _ExpressionScanState:
         bool_bindings = dict(state.bool_bindings)
         identities = dict(state.identities)
+        shadowed_names = set(state.shadowed_names)
         for node in ast.walk(target):
             if isinstance(node, ast.Name):
                 bool_bindings.pop(node.id, None)
                 identities.pop(node.id, None)
+                shadowed_names.add(node.id)
         return _ExpressionScanState(
             bool_bindings,
             identities,
@@ -3282,6 +3411,7 @@ class _StraightLineShellScanner:
             state.evidence_anchor,
             state.equivalent_regex_spans,
             state.embedded_method_name,
+            shadowed_names,
         )
 
     @classmethod
@@ -3311,8 +3441,13 @@ class _StraightLineShellScanner:
         self,
         call: ast.Call,
         shell_binding: tuple[str, bool | None],
+        function_identity: str | None,
+        function_shadowed: bool,
     ) -> None:
         """Preserve #203's exact, unaliased subprocess ownership."""
+
+        if function_identity is None and function_shadowed:
+            return
 
         function = call.func
         if not (
@@ -3621,10 +3756,16 @@ class _StraightLineShellScanner:
         statement: ast.Import,
         identities: dict[str, str],
         poisoned_modules: set[str],
+        shadowed_names: set[str],
     ) -> None:
         for imported in statement.names:
             local_name = imported.asname or imported.name.split(".", 1)[0]
             identities.pop(local_name, None)
+            if local_name == "subprocess":
+                if imported.name == "subprocess" and "subprocess" not in poisoned_modules:
+                    shadowed_names.discard(local_name)
+                else:
+                    shadowed_names.add(local_name)
             if imported.name == "os" and "os" not in poisoned_modules:
                 identities[local_name] = "module:os"
             elif imported.name == "subprocess" and "subprocess" not in poisoned_modules:
@@ -3640,13 +3781,17 @@ class _StraightLineShellScanner:
         statement: ast.ImportFrom,
         identities: dict[str, str],
         poisoned_modules: set[str],
+        shadowed_names: set[str],
     ) -> None:
         if any(imported.name == "*" for imported in statement.names):
             identities.clear()
+            shadowed_names.add("subprocess")
             return
         for imported in statement.names:
             local_name = imported.asname or imported.name
             identities.pop(local_name, None)
+            if local_name == "subprocess":
+                shadowed_names.add(local_name)
             if statement.level != 0:
                 continue
             if statement.module == "os" and imported.name == "system" and "os" not in poisoned_modules:
