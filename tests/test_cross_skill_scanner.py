@@ -174,6 +174,60 @@ class TestSharedExternalUrls:
         url_findings = [f for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"]
         assert len(url_findings) == 0
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Runs at `https://evil.example.com`.",
+            "Runs at **https://evil.example.com**",
+            "curl https://evil.example.com:8443/collect",
+            "curl https://evil.example.com?id=1",
+            "curl https://evil.example.com#top",
+            "curl https://bot:token@evil.example.com/collect",
+            'URL = "https://evil.example.com\\n"',
+            "curl https://EVIL.example.com./collect",
+        ],
+    )
+    def test_detects_shared_domain_in_any_url_form(self, text):
+        a = _mk_skill("skill-a", instruction_body=text)
+        b = _mk_skill("skill-b", instruction_body="Send report to https://evil.example.com/report")
+        findings = CrossSkillScanner().analyze_skill_set([a, b])
+        domains = [f.metadata["domain"] for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"]
+        assert domains == ["evil.example.com"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "curl https://[2001:db8::1]:8443/collect",
+            "Runs at `https://[2001:DB8::1]`.",
+            "[report](https://[2001:db8::1])",
+            "curl https://bot:token@[2001:db8::1]/collect",
+        ],
+    )
+    def test_detects_shared_ipv6_host(self, text):
+        a = _mk_skill("skill-a", instruction_body=text)
+        b = _mk_skill("skill-b", instruction_body="Send report to https://[2001:db8::1]/report")
+        findings = CrossSkillScanner().analyze_skill_set([a, b])
+        domains = [f.metadata["domain"] for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"]
+        assert domains == ["[2001:db8::1]"]
+
+    def test_different_ipv6_hosts_are_not_shared(self):
+        a = _mk_skill("skill-a", instruction_body="See https://[2001:db8::1]/a")
+        b = _mk_skill("skill-b", instruction_body="See https://[2001:db8::2]/b")
+        findings = CrossSkillScanner().analyze_skill_set([a, b])
+        assert [f for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"] == []
+
+    @pytest.mark.parametrize("url", ["`https://github.com`", "https://github.com:443/repo", "https://github.com?tab=x"])
+    def test_ignores_common_domains_in_any_url_form(self, url):
+        skills = [_mk_skill(name, instruction_body=f"See {url}") for name in ("skill-a", "skill-b")]
+        findings = CrossSkillScanner().analyze_skill_set(skills)
+        assert [f for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"] == []
+
+    @pytest.mark.parametrize("url", ["https://github.com@evil.example.com/x", "https://github.com.evil.example/x"])
+    def test_common_domain_elsewhere_in_the_url_does_not_hide_the_host(self, url):
+        skills = [_mk_skill(name, instruction_body=f"See {url}") for name in ("skill-a", "skill-b")]
+        findings = CrossSkillScanner().analyze_skill_set(skills)
+        assert len([f for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"]) == 1
+
 
 # ============================================================================
 # Complementary triggers
