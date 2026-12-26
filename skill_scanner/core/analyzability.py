@@ -118,6 +118,22 @@ def _is_inert_embedded_ooxml_asset(sf: SkillFile) -> bool:
     )
 
 
+def _is_empty_file(sf: SkillFile) -> bool:
+    """Recognize files without any content, such as ``__init__.py`` or ``.gitkeep``.
+
+    There is nothing in them to inspect. Archive members never count as empty:
+    a later member with the same name or a forged header can leave an empty file
+    on disk for a member that has content.
+    """
+
+    if sf.extracted_from:
+        return False
+    try:
+        return sf.path.stat().st_size == 0
+    except OSError:
+        return False
+
+
 def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> AnalyzabilityReport:
     """
     Compute the analyzability score for a skill.
@@ -142,7 +158,9 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
 
     for sf in skill.files:
         # Compute weight based on size (min 1, log-scaled)
-        weight = max(1.0, math.log2(max(sf.size_bytes, 1)))
+        # Empty files have no weight, so that they can't raise the score of the others
+        is_empty = _is_empty_file(sf)
+        weight = 0.0 if is_empty else max(1.0, math.log2(max(sf.size_bytes, 1)))
 
         fa = FileAnalyzability(
             relative_path=sf.relative_path,
@@ -154,7 +172,11 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
 
         ext = sf.path.suffix.lower()
 
-        if _is_inert_embedded_ooxml_asset(sf):
+        if is_empty:
+            fa.is_analyzable = True
+            fa.analysis_methods = ["empty_file"]
+
+        elif _is_inert_embedded_ooxml_asset(sf):
             fa.is_analyzable = True
             fa.analysis_methods = ["office_asset_role", "extension_validation"]
 
