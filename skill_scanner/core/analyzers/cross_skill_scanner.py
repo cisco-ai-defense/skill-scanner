@@ -432,7 +432,9 @@ class CrossSkillScanner(BaseAnalyzer):
 
     def _extract_urls(self, content: str) -> list[str]:
         """Extract URLs from content."""
-        url_pattern = r'https?://[^\s<>"\')\]]+[^\s<>"\')\]\.,]'
+        ipv6_host = r"(?:[^\s<>\"')\]\[/?#\\]*@)?\[[0-9a-fA-F:.]+\]"
+        rest = r'[^\s<>"\')\]\.,]'
+        url_pattern = rf'https?://(?:{ipv6_host}(?:[^\s<>"\')\]]*{rest})?|[^\s<>"\')\]]+{rest})'
         return re.findall(url_pattern, content)
 
     def _extract_domain(self, url: str) -> str:
@@ -441,7 +443,7 @@ class CrossSkillScanner(BaseAnalyzer):
         A URL in inline code (`https://example.com`) is matched with its closing
         backtick, and other Markdown or code can leave punctuation at the end.
         """
-        match = re.match(r"https?://(?:[^/?#\\]*@)?(\[[0-9a-fA-F:.]+\]|[^/?#:\\`]+)", url)
+        match = re.match(r"https?://(?:[^/?#\\]*@)?(\[[0-9a-fA-F:.]+\]|(?!\[)[^/?#:\\`]+)", url)
         if match:
             return match.group(1).lower().rstrip("*;,|.")
         return ""
