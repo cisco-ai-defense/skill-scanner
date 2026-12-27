@@ -265,3 +265,55 @@ def test_virustotal_api_integration(example_skills_dir: Path):
 
     findings = analyzer.analyze(skill)
     assert isinstance(findings, list)
+
+
+@pytest.mark.parametrize("status_code", [429, 500])
+def test_query_virustotal_http_error_sets_last_error(status_code):
+    """A failed lookup is not a not-found: it must be distinguishable so the
+    scanner can record the analyzer as failed instead of clean."""
+    analyzer = VirusTotalAnalyzer(api_key="<redacted>")
+    analyzer.session = _FakeSession(responses=[_FakeResponse(status_code)])
+
+    result, found = analyzer._query_virustotal("d" * 64)
+
+    assert found is False
+    assert result is None
+    assert analyzer.last_error is not None
+    assert str(status_code) in analyzer.last_error
+
+
+def test_query_virustotal_404_does_not_set_last_error():
+    analyzer = VirusTotalAnalyzer(api_key="<redacted>")
+    analyzer.session = _FakeSession(responses=[_FakeResponse(404)])
+
+    analyzer._query_virustotal("e" * 64)
+
+    assert analyzer.last_error is None
+
+
+def test_query_virustotal_request_error_sets_last_error():
+    analyzer = VirusTotalAnalyzer(api_key="<redacted>")
+    analyzer.session = _FakeSession(error=httpx.RequestError("network failed"))
+
+    analyzer._query_virustotal("f" * 64)
+
+    assert analyzer.last_error is not None
+    assert "network failed" in analyzer.last_error
+
+
+def test_scanner_records_phase1_last_error_but_not_system_one(make_skill):
+    """Phase-1 last_error reaches analyzers_failed; advisory system_one is exempt."""
+    from skill_scanner.core.analyzers.base import BaseAnalyzer
+    from skill_scanner.core.scanner import SkillScanner
+
+    class FailingAnalyzer(BaseAnalyzer):
+        def analyze(self, skill):
+            self.last_error = "lookup failed"
+            return []
+
+    skill = make_skill({"SKILL.md": "---\nname: x\ndescription: y\n---\nhello\n"})
+    scanner = SkillScanner(analyzers=[FailingAnalyzer("virustotal_analyzer"), FailingAnalyzer("system_one")])
+    result = scanner._scan_single_skill(skill, skill.directory)
+
+    assert {"analyzer": "virustotal_analyzer", "error": "lookup failed"} in result.analyzers_failed
+    assert all(entry["analyzer"] != "system_one" for entry in result.analyzers_failed)

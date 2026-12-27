@@ -828,9 +828,17 @@ class SkillScanner:
                 if analyzer.get_name() in ("llm_analyzer", "meta_analyzer"):
                     llm_analyzers.append(analyzer)
                     continue
+                if hasattr(analyzer, "last_error"):
+                    analyzer.last_error = None
                 findings = analyzer.analyze(skill)
                 all_findings.extend(findings)
                 analyzer_names.append(analyzer.get_name())
+
+                # Phase-1 analyzers report partial failure through
+                # last_error, the same contract Phase 2 uses. system_one is
+                # advisory only by design and must never affect completeness.
+                if analyzer.get_name() != "system_one" and hasattr(analyzer, "last_error") and analyzer.last_error:
+                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": analyzer.last_error})
 
                 if hasattr(analyzer, "validated_binary_files"):
                     validated_binary_files.update(analyzer.validated_binary_files)
@@ -995,6 +1003,8 @@ class SkillScanner:
                                 else {"complete": False, "trusted": False}
                             ),
                         )
+                    if hasattr(analyzer, "last_error"):
+                        analyzer.last_error = None
                     findings = analyzer.analyze(skill)
                     (
                         llm_contract_checked,
