@@ -40,6 +40,13 @@ class BaseAnalyzer(ABC):
         """
         self.name = name
         self.policy = policy or ScanPolicy.default()
+        # Failure contract: an analyzer that could not complete part of its
+        # requested analysis sets ``last_error`` instead of silently
+        # returning clean-looking findings. The scanner records it in
+        # ``analyzers_failed`` (advisory-only analyzers are exempt there).
+        # Reset at the start of each run so a stale error cannot leak into
+        # the next skill.
+        self.last_error: str | None = None
 
     @abstractmethod
     def analyze(self, skill: Skill) -> list[Finding]:
