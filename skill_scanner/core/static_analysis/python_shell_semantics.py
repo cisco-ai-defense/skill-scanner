@@ -3013,7 +3013,10 @@ class _StraightLineShellScanner:
             return scan(expression.body if truth else expression.orelse) and test_is_safe
         if isinstance(expression, ast.Call):
             function_identity = self._resolve_identity(expression.func, state.identities)
-            function_shadowed = "subprocess" in state.shadowed_names or "subprocess" in state.poisoned_modules
+            # Unknown effects poison identity facts, but they do not rebind the
+            # literal ``subprocess`` name. Only an actual binding shadow should
+            # suppress the structural named-flag fallback below.
+            function_shadowed = "subprocess" in state.shadowed_names
             reviewed_spelling = function_identity is not None or self._is_reviewed_call_spelling(expression.func)
             effect_epoch = 0
             captures: dict[ast.expr, _CapturedValue] = {}
