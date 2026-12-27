@@ -99,3 +99,31 @@ def test_load_failure_respects_scoped_suppressions(tmp_path):
     assert [f.rule_id for f in evil.suppressed_findings] == ["SKILL_LOAD_FAILED"]
     assert evil.findings == []
     assert evil.scan_metadata["rule_contract"]["status"] == "passed"
+
+
+def test_scan_crash_is_a_finding(tmp_path, monkeypatch):
+    """A generic per-skill crash in scan_directory must not drop the skill
+    from scan_results: totals and safe counts would exclude a package that
+    was never analyzed."""
+    multi = _make_tree(tmp_path, "bad_utf8")
+    # Replace the unloadable skill with a loadable one, then crash its scan.
+    (multi / "evil" / "SKILL.md").write_text(GOOD.replace("name: good", "name: evil"))
+
+    scanner = SkillScanner()
+    real_scan = scanner._scan_single_skill
+
+    def crashing_scan(skill, skill_dir, **kwargs):
+        if skill_dir.name == "evil":
+            raise RuntimeError("boom")
+        return real_scan(skill, skill_dir, **kwargs)
+
+    monkeypatch.setattr(scanner, "_scan_single_skill", crashing_scan)
+    report = scanner.scan_directory(multi)
+
+    by_name = {r.skill_name: r for r in report.scan_results}
+    assert "evil" in by_name, "skill whose scan crashed is absent from the report"
+    assert not by_name["evil"].is_safe
+    assert by_name["evil"].findings[0].rule_id == "SKILL_SCAN_FAILED"
+    assert by_name["evil"].analyzers_failed == [{"analyzer": "scanner", "error": "boom"}]
+    assert report.safe_count == 1
+    assert any(item["skill"] == str(multi / "evil") for item in report.skills_skipped)
