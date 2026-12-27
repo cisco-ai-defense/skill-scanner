@@ -679,6 +679,10 @@ async def scan_skill(
                         analyzers_used=result.analyzers_used,
                     )
 
+                    for _warning in getattr(meta_result, "analysis_warnings", None) or []:
+                        result.analyzers_failed.append(
+                            {"analyzer": "meta_analyzer", "error": str(_warning.get("code", "META_ANALYSIS_DEGRADED"))}
+                        )
                     filtered_findings = apply_meta_analysis_to_results(
                         original_findings=result.findings,
                         meta_result=meta_result,
@@ -692,6 +696,9 @@ async def scan_skill(
                 except ReasoningConfigurationError:
                     raise
                 except Exception as meta_error:
+                    # Type only: exception text can carry private tokens and
+                    # must not reach the stored report.
+                    result.analyzers_failed.append({"analyzer": "meta_analyzer", "error": type(meta_error).__name__})
                     logger.warning("Meta-analysis failed: %s", meta_error)
 
         return ScanResponse(
@@ -1029,6 +1036,13 @@ def _run_batch_scan(
                                     findings=result.findings,
                                     analyzers_used=result.analyzers_used,
                                 )
+                                for _warning in getattr(meta_result, "analysis_warnings", None) or []:
+                                    result.analyzers_failed.append(
+                                        {
+                                            "analyzer": "meta_analyzer",
+                                            "error": str(_warning.get("code", "META_ANALYSIS_DEGRADED")),
+                                        }
+                                    )
                                 filtered_findings = apply_meta_analysis_to_results(
                                     original_findings=result.findings,
                                     meta_result=meta_result,
@@ -1040,6 +1054,9 @@ def _run_batch_scan(
                                 if merge_meta_analyzer_usage is not None:
                                     merge_meta_analyzer_usage(result, meta_analyzer)
                             except Exception as meta_error:
+                                result.analyzers_failed.append(
+                                    {"analyzer": "meta_analyzer", "error": type(meta_error).__name__}
+                                )
                                 logger.warning(
                                     "Meta-analysis failed for %.200r (%s)",
                                     result.skill_name,
