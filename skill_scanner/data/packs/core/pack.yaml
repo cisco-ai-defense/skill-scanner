@@ -1542,6 +1542,16 @@ rules:
       enabled: true
     description: "Skill could not be loaded (for example invalid UTF-8 or a symlinked SKILL.md) and was not analyzed"
 
+  SKILL_SCAN_FAILED:
+    source: python
+    analyzer: scanner
+    category: policy_violation
+    taxonomy: not_applicable
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Scanning the skill raised an unexpected error, so its analysis did not complete"
+
   FINDING_OUTPUT_NORMALIZATION:
     source: python
     analyzer: scanner
