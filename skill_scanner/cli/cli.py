@@ -441,6 +441,41 @@ def _configure_taxonomy_and_threat_mapping(args: argparse.Namespace, status: Cal
         status(f"Using custom threat mapping profile: {threat_mapping_source}")
 
 
+def _record_meta_failure(result, error: Exception) -> None:
+    """Record a meta-analysis failure on the result it should have judged.
+
+    The original findings survive a meta failure, but the missed-threat /
+    false-positive pass never ran. Without an ``analyzers_failed`` entry the
+    output reads as a complete scan; recording it lets JSON consumers (and
+    any completeness gate) tell the difference. The message is redacted the
+    same way as CLI status output before it is stored.
+    """
+    result.analyzers_failed.append(
+        {"analyzer": "meta_analyzer", "error": _redact_status_message(f"{type(error).__name__}: {error}")}
+    )
+
+
+def _record_meta_warnings(result, meta_result) -> None:
+    """Record degraded meta-analysis batches in ``analyzers_failed``.
+
+    MetaAnalyzer retains a failed batch unchanged and reports it through
+    ``analysis_warnings`` instead of raising, so the exception handler never
+    fires for an LLM outage. The warnings already reach scan metadata via
+    the risk assessment, but machine consumers keying on
+    ``analyzers_failed`` (completeness gates) would still read the scan as
+    complete.
+    """
+    for warning in getattr(meta_result, "analysis_warnings", None) or []:
+        if isinstance(warning, dict):
+            code = warning.get("code", "META_ANALYSIS_DEGRADED")
+            message = warning.get("message", "")
+        else:
+            code, message = "META_ANALYSIS_DEGRADED", ""
+        result.analyzers_failed.append(
+            {"analyzer": "meta_analyzer", "error": _redact_status_message(f"{code}: {message}")}
+        )
+
+
 _SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
 
 
@@ -614,6 +649,7 @@ def scan_command(args: argparse.Namespace) -> int:
                         skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                     )
                 )
+                _record_meta_warnings(result, meta_result)
                 filtered = apply_meta_analysis_to_results(
                     original_findings=result.findings, meta_result=meta_result, skill=skill
                 )
@@ -643,6 +679,7 @@ def scan_command(args: argparse.Namespace) -> int:
                     parts.append(f"{new} new threats detected")
                 status(f"Meta-analysis complete: {', '.join(parts)}")
             except Exception as e:
+                _record_meta_failure(result, e)
                 logger.warning("Meta-analysis failed: %s", _redact_status_message(str(e)))
 
         # Strip false positives from output unless --verbose
@@ -742,6 +779,7 @@ def scan_all_command(args: argparse.Namespace) -> int:
                             skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                         )
                     )
+                    _record_meta_warnings(result, meta_result)
                     filtered = apply_meta_analysis_to_results(
                         original_findings=result.findings, meta_result=meta_result, skill=skill
                     )
@@ -763,6 +801,7 @@ def scan_all_command(args: argparse.Namespace) -> int:
                     if meta_result.overall_risk_assessment:
                         result.scan_metadata["meta_risk_assessment"] = meta_result.overall_risk_assessment
                 except Exception as e:
+                    _record_meta_failure(result, e)
                     logger.warning(
                         "Meta-analysis failed for %s: %s",
                         _redact_status_message(result.skill_name),
@@ -887,6 +926,7 @@ def scan_repo_command(args: argparse.Namespace) -> int:
                                     skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                                 )
                             )
+                            _record_meta_warnings(result, meta_result)
                             filtered = apply_meta_analysis_to_results(
                                 original_findings=result.findings, meta_result=meta_result, skill=skill
                             )
@@ -908,6 +948,7 @@ def scan_repo_command(args: argparse.Namespace) -> int:
                             if meta_result.overall_risk_assessment:
                                 result.scan_metadata["meta_risk_assessment"] = meta_result.overall_risk_assessment
                         except Exception as e:
+                            _record_meta_failure(result, e)
                             logger.warning(
                                 "Meta-analysis failed for %s: %s",
                                 _redact_status_message(result.skill_name),

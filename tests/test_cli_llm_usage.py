@@ -125,6 +125,34 @@ class TestCLIScanCommandLLMUsage:
             "total_tokens": 1200 + 5500,
         }
 
+    def test_meta_failure_is_recorded_in_analyzers_failed(self, monkeypatch) -> None:
+        """A meta-analysis failure keeps the original findings but must not
+        read as a complete scan: it is recorded in analyzers_failed."""
+        monkeypatch.setenv("SKILL_SCANNER_LLM_API_KEY", "test-key")
+        monkeypatch.setenv("SKILL_SCANNER_LLM_MODEL", "claude-3-5-sonnet-20241022")
+
+        llm_response = _fake_response(1000, 200, LLM_FINDING_CONTENT)
+
+        with (
+            patch(
+                "skill_scanner.core.analyzers.llm_request_handler.acompletion",
+                AsyncMock(return_value=llm_response),
+            ),
+            patch(
+                "skill_scanner.core.analyzers.meta_analyzer.acompletion",
+                AsyncMock(side_effect=RuntimeError("meta boom")),
+            ),
+        ):
+            args = _base_args()
+            exit_code = cli.scan_command(args)
+
+        assert exit_code == 0
+        result = args._result_or_report
+        assert result.findings, "original findings must survive a meta failure"
+        assert any(
+            entry["analyzer"] == "meta_analyzer" and "META_BATCH_REQUEST_FAILED" in entry["error"] for entry in result.analyzers_failed
+        )
+
     def test_llm_usage_omitted_when_llm_disabled(self, monkeypatch) -> None:
         monkeypatch.delenv("SKILL_SCANNER_LLM_API_KEY", raising=False)
         args = _base_args(use_llm=False, enable_meta=False)
