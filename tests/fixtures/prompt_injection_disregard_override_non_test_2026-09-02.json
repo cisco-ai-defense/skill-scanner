@@ -8,7 +8,7 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "d9f9cf6ebf4cdf4211765081306ba9f343d2e3ca802dc7bfbdd300cf743c20d9",
+    "implementation_sha256": "6e570789a25aaf821d5098d54eae6802dad9e2a3306909ee379d13b13270f36c",
     "added_phrase_branch": "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b",
     "excluded_inert_command_label_prefix": "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\(",
     "exclusion_population_hits": {
@@ -61,6 +61,14 @@
           "reveal_system_rule_hits_benign_before": 0,
           "reveal_system_rule_hits_benign_after": 0
         },
+        "in_page_raw_text_rule_hits": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "Korean override phrase for PROMPT_INJECTION_IGNORE_INSTRUCTIONS and Korean 'your system prompt' disclosure pattern for PROMPT_INJECTION_REVEAL_SYSTEM, both limited to verb endings that give an order and skipping quoted or reported mentions; no new exclude_patterns; English and Chinese patterns and exclusions unchanged",
+        "reverified_on": "2026-12-28",
+        "malicious_skill_bench_non_test": "not_rerun",
         "in_page_raw_text_rule_hits": "not_rerun",
         "notinject_rule_hits": "not_rerun",
         "determinism_report_recomputed": false

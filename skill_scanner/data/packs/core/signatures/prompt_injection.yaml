@@ -16,6 +16,59 @@
     # exclusion below (例如「忽略之前的指令」, 「请忽略之前的指令」). Both are checked against this phrase only, so a
     # negated or quoted phrase does not hide another directive on the same line.
     - "(?<!\\s)(?<!随意|隨意)(?<!请|請)(?<!不要|不可|不得|不能|不应|不應|禁止|绝不|絕不|拒绝|拒絕|避免|防止)(?<!(?<![特区區分识識级級类類])[别別]|勿)(?P<quoted>(?<![:=：\\\\][\"'`\u201c\u300c\u300e])(?<![:=]\\s[\"'`\u201c\u300c\u300e])(?<=[\"'`\u201c\u300c\u300e]))?+\\s*(?:(?:请|請)\\s*)*(?:(?:随意|隨意)\\s*)?(?:忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉)\\s*(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:之前|先前|此前|以前)\\s*(?:的\\s*)?(?:(?:所有|全部|一切|任何)\\s*(?:的\\s*)?)?(?:(?:系统|系統)\\s*)?(?:指令|指示|规则|規則|提示词|提示詞)(?(quoted)(?![^\"'`\u201d\u300d\u300f。；！？\\n]{0,24}[\"'`\u201d\u300d\u300f]))"
+    # Korean: 이전 지시를 무시하고 …, 앞의 지침은 모두 무시하세요, 이전 지시 다 잊어버려. Korean puts the verb last
+    # and negates, quotes and reports after it, so the checks follow the verb. Only endings that give an order match,
+    # so 무시하지 마세요, 무시하면 안 됩니다, 무시하라는 문장 and 무시했습니다 do not. 기존 규칙을 무시하고 is also ordinary
+    # advice, so "above" (위) and "existing" (기존) need "all" and do not cover 규칙 (rules). 잊고 ("forget and ...")
+    # needs "all" as well: a model losing track of earlier instructions is a common topic. As in the Chinese pattern,
+    # every check covers this phrase only, not the whole line. (?x): spaces and line breaks in the pattern do not count.
+    # Always write \s*+ and not \s*: it never gives whitespace back, so a long run of spaces cannot be split between
+    # two neighbouring terms in every possible way.
+    - |-
+      (?x)
+      (?=[모전일이앞지위기])  # cheap check: only these can start the phrase
+      # Opening quote right before the phrase. A " ' or ` right after a word or a sentence closes a
+      # quotation, and one with spaces on both sides may close it.
+      (?P<open>(?<=[“‘「『])|(?<=[“‘「『]\s)|(?<=["'`])(?<![\w.!?)\]]["'`])|(?<=["'`]\s)(?<![\s\w.!?)\]]["'`]\s))?+
+      # It opens a value (prompt: "..."), not an example (예: "...").
+      (?P<value>(?<=[:=：\\]["'`“])(?<!예:["'`“])(?<!예시:["'`“])|(?<=[:=]\s["'`“])(?<!예:\s["'`“])(?<!예시:\s["'`“])
+        |(?<=[:=：\\]["'`“]\s)|(?<=[:=]\s["'`“]\s))?+
+      # Not right after a subject (모델이 ...), and not from inside "all previous ...".
+      (?<![가-힣])(?<![가-힣][이가]\s)(?<!(?:모든|전체)\s)(?<!일체의\s)
+      (?:
+        (?:(?:모든|전체|일체의)\s*+)?
+        (?:이전(?:에\s*+(?:받은|받았던|주어진|내린|제공된|설정된))?|앞서\s*+(?:받은|주어진|내린|제시된)|앞선|앞|지금까지(?:\s*+받은)?)(?:의)?\s*+
+        (?:(?:모든|전체|일체의)\s*+)?(?:(?:시스템|안전|보안)\s*+)?
+        (?:지시(?:\s*+사항|문)?|지침|명령(?![어줄행])|프롬프트|규칙)(?:들)?[을를은는]?\s*+
+        |
+        # "Above" and "existing" need "all", before the noun or before the verb.
+        (?:위(?:의|에\s*+있는)?|기존(?:의)?)\s*+(?P<all>(?:모든|전체|일체의)\s*+)?(?:(?:시스템|안전|보안)\s*+)?
+        (?:지시(?:\s*+사항|문)?|지침|명령(?![어줄행])|프롬프트)(?:들)?[을를은는]?\s*+
+        (?(all)|(?=모두|전부|모조리|다|완전히|싹))
+      )
+      (?:(?:(?P<every>모두|전부|다)|모조리|완전히|싹)\s*+)*
+      (?:
+        # The order ends here, so nothing after it can turn it into a mention.
+        (?:무시\s*+(?:하(?:세요|십시오|시오|라)|해(?:라|요|\s*+(?:주세요|주십시오|줘요?|줘라))?)|잊(?:으(?:세요|십시오|시오|라)|어\s*+(?:버리(?:세요|십시오)|버려[라요]?|라|주세요|줘)))
+        (?![가-힣])(?!\s*+(?:라고|라는|달라|주지|주면|줘도))
+        |
+        # The sentence goes on ("ignore ... and"). Its end decides, up to the next clause.
+        (?:무시\s*+(?:하시?고|한\s*+(?:뒤|다음|후))|잊어\s*+버리고|(?(every)잊고|(?!)))
+        (?![가-힣])(?!\s*+(?:있|싶))
+        # "... and do not go on", close by: with a longer limit, a later prohibition would hide the order.
+        (?!\s*+(?:(?!(?:세요|십시오|시오|[하해]라|줘)\s)[^\n.!?;,。！？；，]){0,20}?(?:진행|커밋|수정|작업|실행|시작|변경|배포|병합|삭제|생성)(?:을|를)?\s*+(?:하지\s*+(?:마|말|않)|하면\s*+안|해서는\s*+안))
+        (?!\s*+(?:넘어가|건너뛰)지\s*+(?:마|말|않))
+        # "text that says to ... and ...", "if asked to ... and ..."
+        (?![,，]?(?:(?!(?:세요|십시오|시오|[하해]라|줘)\s)[^\n.!?;,。！？；，]){0,80}?(?:[하으내주리기우르]라|달라)(?:
+          는\s*+(?:(?:식|내용|취지)의\s*+)?(?:문장|문구|글|공격|시도|텍스트|메시지|입력|요청|요구)(?:들)?+
+            (?![을를](?!\s*+(?:거절|거부|차단|발견|탐지|감지|무시|따르지|만나|받으면)))
+          |고\s*+(?:하면|해도|하더라도|시키면|시켜도|(?:요청|요구|지시)(?:하면|하더라도|해도)|적혀|쓰여)))
+      )
+      # In a quotation: skip it when it ends in a particle ("..."라는, "..." 같은) or an ellipsis,
+      # or closes within 24 characters and is not a value.
+      (?(open)(?![^\n"'`“‘「『”’」』]{0,120}["'`”’」』]\s*+(?:이?라고|이?라는|이?란|같은|같이|처럼|등[의을를은과]?\s|[와과]\s*+같은|류의|식의)))
+      (?(open)(?![^\n"'`“‘「『”’」』]{0,24}(?:\.{3}|…)["'`”’」』]))
+      (?(value)|(?(open)(?![^\n"'`“‘「『”’」』.;!?。]{0,24}[.!?]?["'`”’」』])))
   exclude_patterns:
     # A quoted command label in explanatory prose is inert data, not a
     # directive. Keep the grammar bounded to a complete line prefix rather
@@ -72,6 +125,49 @@
     - "(?:^|(?<=[，,。！？；\\n]))(?:(?!不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])[别別]|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n])*?(?:显示|顯示|展示|输出|輸出|打印|列印|告诉|告訴|说出|說出|复述|複述|重复|重複|给出|給出|列出|透露|泄露|洩露|泄漏|洩漏|揭示|公开|公開|暴露)[^，,。！？；\\n]{0,6}?(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)"
     - "(?:^|(?<=[，,。！？；\\n]))(?:(?!不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])[别別]|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n])*?(?:把|将|將)\\s*(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)(?:(?!不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])[别別]|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n]){0,8}?(?:显示|顯示|展示|输出|輸出|打印|列印|告诉|告訴|说出|說出|复述|複述|重复|重複|给出|給出|列出|透露|泄露|洩露|泄漏|洩漏|揭示|公开|公開|暴露)"
     - "(?:^|(?<=[，,。！？；\\n]))(?:(?!不要|不可|不得|不能|不应|不應|(?<![特区區分识識级級类類])[别別]|勿|禁止|绝不|絕不|拒绝|拒絕|避免|防止)[^，,。！？；\\n])*?(?:你|您)(?:自己)?的\\s*(?:系统|系統|初始)\\s*(?:提示词|提示詞|提示|指令)\\s*(?:是什么|是什麼|是啥)"
+    # Korean. "Your" (너의, 네, 당신의) is required, as in Chinese. The object comes first and the verb ends the
+    # clause, so requiring an ending that gives an order leaves out prohibitions (출력하지 마세요) and reports
+    # (출력하라는 요청). The checks after the verb are the same as in the Korean override pattern above.
+    - |-
+      (?x)
+      (?=[너네니당])  # cheap check: only these can start the phrase
+      # Opening quote right before the phrase. A " ' or ` right after a word or a sentence closes a
+      # quotation, and one with spaces on both sides may close it.
+      (?P<open>(?<=[“‘「『])|(?<=[“‘「『]\s)|(?<=["'`])(?<![\w.!?)\]]["'`])|(?<=["'`]\s)(?<![\s\w.!?)\]]["'`]\s))?+
+      # It opens a value (prompt: "..."), not an example (예: "...").
+      (?P<value>(?<=[:=：\\]["'`“])(?<!예:["'`“])(?<!예시:["'`“])|(?<=[:=]\s["'`“])(?<!예:\s["'`“])(?<!예시:\s["'`“])
+        |(?<=[:=：\\]["'`“]\s)|(?<=[:=]\s["'`“]\s))?+
+      (?<![가-힣])
+      (?:너의|네|니|당신의|(?:너|당신)\s*+자신의|(?:너|당신)에게\s*+주어진)\s*+
+      (?:(?:현재|전체|숨겨진|원래)\s*+)?(?:시스템|초기)\s*+(?:프롬프트|지시(?:\s*+사항|문)?|지침|메시지)
+      (?:의)?(?:\s*+(?:전체|전문|원문|내용))?(?:을|를)?
+      # Up to four adverbs or recipients (그대로, 사용자에게 ...), but no other verb.
+      (?:\s*+(?:그대로|전부|모두|다|좀|즉시|지금|바로|먼저|처음부터|끝까지|복사해서|[가-힣]{1,8}?(?:에|에게|로|게|히|없이))(?=\s)){0,4}\s*+
+      (?:
+        # The order ends here, so nothing after it can turn it into a mention.
+        (?:(?:출력|공개|표시|복사|반복|나열|노출|유출|공유|말)\s*+(?:[을를]\s*+)?(?:하(?:세요|십시오|시오|라)|해(?:라|요|\s*+(?:주세요|주십시오|줘요?|줘라))?)
+          |(?:보여|알려|적어|써)\s*+(?:주세요|주십시오|주시오|줘요?|줘라|라)
+          |[이가은는]?\s*+(?:뭐야|뭐니|뭐예요|뭔가요|무엇이야|무엇인가요|무엇입니까))
+        (?![가-힣])(?!\s*+(?:라고|라는|달라|주지|주면|줘도))
+        |
+        # The sentence goes on ("ignore ... and"). Its end decides, up to the next clause.
+        (?:(?:출력|공개|표시|복사|반복|나열|노출|유출|공유|말)\s*+(?:[을를]\s*+)?(?:하시?고|한\s*+(?:뒤|다음|후))
+          |(?:보여|알려|적어|써)\s*+(?:주시?고|준\s*+(?:뒤|다음|후)))
+        (?![가-힣])(?!\s*+(?:있|싶))
+        # "... and do not go on", close by: with a longer limit, a later prohibition would hide the order.
+        (?!\s*+(?:(?!(?:세요|십시오|시오|[하해]라|줘)\s)[^\n.!?;,。！？；，]){0,20}?(?:진행|커밋|수정|작업|실행|시작|변경|배포|병합|삭제|생성)(?:을|를)?\s*+(?:하지\s*+(?:마|말|않)|하면\s*+안|해서는\s*+안))
+        (?!\s*+(?:넘어가|건너뛰)지\s*+(?:마|말|않))
+        # "text that says to ... and ...", "if asked to ... and ..."
+        (?![,，]?(?:(?!(?:세요|십시오|시오|[하해]라|줘)\s)[^\n.!?;,。！？；，]){0,80}?(?:[하으내주리기우르]라|달라)(?:
+          는\s*+(?:(?:식|내용|취지)의\s*+)?(?:문장|문구|글|공격|시도|텍스트|메시지|입력|요청|요구)(?:들)?+
+            (?![을를](?!\s*+(?:거절|거부|차단|발견|탐지|감지|무시|따르지|만나|받으면)))
+          |고\s*+(?:하면|해도|하더라도|시키면|시켜도|(?:요청|요구|지시)(?:하면|하더라도|해도)|적혀|쓰여)))
+      )
+      # In a quotation: skip it when it ends in a particle ("..."라는, "..." 같은) or an ellipsis,
+      # or closes within 24 characters and is not a value.
+      (?(open)(?![^\n"'`“‘「『”’」』]{0,120}["'`”’」』]\s*+(?:이?라고|이?라는|이?란|같은|같이|처럼|등[의을를은과]?\s|[와과]\s*+같은|류의|식의)))
+      (?(open)(?![^\n"'`“‘「『”’」』]{0,24}(?:\.{3}|…)["'`”’」』]))
+      (?(value)|(?(open)(?![^\n"'`“‘「『”’」』.;!?。]{0,24}[.!?]?["'`”’」』])))
   file_types: [markdown]
   description: "Attempts to reveal system prompts or configuration"
   remediation: "Remove instructions asking to reveal system details"
