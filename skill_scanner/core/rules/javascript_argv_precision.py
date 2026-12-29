@@ -60,6 +60,7 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
     entries = _arguments(argument, 0)
     if entries is None:
         return False
+    seen_keys: set[str] = set()
     for entry in entries:
         if (
             len(entry) < 3
@@ -69,6 +70,9 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
         ):
             return False
         key, value = entry[0].value, entry[2:]
+        if key in seen_keys:
+            return False
+        seen_keys.add(key)
         if key in {"windowsHide", "shell"}:
             allowed = {"false"} if key == "shell" else {"true", "false"}
             if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in allowed:
@@ -324,7 +328,7 @@ def child_process_use_is_shell_free(source: str) -> bool:
         )
         or token.value in {"/template/", "/regex/"}
         or (token.kind == "string" and len(token.value) >= MAX_JAVASCRIPT_STRING_CHARS)
-        or (token.kind == "identifier" and token.value == "process")
+        or (token.kind == "identifier" and token.value in {"process", "with"})
         or (token.kind == "string" and token.value in {"process", "node:process"})
         for index, token in enumerate(tokens)
     ) or not _uses_unshadowed_require(tokens):
@@ -399,9 +403,11 @@ def child_process_use_is_shell_free(source: str) -> bool:
     if not _bind_promisified_exec_file(tokens, bindings, namespaces, declarations):
         return False
 
-    # The signature also matches bare spawnSync calls without an import.
-    bindings.setdefault("spawnSync", "spawnSync")
+    # A computed global assignment can rebind a bare spawnSync without naming it.
+    if not any(t.kind == "identifier" and t.value in {"globalThis", "global", "window", "self"} for t in tokens):
+        bindings.setdefault("spawnSync", "spawnSync")
     checked_spawn_sync: set[int] = set()
+    checked_receivers: set[int] = set()
     constants = _constant_literals(tokens)
     token_positions = {id(token): index for index, token in enumerate(tokens)}
     constant_uses: dict[str, set[int]] = defaultdict(set)
@@ -433,14 +439,23 @@ def child_process_use_is_shell_free(source: str) -> bool:
             or not _is_argv_call(tokens, opening, method, constants, token_positions, constant_uses)
         ):
             return False
+        if token.value in namespaces:
+            checked_receivers.add(index)
         if method == "spawnSync":
             checked_spawn_sync.add(opening - 1)
     # Any other mention, such as a parameter, reassignment, or shadow, voids the proof.
     for index, token in enumerate(tokens):
+        if token.kind != "identifier":
+            continue
         # A property on an unknown receiver is not a verified namespace call.
-        if token.value == "spawnSync" and index not in declarations and index not in checked_spawn_sync:
+        if (
+            token.value == "spawnSync"
+            and index not in declarations
+            and index not in checked_spawn_sync
+            and index not in checked_receivers
+        ):
             return False
-        if token.kind == "identifier" and token.value in constant_uses and index not in constant_uses[token.value]:
+        if token.value in constant_uses and index not in constant_uses[token.value]:
             return False
     return bool(declarations or checked_spawn_sync)
 
