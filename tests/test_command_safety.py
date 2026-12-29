@@ -441,6 +441,56 @@ class TestRedirectTargetSafety:
     @pytest.mark.parametrize(
         "cmd",
         [
+            # Inner quotes do not close the outer ones.
+            """echo "$(printf %s "$(printf %s '\\"')")" > "/etc/shadow\"""",
+            """echo "$(printf %s ')')" > "/etc/shadow\"""",
+            # A parenthesis in a comment does not count.
+            'echo "$(echo ok # (\n)" > "/etc/shadow"',
+            'echo "$(echo ok # )\necho x > "/etc/shadow")"',
+            # Substitutions inside arithmetic run.
+            'echo "$(( $(echo x > "/etc/shadow") ))"',
+            'echo $(( 1 + $(echo x > "/etc/shadow") ))',
+            'echo "$((echo x > "/etc/shadow"); echo y)"',
+            # The ")" after a case pattern does not close the substitution.
+            'echo "$(case x in x) echo x > "/etc/shadow";; esac)"',
+            'echo "$(case x in (x) echo x > "/etc/shadow";; esac)"',
+            'case x in x) echo $(true) [[ x > "/etc/shadow";; esac',
+            # Backticks, a substitution inside [[ ]], and one inside a redirect target.
+            """echo "`echo x > '/etc/shadow'`\"""",
+            "echo `echo x > /etc/shadow`",
+            '[[ $(echo x > "/etc/shadow") ]]',
+        ],
+    )
+    def test_redirects_around_nested_scopes(self, cmd):
+        assert parse_command(cmd).redirect_targets == ["/etc/shadow"]
+
+    def test_redirect_inside_a_redirect_target(self):
+        targets = parse_command('echo x > "/tmp/$(echo y > "/etc/shadow")"').redirect_targets
+        assert "/etc/shadow" in targets
+
+    @pytest.mark.parametrize("depth", [16, 17, 18, 5000])
+    def test_nesting_depth_does_not_hide_a_redirect(self, depth):
+        cmd = "echo " + '"$(' * depth + 'echo x > "/etc/shadow"' + ')"' * depth
+        verdict = evaluate_command(cmd)
+        assert verdict.risk == CommandRisk.DANGEROUS
+        assert verdict.should_suppress_yara is False
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            'echo "$(( 3 > 2 ))"',
+            'echo "$([[ "$path" > "/etc/shadow" ]] && echo yes)"',
+            'echo ok; [[ ( "$path" > "/etc/shadow" ) ]]',
+            'case x in x) [[ "$path" > "/etc/shadow" ]];; esac',
+            """echo "$(echo 'x > /etc/shadow')\"""",
+        ],
+    )
+    def test_nested_comparisons_and_quoted_text_are_not_redirects(self, cmd):
+        assert "/etc/shadow" not in parse_command(cmd).redirect_targets
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
             'echo updating > "/etc/SHADOW"',
             'echo updating > "/etc/shadow',
             "echo updating >> '/etc/sudoers'",

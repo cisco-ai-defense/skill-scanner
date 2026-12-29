@@ -293,7 +293,7 @@ _DANGEROUS_REDIRECT_PREFIXES = (
     "/var/spool/cron/",
 )
 
-_REDIRECT_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>")
+_REDIRECT_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>`")
 _COMMAND_PREFIX_KEYWORDS = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
 _FD_DUP_RE = re.compile(r"^(?:\d+-?|-)$")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
@@ -418,97 +418,77 @@ def _read_shell_word(raw: str, start: int) -> tuple[str, int]:
     return "".join(out), i
 
 
-def _read_balanced_subshell(raw: str, start: int, *, double_paren: bool) -> tuple[str, int]:
-    """Read inside ``$(...)`` or ``$((...))`` starting right after the opening parens.
+@dataclass
+class _ShellScope:
+    """Parser state for one nesting level of a shell command.
 
-    Tolerates unclosed substitutions at end-of-string (for truncated YARA snippets).
+    ``closer`` is the character that ends the level: ``)`` for ``$(...)`` and
+    ``(...)``, a double quote or a backtick, and empty for the outermost level.
     """
-    in_single = False
-    in_double = False
-    depth = 1
-    i = start
-    n = len(raw)
 
-    while i < n:
-        ch = raw[i]
-        if in_single:
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
-            _, i = _read_ansi_c_quoted(raw, i + 2)
-            continue
-        if ch == "'":
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            i += 1
-            continue
-        if ch == "(":
-            depth += 1
-            i += 1
-            continue
-        if ch == ")":
-            if double_paren and depth == 1 and i + 1 < n and raw[i + 1] == ")":
-                return raw[start:i], i + 2
-            depth -= 1
-            if depth == 0:
-                return raw[start:i], i + 1
-            i += 1
-            continue
-        i += 1
+    closer: str = ""
+    at_word_start: bool = True
+    at_command_start: bool = True
+    at_pipeline_start: bool = True
+    in_double_bracket: bool = False
+    open_cases: int = 0
 
-    return raw[start:n], n
+    def start_command(self, *, pipeline: bool = True) -> None:
+        """The next word is a command name."""
+        self.at_word_start = True
+        self.at_command_start = True
+        self.at_pipeline_start = pipeline
+
+    def continue_command(self, *, word_start: bool = False) -> None:
+        """The next word is an argument of the current command."""
+        self.at_word_start = word_start
+        self.at_command_start = False
+        self.at_pipeline_start = False
 
 
-def _extract_redirect_targets(raw: str, *, _depth: int = 0) -> list[str]:
-    """Extract unquoted output-redirection target paths from a shell command."""
-    if _depth > 16:
-        return []
+def _extract_redirect_targets(raw: str) -> list[str]:
+    """Extract unquoted output-redirection target paths from a shell command.
+
+    Every quote, subshell and substitution gets its own scope on a stack, so an
+    inner quote, comment or ``[[ ]]`` never changes how the outer text is read.
+    Unclosed scopes are accepted, because YARA matches can be cut short.
+    """
     targets: list[str] = []
-    in_single = False
-    in_double = False
-    in_double_bracket = False
-    at_word_start = True
-    at_command_start = True
-    at_pipeline_start = True
+    scopes = [_ShellScope()]
     i = 0
     n = len(raw)
 
     while i < n:
         ch = raw[i]
-        if in_single:
-            if ch == "'":
-                in_single = False
+        scope = scopes[-1]
+
+        # Command substitutions run inside double quotes too. ``$((`` opens two
+        # levels, like ``$( (``: its text is read as arguments, so arithmetic is
+        # never taken for a command, and substitutions inside it are inspected.
+        if ch == "$" and raw[i + 1 : i + 2] == "(":
+            scope.continue_command()
+            scopes.append(_ShellScope(closer=")"))
+            i += 2
+            if raw[i : i + 1] == "(":
+                scopes[-1].continue_command(word_start=True)
+                scopes.append(_ShellScope(closer=")", at_command_start=False, at_pipeline_start=False))
+                i += 1
+            continue
+        if ch == "`":
+            if scope.closer == "`":
+                scopes.pop()
+            else:
+                scope.continue_command()
+                scopes.append(_ShellScope(closer="`"))
             i += 1
             continue
-        if in_double:
-            if ch == "\\" and i + 1 < n:
+
+        if scope.closer == '"':
+            if ch == "\\":
                 i += 2
                 continue
-            if ch == "$" and i + 1 < n and raw[i + 1] == "(":
-                if i + 2 < n and raw[i + 2] == "(":
-                    _, i = _read_balanced_subshell(raw, i + 3, double_paren=True)
-                else:
-                    inner, i = _read_balanced_subshell(raw, i + 2, double_paren=False)
-                    targets.extend(_extract_redirect_targets(inner, _depth=_depth + 1))
-                continue
             if ch == '"':
-                in_double = False
+                scopes.pop()
             i += 1
             continue
 
@@ -518,118 +498,108 @@ def _extract_redirect_targets(raw: str, *, _depth: int = 0) -> list[str]:
             elif raw[i + 1] == "\r" and i + 2 < n and raw[i + 2] == "\n":
                 i += 3
             else:
-                at_word_start = False
-                at_command_start = False
-                at_pipeline_start = False
+                scope.continue_command()
                 i += 2
             continue
         if ch == "$" and i + 1 < n and raw[i + 1] == "'":
             _, i = _read_ansi_c_quoted(raw, i + 2)
-            at_word_start = False
-            at_command_start = False
-            at_pipeline_start = False
-            continue
-        if ch == "$" and i + 1 < n and raw[i + 1] == "(":
-            if i + 2 < n and raw[i + 2] == "(":
-                at_word_start = False
-                at_command_start = False
-                at_pipeline_start = False
-                i += 3
-            else:
-                at_word_start = True
-                at_command_start = True
-                at_pipeline_start = True
-                i += 2
+            scope.continue_command()
             continue
         if ch == "'":
-            in_single = True
-            at_word_start = False
-            at_command_start = False
-            at_pipeline_start = False
-            i += 1
+            end = raw.find("'", i + 1)
+            if end == -1:
+                break
+            scope.continue_command()
+            i = end + 1
             continue
         if ch == '"':
-            in_double = True
-            at_word_start = False
-            at_command_start = False
-            at_pipeline_start = False
+            scope.continue_command()
+            scopes.append(_ShellScope(closer='"'))
             i += 1
             continue
         if ch in " \t":
-            at_word_start = True
+            scope.at_word_start = True
             i += 1
             continue
         if ch == "|":
-            at_word_start = True
-            at_command_start = True
             if i + 1 < n and raw[i + 1] == "|":
-                at_pipeline_start = True
+                scope.start_command()
                 i += 2
             else:
-                at_pipeline_start = False
+                scope.start_command(pipeline=False)
                 i += 1
             continue
         if ch in "\r\n;&":
-            at_word_start = True
-            at_command_start = True
-            at_pipeline_start = True
+            scope.start_command()
             i += 1
             continue
         if ch == "(":
-            at_word_start = True
-            if at_command_start:
-                at_pipeline_start = True
+            scopes.append(
+                _ShellScope(
+                    closer=")",
+                    at_command_start=scope.at_command_start,
+                    at_pipeline_start=scope.at_command_start,
+                    in_double_bracket=scope.in_double_bracket,
+                )
+            )
+            scope.continue_command(word_start=True)
             i += 1
             continue
         if ch == ")":
-            at_word_start = True
-            at_command_start = False
-            at_pipeline_start = False
+            if scope.open_cases:
+                # End of a ``case`` pattern, not of the enclosing scope.
+                scope.start_command()
+            elif scope.closer == ")":
+                scopes.pop()
+                if scopes[-1].open_cases and scopes[-1].at_word_start:
+                    # ``(pattern)`` in a ``case``; after ``$(...)`` the word goes on.
+                    scopes[-1].start_command()
+            else:
+                scope.continue_command(word_start=True)
             i += 1
             continue
-        if ch == "#" and at_word_start:
+        if ch == "#" and scope.at_word_start:
             newline = raw.find("\n", i)
             if newline == -1:
                 break
             i = newline
             continue
         if (
-            at_command_start
-            and at_word_start
-            and not in_double_bracket
+            scope.at_command_start
+            and scope.at_word_start
+            and not scope.in_double_bracket
             and raw[i : i + 2] == "[["
             and (i + 2 == n or raw[i + 2] in " \t\r\n")
         ):
-            in_double_bracket = True
-            at_word_start = True
-            at_command_start = False
-            at_pipeline_start = False
+            scope.in_double_bracket = True
+            scope.continue_command(word_start=True)
             i += 2
             continue
         if (
-            at_word_start
-            and in_double_bracket
+            scope.at_word_start
+            and scope.in_double_bracket
             and raw[i : i + 2] == "]]"
             and (i + 2 == n or raw[i + 2] in _REDIRECT_WORD_STOP_CHARS)
         ):
-            in_double_bracket = False
-            at_word_start = True
-            at_command_start = False
-            at_pipeline_start = False
+            scope.in_double_bracket = False
+            scope.continue_command(word_start=True)
             i += 2
             continue
-        if at_command_start and at_word_start and not in_double_bracket:
+        if scope.at_command_start and scope.at_word_start and not scope.in_double_bracket:
             j = i
             while j < n and raw[j] not in _REDIRECT_WORD_STOP_CHARS:
                 j += 1
             word = raw[i:j]
             if word in _COMMAND_PREFIX_KEYWORDS:
-                at_word_start = True
-                at_pipeline_start = True
+                scope.start_command()
                 i = j
                 continue
-            if word == "time" and at_pipeline_start:
-                at_word_start = True
+            if word == "case":
+                scope.open_cases += 1
+            elif word == "esac" and scope.open_cases:
+                scope.open_cases -= 1
+            if word == "time" and scope.at_pipeline_start:
+                scope.at_word_start = True
                 i = j
                 k = i
                 while k < n and raw[k] in " \t":
@@ -651,8 +621,7 @@ def _extract_redirect_targets(raw: str, *, _depth: int = 0) -> list[str]:
                         k += 1
                     if raw[k : k + 2] == "()":
                         k += 2
-                    at_word_start = True
-                    at_pipeline_start = True
+                    scope.start_command()
                     i = k
                     continue
             k = j
@@ -660,14 +629,13 @@ def _extract_redirect_targets(raw: str, *, _depth: int = 0) -> list[str]:
                 k += 1
             if word and raw[k : k + 2] == "()":
                 # POSIX ``name() { ... }`` or ``name () { ... }`` function declaration.
-                at_word_start = True
-                at_pipeline_start = True
+                scope.start_command()
                 i = k + 2
                 continue
 
         if ch == ">":
-            if in_double_bracket:
-                at_word_start = True
+            if scope.in_double_bracket:
+                scope.at_word_start = True
                 i += 1
                 continue
             i += 1
@@ -688,20 +656,15 @@ def _extract_redirect_targets(raw: str, *, _depth: int = 0) -> list[str]:
                 else:
                     break
 
-            target, i = _read_shell_word(raw, i)
-            at_word_start = True
-            at_command_start = False
-            at_pipeline_start = False
-            if not target:
-                continue
-            if is_fd_dup_op and _FD_DUP_RE.match(target):
-                continue
-            targets.append(target)
+            # Read on from the start of the target, not its end: it can hold
+            # substitutions with redirects of their own.
+            target, _ = _read_shell_word(raw, i)
+            scope.continue_command(word_start=not target)
+            if target and not (is_fd_dup_op and _FD_DUP_RE.match(target)):
+                targets.append(target)
             continue
 
-        at_word_start = False
-        at_command_start = False
-        at_pipeline_start = False
+        scope.continue_command()
         i += 1
 
     return targets
