@@ -3,7 +3,7 @@
 
 """Prove that a JavaScript file's ``child_process`` use never reaches a shell.
 
-Used to downgrade the import-line match of ``COMMAND_INJECTION_JS_CHILD_PROCESS``.
+Used to downgrade imports and spawnSync matches of ``COMMAND_INJECTION_JS_CHILD_PROCESS``.
 The proof is deliberately narrow: it accepts an unused import, or direct
 argv-based ``execFile`` and ``spawn`` calls (including their synchronous forms). Anything
 it does not recognize returns ``False`` so the severity is left unchanged.
@@ -25,7 +25,7 @@ _DECLARATORS = frozenset({"const", "let", "var"})
 # A binary not on this list may be a script or another command interpreter.
 _DIRECT_EXECUTABLES = frozenset({"curl", "git", "ls", "unzip"})
 _GIT_READ_ONLY_COMMANDS = frozenset({"status", "version"})
-_SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding"})
+_SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding", "shell"})
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -69,8 +69,9 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
         ):
             return False
         key, value = entry[0].value, entry[2:]
-        if key == "windowsHide":
-            if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in {"true", "false"}:
+        if key in {"windowsHide", "shell"}:
+            allowed = {"false"} if key == "shell" else {"true", "false"}
+            if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in allowed:
                 return False
         elif key == "encoding":
             if len(value) != 1 or value[0].kind != "string":
@@ -146,6 +147,9 @@ def _is_safe_argv(executable: str, argument: list[JavascriptToken]) -> bool:
     ):
         return False
     if executable == "git":
+        if len(elements) == 2 and all(len(element) == 1 and element[0].kind == "string" for element in elements):
+            if [element[0].value for element in elements] == ["rev-parse", "HEAD"]:
+                return True
         return bool(elements and elements[0][0].kind == "string" and elements[0][0].value in _GIT_READ_ONLY_COMMANDS)
     return True
 
@@ -306,12 +310,23 @@ def child_process_use_is_shell_free(source: str) -> bool:
         return False
     tokens = list(tokenization.tokens)
     if any(
-        token.value in {"shell", "eval"}
+        token.value == "eval"
+        or (
+            token.value == "shell"
+            and not (
+                token.kind == "identifier"
+                and index + 2 < len(tokens)
+                and tokens[index + 1].kind == "punctuation"
+                and tokens[index + 1].value == ":"
+                and tokens[index + 2].kind == "identifier"
+                and tokens[index + 2].value == "false"
+            )
+        )
         or token.value in {"/template/", "/regex/"}
         or (token.kind == "string" and len(token.value) >= MAX_JAVASCRIPT_STRING_CHARS)
         or (token.kind == "identifier" and token.value == "process")
         or (token.kind == "string" and token.value in {"process", "node:process"})
-        for token in tokens
+        for index, token in enumerate(tokens)
     ) or not _uses_unshadowed_require(tokens):
         return False
 
@@ -384,6 +399,9 @@ def child_process_use_is_shell_free(source: str) -> bool:
     if not _bind_promisified_exec_file(tokens, bindings, namespaces, declarations):
         return False
 
+    # The signature also matches bare spawnSync calls without an import.
+    bindings.setdefault("spawnSync", "spawnSync")
+    checked_spawn_sync: set[int] = set()
     constants = _constant_literals(tokens)
     token_positions = {id(token): index for index, token in enumerate(tokens)}
     constant_uses: dict[str, set[int]] = defaultdict(set)
@@ -415,11 +433,16 @@ def child_process_use_is_shell_free(source: str) -> bool:
             or not _is_argv_call(tokens, opening, method, constants, token_positions, constant_uses)
         ):
             return False
+        if method == "spawnSync":
+            checked_spawn_sync.add(opening - 1)
     # Any other mention, such as a parameter, reassignment, or shadow, voids the proof.
     for index, token in enumerate(tokens):
+        # A property on an unknown receiver is not a verified namespace call.
+        if token.value == "spawnSync" and index not in declarations and index not in checked_spawn_sync:
+            return False
         if token.kind == "identifier" and token.value in constant_uses and index not in constant_uses[token.value]:
             return False
-    return True
+    return bool(declarations or checked_spawn_sync)
 
 
 __all__ = ["child_process_use_is_shell_free"]

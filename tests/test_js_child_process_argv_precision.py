@@ -12,6 +12,7 @@ import pytest
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.loader import SkillLoader
 from skill_scanner.core.models import Severity
+from skill_scanner.core.rules.javascript_argv_precision import child_process_use_is_shell_free
 
 _IMPORT = 'import { execFile } from "node:child_process";\n'
 
@@ -26,6 +27,10 @@ def _hits(tmp_path: Path, script: str) -> list:
     (skill_dir / "scripts" / "tool.mjs").write_text(script, encoding="utf-8")
     findings = StaticAnalyzer(use_yara=False).analyze(SkillLoader().load_skill(skill_dir))
     return [item for item in findings if item.rule_id == "COMMAND_INJECTION_JS_CHILD_PROCESS"]
+
+
+def test_shell_free_proof_requires_a_declaration_or_verified_call() -> None:
+    assert not child_process_use_is_shell_free("const unrelated = 1;")
 
 
 @pytest.mark.parametrize(
@@ -43,6 +48,12 @@ def _hits(tmp_path: Path, script: str) -> list:
         'import { spawn } from "node:child_process";\nspawn("git", ["status"]);\n',
         'import * as cp from "node:child_process";\ncp.spawn("git", ["status"]);\n',
         'const { spawnSync: run } = require("child_process");\nrun("git", ["status"]);\n',
+        'import { spawn } from "node:child_process"; spawn("curl", ["--silent", url], { windowsHide: true });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: false });',
+        'const cp = require("node:child_process"); cp.spawn("ls", ["-la"]);',
+        'import { spawnSync } from "node:child_process";\nspawnSync("git", ["rev-parse", "HEAD"]);',
+        'const cp = require("child_process");\ncp.spawnSync("git", ["status"]);',
+        'spawnSync("git", ["rev-parse", "HEAD"]);',
         _IMPORT + 'execFile("git", ["status"], async (err, out) => write(out));\n',
         _IMPORT + 'execFile("git", ["status"], function callback(err, out) { write(out); });\n',
         _IMPORT + 'const bin = "git";\nexecFile(bin, ["status"]);\nexecFile(bin, ["version"]);\n',
@@ -69,6 +80,20 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         'import * as cp from "node:child_process";\ncp.exec(input);\n',
         'import cp from "node:child_process";\ncp.exec(input);\n',
         'import { spawn } from "node:child_process";\nspawn("ls", [dir], { shell: true });\n',
+        'import { spawn } from "node:child_process";\nspawn("sh", ["-c", userInput]);',
+        'const { spawn } = require("child_process"); spawn(cmd, args, { shell: true });',
+        'const { spawn } = require("child_process"); spawn(cmd, args, { shell: "/bin/sh" });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: "/bin/sh" });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: flag });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: "false" });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: false, shell: true });',
+        'import { spawnSync } from "node:child_process"; spawnSync("git", ["rev-parse" + x, "HEAD"]);',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: false, ...opts });',
+        'const cp = require("child_process");\ncp.spawnSync(cmd, args, { shell: true });',
+        'const cp = require("child_process"); cp.spawn("ls", [], { shell: false }); cp.exec(input);',
+        'const { execSync } = require("child_process");\nexecSync(cmd);',
+        'spawnSync("sh", ["-c", userInput]);',
+        'import { spawnSync } from "child_process";\nspawnSync("ls", []); other.spawnSync("sh", ["-c", input]);',
         _IMPORT + 'execFile("ls", [dir], { shell: true });\n',
         _IMPORT + 'execFile("ls", [dir], options);\n',
         _IMPORT + 'execFile("git", ["status"], (options));\n',

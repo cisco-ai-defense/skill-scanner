@@ -875,28 +875,32 @@ def _annotate_retained_candidate(finding: Finding, decision: CorePrecisionDecisi
         facts["destination_class"] = decision.destination_class
 
 
-def _is_shell_free_child_process_import(finding: Finding, files: dict[str, Any]) -> bool:
-    """Whether an import-line match belongs to a file that never reaches a shell."""
+def _is_shell_free_child_process_use(finding: Finding, files: dict[str, Any], shell_free: dict[str, bool]) -> bool:
+    """Check imports and standalone spawnSync matches against the same file proof."""
 
     if finding.rule_id != "COMMAND_INJECTION_JS_CHILD_PROCESS":
         return False
     path = Path(finding.file_path or "")
-    skill_file = files.get(path.as_posix())
+    key = path.as_posix()
+    skill_file = files.get(key)
     if skill_file is None or path.suffix.lower() not in _JS_SOURCE_SUFFIXES:
         return False
-    if not _JS_CHILD_PROCESS_IMPORT_LINE_RE.search(finding.snippet or ""):
+    matched = finding.metadata.get("matched_text", "")
+    if not (_JS_CHILD_PROCESS_IMPORT_LINE_RE.search(matched) or re.fullmatch(r"spawnSync\s*\(", matched)):
         return False
-    return child_process_use_is_shell_free(skill_file.read_content())
+    if key not in shell_free:
+        shell_free[key] = child_process_use_is_shell_free(skill_file.read_content())
+    return shell_free[key]
 
 
-def _downgrade_shell_free_child_process_import(finding: Finding) -> None:
+def _downgrade_shell_free_child_process_use(finding: Finding) -> None:
     """Keep the process-execution row visible without calling it shell execution."""
 
     finding.severity = Severity.LOW
     finding.title = "child_process argv execution without a shell (review)"
     finding.description = (
-        "The file imports child_process, and no use of it that reaches a shell was found: the import is unused, "
-        "or execFile calls pass explicit argv to a fixed executable."
+        "The child_process import is unused, or execFile, spawn and their synchronous variants "
+        "pass explicit argv to a fixed executable without a shell."
     )
     finding.remediation = (
         "Review the executables and arguments, including any file the script creates before running it."
@@ -914,9 +918,10 @@ def refine_core_signature_findings(
     files = {Path(item.relative_path).as_posix(): item for item in skill.files}
     unreferenced = {Path(path).as_posix() for path in unreferenced_scripts}
     refined: list[Finding] = []
+    shell_free: dict[str, bool] = {}
     for finding in findings:
-        if _is_shell_free_child_process_import(finding, files):
-            _downgrade_shell_free_child_process_import(finding)
+        if _is_shell_free_child_process_use(finding, files, shell_free):
+            _downgrade_shell_free_child_process_use(finding)
             refined.append(finding)
             continue
         if finding.rule_id not in CORE_PRECISION_RULE_IDS:
