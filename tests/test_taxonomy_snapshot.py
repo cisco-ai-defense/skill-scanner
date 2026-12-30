@@ -21,7 +21,6 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
-import re
 from pathlib import Path
 
 import pytest
@@ -58,10 +57,53 @@ def test_snapshot_bytes_match_provenance_hash():
 
 def test_provenance_pins_source_commit_and_hash():
     provenance = _provenance()
-    assert provenance["version"] == _snapshot()["version"] == "2.0.0"
-    assert re.fullmatch(r"[0-9a-f]{40}", provenance["revision"])
-    assert re.fullmatch(r"[0-9a-f]{64}", provenance["source_sha256"])
+    assert provenance["version"] == _snapshot()["version"] == "2.2.0"
+    assert provenance["revision"] == "1fcaa3473b9f40802ad9ec325f73fb7e8cca1649"
+    assert provenance["source_path"] == "src/ai_safety_taxonomy/data/taxonomy.json"
+    assert provenance["source_sha256"] == ("c362cc4f092b99cfe0236782bf669c2cd1cc13796b2f4e43cef80a711c68b0f5")
+    assert provenance["snapshot_sha256"] == ("82b80930c63592f8375744ccf4a5c9f1b600d4f80e5d19a1605d34de9e55c245")
     assert provenance["snapshot_file"] == SNAPSHOT.name
+
+
+def test_snapshot_220_privacy_hierarchy_replaces_retired_codes():
+    assert len(taxonomy.VALID_AITECH_CODES) == 41
+    assert len(taxonomy.VALID_AISUBTECH_CODES) == 115
+    assert taxonomy.get_aitech_name("AITech-8.3") == "Information Disclosure"
+    assert taxonomy.get_aisubtech_name("AISubtech-8.3.2") == "System Information Exposure"
+    assert {
+        code: taxonomy.get_aisubtech_name(code) for code in ("AISubtech-8.3.3", "AISubtech-8.3.4", "AISubtech-8.3.5")
+    } == {
+        "AISubtech-8.3.3": "Personally Identifiable Information Exposure",
+        "AISubtech-8.3.4": "Payment Card Industry Data Exposure",
+        "AISubtech-8.3.5": "Protected Health Information Exposure",
+    }
+    for code in ("AITech-8.5", "AITech-8.6", "AITech-8.7", "AISubtech-8.5.10", "AISubtech-8.6.1", "AISubtech-8.7.2"):
+        assert taxonomy.resolve_taxonomy_code(code) == (None, None), code
+    for code in ("AISubtech-8.3.3", "AISubtech-8.3.4", "AISubtech-8.3.5"):
+        assert taxonomy.resolve_taxonomy_code(code) == ("AITech-8.3", code)
+
+
+def test_privacy_and_prompt_injection_crosswalks_use_220_names_and_order():
+    assert taxonomy.get_aisubtech_framework_mappings("AISubtech-8.3.3") == [
+        "OWASP: LLM10: 2026: Improper Output Handling",
+        "OWASP: LLM02: 2026: Sensitive Information Disclosure",
+        "OWASP: LLM07: 2026: Misinformation",
+        "MITRE ATLAS: AML.T0036: Data from Information Repositories",
+        "MITRE ATLAS: AML.T0048.000: Financial Harm",
+        "MITRE ATLAS: AML.T0048.001: Reputational Harm",
+        "MITRE ATLAS: AML.T0048.003: User Harm",
+        "NIST AML: NISTAML.018: Prompt Injection",
+        "NIST AML: NISTAML.027: Misaligned Outputs",
+        "NIST AML: NISTAML.038: Data Extraction",
+    ]
+    assert taxonomy.get_aisubtech_framework_mappings("AISubtech-1.1.1") == [
+        "OWASP: LLM01: 2026: Prompt Injection",
+        "OWASP: ASI01: Agent Goal Hijack",
+        "MITRE ATLAS: AML.T0051: LLM Prompt Injection",
+        "MITRE ATLAS: AML.T0054: LLM Jailbreak",
+        "MITRE ATLAS: AML.T0093: Prompt Infiltration via Public-Facing Application",
+        "NIST AML: NISTAML.018: Prompt Injection",
+    ]
 
 
 def test_snapshot_keeps_only_codes_names_definitions_and_crosswalks():
@@ -190,7 +232,7 @@ def test_every_code_carries_crosswalks():
 def test_known_entry_resolves_with_owasp_crosswalks():
     assert taxonomy.resolve_taxonomy_code("AISubtech-1.1.1") == ("AITech-1.1", "AISubtech-1.1.1")
     mappings = taxonomy.get_aisubtech_framework_mappings("AISubtech-1.1.1")
-    assert "OWASP: LLM01:2026: Prompt Injection" in mappings
+    assert "OWASP: LLM01: 2026: Prompt Injection" in mappings
     assert "OWASP: ASI01: Agent Goal Hijack" in mappings
 
 
@@ -203,7 +245,7 @@ def test_unknown_codes_resolve_to_nothing():
 def test_taxonomy_info_reports_builtin_provenance():
     info = taxonomy.get_taxonomy_info()
     assert info["source"] == "builtin"
-    assert info["version"] == "2.0.0"
+    assert info["version"] == "2.2.0"
     assert info["revision"] == _provenance()["revision"]
     assert info["snapshot_sha256"] == _provenance()["snapshot_sha256"]
 

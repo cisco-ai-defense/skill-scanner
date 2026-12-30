@@ -710,6 +710,32 @@ class TestCliFailGateOnIncompleteScan:
         assert [r["scan_complete"] for r in data["results"]] == [False, False]
         assert all(r["is_safe"] for r in data["results"])
 
+    @pytest.mark.parametrize(
+        ("fmt", "status"),
+        [
+            ("summary", "Status: [INCOMPLETE] ANALYZER FAILED"),
+            ("markdown", "**Status:** [INCOMPLETE] ANALYZER FAILED"),
+            ("table", "[INCOMPLETE] ANALYZER FAILED"),
+            ("html", ">INCOMPLETE</span>"),
+        ],
+    )
+    def test_scan_report_does_not_call_an_incomplete_scan_safe(self, tmp_path, monkeypatch, capsys, fmt, status):
+        (tmp_path / "SKILL.md").write_text(_CLEAN_SKILL.format(n="note-formatter"))
+        self._run(monkeypatch, ["scan", str(tmp_path), "--format", fmt])
+        out = capsys.readouterr().out
+        assert status in out
+        assert "[OK]" not in out
+        assert ">SAFE</span>" not in out
+
+    @pytest.mark.parametrize("fmt", ["summary", "markdown", "table"])
+    def test_scan_all_report_does_not_call_an_incomplete_scan_safe(self, tmp_path, monkeypatch, capsys, fmt):
+        (tmp_path / "alpha").mkdir()
+        (tmp_path / "alpha" / "SKILL.md").write_text(_CLEAN_SKILL.format(n="alpha"))
+        self._run(monkeypatch, ["scan-all", str(tmp_path), "--format", fmt])
+        out = capsys.readouterr().out
+        assert "[INCOMPLETE]" in out
+        assert "[OK]" not in out
+
 
 class TestResolveFailSeverity:
     def test_fail_on_severity_takes_precedence(self):

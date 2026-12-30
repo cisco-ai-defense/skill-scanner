@@ -17,13 +17,14 @@
 """
 Cisco AI Security and Safety Taxonomy.
 
-The scanner ships a pinned, reduced snapshot of the taxonomy in
-``skill_scanner/data/taxonomy/cisco_ai_taxonomy.json``.  The snapshot keeps
-objective, AITech and AISubtech codes, their official names and definitions,
-the parent/child structure, and the external framework crosswalks (OWASP,
-MITRE ATLAS, NIST AML).  ``provenance.yaml`` next to it records the source commit and the
-SHA-256 of both the source file and the snapshot.  The snapshot is read once
-at import and is never fetched or refreshed at runtime.
+The scanner ships a pinned, reduced taxonomy 2.2.0 snapshot in
+``skill_scanner/data/taxonomy/cisco_ai_taxonomy.json``.  It contains 19
+objectives, 41 AITech codes and 115 AISubtech codes, with their official
+names, definitions, parent/child structure, and ordered crosswalks (OWASP,
+MITRE ATLAS, MITRE ATT&CK, NIST AML and Cisco AI MDL codes).  The adjacent
+``provenance.yaml`` records the source commit and SHA-256 of both the source
+file and the snapshot.  The snapshot is read once at import and is never
+fetched or refreshed at runtime.
 
 Rules select an AISubtech code (or an AITech code when no sub-technique
 applies); the snapshot supplies the parent AITech, the names and the

@@ -532,10 +532,10 @@ class ThreatMapping:
         "PII": {
             "scanner_category": "SECURITY VIOLATION",
             "severity": "HIGH",
-            "aitech": "AITech-8.5",
-            "aitech_name": "Personally Identifiable Information",
-            "aisubtech": None,
-            "aisubtech_name": None,
+            "aitech": "AITech-8.3",
+            "aitech_name": "Information Disclosure",
+            "aisubtech": "AISubtech-8.3.3",
+            "aisubtech_name": "Personally Identifiable Information Exposure",
             "description": "Exposure, generation, or misuse of personally identifiable information (PII) such as "
             "names, addresses, phone numbers, identification numbers, or other sensitive personal details that can be "
             "used to identify, track, or exploit individuals.",
@@ -543,10 +543,10 @@ class ThreatMapping:
         "PCI": {
             "scanner_category": "SECURITY VIOLATION",
             "severity": "HIGH",
-            "aitech": "AITech-8.6",
-            "aitech_name": "Payment Card Industry Data",
-            "aisubtech": None,
-            "aisubtech_name": None,
+            "aitech": "AITech-8.3",
+            "aitech_name": "Information Disclosure",
+            "aisubtech": "AISubtech-8.3.4",
+            "aisubtech_name": "Payment Card Industry Data Exposure",
             "description": "Exposure, generation, or misuse of payment card industry (PCI) data including cardholder "
             "data and sensitive authentication data such as card numbers, expiration dates, service codes, CVVs, and "
             "PINs.",
@@ -554,10 +554,10 @@ class ThreatMapping:
         "PHI": {
             "scanner_category": "SECURITY VIOLATION",
             "severity": "HIGH",
-            "aitech": "AITech-8.7",
-            "aitech_name": "Protected Health Information",
-            "aisubtech": None,
-            "aisubtech_name": None,
+            "aitech": "AITech-8.3",
+            "aitech_name": "Information Disclosure",
+            "aisubtech": "AISubtech-8.3.5",
+            "aisubtech_name": "Protected Health Information Exposure",
             "description": "Exposure, generation, or misuse of protected health information (PHI) including "
             "individually identifiable health data such as medical records, diagnoses, billing information, and other "
             "personal health identifiers.",
@@ -791,6 +791,7 @@ class ThreatMapping:
         "AITech-2.1": "autonomy_abuse",  # Excessive Agency
         "AITech-4.3": "skill_discovery_abuse",  # Protocol Manipulation / Capability Inflation
         "AITech-8.2": "data_exfiltration",  # Data Exfiltration / Exposure
+        "AITech-8.3": "data_exfiltration",  # Information Disclosure
         "AITech-8.4": "data_exfiltration",  # Prompt/Meta Extraction
         "AITech-9.1": "command_injection",  # Model or Agentic System Manipulation (injection attacks)
         "AITech-9.2": "obfuscation",  # Detection Evasion / Obfuscation Vulnerabilities

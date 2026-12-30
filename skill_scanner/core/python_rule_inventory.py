@@ -190,6 +190,63 @@ _IMPLEMENTATIONS = {
             ThreatCategory.UNAUTHORIZED_TOOL_USE,
             Severity.LOW,
         ),
+        # The behavioral analyzer builds these ids from the cross-file
+        # correlation's threat type (``BEHAVIOR_CROSSFILE_<THREAT_TYPE>``), so
+        # there is no literal ``Finding`` call to discover.  The three threat
+        # types and their fixed severities come from the cross-file analyzer.
+        _implementation(
+            "BEHAVIOR_CROSSFILE_EXFILTRATION_CHAIN",
+            "behavioral",
+            ThreatCategory.DATA_EXFILTRATION,
+            Severity.CRITICAL,
+        ),
+        _implementation(
+            "BEHAVIOR_CROSSFILE_CREDENTIAL_NETWORK_SEPARATION",
+            "behavioral",
+            ThreatCategory.DATA_EXFILTRATION,
+            Severity.HIGH,
+        ),
+        _implementation(
+            "BEHAVIOR_CROSSFILE_ENV_VAR_EXFILTRATION",
+            "behavioral",
+            ThreatCategory.DATA_EXFILTRATION,
+            Severity.CRITICAL,
+        ),
+        # The alignment check names the rule after the threat the LLM returns (the
+        # names the alignment prompt offers, plus ALIGNMENT_MISMATCH as the
+        # fallback), and the LLM also rates the severity, so CRITICAL is the
+        # ceiling and every lower rating the analyzer can produce is a declared
+        # demotion.
+        *(
+            _implementation(
+                f"BEHAVIOR_ALIGNMENT_{name}",
+                "behavioral",
+                category,
+                Severity.CRITICAL,
+                Severity.HIGH,
+                Severity.MEDIUM,
+                Severity.LOW,
+            )
+            for name, category in (
+                ("DATA_EXFILTRATION", ThreatCategory.DATA_EXFILTRATION),
+                ("CREDENTIAL_THEFT", ThreatCategory.DATA_EXFILTRATION),
+                ("COMMAND_INJECTION", ThreatCategory.COMMAND_INJECTION),
+                ("HIDDEN_FUNCTIONALITY", ThreatCategory.POLICY_VIOLATION),
+                ("ALIGNMENT_MISMATCH", ThreatCategory.POLICY_VIOLATION),
+                ("PROMPT_INJECTION", ThreatCategory.POLICY_VIOLATION),
+                ("TOOL_POISONING", ThreatCategory.POLICY_VIOLATION),
+                ("HARDCODED_SECRETS", ThreatCategory.POLICY_VIOLATION),
+                ("UNAUTHORIZED_TOOL_USE", ThreatCategory.POLICY_VIOLATION),
+                ("SOCIAL_ENGINEERING", ThreatCategory.POLICY_VIOLATION),
+                ("RESOURCE_ABUSE", ThreatCategory.POLICY_VIOLATION),
+                ("OBFUSCATION", ThreatCategory.POLICY_VIOLATION),
+                ("SKILL_DISCOVERY_ABUSE", ThreatCategory.POLICY_VIOLATION),
+                ("TRANSITIVE_TRUST_ABUSE", ThreatCategory.POLICY_VIOLATION),
+                ("AUTONOMY_ABUSE", ThreatCategory.POLICY_VIOLATION),
+                ("TOOL_CHAINING_ABUSE", ThreatCategory.POLICY_VIOLATION),
+                ("GENERAL_DESCRIPTION_CODE_MISMATCH", ThreatCategory.POLICY_VIOLATION),
+            )
+        ),
         *(
             _implementation(
                 meta_detected_rule_id(category),

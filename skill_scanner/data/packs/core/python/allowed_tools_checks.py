@@ -114,20 +114,22 @@ def _code_uses_network(skill: Skill) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def declares_bash_tool(allowed_tools: list[str]) -> bool:
-    """Recognize plain and scoped Bash declarations.
+def declares_tool(allowed_tools: list[str] | str, tool_name: str) -> bool:
+    """Recognize plain and scoped declarations of one tool.
 
-    A declaration such as ``Bash(scripts/cli:*)`` names the Bash tool even
-    though its scope is restricted. This does not validate whether any actual
-    invocation falls within that scope.
+    A declaration such as ``Bash(scripts/cli:*)`` or ``Read(./data/**)`` names
+    the tool even though its scope is restricted. This does not validate
+    whether any actual use falls within that scope.
     """
-    for declaration in allowed_tools:
+    name = tool_name.casefold()
+    prefix = f"{name}("
+    declarations = [allowed_tools] if isinstance(allowed_tools, str) else allowed_tools
+    for declaration in declarations:
         if not isinstance(declaration, str):
             continue
         value = declaration.strip()
-        if value.casefold() == "bash":
+        if value.casefold() == name:
             return True
-        prefix = "bash("
         if not value.casefold().startswith(prefix) or not value.endswith(")"):
             continue
         scope = value[len(prefix) : -1]
@@ -138,6 +140,11 @@ def declares_bash_tool(allowed_tools: list[str]) -> bool:
     return False
 
 
+def declares_bash_tool(allowed_tools: list[str] | str) -> bool:
+    """Recognize plain and scoped Bash declarations."""
+    return declares_tool(allowed_tools, "Bash")
+
+
 def check_allowed_tools_violations(skill: Skill) -> list[Finding]:
     """Check if code behavior violates allowed-tools restrictions."""
     findings: list[Finding] = []
@@ -145,11 +152,11 @@ def check_allowed_tools_violations(skill: Skill) -> list[Finding]:
     if not skill.manifest.allowed_tools:
         return findings
 
-    allowed_tools_lower = [tool.lower() for tool in skill.manifest.allowed_tools]
+    allowed_tools = skill.manifest.allowed_tools
 
     skillmd = str(skill.skill_md_path)
 
-    if "read" not in allowed_tools_lower and _code_reads_files(skill):
+    if not declares_tool(allowed_tools, "Read") and _code_reads_files(skill):
         findings.append(
             Finding(
                 id=generate_finding_id("ALLOWED_TOOLS_READ_VIOLATION", skill.name),
@@ -167,7 +174,7 @@ def check_allowed_tools_violations(skill: Skill) -> list[Finding]:
             )
         )
 
-    if "write" not in allowed_tools_lower and _code_writes_files(skill):
+    if not declares_tool(allowed_tools, "Write") and _code_writes_files(skill):
         findings.append(
             Finding(
                 id=generate_finding_id("ALLOWED_TOOLS_WRITE_VIOLATION", skill.name),
@@ -200,7 +207,7 @@ def check_allowed_tools_violations(skill: Skill) -> list[Finding]:
             )
         )
 
-    if "grep" not in allowed_tools_lower and _code_uses_grep(skill):
+    if not declares_tool(allowed_tools, "Grep") and _code_uses_grep(skill):
         findings.append(
             Finding(
                 id=generate_finding_id("ALLOWED_TOOLS_GREP_VIOLATION", skill.name),
@@ -215,7 +222,7 @@ def check_allowed_tools_violations(skill: Skill) -> list[Finding]:
             )
         )
 
-    if "glob" not in allowed_tools_lower and _code_uses_glob(skill):
+    if not declares_tool(allowed_tools, "Glob") and _code_uses_glob(skill):
         findings.append(
             Finding(
                 id=generate_finding_id("ALLOWED_TOOLS_GLOB_VIOLATION", skill.name),

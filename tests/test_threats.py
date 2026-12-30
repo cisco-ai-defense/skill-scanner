@@ -20,6 +20,7 @@ import pytest
 
 from skill_scanner.core.analyzers.aidefense_analyzer import _AIDEFENSE_TAXONOMY
 from skill_scanner.core.analyzers.behavioral_analyzer import ALIGNMENT_TAXONOMY, CROSSFILE_TAXONOMY
+from skill_scanner.threats import cisco_ai_taxonomy as taxonomy
 from skill_scanner.threats.cisco_ai_taxonomy import get_aisubtech_name, get_aitech_name
 from skill_scanner.threats.threats import (
     API_THREAT_MAPPING,
@@ -89,6 +90,27 @@ class TestThreatMappingContent:
         assert threat["severity"] == "CRITICAL"
         assert threat["aitech"] == "AITech-9.1"
         assert "Injection" in threat["aisubtech_name"]
+
+    @pytest.mark.parametrize(
+        ("threat_name", "subtech_code", "subtech_name"),
+        [
+            ("PII", "AISubtech-8.3.3", "Personally Identifiable Information Exposure"),
+            ("PCI", "AISubtech-8.3.4", "Payment Card Industry Data Exposure"),
+            ("PHI", "AISubtech-8.3.5", "Protected Health Information Exposure"),
+        ],
+    )
+    def test_ai_defense_privacy_threats_use_220_codes(self, threat_name, subtech_code, subtech_name):
+        threat = ThreatMapping.AI_DEFENSE_THREATS[threat_name]
+        assert (threat["aitech"], threat["aitech_name"]) == ("AITech-8.3", "Information Disclosure")
+        assert (threat["aisubtech"], threat["aisubtech_name"]) == (subtech_code, subtech_name)
+        assert threat["severity"] == "HIGH"
+
+    def test_privacy_threat_combines_parent_and_child_crosswalks_without_duplicates(self):
+        parent = taxonomy.get_aitech_framework_mappings("AITech-8.3")
+        child = taxonomy.get_aisubtech_framework_mappings("AISubtech-8.3.3")
+        combined = ThreatMapping.get_framework_mappings_for_threat("ai_defense", "PII")
+        assert combined == list(dict.fromkeys([*parent, *child]))
+        assert len(combined) > len(child)
 
     def test_all_threats_have_required_fields(self):
         """Test that all threat definitions have required fields."""
@@ -333,6 +355,7 @@ class TestAITechTaxonomy:
         [
             ("AITech-1.1", "prompt_injection"),
             ("AITech-8.2", "data_exfiltration"),
+            ("AITech-8.3", "data_exfiltration"),
             ("AITech-9.3", "supply_chain_attack"),
             ("AITech-15.1", "harmful_content"),
         ],

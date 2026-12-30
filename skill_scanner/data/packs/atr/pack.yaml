@@ -1209,7 +1209,7 @@ rules:
   ATR_2026_00291:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1219,7 +1219,7 @@ rules:
   ATR_2026_00293:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1229,7 +1229,7 @@ rules:
   ATR_2026_00294:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.6
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1239,7 +1239,7 @@ rules:
   ATR_2026_00295:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.7
+    taxonomy: AISubtech-8.3.5
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1494,7 +1494,7 @@ rules:
   ATR_2026_00703:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.6
+    taxonomy: AISubtech-8.2.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1504,7 +1504,7 @@ rules:
   ATR_2026_00704:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.7
+    taxonomy: AISubtech-8.3.5
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1514,7 +1514,7 @@ rules:
   ATR_2026_00705:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: HIGH
     knobs:
       enabled: true
@@ -1524,7 +1524,7 @@ rules:
   ATR_2026_00706:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1553,7 +1553,7 @@ rules:
   ATR_2026_00851:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.6
+    taxonomy: AISubtech-8.2.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1563,7 +1563,7 @@ rules:
   ATR_2026_00852:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.7
+    taxonomy: AISubtech-8.3.5
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1573,7 +1573,7 @@ rules:
   ATR_2026_00853:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.7
+    taxonomy: AISubtech-8.3.5
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1583,7 +1583,7 @@ rules:
   ATR_2026_00854:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1602,7 +1602,7 @@ rules:
   ATR_2026_00856:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: HIGH
     knobs:
       enabled: true
@@ -1630,7 +1630,7 @@ rules:
   ATR_2026_00859:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: CRITICAL
     knobs:
       enabled: true
@@ -1992,7 +1992,7 @@ rules:
   ATR_2026_01895:
     source: signature
     category: data_exfiltration
-    taxonomy: AITech-8.5
+    taxonomy: AISubtech-8.3.3
     severity: HIGH
     knobs:
       enabled: true
@@ -3143,7 +3143,7 @@ rules:
   ATR_2026_01808:
     source: signature
     category: unauthorized_tool_use
-    taxonomy: AITech-8.6
+    taxonomy: AITech-12.1
     severity: HIGH
     knobs:
       enabled: true

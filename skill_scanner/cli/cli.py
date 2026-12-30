@@ -1153,7 +1153,7 @@ def _generate_summary(result) -> str:
         "=" * 60,
         f"Skill: {result.skill_name}",
         "=" * 60,
-        f"Status: {'[OK] SAFE' if result.is_safe else '[FAIL] ISSUES FOUND'}",
+        f"Status: {result.status_label}",
         f"Max Severity: {result.max_severity.value}",
         f"Total Findings: {len(result.findings)}",
         f"Scan Duration: {result.scan_duration_seconds:.2f}s",
@@ -1189,8 +1189,7 @@ def _generate_multi_skill_summary(report) -> str:
         "Individual Skills:",
     ]
     for r in report.scan_results:
-        tag = "[OK]" if r.is_safe else "[FAIL]"
-        lines.append(f"  {tag} {r.skill_name} - {len(r.findings)} findings ({r.max_severity.value})")
+        lines.append(f"  {r.status_tag} {r.skill_name} - {len(r.findings)} findings ({r.max_severity.value})")
     if report.cross_skill_findings:
         lines.append("")
         lines.append("Cross-Skill Findings:")

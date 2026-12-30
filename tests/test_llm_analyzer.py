@@ -363,6 +363,21 @@ class TestJSONParsing:
         assert result["overall_assessment"] == "unsafe"
         assert len(result["findings"]) == 1
 
+    @pytest.mark.parametrize(
+        "response",
+        [
+            '```json\n{"findings": [], "overall_assessment": "safe", "primary_threats": []}',
+            '```\n{"findings": [], "overall_assessment": "safe", "primary_threats": []}',
+        ],
+    )
+    def test_parse_json_with_unclosed_markdown_fence(self, response):
+        """An unclosed fence (e.g. a truncated response) keeps the last character of the JSON."""
+        analyzer = LLMAnalyzer(api_key="test-key")
+
+        result = analyzer.response_parser.parse(response)
+
+        assert result["overall_assessment"] == "safe"
+
     def test_parse_json_with_text_around(self):
         """Test parsing JSON with surrounding text."""
         analyzer = LLMAnalyzer(api_key="test-key")

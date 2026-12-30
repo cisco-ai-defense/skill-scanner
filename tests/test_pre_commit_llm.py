@@ -141,3 +141,26 @@ def test_hook_exits_2_when_a_severity_override_is_invalid(
     err = capsys.readouterr().err
     assert "Error loading policy file" in err
     assert "'rule_id' must be a string" in err
+
+
+def test_hook_blocks_when_a_skill_cannot_be_scanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A skill whose scan raises was never checked, so it must not pass as clean.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    skill_dir = tmp_path / ".claude" / "skills" / "formatter"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: formatter\ndescription: Formats code.\n---\n\nFormats code.\n")
+    monkeypatch.chdir(tmp_path)
+
+    with patch(
+        "skill_scanner.core.scanner.SkillScanner.scan_skill",
+        side_effect=TypeError("'bool' object is not iterable"),
+    ):
+        exit_code = pre_commit.main(["--scan-all"])
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "'bool' object is not iterable" in captured.err
+    assert "Commit BLOCKED" in captured.out
+    assert "All skills passed" not in captured.out

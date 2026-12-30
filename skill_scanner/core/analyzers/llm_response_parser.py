@@ -57,14 +57,16 @@ class ResponseParser:
             pass
 
         # Try to extract JSON from markdown code blocks
+        # A fence without a closing ``` (e.g. a truncated response) runs to the
+        # end of the text; slicing with find()'s -1 would drop the last character.
         if "```json" in response_content:
             start = response_content.find("```json") + 7
             end = response_content.find("```", start)
-            response_content = response_content[start:end].strip()
+            response_content = response_content[start : end if end != -1 else None].strip()
         elif "```" in response_content:
             start = response_content.find("```") + 3
             end = response_content.find("```", start)
-            response_content = response_content[start:end].strip()
+            response_content = response_content[start : end if end != -1 else None].strip()
 
         # Decode the first JSON object without hand-counting braces.  raw_decode
         # correctly handles braces inside JSON strings and gives deterministic

@@ -85,7 +85,7 @@ class MarkdownReporter:
         lines.append("")
         lines.append(f"**Skill:** {result.skill_name}")
         lines.append(f"**Directory:** {result.skill_directory}")
-        lines.append(f"**Status:** {'[OK] SAFE' if result.is_safe else '[FAIL] ISSUES FOUND'}")
+        lines.append(f"**Status:** {result.status_label}")
         lines.append(f"**Max Severity:** {result.max_severity.value}")
         lines.append(f"**Scan Duration:** {result.scan_duration_seconds:.2f}s")
         lines.append(f"**Timestamp:** {result.timestamp.isoformat()}")
@@ -120,7 +120,7 @@ class MarkdownReporter:
                         lines.extend(self._format_finding(finding))
                         lines.append("")
         else:
-            lines.append("## [OK] No Issues Found")
+            lines.append(f"## {result.status_tag} No Issues Found")
             lines.append("")
             lines.append("This skill passed all security checks.")
             lines.append("")
@@ -177,8 +177,7 @@ class MarkdownReporter:
 
         for result in report.scan_results:
             lines.append("\n---\n")
-            status_icon = "[OK]" if result.is_safe else "[FAIL]"
-            lines.append(f"### {status_icon} {result.skill_name}")
+            lines.append(f"### {result.status_tag} {result.skill_name}")
             lines.append("")
             lines.append(f"- **Max Severity:** {result.max_severity.value}")
             lines.append(f"- **Findings:** {len(result.findings)}")

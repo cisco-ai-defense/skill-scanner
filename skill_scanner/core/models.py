@@ -117,12 +117,16 @@ class SkillManifest:
 
     def __post_init__(self):
         """Normalize allowed_tools to list."""
-        if self.allowed_tools is None:
-            self.allowed_tools = []
-        elif isinstance(self.allowed_tools, str):
+        if isinstance(self.allowed_tools, str):
             # Preserve scoped Bash patterns, including spaces and commas in
             # command arguments, while accepting both documented list forms.
             self.allowed_tools = _split_allowed_tools(self.allowed_tools)
+        elif isinstance(self.allowed_tools, list):
+            # Frontmatter is untrusted YAML: drop entries that are not tool
+            # names rather than let a number or null abort the scan later.
+            self.allowed_tools = [tool for tool in self.allowed_tools if isinstance(tool, str)]
+        else:
+            self.allowed_tools = []
 
     @property
     def short_description(self) -> str | None:
@@ -280,6 +284,22 @@ class ScanResult:
         This is reported separately from ``is_safe``, which only reflects findings.
         """
         return not self.analyzers_failed
+
+    @property
+    def status_tag(self) -> str:
+        """Short status for text reports; an incomplete scan is never ``[OK]``."""
+        if not self.is_safe:
+            return "[FAIL]"
+        return "[OK]" if self.scan_complete else "[INCOMPLETE]"
+
+    @property
+    def status_label(self) -> str:
+        """Status line for text reports."""
+        if self.scan_complete:
+            detail = "SAFE" if self.is_safe else "ISSUES FOUND"
+        else:
+            detail = "ANALYZER FAILED" if self.is_safe else "ISSUES FOUND, ANALYZER FAILED"
+        return f"{self.status_tag} {detail}"
 
     @property
     def max_severity(self) -> Severity:
