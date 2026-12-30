@@ -122,6 +122,21 @@ def test_direct_truthy_shell_literals_are_detected(make_skill, value):
     assert len(_matches(StaticAnalyzer(use_yara=False), skill)) == 1
 
 
+@pytest.mark.parametrize(
+    "flag,expected_lines",
+    [("-0", [4]), ("-1", [3, 4]), ("[+1]", [3, 4]), ("{1}", [3, 4]), ("{'a': 1}", [3, 4]), ("-obj", [])],
+)
+def test_shell_literal_preserves_the_next_named_flag(make_skill, flag, expected_lines):
+    source = (
+        "import subprocess\nenabled = 1\n"
+        f"subprocess.run(['echo'], shell={flag})\n"
+        "subprocess.run(['echo'], shell=enabled)\n"
+    )
+    matches = _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+    assert sorted(match.line_number for match in matches) == expected_lines
+
+
 def test_named_nested_truthy_shell_literal_is_detected(make_skill):
     source = "import subprocess\nenabled = [[1]]\nsubprocess.run(['echo'], shell=enabled)\n"
 

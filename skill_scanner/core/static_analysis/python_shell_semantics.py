@@ -3691,7 +3691,11 @@ class _StraightLineShellScanner:
         return all(
             _StraightLineShellScanner._is_inert_call_value(argument, bindings) for argument in call.args
         ) and all(
-            keyword.arg is not None and _StraightLineShellScanner._is_inert_call_value(keyword.value, bindings)
+            keyword.arg is not None
+            and (
+                _StraightLineShellScanner._is_inert_call_value(keyword.value, bindings)
+                or (keyword.arg == "shell" and _truth_binding(keyword.value, {}) is not None)
+            )
             for keyword in call.keywords
         )
 
