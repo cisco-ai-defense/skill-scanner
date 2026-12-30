@@ -227,7 +227,7 @@ class TestLLMAnalyzerInitialization:
         with patch.dict("os.environ", {}, clear=True):
             analyzer = LLMAnalyzer(provider=provider, api_key="test-key")
 
-        assert analyzer.model.rsplit("/", 1)[-1] == "gpt-5.6-sol"
+        assert analyzer.model == "openai/gpt-5.6-sol"
         # gpt-5.6-sol is a reasoning model: the request must leave temperature out
         assert analyzer.request_handler.temperature is None
 
