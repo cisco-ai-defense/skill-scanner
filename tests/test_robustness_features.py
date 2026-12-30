@@ -725,6 +725,7 @@ class TestCliFailGateOnIncompleteScan:
         out = capsys.readouterr().out
         assert status in out
         assert "[OK]" not in out
+        assert "passed all security checks" not in out
         assert ">SAFE</span>" not in out
 
     @pytest.mark.parametrize("fmt", ["summary", "markdown", "table"])

@@ -122,8 +122,9 @@ class MarkdownReporter:
         else:
             lines.append(f"## {result.status_tag} No Issues Found")
             lines.append("")
-            lines.append("This skill passed all security checks.")
-            lines.append("")
+            if result.scan_complete:
+                lines.append("This skill passed all security checks.")
+                lines.append("")
 
         # Meta-analysis sections (correlations, recommendations, risk)
         meta = result.scan_metadata or {}
