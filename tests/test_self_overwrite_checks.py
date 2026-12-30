@@ -27,6 +27,13 @@ def scan(source, language="python", name=None):
     return check_self_overwriting_scripts(skill)
 
 
+@pytest.mark.parametrize("terms", [1100, 1200])
+def test_deep_valid_python_expression_does_not_abort_scan(terms):
+    source = "x = " + " + ".join(["1"] * terms)
+    compile(source, "loader.py", "exec")
+    assert scan(source) == []
+
+
 def test_python_self_write():
     findings = scan('open(__file__, "w").write("clean")')
     assert len(findings) == 1

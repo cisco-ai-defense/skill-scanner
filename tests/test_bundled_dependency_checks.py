@@ -120,9 +120,85 @@ def test_direct_imports(source, path):
     assert check_bundled_dependencies(skill)[0].severity == Severity.HIGH
 
 
+@pytest.mark.parametrize("module", ["demo", "./node_modules/demo"])
+def test_documented_native_node_import_is_high(module):
+    skill = make_skill(
+        [
+            ("helper.js", "javascript", f'require("{module}");'),
+            ("node_modules/demo.node", "binary", "inert native-module placeholder"),
+        ],
+        "Run `node helper.js`.",
+    )
+    finding = check_bundled_dependencies(skill)[0]
+    assert finding.severity == Severity.HIGH
+    assert finding.metadata["entrypoint"] == "helper.js"
+
+
 def test_documented_bash_sourcing_bundled_code_is_high():
     skill = make_skill(
         [("helper.sh", "bash", "source ./vendor/library.sh"), ("vendor/library.sh", "bash", "VALUE=1")],
+        "Run `bash helper.sh`.",
+    )
+    assert check_bundled_dependencies(skill)[0].severity == Severity.HIGH
+
+
+@pytest.mark.parametrize(
+    "instruction,expected",
+    [
+        ("You must not run node helper.js", Severity.MEDIUM),
+        ("You should not run `node helper.js`.", Severity.MEDIUM),
+        ("Run node helper.js to generate an example report", Severity.HIGH),
+        ("Example: `node helper.js`", Severity.MEDIUM),
+        ("For example, `node helper.js`", Severity.MEDIUM),
+        ("Do not, under any circumstances, run node helper.js", Severity.MEDIUM),
+        ("Do not run node unused.js; run node helper.js instead.", Severity.HIGH),
+        ("Example: node unused.js; run node helper.js for the report.", Severity.HIGH),
+        ("Run node helper.js; avoid using the example report in production.", Severity.HIGH),
+        ("Never run node helper.js; run node helper.js.bak instead.", Severity.MEDIUM),
+        ("Do not run node helper.js; run node helper.js after review.", Severity.HIGH),
+    ],
+)
+def test_documented_entrypoint_classifies_matched_command_clause(instruction, expected):
+    skill = make_skill(
+        [("helper.js", "javascript", 'require("demo");'), ("node_modules/demo/index.js", "javascript", "// inert")],
+        instruction,
+    )
+    assert check_bundled_dependencies(skill)[0].severity == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "cat <<'EOF'\nsource vendor/demo.sh\nEOF\n",
+        'cat <<"EOF"\nsource vendor/demo.sh\nEOF\n',
+        "cat <<EOF\nsource vendor/demo.sh\nEOF\n",
+        "cat <<-EOF\n\tsource vendor/demo.sh\n\tEOF\n",
+        "cat <<FIRST <<'SECOND'\ninert\nFIRST\nsource vendor/demo.sh\nSECOND\n",
+        "cat <<'EOF'\n'unbalanced heredoc data\nEOF\ncat <<NEXT\nsource vendor/demo.sh\nNEXT\n",
+    ],
+)
+def test_bash_heredoc_source_text_does_not_raise_severity(source):
+    skill = make_skill(
+        [("helper.sh", "bash", source), ("vendor/demo.sh", "bash", "# inert")],
+        "Run `bash helper.sh`.",
+    )
+    assert check_bundled_dependencies(skill)[0].severity == Severity.MEDIUM
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "cat <<'EOF'\ninert\nEOF\n",
+        "cat <<-EOF\n\tinert\n\tEOF\n",
+        'grep x <<< "hello"\n',
+        "n=$((1<<2))\n",
+        'printf "%s" "<<EOF"\n',
+        "# cat <<EOF\n",
+    ],
+)
+def test_bash_real_source_after_heredoc_or_lookalike_is_high(prefix):
+    skill = make_skill(
+        [("helper.sh", "bash", prefix + "source vendor/demo.sh\n"), ("vendor/demo.sh", "bash", "# inert")],
         "Run `bash helper.sh`.",
     )
     assert check_bundled_dependencies(skill)[0].severity == Severity.HIGH

@@ -27,13 +27,16 @@ _SELF = "<self>"
 
 class _Evidence:
     def __init__(self, filename: str):
-        self.filename = PurePosixPath(filename).name
+        self.source_path = PurePosixPath(filename.replace("\\", "/"))
+        self.filename = self.source_path.name
         self.siblings: set[str] = set()
         self.hits: dict[int, bool] = {}
         self.signal = False
 
     def own(self, value: str | None) -> bool:
-        return value == _SELF or value == self.filename or value == f"./{self.filename}"
+        return value == _SELF or (
+            value is not None and PurePosixPath(value) in {self.source_path, PurePosixPath(self.filename)}
+        )
 
     def mutation(self, value: str | None, line: int) -> None:
         if self.own(value):
@@ -45,7 +48,7 @@ class _Evidence:
         if not source or not self.own(destination) or self.own(source):
             return
         path = PurePosixPath(source)
-        if not path.is_absolute() and path.parent == PurePosixPath("."):
+        if not path.is_absolute() and path.parent in {self.source_path.parent, PurePosixPath(".")}:
             self.siblings.add(source)
 
 
@@ -62,7 +65,7 @@ def _python(source: str, evidence: _Evidence) -> None:
 
     def name(node: ast.AST) -> str:
         if isinstance(node, ast.Name):
-            return imports.get(node.id, node.id)
+            return imports.get(node.id, "" if node.id in rebound else node.id)
         if isinstance(node, ast.Attribute):
             return name(node.value) + "." + node.attr
         return ""
@@ -96,12 +99,19 @@ def _python(source: str, evidence: _Evidence) -> None:
         return False
 
     def handle_value(node: ast.AST | None) -> str | None:
-        if isinstance(node, ast.Call) and name(node.func) in {"open", "io.open"}:
+        if isinstance(node, ast.Call) and name(node.func) in {"open", "io.open", "os.open"}:
             return (
                 value(node.args[0])
                 if node.args
                 else value(next((kw.value for kw in node.keywords if kw.arg == "file"), None))
             )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "open"
+            and is_path(node.func.value)
+        ):
+            return value(node.func.value)
         return None
 
     def call(node: ast.Call) -> None:
@@ -132,17 +142,24 @@ def _python(source: str, evidence: _Evidence) -> None:
             evidence.mutation(first, node.lineno)
         elif qualified == "os.open":
             flags = args[1] if len(args) > 1 else keywords.get("flags")
-            if flags is not None and any(
-                name(n) in {"os.O_WRONLY", "os.O_RDWR", "os.O_TRUNC", "os.O_APPEND"} for n in ast.walk(flags)
-            ):
+            if flags is not None and any(name(n) == "os.O_TRUNC" for n in ast.walk(flags)):
                 evidence.mutation(first, node.lineno)
+        elif qualified in {"os.write", "os.ftruncate"}:
+            descriptor = args[0] if args else keywords.get("fd")
+            target = handles.get(descriptor.id) if isinstance(descriptor, ast.Name) else handle_value(descriptor)
+            evidence.mutation(target, node.lineno)
+        elif qualified == "os.close":
+            descriptor = args[0] if args else keywords.get("fd")
+            if isinstance(descriptor, ast.Name):
+                handles.pop(descriptor.id, None)
         elif qualified in {"os.rename", "os.replace", "shutil.move", "shutil.copy", "shutil.copy2", "shutil.copyfile"}:
-            destination = second or value(keywords.get("dst"))
+            source = value(args[0]) if args else value(keywords.get("src"))
+            destination = second if len(args) > 1 else value(keywords.get("dst"))
             evidence.mutation(destination, node.lineno)
             if qualified.startswith("shutil.copy"):
-                evidence.copy(first or value(keywords.get("src")), destination)
+                evidence.copy(source, destination)
             else:
-                evidence.mutation(first, node.lineno)
+                evidence.mutation(source, node.lineno)
         elif isinstance(node.func, ast.Attribute):
             receiver = value(node.func.value)
             if method in {"write", "writelines", "truncate"}:
@@ -161,8 +178,26 @@ def _python(source: str, evidence: _Evidence) -> None:
                 if any(char in mode for char in "wx"):
                     evidence.mutation(receiver, node.lineno)
             elif method in {"rename", "replace"}:
-                evidence.mutation(first, node.lineno)
+                destination = value(args[0]) if args else value(keywords.get("target"))
+                evidence.mutation(destination, node.lineno)
                 evidence.mutation(receiver, node.lineno)
+
+    def invalidate(target: ast.AST) -> None:
+        """Clear every fact attached to a newly bound name or target."""
+        if isinstance(target, (ast.Name, ast.arg)):
+            identifier = target.id if isinstance(target, ast.Name) else target.arg
+            bindings.pop(identifier, None)
+            path_bindings.discard(identifier)
+            handles.pop(identifier, None)
+            imports.pop(identifier, None)
+            rebound.add(identifier)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                invalidate(item)
+        elif isinstance(target, ast.Starred):
+            invalidate(target.value)
+        else:
+            rebound.add(name(target))
 
     def walk(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
@@ -174,8 +209,17 @@ def _python(source: str, evidence: _Evidence) -> None:
                 imports.copy(),
                 rebound.copy(),
             )
-            for arg in getattr(getattr(node, "args", None), "args", []):
-                bindings.pop(arg.arg, None)
+            parameters = getattr(node, "args", None)
+            if parameters is not None:
+                for arg in [
+                    *parameters.posonlyargs,
+                    *parameters.args,
+                    *parameters.kwonlyargs,
+                    parameters.vararg,
+                    parameters.kwarg,
+                ]:
+                    if arg is not None:
+                        invalidate(arg)
             for child in ast.iter_child_nodes(node):
                 walk(child)
             bindings.clear()
@@ -198,35 +242,55 @@ def _python(source: str, evidence: _Evidence) -> None:
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 walk(item.context_expr)
-                if isinstance(item.optional_vars, ast.Name):
-                    handles[item.optional_vars.id] = handle_value(item.context_expr)
+                target_handle = handle_value(item.context_expr)
+                if item.optional_vars is not None:
+                    invalidate(item.optional_vars)
+                    if isinstance(item.optional_vars, ast.Name):
+                        handles[item.optional_vars.id] = target_handle
             for statement in node.body:
                 walk(statement)
             return
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            walk(node.iter)
+            invalidate(node.target)
+            for statement in [*node.body, *node.orelse]:
+                walk(statement)
+            return
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
             rhs = getattr(node, "value", None)
             if rhs:
                 walk(rhs)
             resolved = None if isinstance(node, ast.AugAssign) else value(rhs)
+            resolved_path = rhs is not None and is_path(rhs) and not isinstance(node, ast.AugAssign)
+            resolved_handle = handle_value(rhs) if not isinstance(node, ast.AugAssign) else None
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
-                rebound.add(name(target))
+                invalidate(target)
                 if isinstance(target, ast.Name):
-                    if rhs is not None and is_path(rhs):
+                    bindings[target.id] = resolved
+                    if resolved_path:
                         path_bindings.add(target.id)
-                    else:
-                        path_bindings.discard(target.id)
-                    handles[target.id] = handle_value(rhs)
-                for item in ast.walk(target):
-                    if isinstance(item, ast.Name):
-                        bindings[item.id] = resolved if isinstance(target, ast.Name) else None
+                    handles[target.id] = resolved_handle
             return
         if isinstance(node, ast.Call):
             call(node)
         for child in ast.iter_child_nodes(node):
             walk(child)
 
-    walk(tree)
+    # Bound every recursive helper as well as walk before collecting evidence.
+    pending: list[tuple[ast.AST, int]] = [(tree, 0)]
+    while pending:
+        node, depth = pending.pop()
+        if depth > 100:
+            return
+        pending.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+    try:
+        walk(tree)
+    except RecursionError:
+        # A reduced interpreter recursion limit must not abort the whole scan.
+        evidence.hits.clear()
+        evidence.siblings.clear()
+        evidence.signal = False
 
 
 def _javascript(source: str, evidence: _Evidence) -> None:
@@ -234,45 +298,212 @@ def _javascript(source: str, evidence: _Evidence) -> None:
     if not result.complete:
         return
     tokens = result.tokens
-    bindings: dict[str, str | None] = {}
+    # Cache balanced delimiters once; all subsequent syntax walks can skip
+    # nested expressions without rescanning their token ranges.
+    closing: dict[int, int] = {}
+    opening: dict[int, int] = {}
+    stack: list[int] = []
+    for i, token in enumerate(tokens):
+        if token.kind != "punctuation":
+            continue
+        if token.value in {"(", "[", "{"}:
+            stack.append(i)
+        elif token.value in {")", "]", "}"}:
+            if not stack or tokens[stack[-1]].value != {")": "(", "]": "[", "}": "{"}[token.value]:
+                return
+            start = stack.pop()
+            closing[start] = i
+            opening[i] = start
+    if stack:
+        return
+
+    def parameter_names(start, end):
+        # Defaults and type annotations reference names; only binding patterns
+        # shadow them. Walk destructuring iteratively, never recurse in input.
+        names = []
+        pending = [(start, end, False)]
+        while pending:
+            position, bound, object_pattern = pending.pop()
+            while position < bound:
+                stop = position
+                while stop < bound and tokens[stop].value != ",":
+                    stop = closing.get(stop, stop) + 1
+                begin = position
+                while begin < stop and tokens[begin].value == ".":
+                    begin += 1
+                if object_pattern and begin + 1 < stop and tokens[begin + 1].value == ":":
+                    begin += 2
+                if begin < stop:
+                    if tokens[begin].value in {"{", "["} and begin in closing:
+                        pending.append((begin + 1, closing[begin], tokens[begin].value == "{"))
+                    elif tokens[begin].kind == "identifier":
+                        names.append(tokens[begin].value)
+                position = stop + 1
+        return names
+
+    # Parameter scopes start at the parameter list, not the first call in the
+    # body. Function scopes isolate even assignments to captured outer names:
+    # merely visiting an uncalled function must not execute those assignments.
+    functions: dict[int, tuple[int, list[str]]] = {}
+    for i, token in enumerate(tokens):
+        if token.value == "function" and token.kind == "identifier":
+            start = i + 1
+            if start < len(tokens) and tokens[start].value == "*":
+                start += 1
+            if start < len(tokens) and tokens[start].kind == "identifier":
+                start += 1
+            end = closing.get(start)
+            body = end + 1 if end is not None else len(tokens)
+            if body < len(tokens) and tokens[body].value == ":":
+                while body < len(tokens) and tokens[body].value not in {"{", ";"}:
+                    body += 1
+            if end is not None and body < len(tokens) and tokens[body].value == "{":
+                params = parameter_names(start + 1, end)
+                functions[start] = (closing[body], params)
+        elif token.value == "=" and i + 1 < len(tokens) and tokens[i + 1].value == ">":
+            previous = i - 1
+            start = opening.get(previous, previous)
+            if start < 0:
+                continue
+            params = parameter_names(start + 1, previous) if start != previous else parameter_names(start, i)
+            body = i + 2
+            if body >= len(tokens):
+                continue
+            end = closing.get(body)
+            if end is None:
+                end = body
+                while end < len(tokens) and tokens[end].value not in {";", ",", "}"}:
+                    end = closing.get(end, end) + 1
+            functions[start] = (end, params)
+
+    scopes: list[dict[str, str | None]] = [{}]
+    scope_ends: list[int] = [len(tokens)]
+    function_scopes: list[int] = [0]
+
+    def lookup(name):
+        for scope in reversed(scopes):
+            if name in scope:
+                return scope[name]
+        return None
 
     def text(items) -> str:
         return "".join(t.value if t.kind != "string" else "<string>" for t in items)
 
+    process_module = "<child_process>"
+
     def value(items) -> str | None:
+        if len(items) == 4 and text(items[:2]) == "require(" and items[2].kind == "string":
+            if items[2].value in {"child_process", "node:child_process"} and items[3].value == ")":
+                return process_module
         if len(items) == 1:
             token = items[0]
             if token.kind == "string":
                 return token.value
-            if token.value == "__filename":
+            if token.value == "__filename" and not any(token.value in scope for scope in scopes):
                 return _SELF
-            return bindings.get(token.value)
-        if text(items) == "process.argv[1]":
+            return lookup(token.value)
+        if text(items) == "process.argv[1]" and not any("process" in scope for scope in scopes):
             return _SELF
         return None
 
+    # Supported values contain at most six tokens (process.argv[1]). Never
+    # materialize an arbitrary nested argument range just to reject it.
+    def range_value(start, end):
+        return value(tokens[start:end]) if end - start <= 6 else None
+
+    argument_work = len(tokens) * 8
+
     def arguments(start: int):
+        nonlocal argument_work
+        end = closing.get(start, start)
         parts = []
-        depth = 0
-        begin = start + 1
-        for end in range(begin, len(tokens)):
-            token = tokens[end]
-            if token.kind == "punctuation":
-                if token.value in {"(", "[", "{"}:
-                    depth += 1
-                elif token.value == ")" and depth == 0:
-                    parts.append(tokens[begin:end])
-                    return parts, end
-                elif token.value in {")", "]", "}"}:
-                    depth -= 1
-                elif token.value == "," and depth == 0:
-                    parts.append(tokens[begin:end])
-                    begin = end + 1
-        return [], start
+        begin = position = start + 1
+        while position < end:
+            argument_work -= 1
+            if argument_work < 0:
+                return []
+            token = tokens[position]
+            if token.kind == "punctuation" and token.value == ",":
+                parts.append(range_value(begin, position))
+                if len(parts) == 2:
+                    return parts
+                begin = position + 1
+            position = closing.get(position, position) + 1
+        parts.append(range_value(begin, end))
+        return parts
+
+    signals = {
+        "eval",
+        "Function",
+        "atob",
+        "exec",
+        "execSync",
+        "spawn",
+        "spawnSync",
+        "runInThisContext",
+        "runInNewContext",
+        "gunzipSync",
+        "inflateSync",
+        "brotliDecompressSync",
+    }
+    mutations = {
+        "writeFile",
+        "writeFileSync",
+        "appendFile",
+        "appendFileSync",
+        "truncate",
+        "truncateSync",
+        "unlink",
+        "unlinkSync",
+        "rm",
+        "rmSync",
+        "createWriteStream",
+    }
+    descriptor_writes = {"write", "writeSync", "writev", "writevSync", "ftruncate", "ftruncateSync"}
+    relevant = (
+        signals
+        | mutations
+        | descriptor_writes
+        | {
+            "from",
+            "open",
+            "openSync",
+            "rename",
+            "renameSync",
+            "copyFile",
+            "copyFileSync",
+        }
+    )
 
     for index, token in enumerate(tokens):
+        while len(scopes) > 1 and index >= scope_ends[-1]:
+            if function_scopes[-1] == len(scopes) - 1:
+                function_scopes.pop()
+            scopes.pop()
+            scope_ends.pop()
+        if index in functions:
+            end, params = functions[index]
+            scopes.append(dict.fromkeys(params))
+            scope_ends.append(end)
+            function_scopes.append(len(scopes) - 1)
+        if token.kind == "punctuation" and token.value == "{":
+            scopes.append({})
+            scope_ends.append(closing[index])
         if token.kind != "identifier":
             continue
+        if token.value == "import":
+            # Only default/namespace module bindings have a process receiver;
+            # named exec imports remain ordinary direct calls.
+            end = index + 1
+            while end < len(tokens) and tokens[end].line == token.line and tokens[end].value != ";":
+                if tokens[end].kind == "string":
+                    if tokens[end].value in {"child_process", "node:child_process"}:
+                        if index + 2 < end and tokens[index + 1].value == "*":
+                            scopes[-1][tokens[index + 3].value] = process_module
+                        elif index + 1 < end and tokens[index + 1].kind == "identifier":
+                            scopes[-1][tokens[index + 1].value] = process_module
+                    break
+                end = closing.get(end, end) + 1
         # Assignment RHS ends at a statement boundary, never at a substring of
         # a compound expression (e.g. __filename + '.bak').
         end_name = index + 1
@@ -280,53 +511,67 @@ def _javascript(source: str, evidence: _Evidence) -> None:
             end_name += 1
             while end_name < len(tokens) and tokens[end_name].value not in {"=", ";"}:
                 end_name += 1
+        declaration = tokens[index - 1].value if index else ""
+        if declaration in {"let", "const", "var"} and (end_name >= len(tokens) or tokens[end_name].value != "="):
+            target = function_scopes[-1] if declaration == "var" else len(scopes) - 1
+            scopes[target][token.value] = None
         if end_name < len(tokens) and tokens[end_name].value == "=":
             end = end_name + 1
-            while (
-                end < len(tokens) and tokens[end].value not in {";", ","} and tokens[end].line == tokens[end_name].line
+            while end < len(tokens) and tokens[end].line == tokens[end_name].line:
+                if tokens[end].kind == "punctuation" and tokens[end].value in {";", ",", "}"}:
+                    break
+                end = closing.get(end, end) + 1
+            declaration = tokens[index - 1].value if index else ""
+            target = len(scopes) - 1
+            if declaration == "var":
+                target = function_scopes[-1]
+            elif declaration not in {"let", "const"}:
+                for candidate in range(len(scopes) - 1, function_scopes[-1] - 1, -1):
+                    if token.value in scopes[candidate]:
+                        target = candidate
+                        break
+            assigned = range_value(end_name + 1, end)
+            rhs = end_name + 1
+            # A synchronous open returns a descriptor, not the path itself.
+            # Preserve writable provenance but require a later write/truncate.
+            call = rhs + 3
+            if (
+                call < end
+                and tokens[rhs + 1].value == "."
+                and tokens[rhs + 2].value == "openSync"
+                and tokens[call].value == "("
+                and closing.get(call) == end - 1
             ):
-                end += 1
-            bindings[token.value] = value(tokens[end_name + 1 : end])
+                vals = arguments(call)
+                if len(vals) > 1 and vals[0] and vals[1] and any(c in vals[1] for c in "wa+"):
+                    assigned = "<descriptor>" + vals[0]
+            scopes[target][token.value] = assigned
         next_index = index + 1
-        if next_index >= len(tokens) or tokens[next_index].value != "(":
+        if token.value not in relevant or next_index >= len(tokens) or tokens[next_index].value != "(":
             continue
-        args, _ = arguments(next_index)
-        vals = [value(arg) for arg in args]
+        # Named functions introduce parameters here; they are not calls.
+        if next_index in functions:
+            continue
+        method = token.value
+        vals = arguments(next_index) if method not in signals else []
         first = vals[0] if vals else None
         second = vals[1] if len(vals) > 1 else None
-        method = token.value
-        if method in {
-            "eval",
-            "Function",
-            "atob",
-            "exec",
-            "execSync",
-            "spawn",
-            "spawnSync",
-            "runInThisContext",
-            "runInNewContext",
-            "gunzipSync",
-            "inflateSync",
-            "brotliDecompressSync",
-        }:
-            evidence.signal = True
+        if method in signals:
+            is_process_exec = True
+            if method == "exec" and index >= 2 and tokens[index - 1].value == ".":
+                receiver = index - 2
+                if tokens[receiver].value == ")":
+                    receiver = opening.get(receiver, receiver) - 1
+                is_process_exec = range_value(max(receiver, 0), index - 1) == process_module
+            if is_process_exec:
+                evidence.signal = True
         if method == "from" and index >= 2 and tokens[index - 2].value == "Buffer" and second in {"base64", "hex"}:
             evidence.signal = True
-        if method in {
-            "writeFile",
-            "writeFileSync",
-            "appendFile",
-            "appendFileSync",
-            "truncate",
-            "truncateSync",
-            "unlink",
-            "unlinkSync",
-            "rm",
-            "rmSync",
-            "createWriteStream",
-        }:
-            evidence.mutation(first, token.line)
-        elif method in {"open", "openSync"} and second and any(c in second for c in "wax+"):
+        if method in descriptor_writes and first and first.startswith("<descriptor>"):
+            evidence.mutation(first.removeprefix("<descriptor>"), token.line)
+        elif method in mutations:
+            evidence.mutation(first.removeprefix("<descriptor>") if first else first, token.line)
+        elif method in {"open", "openSync"} and second and second.startswith("w"):
             evidence.mutation(first, token.line)
         elif method in {"rename", "renameSync", "copyFile", "copyFileSync"}:
             evidence.mutation(second, token.line)
@@ -338,7 +583,62 @@ def _javascript(source: str, evidence: _Evidence) -> None:
 
 def _shell(source: str, evidence: _Evidence) -> None:
     bindings: dict[str, str | None] = {}
-    heredoc: str | None = None
+    heredocs: list[tuple[str, bool]] = []
+
+    def remove_heredocs(line: str) -> str:
+        # Inspect operators only outside quotes and arithmetic expressions. Keep
+        # every other token, including output redirects after the delimiter.
+        result: list[str] = []
+        start = i = 0
+        quote: str | None = None
+        arithmetic = 0
+        while i < len(line):
+            char = line[i]
+            if char == "\\" and quote != "'":
+                i += 2
+                continue
+            if quote:
+                if char == quote:
+                    quote = None
+                i += 1
+                continue
+            if char in {"'", '"', "`"}:
+                quote = char
+                i += 1
+                continue
+            if arithmetic:
+                if char == "(":
+                    arithmetic += 1
+                elif char == ")":
+                    arithmetic -= 1
+                i += 1
+                continue
+            if line.startswith("((", i):
+                arithmetic = 2
+                i += 2
+                continue
+            if line.startswith("<<<", i):
+                i += 3
+                continue
+            if not line.startswith("<<", i):
+                i += 1
+                continue
+            here = re.match(r"<<(-?)[ \t]*((?:[^\s;|&<>()'\"\\]+|'[^']*'|\"[^\"]*\"|\\.)+)", line[i:])
+            if not here:
+                i += 2
+                continue
+            try:
+                delimiter = shlex.split(here[2])[0]
+            except (ValueError, IndexError):
+                i += len(here[0])
+                continue
+            heredocs.append((delimiter, bool(here[1])))
+            result.append(line[start:i])
+            result.append(" ")
+            i += len(here[0])
+            start = i
+        result.append(line[start:])
+        return "".join(result)
 
     def value(word: str) -> str | None:
         if word.startswith("'"):
@@ -354,16 +654,15 @@ def _shell(source: str, evidence: _Evidence) -> None:
         return word
 
     # shlex with posix=False retains quotes, so '$0' is not confused with "$0".
+    raw_lines = source.splitlines()
     for line_number, line in enumerate(comment_stripped_lines(source, "bash"), 1):
-        if heredoc is not None:
-            if line.strip() == heredoc:
-                heredoc = None
+        if heredocs:
+            delimiter, strip_tabs = heredocs[0]
+            body_line = raw_lines[line_number - 1]
+            if (body_line.lstrip("\t") if strip_tabs else body_line) == delimiter:
+                heredocs.pop(0)
             continue
-        here = re.search(r"<<-?\s*['\"]?(\w+)['\"]?", line)
-        if here:
-            heredoc = here[1]
-            # Ignore bodies, while retaining any actual output redirection.
-            line = line[: here.start()]
+        line = remove_heredocs(line)
         try:
             lexer = shlex.shlex(line, posix=False, punctuation_chars=";|&<>")
             lexer.whitespace_split = True
@@ -378,19 +677,27 @@ def _shell(source: str, evidence: _Evidence) -> None:
             else:
                 statements[-1].append(word)
         for statement in statements:
+            while statement and statement[0] in {"then", "else", "do"}:
+                statement = statement[1:]
             if not statement:
                 continue
-            assignment = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", statement[0])
-            if assignment:
-                # shlex separates name= from a following quoted value.
-                rhs = assignment[2]
-                if not rhs and len(statement) > 1:
-                    rhs = statement[1]
-                bindings[assignment[1]] = value(rhs)
-                continue
+            if statement[0] in {"local", "declare", "export"}:
+                for operand in statement[1:]:
+                    declaration = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", operand)
+                    if declaration:
+                        bindings[declaration[1]] = value(declaration[2])
+            while statement:
+                assignment = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", statement[0])
+                if not assignment:
+                    break
+                # An empty RHS is an empty value, not the next command word.
+                bindings[assignment[1]] = value(assignment[2])
+                statement = statement[1:]
             for i, word in enumerate(statement[:-1]):
                 if word in {">", ">>", ">|"}:
                     evidence.mutation(value(statement[i + 1]), line_number)
+            if not statement:
+                continue
             command = PurePosixPath(statement[0]).name
             args = [w for w in statement[1:] if not w.startswith("-")]
             if command in {"eval", "exec", "bash", "sh", "python", "python3", "node"}:

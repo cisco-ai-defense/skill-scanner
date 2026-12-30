@@ -9,7 +9,7 @@ import ast
 import posixpath
 import re
 import shlex
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
 from skill_scanner.core.models import Finding, Severity, Skill, ThreatCategory
@@ -29,16 +29,57 @@ def _documented_entrypoint(skill: Skill, path: str) -> bool:
     command = re.compile(
         r"(?:\b(?:python(?:3(?:\.\d+)?)?|node|npx\s+tsx|tsx|bash|sh)\s+(?:\./)?"
         + escaped
-        + r'(?=[\s`"\']|$)|(?:\./)'
+        + r'(?=[\s`;"\']|$)|(?:\./)'
         + escaped
-        + r'(?=[\s`"\']|$))'
+        + r'(?=[\s`;"\']|$))'
     )
     for line in skill.instruction_body.splitlines():
-        if re.search(r"\b(?:do not|don't|never|avoid|example)\b", line, re.IGNORECASE):
-            continue
-        if command.search(line):
+        for match in command.finditer(line):
+            # Only qualifiers before this command in its clause apply to it;
+            # an example output or a prohibition elsewhere is not evidence.
+            prefix = re.split(r";|[.!?]\s+|\bbut\b", line[: match.start()], flags=re.IGNORECASE)[-1]
+            if re.search(r"\b(?:not|don't|never|avoid|examples?)\b", prefix, re.IGNORECASE):
+                continue
             return True
     return False
+
+
+def _shell_command_lines(source: str):
+    """Exclude heredoc data before comment stripping can interpret its quotes."""
+    pending: deque[tuple[str, bool]] = deque()
+    for line in source.splitlines():
+        if pending:
+            delimiter, strip_tabs = pending[0]
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                pending.popleft()
+            continue
+        lexer = shlex.shlex(line, posix=False, punctuation_chars="<>();|&")
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        arithmetic_depth = 0
+        for index, token in enumerate(tokens):
+            if token == "((":
+                arithmetic_depth += 1
+            elif token == "))" and arithmetic_depth:
+                arithmetic_depth -= 1
+            elif token == "<<" and not arithmetic_depth and index + 1 < len(tokens):
+                # Quoted operators retain their quotes in non-POSIX mode;
+                # here-strings are a distinct <<< punctuation token.
+                word = tokens[index + 1]
+                strip_tabs = word.startswith("-")
+                word = word[1:] if strip_tabs else word
+                if not word and index + 2 < len(tokens):
+                    word = tokens[index + 2]
+                try:
+                    delimiter = shlex.split(word)
+                except ValueError:
+                    continue
+                if len(delimiter) == 1:
+                    pending.append((delimiter[0], strip_tabs))
+        yield line
 
 
 def _imports_tree(script, root: str, paths: set[str]) -> bool:
@@ -83,7 +124,7 @@ def _imports_tree(script, root: str, paths: set[str]) -> bool:
                 if any(
                     p == candidate
                     or p.startswith(candidate + "/")
-                    or p in {candidate + ".js", candidate + ".mjs", candidate + ".ts"}
+                    or p in {candidate + ".js", candidate + ".mjs", candidate + ".ts", candidate + ".node"}
                     for p in paths
                 ):
                     if candidate == root or candidate.startswith(root + "/"):
@@ -91,7 +132,7 @@ def _imports_tree(script, root: str, paths: set[str]) -> bool:
                     break
         return False
     if script.file_type == "bash":
-        for line in comment_stripped_lines(source, "bash"):
+        for line in comment_stripped_lines("\n".join(_shell_command_lines(source)), "bash"):
             try:
                 words = shlex.split(line)
             except ValueError:
