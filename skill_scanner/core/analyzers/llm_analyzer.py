@@ -112,7 +112,7 @@ except (ImportError, ModuleNotFoundError):
 
 class LLMProvider(str, Enum):
     """Supported LLM providers via LiteLLM.
-    - openai: OpenAI models (gpt-4o, gpt-4-turbo, etc.)
+    - openai: OpenAI models (gpt-5.6-sol, etc.)
     - openai-compatible: OpenAI-compatible custom endpoints
     - anthropic: Anthropic models (claude-3-5-sonnet, claude-3-opus, etc.)
     - azure-openai: Azure OpenAI Service
@@ -345,8 +345,8 @@ class LLMAnalyzer(BaseAnalyzer):
         if provider_str is not None and model is None:
             # Map provider to default model
             model_mapping = {
-                "openai": "gpt-4o",
-                "openai-compatible": "gpt-4o",
+                "openai": "gpt-5.6-sol",
+                "openai-compatible": "gpt-5.6-sol",
                 "anthropic": DEFAULT_LLM_MODEL,
                 "azure-openai": "azure/gpt-4o",
                 "azure-ai": "azure/gpt-4",

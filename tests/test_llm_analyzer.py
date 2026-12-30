@@ -221,6 +221,16 @@ class TestLLMAnalyzerInitialization:
         # gpt-5.6-sol is a reasoning model: the request must leave temperature out
         assert analyzer.request_handler.temperature is None
 
+    @pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
+    def test_openai_provider_default_model_is_not_retired(self, provider):
+        """OpenAI shuts down gpt-4o on 2027-01-14."""
+        with patch.dict("os.environ", {}, clear=True):
+            analyzer = LLMAnalyzer(provider=provider, api_key="test-key")
+
+        assert analyzer.model.rsplit("/", 1)[-1] == "gpt-5.6-sol"
+        # gpt-5.6-sol is a reasoning model: the request must leave temperature out
+        assert analyzer.request_handler.temperature is None
+
     def test_vertex_provider_default_model_is_not_retired(self):
         """Vertex AI retired gemini-1.5-pro in 2025 and lists gemini-3.8-flash as current."""
         with patch.dict("os.environ", {}, clear=True):
