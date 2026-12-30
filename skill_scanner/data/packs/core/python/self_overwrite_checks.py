@@ -57,6 +57,19 @@ def _python(source: str, evidence: _Evidence) -> None:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return
+    # Bound recursive expression helpers locally, not the entire file. Compute
+    # subtree heights iteratively so a deep unrelated expression cannot suppress
+    # shallow mutations before or after it.
+    heights: dict[ast.AST, int] = {}
+    pending: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while pending:
+        node, visited = pending.pop()
+        if visited:
+            heights[node] = 1 + max((heights[child] for child in ast.iter_child_nodes(node)), default=0)
+        else:
+            pending.append((node, True))
+            pending.extend((child, False) for child in ast.iter_child_nodes(node))
+    too_deep = {node for node, height in heights.items() if isinstance(node, ast.expr) and height > 100}
     bindings: dict[str, str | None] = {}
     imports: dict[str, str] = {}
     path_bindings: set[str] = set()
@@ -64,6 +77,8 @@ def _python(source: str, evidence: _Evidence) -> None:
     rebound: set[str] = set()
 
     def name(node: ast.AST) -> str:
+        if node in too_deep:
+            return ""
         if isinstance(node, ast.Name):
             return imports.get(node.id, "" if node.id in rebound else node.id)
         if isinstance(node, ast.Attribute):
@@ -71,7 +86,7 @@ def _python(source: str, evidence: _Evidence) -> None:
         return ""
 
     def value(node: ast.AST | None) -> str | None:
-        if node is None:
+        if node is None or node in too_deep:
             return None
         if isinstance(node, ast.Name):
             return _SELF if node.id == "__file__" and "__file__" not in rebound else bindings.get(node.id)
@@ -88,6 +103,8 @@ def _python(source: str, evidence: _Evidence) -> None:
         return None
 
     def is_path(node: ast.AST) -> bool:
+        if node in too_deep:
+            return False
         if isinstance(node, ast.Name):
             return node.id in path_bindings
         if isinstance(node, ast.Call):
@@ -200,7 +217,16 @@ def _python(source: str, evidence: _Evidence) -> None:
             rebound.add(name(target))
 
     def walk(node: ast.AST) -> None:
+        if node in too_deep:
+            return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            # Defaults, annotations, decorators and bases resolve in the
+            # defining scope, before parameters shadow names in the body.
+            body = [node.body] if isinstance(node, ast.Lambda) else node.body
+            body_nodes = set(body)
+            for child in ast.iter_child_nodes(node):
+                if child not in body_nodes:
+                    walk(child)
             # Analyze each lexical scope independently; never leak local aliases.
             saved = bindings.copy()
             saved_paths, saved_handles, saved_imports, saved_rebound = (
@@ -220,8 +246,8 @@ def _python(source: str, evidence: _Evidence) -> None:
                 ]:
                     if arg is not None:
                         invalidate(arg)
-            for child in ast.iter_child_nodes(node):
-                walk(child)
+            for statement in body:
+                walk(statement)
             bindings.clear()
             bindings.update(saved)
             path_bindings.clear()
@@ -277,13 +303,6 @@ def _python(source: str, evidence: _Evidence) -> None:
         for child in ast.iter_child_nodes(node):
             walk(child)
 
-    # Bound every recursive helper as well as walk before collecting evidence.
-    pending: list[tuple[ast.AST, int]] = [(tree, 0)]
-    while pending:
-        node, depth = pending.pop()
-        if depth > 100:
-            return
-        pending.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
     try:
         walk(tree)
     except RecursionError:
@@ -317,6 +336,8 @@ def _javascript(source: str, evidence: _Evidence) -> None:
     if stack:
         return
 
+    parameter_bindings: set[int] = set()
+
     def parameter_names(start, end):
         # Defaults and type annotations reference names; only binding patterns
         # shadow them. Walk destructuring iteratively, never recurse in input.
@@ -338,6 +359,7 @@ def _javascript(source: str, evidence: _Evidence) -> None:
                         pending.append((begin + 1, closing[begin], tokens[begin].value == "{"))
                     elif tokens[begin].kind == "identifier":
                         names.append(tokens[begin].value)
+                        parameter_bindings.add(begin)
                 position = stop + 1
         return names
 
@@ -411,6 +433,64 @@ def _javascript(source: str, evidence: _Evidence) -> None:
     def range_value(start, end):
         return value(tokens[start:end]) if end - start <= 6 else None
 
+    def statement_break(start, position):
+        """Recognize ASI only after a complete expression/type prefix.
+
+        Newlines after '=' or before operators/member access do not end an
+        initializer. Balanced nested syntax is skipped by the callers.
+        """
+        if position <= start:
+            return False
+        previous, current = tokens[position - 1], tokens[position]
+        return (
+            current.line > previous.line
+            and (previous.kind in {"identifier", "string"} or previous.value in {")", "]", "}"})
+            and previous.value
+            not in {
+                "new",
+                "await",
+                "yield",
+                "typeof",
+                "void",
+                "delete",
+                "in",
+                "instanceof",
+                "as",
+                "satisfies",
+                "extends",
+                "is",
+                "keyof",
+                "readonly",
+                "infer",
+            }
+            and current.value
+            not in {
+                ".",
+                "(",
+                "[",
+                "+",
+                "-",
+                "*",
+                "/",
+                "%",
+                "<",
+                ">",
+                "=",
+                "!",
+                "?",
+                "&",
+                "|",
+                "^",
+                ":",
+                "in",
+                "instanceof",
+                "as",
+                "satisfies",
+                "extends",
+                "is",
+            }
+        )
+
     argument_work = len(tokens) * 8
 
     def arguments(start: int):
@@ -475,6 +555,7 @@ def _javascript(source: str, evidence: _Evidence) -> None:
         }
     )
 
+    declarations: dict[int, str] = {}
     for index, token in enumerate(tokens):
         while len(scopes) > 1 and index >= scope_ends[-1]:
             if function_scopes[-1] == len(scopes) - 1:
@@ -495,33 +576,75 @@ def _javascript(source: str, evidence: _Evidence) -> None:
             # Only default/namespace module bindings have a process receiver;
             # named exec imports remain ordinary direct calls.
             end = index + 1
-            while end < len(tokens) and tokens[end].line == token.line and tokens[end].value != ";":
-                if tokens[end].kind == "string":
-                    if tokens[end].value in {"child_process", "node:child_process"}:
-                        if index + 2 < end and tokens[index + 1].value == "*":
-                            scopes[-1][tokens[index + 3].value] = process_module
-                        elif index + 1 < end and tokens[index + 1].kind == "identifier":
-                            scopes[-1][tokens[index + 1].value] = process_module
-                    break
-                end = closing.get(end, end) + 1
+            receivers = []
+            if end < len(tokens) and tokens[end].kind == "identifier":
+                receivers.append(tokens[end].value)
+                end += 1
+                if end < len(tokens) and tokens[end].value == ",":
+                    end += 1
+            if end + 2 < len(tokens) and tokens[end].value == "*" and tokens[end + 1].value == "as":
+                receivers.append(tokens[end + 2].value)
+                end += 3
+            elif end in closing and tokens[end].value == "{":
+                end = closing[end] + 1
+            if (
+                end + 1 < len(tokens)
+                and tokens[end].value == "from"
+                and tokens[end + 1].kind == "string"
+                and tokens[end + 1].value in {"child_process", "node:child_process"}
+            ):
+                for receiver in receivers:
+                    scopes[-1][receiver] = process_module
         # Assignment RHS ends at a statement boundary, never at a substring of
         # a compound expression (e.g. __filename + '.bak').
         end_name = index + 1
-        if end_name < len(tokens) and tokens[end_name].value == ":":
+        declaration = declarations.get(index, tokens[index - 1].value if index else "")
+        if (
+            end_name < len(tokens)
+            and tokens[end_name].value == ":"
+            and (declaration in {"let", "const", "var"} or index in parameter_bindings)
+        ):
             end_name += 1
-            while end_name < len(tokens) and tokens[end_name].value not in {"=", ";"}:
-                end_name += 1
-        declaration = tokens[index - 1].value if index else ""
+            # Skip nested type syntax once, and never consume another binding
+            # or statement. Object keys and labels are not binding annotations.
+            angle_depth = 0
+            boundaries = {
+                "=",
+                ";",
+                ",",
+                ")",
+                "]",
+                "}",
+                "let",
+                "const",
+                "var",
+                "function",
+                "import",
+            }
+            while end_name < len(tokens):
+                part = tokens[end_name].value
+                if part in boundaries and not (part == "," and angle_depth):
+                    break
+                if statement_break(index + 2, end_name):
+                    break
+                if part == "<":
+                    angle_depth += 1
+                elif part == ">":
+                    angle_depth = max(0, angle_depth - 1)
+                end_name = closing.get(end_name, end_name) + 1
+        binding_end = end_name
         if declaration in {"let", "const", "var"} and (end_name >= len(tokens) or tokens[end_name].value != "="):
             target = function_scopes[-1] if declaration == "var" else len(scopes) - 1
             scopes[target][token.value] = None
         if end_name < len(tokens) and tokens[end_name].value == "=":
             end = end_name + 1
-            while end < len(tokens) and tokens[end].line == tokens[end_name].line:
-                if tokens[end].kind == "punctuation" and tokens[end].value in {";", ",", "}"}:
+            while end < len(tokens):
+                if tokens[end].kind == "punctuation" and tokens[end].value in {";", ",", "}", ")", "]"}:
+                    break
+                if statement_break(end_name + 1, end):
                     break
                 end = closing.get(end, end) + 1
-            declaration = tokens[index - 1].value if index else ""
+            binding_end = end
             target = len(scopes) - 1
             if declaration == "var":
                 target = function_scopes[-1]
@@ -546,6 +669,15 @@ def _javascript(source: str, evidence: _Evidence) -> None:
                 if len(vals) > 1 and vals[0] and vals[1] and any(c in vals[1] for c in "wa+"):
                     assigned = "<descriptor>" + vals[0]
             scopes[target][token.value] = assigned
+        # Commas in a declaration introduce another binding; commas in nested
+        # object/argument expressions were skipped by the syntax walks above.
+        if (
+            declaration in {"let", "const", "var"}
+            and binding_end + 1 < len(tokens)
+            and tokens[binding_end].value == ","
+            and tokens[binding_end + 1].kind == "identifier"
+        ):
+            declarations[binding_end + 1] = declaration
         next_index = index + 1
         if token.value not in relevant or next_index >= len(tokens) or tokens[next_index].value != "(":
             continue
@@ -584,13 +716,16 @@ def _javascript(source: str, evidence: _Evidence) -> None:
 def _shell(source: str, evidence: _Evidence) -> None:
     bindings: dict[str, str | None] = {}
     heredocs: list[tuple[str, bool]] = []
+    quote: str | None = None
+    logical_lines: list[str] = []
+    logical_start = 1
 
     def remove_heredocs(line: str) -> str:
+        nonlocal quote
         # Inspect operators only outside quotes and arithmetic expressions. Keep
         # every other token, including output redirects after the delimiter.
         result: list[str] = []
         start = i = 0
-        quote: str | None = None
         arithmetic = 0
         while i < len(line):
             char = line[i]
@@ -653,8 +788,24 @@ def _shell(source: str, evidence: _Evidence) -> None:
             return None
         return word
 
+    def without_redirections(words: list[str]) -> list[str]:
+        operands: list[str] = []
+        redirects = {"<", ">", ">>", ">|", "<>", "<&", ">&", "&>", "&>>", "<<<"}
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if i + 1 < len(words) and words[i + 1] in redirects and re.fullmatch(r"(?:\d+|\{[A-Za-z_]\w*\})", word):
+                i += 1
+                word = words[i]
+            if word in redirects:
+                i += 2  # operator and its target (including fd duplication)
+            else:
+                operands.append(word)
+                i += 1
+        return operands
+
     # shlex with posix=False retains quotes, so '$0' is not confused with "$0".
-    raw_lines = source.splitlines()
+    raw_lines = source.split("\n")
     for line_number, line in enumerate(comment_stripped_lines(source, "bash"), 1):
         if heredocs:
             delimiter, strip_tabs = heredocs[0]
@@ -662,7 +813,13 @@ def _shell(source: str, evidence: _Evidence) -> None:
             if (body_line.lstrip("\t") if strip_tabs else body_line) == delimiter:
                 heredocs.pop(0)
             continue
-        line = remove_heredocs(line)
+        if not logical_lines:
+            logical_start = line_number
+        logical_lines.append(remove_heredocs(line))
+        if quote is not None:
+            continue
+        line = "\n".join(logical_lines)
+        logical_lines.clear()
         try:
             lexer = shlex.shlex(line, posix=False, punctuation_chars=";|&<>")
             lexer.whitespace_split = True
@@ -671,13 +828,18 @@ def _shell(source: str, evidence: _Evidence) -> None:
         except ValueError:
             continue
         statements: list[list[str]] = [[]]
+        statement_lines = [logical_start]
+        token_line = logical_start
         for word in words:
             if word in {";", "&&", "||", "|"}:
                 statements.append([])
+                statement_lines.append(token_line)
             else:
                 statements[-1].append(word)
-        for statement in statements:
-            while statement and statement[0] in {"then", "else", "do"}:
+            # Buffered physical newlines occur inside quoted tokens only.
+            token_line += word.count("\n")
+        for statement, line_number in zip(statements, statement_lines, strict=True):
+            while statement and statement[0] in {"then", "else", "do", "if", "elif", "while", "until", "!", "{"}:
                 statement = statement[1:]
             if not statement:
                 continue
@@ -686,21 +848,26 @@ def _shell(source: str, evidence: _Evidence) -> None:
                     declaration = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", operand)
                     if declaration:
                         bindings[declaration[1]] = value(declaration[2])
+            assignments = []
             while statement:
                 assignment = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", statement[0])
                 if not assignment:
                     break
-                # An empty RHS is an empty value, not the next command word.
-                bindings[assignment[1]] = value(assignment[2])
+                assignments.append((assignment[1], assignment[2]))
                 statement = statement[1:]
             for i, word in enumerate(statement[:-1]):
                 if word in {">", ">>", ">|"}:
                     evidence.mutation(value(statement[i + 1]), line_number)
+            # Arguments and redirects expand before a command's temporary
+            # environment is applied. Assignment-only statements persist in order.
+            statement = without_redirections(statement)
             if not statement:
+                for identifier, rhs in assignments:
+                    bindings[identifier] = value(rhs)
                 continue
             command = PurePosixPath(statement[0]).name
             args = [w for w in statement[1:] if not w.startswith("-")]
-            if command in {"eval", "exec", "bash", "sh", "python", "python3", "node"}:
+            if command in {"eval", "bash", "sh", "python", "python3", "node"} or (command == "exec" and args):
                 evidence.signal = True
             if command == "base64" and any(w in {"-d", "--decode"} for w in statement[1:]):
                 evidence.signal = True
@@ -730,7 +897,7 @@ def check_self_overwriting_scripts(skill: Skill) -> list[Finding]:
             _javascript(source, evidence)
         elif file.file_type == "bash":
             _shell(source, evidence)
-        lines = source.splitlines()
+        lines = source.split("\n")
         for line, sibling in sorted(evidence.hits.items()):
             findings.append(
                 Finding(
