@@ -72,6 +72,7 @@ Selected fields from this scan (other report and finding fields omitted):
 {
   "skill_name": "sensitive-file-reader",
   "is_safe": false,
+  "scan_complete": true,
   "max_severity": "HIGH",
   "findings_count": 1,
   "findings": [
@@ -148,6 +149,8 @@ Selected fields from this scan (other report and finding fields omitted):
   }
 }
 ```
+
+`is_safe` reflects findings only. `scan_complete` is `false` when a requested analyzer failed (the failures are listed in `analyzers_failed`), so the scan is incomplete even if `is_safe` is `true`. Batch (`scan-all`) output carries both fields on each entry in `results`. The other formats show `[INCOMPLETE]` instead of `[OK]` for such a scan.
 
 Every finding's `metadata` carries the Cisco AI taxonomy fields (`aitech`, `aisubtech`, their names, crosswalks, `taxonomy_status`, `taxonomy_source`). The ordered crosswalks come from taxonomy 2.2.0; other codes can also include MITRE ATT&CK or Cisco AI MDL mappings. See [Threat Taxonomy](../architecture/threat-taxonomy.md#finding-fields) for what each field means.
 

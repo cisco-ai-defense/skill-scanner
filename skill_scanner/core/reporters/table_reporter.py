@@ -65,7 +65,7 @@ class TableReporter:
         # Summary table
         summary_data = [
             ["Skill", result.skill_name],
-            ["Status", "[OK] SAFE" if result.is_safe else "[FAIL] ISSUES FOUND"],
+            ["Status", result.status_label],
             ["Max Severity", result.max_severity.value],
             ["Total Findings", len(result.findings)],
             ["Scan Duration", f"{result.scan_duration_seconds:.2f}s"],
@@ -129,7 +129,7 @@ class TableReporter:
                         lines.append(f"  Fix: {finding.remediation}")
                     lines.append("")
         else:
-            lines.append("[OK] No security issues found!")
+            lines.append(f"{result.status_tag} No security issues found!")
 
         lines.append("")
         return "\n".join(lines)
@@ -169,7 +169,7 @@ class TableReporter:
         for result in report.scan_results:
             row = [
                 result.skill_name,
-                "[OK] SAFE" if result.is_safe else "[FAIL] ISSUES",
+                result.status_label,
                 result.max_severity.value,
                 len(result.findings),
                 len(result.get_findings_by_severity(Severity.CRITICAL)),

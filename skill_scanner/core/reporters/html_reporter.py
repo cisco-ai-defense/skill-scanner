@@ -230,6 +230,8 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
     # ------------------------------------------------------------------
     def _banner(self, result: ScanResult, ra: dict[str, Any]) -> str:
         verdict = ra.get("skill_verdict", "SAFE" if result.is_safe else "SUSPICIOUS")
+        if verdict == "SAFE" and not result.scan_complete:
+            verdict = "INCOMPLETE"
         risk = ra.get("risk_level", result.max_severity.value)
         summary = ra.get("summary", "")
         reasoning = ra.get("verdict_reasoning", "")

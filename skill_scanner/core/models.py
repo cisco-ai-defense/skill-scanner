@@ -278,6 +278,30 @@ class ScanResult:
         return not any(f.severity in (Severity.CRITICAL, Severity.HIGH) for f in self.findings)
 
     @property
+    def scan_complete(self) -> bool:
+        """Return False when a requested analyzer failed and the scan is incomplete.
+
+        This is reported separately from ``is_safe``, which only reflects findings.
+        """
+        return not self.analyzers_failed
+
+    @property
+    def status_tag(self) -> str:
+        """Short status for text reports; an incomplete scan is never ``[OK]``."""
+        if not self.is_safe:
+            return "[FAIL]"
+        return "[OK]" if self.scan_complete else "[INCOMPLETE]"
+
+    @property
+    def status_label(self) -> str:
+        """Status line for text reports."""
+        if self.scan_complete:
+            detail = "SAFE" if self.is_safe else "ISSUES FOUND"
+        else:
+            detail = "ANALYZER FAILED" if self.is_safe else "ISSUES FOUND, ANALYZER FAILED"
+        return f"{self.status_tag} {detail}"
+
+    @property
     def max_severity(self) -> Severity:
         """Get the highest severity level found."""
         if not self.findings:
@@ -307,6 +331,7 @@ class ScanResult:
             "skill_name": self.skill_name,
             "skill_path": self.skill_directory,
             "is_safe": self.is_safe,
+            "scan_complete": self.scan_complete,
             "max_severity": self.max_severity.value,
             "findings_count": len(self.findings),
             "findings": [f.to_dict() for f in self.findings],

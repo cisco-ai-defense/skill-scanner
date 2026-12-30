@@ -464,13 +464,27 @@ def _report_has_findings_at_or_above(report, threshold: str) -> bool:
     return any(count > 0 for level, count in counts if _SEVERITY_ORDER.index(level) <= idx)
 
 
+def _result_fails_gate(result, threshold: str) -> bool:
+    """Return True if a single-skill *result* should fail a severity gate.
+
+    A scan where an analyzer failed is incomplete, so it fails the gate just
+    like a finding at or above *threshold*.
+    """
+    return not result.scan_complete or _has_findings_at_or_above(result.findings, threshold)
+
+
 def _report_fails_gate(report, threshold: str) -> bool:
     """Return True if *report* should fail a severity gate.
 
-    A skill that was skipped (its analysis crashed) was never scanned, so it
-    fails the gate just like a finding at or above *threshold*.
+    A skill that was skipped (its analysis crashed) was never scanned, and a
+    skill whose analyzer failed was only partly scanned, so both fail the gate
+    just like a finding at or above *threshold*.
     """
-    return bool(report.skills_skipped) or _report_has_findings_at_or_above(report, threshold)
+    return (
+        bool(report.skills_skipped)
+        or any(not result.scan_complete for result in report.scan_results)
+        or _report_has_findings_at_or_above(report, threshold)
+    )
 
 
 def _resolve_fail_severity(args: argparse.Namespace) -> str | None:
@@ -654,7 +668,7 @@ def scan_command(args: argparse.Namespace) -> int:
         _write_output(args, _format_output(args, result))
 
         fail_severity = _resolve_fail_severity(args)
-        if fail_severity and _has_findings_at_or_above(result.findings, fail_severity):
+        if fail_severity and _result_fails_gate(result, fail_severity):
             return 1
         return 0
 
@@ -1139,7 +1153,7 @@ def _generate_summary(result) -> str:
         "=" * 60,
         f"Skill: {result.skill_name}",
         "=" * 60,
-        f"Status: {'[OK] SAFE' if result.is_safe else '[FAIL] ISSUES FOUND'}",
+        f"Status: {result.status_label}",
         f"Max Severity: {result.max_severity.value}",
         f"Total Findings: {len(result.findings)}",
         f"Scan Duration: {result.scan_duration_seconds:.2f}s",
@@ -1175,8 +1189,7 @@ def _generate_multi_skill_summary(report) -> str:
         "Individual Skills:",
     ]
     for r in report.scan_results:
-        tag = "[OK]" if r.is_safe else "[FAIL]"
-        lines.append(f"  {tag} {r.skill_name} - {len(r.findings)} findings ({r.max_severity.value})")
+        lines.append(f"  {r.status_tag} {r.skill_name} - {len(r.findings)} findings ({r.max_severity.value})")
     if report.cross_skill_findings:
         lines.append("")
         lines.append("Cross-Skill Findings:")
