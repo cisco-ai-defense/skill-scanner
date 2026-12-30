@@ -31,17 +31,28 @@ def shell_severity(source):
 def test_entrypoint_clause_scans_have_linear_work(monkeypatch):
     instruction = "Never run node helper.js; " * 1000
     skill = make_skill([], instruction)
-    original_split = checks.re.split
-    scanned = 0
+    original_compile = checks.re.compile
+    scanned = events = 0
 
-    def counted_split(pattern, string, *args, **kwargs):
-        nonlocal scanned
-        scanned += len(string)
-        return original_split(pattern, string, *args, **kwargs)
+    class CountedQualifiers:
+        def __init__(self, pattern):
+            self.pattern = pattern
 
-    monkeypatch.setattr(checks.re, "split", counted_split)
+        def finditer(self, string):
+            nonlocal scanned, events
+            scanned += len(string)
+            for event in self.pattern.finditer(string):
+                events += 1
+                yield event
+
+    def counted_compile(pattern, *args, **kwargs):
+        compiled = original_compile(pattern, *args, **kwargs)
+        return CountedQualifiers(compiled) if "?P<boundary>" in pattern else compiled
+
+    monkeypatch.setattr(checks.re, "compile", counted_compile)
     assert not checks._documented_entrypoint(skill, "helper.js")
-    assert scanned <= 2 * len(instruction)
+    assert events >= 1000
+    assert 0 < scanned <= 2 * len(instruction)
 
 
 @pytest.mark.parametrize("dependency", [[], [("vendor/readme.md", "markdown", "Data only")]])

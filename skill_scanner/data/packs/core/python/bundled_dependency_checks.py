@@ -243,14 +243,22 @@ def _imports_tree(script, root: str, paths: set[str]) -> bool:
         return False
     if script.file_type == "bash":
         for line in _shell_command_lines(source):
-            try:
-                words = shlex.split(line)
-            except ValueError:
-                continue
-            if len(words) >= 2 and words[0] in {"source", "."}:
-                candidate = posixpath.normpath(words[1])
-                if candidate in paths and candidate.startswith(root + "/"):
-                    return True
+            # Raw tokens preserve quoted separators; heredoc bodies are already excluded.
+            raw_words = _shell_words(line) or []
+            command = []
+            for word in [*raw_words, ";"]:
+                if word not in {";", "&&", "||", "|", "&"}:
+                    command.append(word)
+                    continue
+                try:
+                    words = shlex.split(" ".join(command))
+                except ValueError:
+                    words = []
+                command.clear()
+                if len(words) >= 2 and words[0] in {"source", "."}:
+                    candidate = posixpath.normpath(words[1])
+                    if candidate in paths and candidate.startswith(root + "/"):
+                        return True
         return False
     if script.file_type == "python":
         try:
@@ -278,7 +286,14 @@ def _imports_tree(script, root: str, paths: set[str]) -> bool:
                 or node.func.attr not in {"insert", "append"}
             ):
                 continue
-            if ast.unparse(node.func.value) != "sys.path" or not node.args:
+            receiver = node.func.value
+            if not (
+                isinstance(receiver, ast.Attribute)
+                and receiver.attr == "path"
+                and isinstance(receiver.value, ast.Name)
+                and receiver.value.id == "sys"
+                and node.args
+            ):
                 continue
             argument = node.args[-1]
             if isinstance(argument, ast.Constant) and isinstance(argument.value, str):

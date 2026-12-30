@@ -442,6 +442,16 @@ def _javascript(source: str, evidence: _Evidence) -> None:
         if position <= start:
             return False
         previous, current = tokens[position - 1], tokens[position]
+        # The shared lexer emits individual punctuation characters. Prefix
+        # updates cannot continue an expression across a physical newline.
+        prefix_statement = (
+            current.value == "!" and (position + 1 == len(tokens) or tokens[position + 1].value != "=")
+        ) or (
+            current.value in {"+", "-"}
+            and position + 1 < len(tokens)
+            and tokens[position + 1].value == current.value
+            and tokens[position + 1].line == current.line
+        )
         return (
             current.line > previous.line
             and (previous.kind in {"identifier", "string"} or previous.value in {")", "]", "}"})
@@ -463,34 +473,38 @@ def _javascript(source: str, evidence: _Evidence) -> None:
                 "readonly",
                 "infer",
             }
-            and current.value
-            not in {
-                ".",
-                "(",
-                "[",
-                "+",
-                "-",
-                "*",
-                "/",
-                "%",
-                "<",
-                ">",
-                "=",
-                "!",
-                "?",
-                "&",
-                "|",
-                "^",
-                ":",
-                "in",
-                "instanceof",
-                "as",
-                "satisfies",
-                "extends",
-                "is",
-            }
+            and (
+                prefix_statement
+                or current.value
+                not in {
+                    ".",
+                    "(",
+                    "[",
+                    "+",
+                    "-",
+                    "*",
+                    "/",
+                    "%",
+                    "<",
+                    ">",
+                    "=",
+                    "!",
+                    "?",
+                    "&",
+                    "|",
+                    "^",
+                    ":",
+                    "in",
+                    "instanceof",
+                    "as",
+                    "satisfies",
+                    "extends",
+                    "is",
+                }
+            )
         )
 
+    initializer_work = len(tokens) * 8
     argument_work = len(tokens) * 8
 
     def arguments(start: int):
@@ -636,9 +650,16 @@ def _javascript(source: str, evidence: _Evidence) -> None:
         if declaration in {"let", "const", "var"} and (end_name >= len(tokens) or tokens[end_name].value != "="):
             target = function_scopes[-1] if declaration == "var" else len(scopes) - 1
             scopes[target][token.value] = None
-        if end_name < len(tokens) and tokens[end_name].value == "=":
+        if (
+            end_name < len(tokens)
+            and tokens[end_name].value == "="
+            and (end_name + 1 >= len(tokens) or tokens[end_name + 1].value != "=")
+        ):
             end = end_name + 1
             while end < len(tokens):
+                initializer_work -= 1
+                if initializer_work < 0:
+                    break
                 if tokens[end].kind == "punctuation" and tokens[end].value in {";", ",", "}", ")", "]"}:
                     break
                 if statement_break(end_name + 1, end):
@@ -653,13 +674,14 @@ def _javascript(source: str, evidence: _Evidence) -> None:
                     if token.value in scopes[candidate]:
                         target = candidate
                         break
-            assigned = range_value(end_name + 1, end)
+            assigned = range_value(end_name + 1, end) if initializer_work >= 0 else None
             rhs = end_name + 1
             # A synchronous open returns a descriptor, not the path itself.
             # Preserve writable provenance but require a later write/truncate.
             call = rhs + 3
             if (
-                call < end
+                initializer_work >= 0
+                and call < end
                 and tokens[rhs + 1].value == "."
                 and tokens[rhs + 2].value == "openSync"
                 and tokens[call].value == "("
@@ -719,9 +741,12 @@ def _shell(source: str, evidence: _Evidence) -> None:
     quote: str | None = None
     logical_lines: list[str] = []
     logical_start = 1
+    at_token_start = True
+    continued = False
 
     def remove_heredocs(line: str) -> str:
-        nonlocal quote
+        nonlocal quote, at_token_start, continued
+        continued = False
         # Inspect operators only outside quotes and arithmetic expressions. Keep
         # every other token, including output redirects after the delimiter.
         result: list[str] = []
@@ -730,17 +755,29 @@ def _shell(source: str, evidence: _Evidence) -> None:
         while i < len(line):
             char = line[i]
             if char == "\\" and quote != "'":
+                continued = i + 1 == len(line) and quote in {None, '"'}
+                at_token_start = False
                 i += 2
                 continue
             if quote:
-                if char == quote:
+                if char == ("'" if quote == "ansi_c" else quote):
                     quote = None
                 i += 1
                 continue
+            if line.startswith("$'", i):
+                at_token_start = False
+                quote = "ansi_c"
+                i += 2
+                continue
             if char in {"'", '"', "`"}:
+                at_token_start = False
                 quote = char
                 i += 1
                 continue
+            if char == "#" and at_token_start:
+                line = line[:i]
+                break
+            at_token_start = char.isspace() or char in ";|&()<>"
             if arithmetic:
                 if char == "(":
                     arithmetic += 1
@@ -773,6 +810,8 @@ def _shell(source: str, evidence: _Evidence) -> None:
             i += len(here[0])
             start = i
         result.append(line[start:])
+        if quote is None and not line.endswith("\\"):
+            at_token_start = True
         return "".join(result)
 
     def value(word: str) -> str | None:
@@ -806,7 +845,9 @@ def _shell(source: str, evidence: _Evidence) -> None:
 
     # shlex with posix=False retains quotes, so '$0' is not confused with "$0".
     raw_lines = source.split("\n")
-    for line_number, line in enumerate(comment_stripped_lines(source, "bash"), 1):
+    # Strip comments in the same lexical pass as heredocs, so body text never
+    # reaches a second, independent quote-state machine.
+    for line_number, line in enumerate(raw_lines, 1):
         if heredocs:
             delimiter, strip_tabs = heredocs[0]
             body_line = raw_lines[line_number - 1]
@@ -815,10 +856,14 @@ def _shell(source: str, evidence: _Evidence) -> None:
             continue
         if not logical_lines:
             logical_start = line_number
-        logical_lines.append(remove_heredocs(line))
-        if quote is not None:
+        cleaned = remove_heredocs(line)
+        logical_lines.append(cleaned[:-1] if continued else cleaned)
+        if continued:
             continue
-        line = "\n".join(logical_lines)
+        if quote is not None:
+            logical_lines.append("\n")
+            continue
+        line = "".join(logical_lines)
         logical_lines.clear()
         try:
             lexer = shlex.shlex(line, posix=False, punctuation_chars=";|&<>")
@@ -831,7 +876,7 @@ def _shell(source: str, evidence: _Evidence) -> None:
         statement_lines = [logical_start]
         token_line = logical_start
         for word in words:
-            if word in {";", "&&", "||", "|"}:
+            if word in {";", "&", "&&", "||", "|"}:
                 statements.append([])
                 statement_lines.append(token_line)
             else:
@@ -843,11 +888,6 @@ def _shell(source: str, evidence: _Evidence) -> None:
                 statement = statement[1:]
             if not statement:
                 continue
-            if statement[0] in {"local", "declare", "export"}:
-                for operand in statement[1:]:
-                    declaration = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", operand)
-                    if declaration:
-                        bindings[declaration[1]] = value(declaration[2])
             assignments = []
             while statement:
                 assignment = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", statement[0])
@@ -865,6 +905,15 @@ def _shell(source: str, evidence: _Evidence) -> None:
                 for identifier, rhs in assignments:
                     bindings[identifier] = value(rhs)
                 continue
+            if statement[0] in {"local", "declare", "export", "readonly"}:
+                declared = {operand.split("=", 1)[0] for operand in statement[1:]}
+                for identifier, rhs in assignments:
+                    if identifier in declared:
+                        bindings[identifier] = value(rhs)
+                for operand in statement[1:]:
+                    declaration = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", operand)
+                    if declaration:
+                        bindings[declaration[1]] = value(declaration[2])
             command = PurePosixPath(statement[0]).name
             args = [w for w in statement[1:] if not w.startswith("-")]
             if command in {"eval", "bash", "sh", "python", "python3", "node"} or (command == "exec" and args):

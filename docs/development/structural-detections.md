@@ -47,6 +47,29 @@ of filesystem functions, complex shell expansion, filesystem descriptors, and
 interprocedural/multi-file restoration can remain undetected. Legitimate self-updaters
 may trigger the rule and need review rather than an automatic declaration of malware.
 
+## Limitations
+
+These rules provide bounded heuristic review signals, not complete language semantics.
+In particular:
+
+- Python expression subtrees deeper than the analysis depth limit are skipped.
+  A walrus assignment inside a skipped subtree can leave a stale alias and cause
+  a false positive (or a missed mutation). Rebinding inside depth-skipped expressions
+  is not modeled.
+- Python decorators, defaults, and annotations are inspected in their defining
+  scope, but their exact evaluation order is not modeled. Competing walrus
+  assignments in decorator expressions and parameter defaults can produce a missed
+  self-write or a false positive.
+- JavaScript initializer scans share a linear work budget. When exhausted, later
+  assignment values become unknown; independent direct mutation checks still run.
+  The lexer retains line numbers rather than punctuation offsets, so ASI handling
+  conservatively treats same-line paired `+`/`-` tokens as prefix updates; it does
+  not distinguish `++x` from whitespace-separated `+ +x`.
+- Shell command-list separators (`;`, `&&`, `||`, `|`, and standalone `&`) and
+  ordinary backslash continuations are recognized without implementing a full
+  shell parser. Arbitrary substitutions, compound grammar, and complex expansions
+  remain outside the supported simple-command model.
+
 ## Policy and registration
 
 Both rules are enabled in the default, strict, low-noise, quiet, and permissive
