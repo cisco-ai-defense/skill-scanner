@@ -250,3 +250,4 @@ uv run pytest tests/test_scanner.py::test_scan_safe_skill -v --forked
 - [Development Guide](docs/development/setup-and-testing.md) - Environment setup
 - [Contributing Guide](/CONTRIBUTING.md) - Contribution process
 - [Evaluation Framework](/evals/README.md) - Detection accuracy testing
+- [Structural Detections](docs/development/structural-detections.md) - Bundled dependencies and self-mutating script rules

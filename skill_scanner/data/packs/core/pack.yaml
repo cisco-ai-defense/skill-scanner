@@ -900,6 +900,30 @@ rules:
       enabled: true
     description: "Description does not match actual behavior"
 
+  SUPPLY_CHAIN_BUNDLED_DEPENDENCY_TREE:
+    source: python
+    analyzer: static
+    category: supply_chain_attack
+    taxonomy: AISubtech-9.3.1
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Skill ships installed dependencies; elevated when a documented entry point imports them"
+
+  SCRIPT_SELF_OVERWRITE:
+    source: python
+    analyzer: static
+    category: obfuscation
+    taxonomy: AISubtech-9.2.1
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Script mutates its own source; elevated with same-file execution or decoding"
+
   SUPPLY_CHAIN_REGISTRY_REDIRECT:
     source: python
     analyzer: static

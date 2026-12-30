@@ -81,7 +81,9 @@ from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
 from ...data.packs.core.python._helpers import description_length
 from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool, declares_tool
+from ...data.packs.core.python.bundled_dependency_checks import check_bundled_dependencies
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
+from ...data.packs.core.python.self_overwrite_checks import check_self_overwriting_scripts
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
 from ...threats.threats import ThreatMapping
 from ...utils.markdown import extract_markdown_links
@@ -2257,6 +2259,8 @@ class StaticAnalyzer(BaseAnalyzer):
         if manifest_complete:
             findings.extend(self._check_consistency(skill))
         trusted_domains = self.policy.llm_analysis.trusted_reference_domains
+        findings.extend(check_bundled_dependencies(skill))
+        findings.extend(check_self_overwriting_scripts(skill))
         findings.extend(check_registry_redirect(skill, trusted_domains))
         findings.extend(check_undeclared_network_destination(skill, trusted_domains))
         findings.extend(self._check_dependency_pinning(skill))

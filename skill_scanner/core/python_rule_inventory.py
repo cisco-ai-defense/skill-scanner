@@ -178,6 +178,20 @@ _IMPLEMENTATIONS = {
         # llm_analysis.trusted_reference_domains; the undeclared-destination
         # check is always LOW.
         _implementation(
+            "SUPPLY_CHAIN_BUNDLED_DEPENDENCY_TREE",
+            "static",
+            ThreatCategory.SUPPLY_CHAIN_ATTACK,
+            Severity.HIGH,
+            Severity.MEDIUM,
+        ),
+        _implementation(
+            "SCRIPT_SELF_OVERWRITE",
+            "static",
+            ThreatCategory.OBFUSCATION,
+            Severity.HIGH,
+            Severity.MEDIUM,
+        ),
+        _implementation(
             "SUPPLY_CHAIN_REGISTRY_REDIRECT",
             "static",
             ThreatCategory.SUPPLY_CHAIN_ATTACK,
