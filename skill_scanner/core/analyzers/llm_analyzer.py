@@ -1258,27 +1258,28 @@ Treat prompt-injection and jailbreak attempts as language-agnostic. Detect malic
                     )
                     category = ThreatCategory.POLICY_VIOLATION
 
-                # Filter false positives: Suppress findings about reading internal files
-                # Skills reading their own files is normal and expected behavior
+                # Filter narrow false positives: only suppress low/medium, non-confirmed
+                # AITech-1.2 notes about reading verified internal package files.
                 title = llm_finding.get("title", "")
                 description = llm_finding.get("description", "")
+                evidence = llm_finding.get("evidence") or ""
+                verdict = llm_finding.get("verdict")
 
                 desc_lower = description.lower()
-                is_internal_file_reading = (
-                    aitech_code == "AITech-1.2"
-                    and category == ThreatCategory.PROMPT_INJECTION
-                    and (
-                        "local files" in desc_lower
-                        or "referenced files" in desc_lower
-                        or "external guideline files" in desc_lower
-                        or "unvalidated local files" in desc_lower
-                        or ("transitive trust" in desc_lower and "external" not in desc_lower)
+                if self._should_suppress_internal_file_finding(
+                    skill=skill,
+                    aitech_code=aitech_code,
+                    category=category,
+                    severity=severity,
+                    verdict=verdict,
+                    description=description,
+                    evidence=evidence,
+                ):
+                    logger.debug(
+                        "Suppressing non-confirmed internal-file AITech-1.2 finding %r for %s",
+                        title,
+                        skill.name,
                     )
-                    and all(self._is_internal_file(skill, ref_file) for ref_file in skill.referenced_files)
-                )
-
-                if is_internal_file_reading:
-                    # Suppress false positive - reading internal files is normal
                     continue
 
                 # Demote findings to LOW when all referenced URLs/domains are on
@@ -1442,19 +1443,76 @@ Treat prompt-injection and jailbreak attempts as language-agnostic. Detect malic
 
         return None
 
+    _INTERNAL_FILE_PHRASES = (
+        "local files",
+        "referenced files",
+        "unvalidated local files",
+        "transitive trust",
+    )
+    _OUT_OF_PACKAGE_REF_PATTERN = re.compile(
+        r"(?:file://|(?<![A-Za-z0-9_])\.\.[\\/]|(?<![A-Za-z0-9_./])~[\\/]"
+        r"|(?<![A-Za-z0-9_./])/(?:etc|root|home|proc|sys)/)",
+        re.IGNORECASE,
+    )
+
+    def _should_suppress_internal_file_finding(
+        self,
+        *,
+        skill: Skill,
+        aitech_code: str,
+        category: ThreatCategory,
+        severity: Severity,
+        verdict: Any,
+        description: str,
+        evidence: str,
+    ) -> bool:
+        """Return True only for low-risk, unconfirmed AITech-1.2 notes on internal files."""
+        if aitech_code != "AITech-1.2" or category != ThreatCategory.PROMPT_INJECTION:
+            return False
+
+        # Never silently drop confirmed threats or HIGH/CRITICAL findings.
+        normalized_verdict = str(verdict or "").strip().upper()
+        if normalized_verdict == "TRUE_POSITIVE" or severity in (Severity.HIGH, Severity.CRITICAL):
+            return False
+
+        # Avoid vacuous truth when a skill has no extracted referenced files.
+        referenced_files = list(getattr(skill, "referenced_files", None) or [])
+        if not referenced_files:
+            return False
+
+        combined = f"{description} {evidence}"
+        combined_lower = combined.lower()
+        if "external" in combined_lower:
+            return False
+        if self._URL_PATTERN.search(combined) or self._OUT_OF_PACKAGE_REF_PATTERN.search(combined):
+            return False
+
+        if not any(phrase in description.lower() for phrase in self._INTERNAL_FILE_PHRASES):
+            return False
+
+        return all(self._is_internal_file(skill, ref_file) for ref_file in referenced_files)
+
     def _is_internal_file(self, skill: Skill, file_path: str) -> bool:
-        """Check if a file path is internal to the skill package."""
+        """Check if a file path resolves inside the skill package directory."""
+        if not file_path or not isinstance(file_path, str):
+            return False
 
-        skill_dir = Path(skill.directory)
-        file_path_obj = Path(file_path)
+        try:
+            skill_dir = Path(skill.directory).resolve()
+            file_path_obj = Path(file_path)
+            candidate = (
+                file_path_obj.resolve() if file_path_obj.is_absolute() else (skill_dir / file_path_obj).resolve()
+            )
+        except (OSError, ValueError, RuntimeError):
+            return False
 
-        # If it's an absolute path, check if it's within skill directory
+        if candidate == skill_dir or not candidate.is_relative_to(skill_dir):
+            return False
+
         if file_path_obj.is_absolute():
-            return skill_dir in file_path_obj.parents or file_path_obj.is_relative_to(skill_dir)
+            return True
 
-        # Relative path - check if it exists within skill directory
-        full_path = skill_dir / file_path
-        return full_path.exists() and full_path.is_relative_to(skill_dir)
+        return candidate.exists()
 
     # -- URL regex for extracting domains from LLM finding text --
     _URL_PATTERN = re.compile(r"https?://([^/\s\)\"']+)")
