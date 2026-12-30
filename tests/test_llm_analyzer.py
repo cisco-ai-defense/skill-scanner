@@ -2023,3 +2023,26 @@ class TestInternalFileAITech12Suppression:
         result = self._make_result(severity="MEDIUM", verdict="CONTEXTUAL_RISK")
         findings = analyzer._convert_to_findings(result, skill)
         assert len(findings) == 1
+
+    def test_is_internal_file_rejects_symlink_loop(self, tmp_path: Path):
+        """A symlink loop raising RuntimeError on resolve() must fail closed without dropping findings."""
+        skill_dir = tmp_path / "skill"
+        skill_dir.mkdir()
+        loop = skill_dir / "loop.md"
+        try:
+            loop.symlink_to(loop)
+        except OSError:
+            pass
+
+        analyzer = self._make_analyzer()
+        skill = self._make_skill(skill_dir, ["loop.md"])
+        result = self._make_result(severity="MEDIUM", verdict="CONTEXTUAL_RISK")
+
+        if loop.is_symlink():
+            assert analyzer._is_internal_file(skill, "loop.md") is False
+            assert len(analyzer._convert_to_findings(result, skill)) == 1
+
+        # Python 3.11 raises RuntimeError for symlink loops; patch ensures coverage on newer Python and Windows.
+        with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+            assert analyzer._is_internal_file(skill, "loop.md") is False
+            assert len(analyzer._convert_to_findings(result, skill)) == 1
