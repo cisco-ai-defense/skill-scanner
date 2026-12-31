@@ -1122,6 +1122,19 @@ def test_immediate_lambda_seeds_exact_bool_parameters(make_skill, enabled, lambd
     assert len(_semantic_findings(make_skill, source)) == expected_count
 
 
+@pytest.mark.parametrize("parameter", ["default", "positional", "keyword"])
+def test_immediate_lambda_captures_identity_before_later_rebinding(make_skill, parameter):
+    if parameter == "default":
+        call = "(lambda run=s, ignored=0: run('id'))(ignored=(s := fake))"
+    elif parameter == "positional":
+        call = "(lambda run, ignored: run('id'))(s, (s := fake))"
+    else:
+        call = "(lambda run, ignored: run('id'))(run=s, ignored=(s := fake))"
+    source = f"from os import system as s\n{call}\n"
+
+    assert len(_semantic_findings(make_skill, source)) == 1
+
+
 def test_tracked_true_loop_mutated_false_before_continue_can_fall_through(make_skill):
     source = (
         "def launch():\n"
