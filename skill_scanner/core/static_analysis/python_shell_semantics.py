@@ -1317,19 +1317,18 @@ class _StraightLineShellScanner:
                     poisoned_modules.update(*(result.poisoned_modules for result in branch_results))
                 if iterable_is_empty is not True and "subprocess" in self._target_names(statement.target):
                     expression_state.shadowed_names.add("subprocess")
-                protected_names = bool_bindings.keys() | identities.keys()
-                preserves_after_inert_iteration = bool(
+                if (
                     iterable_is_empty is False
                     and isinstance(statement, ast.For)
                     and isinstance(statement.target, ast.Name)
-                    and statement.target.id not in protected_names
                     and header_is_safe
                     and self._body_is_inert(statement.body)
                     and self._body_is_inert(statement.orelse)
-                )
-                if not preserves_after_inert_iteration and (
-                    iterable_is_empty is not True or not header_is_safe or not self._body_is_inert(statement.orelse)
                 ):
+                    # Rebinding an alias does not mutate the module a later import will see.
+                    bool_bindings.pop(statement.target.id, None)
+                    identities.pop(statement.target.id, None)
+                elif iterable_is_empty is not True or not header_is_safe or not self._body_is_inert(statement.orelse):
                     self._poison_known_modules(identities, poisoned_modules)
                     bool_bindings.clear()
                     identities.clear()

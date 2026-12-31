@@ -69,6 +69,33 @@ def test_named_shell_flag_with_dynamic_command(make_skill, value, in_function):
     assert matches[0].line_number == (4 if in_function else 3)
 
 
+@pytest.mark.parametrize("flag", [True, 1])
+@pytest.mark.parametrize("reimport", [False, True])
+def test_inert_loop_rebinds_the_name_not_the_module(make_skill, flag, reimport):
+    restore = "import subprocess" if reimport else ""
+    source = f"""import subprocess
+for subprocess in [1]:
+    pass
+{restore}
+f = {flag!r}
+subprocess.run(x, shell=f)
+"""
+    matches = _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+    assert [match.line_number for match in matches] == ([6] if reimport else [])
+
+
+def test_loop_mutation_survives_subprocess_reimport(make_skill):
+    source = """import subprocess
+for item in [1]:
+    subprocess.run = fake
+import subprocess
+f = 1
+subprocess.run(x, shell=f)
+"""
+    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+
+
 @pytest.mark.parametrize("flag,expected", [("f", "f"), ("True", "True"), ("1", "<truthy literal>")])
 def test_shell_evidence_distinguishes_names_and_literals(flag, expected):
     source = f"import subprocess\nf = 1\nsubprocess.run(x, shell={flag})\n"
