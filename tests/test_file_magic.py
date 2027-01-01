@@ -234,7 +234,7 @@ class TestDetectMagicFromBytes:
         result = detect_magic_from_bytes(magic_number + b"\x00" * 28)
         assert result is not None
         assert result.content_family == "bytecode"
-        assert version in result.description
+        assert result.description == f"Python bytecode ({version})"
 
     def test_from_bytes_unknown(self):
         """Random bytes may return None or an unknown-ish result."""
