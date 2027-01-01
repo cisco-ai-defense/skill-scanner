@@ -180,9 +180,12 @@ difference.
 
 ### Operator Acceptance Record
 
-A green CI run is not approval: exit `0` only means nothing reached `--fail-on-severity` (for
-example `high`), `MEDIUM` findings still need a person, `LLM_ANALYSIS_FAILED` means the judge did
-not read the skill, and zero findings does not certify that a skill is safe.
+A green CI run is not approval: for CLI runs (`scan` and `scan-all`), exit `0` only means nothing
+reached the configured severity gate when `--fail-on-severity` or `--fail-on-findings` is
+explicitly passed (without either flag, no gate is applied; the reusable workflow defaults
+`fail_on_severity` to `high`). Even with a gate, `MEDIUM` findings still need a person,
+`LLM_ANALYSIS_FAILED` means the judge did not read the skill, no skill may be skipped, and zero
+findings does not certify that a skill is safe.
 
 Copy this record into the PR or approval ticket before enabling a skill:
 
@@ -193,15 +196,15 @@ Copy this record into the PR or approval ticket before enabling a skill:
 | Scanner & workflow version | `cisco-ai-skill-scanner <version>` / `scan-skills.yml@<tag>` |
 | Policy | `balanced` / `low-noise` / `quiet` / `strict` / `permissive` / `<policy.yaml>@<SHA>` |
 | Judge model | `<SKILL_SCANNER_LLM_MODEL or llm_model>` |
-| Command or workflow inputs | `<exact skill-scanner flags or scan-skills.yml with: inputs>` |
-| Exit code | `0` (below `--fail-on-severity`) / `1` (findings at or above threshold) / `2` (broken setup; fix and rerun) |
-| MEDIUM+ & coverage disposition | `<outcome for every MEDIUM/HIGH/CRITICAL finding, LLM_ANALYSIS_FAILED, and LLM_CONTEXT_BUDGET_EXCEEDED>` |
+| Command or workflow inputs | `<exact skill-scanner flags including --fail-on-severity or --fail-on-findings, or scan-skills.yml with: inputs (defaults fail_on_severity: high)>` |
+| Exit code | `0` (below gate when `--fail-on-severity`/`--fail-on-findings` is set; CLI applies no gate without either) / `1` (findings at or above threshold, skipped skill with a threshold, missing directory, no skills found, or scan error; inspect output and resolve scan errors before approval) / `2` (broken setup; fix and rerun) |
+| MEDIUM+ & coverage disposition | `<outcome for every MEDIUM/HIGH/CRITICAL finding, LLM_ANALYSIS_FAILED, LLM_CONTEXT_BUDGET_EXCEEDED, and confirmation of zero skipped skills>` |
 | Suppression owner & expiry | `<owner, rule_id, expires YYYY-MM-DD — or none>` |
 | Approver & review date | `<name>` / `<YYYY-MM-DD>` |
 | Rescan triggers | Skill revision, policy edit, judge model, scanner upgrade, or suppression expiry |
 
-- [ ] Exit code verified (`0` = below `--fail-on-severity`; `1` = findings at/above threshold; `2` = broken setup, not clean)
-- [ ] Every `MEDIUM`/`HIGH`/`CRITICAL` finding dispositioned; no unresolved `LLM_ANALYSIS_FAILED`
+- [ ] Severity gate enabled (explicit `--fail-on-severity` or `--fail-on-findings` for CLI runs, or reusable workflow default `fail_on_severity: high`) and exit code verified (`0` = below gate; `1` = threshold hit, skipped skill, missing directory, no skills found, or scan error — inspect output and resolve scan errors before approval; `2` = broken setup, not clean)
+- [ ] Every `MEDIUM`/`HIGH`/`CRITICAL` finding dispositioned; zero skipped skills; no unresolved `LLM_ANALYSIS_FAILED` or unreviewed `LLM_CONTEXT_BUDGET_EXCEEDED`
 - [ ] Any scoped `suppressions` entry has a recorded owner alongside its `reason` and `expires` date
 - [ ] Approval acknowledges that zero findings does not certify safety
 ```
@@ -210,7 +213,7 @@ Copy this record into the PR or approval ticket before enabling a skill:
 
 | Skill and revision | Setup | Result | Decision |
 |--------------------|-------|--------|----------|
-| `vendor/skill` @ `abc1234` | `skill-scanner scan-all ./vendor/skills --recursive --use-llm --policy .github/scan-policy.yaml --fail-on-severity high --format sarif`; scanner `2.3.4` (`scan-skills.yml@2.3.4`); model `anthropic/claude-sonnet-5-5` | Exit `0`, one `MEDIUM`, one dismissed SARIF suppression, no `LLM_ANALYSIS_FAILED` | Approved by `@reviewer` (`2026-04-01`); `MEDIUM` accepted with reason; suppression owned by `@reviewer`, expires `2026-07-01`; rescan on skill, policy, model, or scanner change |
+| `vendor/skill` @ `abc1234` | `skill-scanner scan-all ./vendor/skills --recursive --use-llm --policy .github/scan-policy.yaml --fail-on-severity high --format sarif`; scanner `2.3.4` (`scan-skills.yml@2.3.4`); model `anthropic/claude-sonnet-5-5` | Exit `0` (with `--fail-on-severity high`), `0` skipped skills, one `MEDIUM` (`FILE_MAGIC_MISMATCH`), one dismissed SARIF suppression (`HOMOGLYPH_ATTACK`), no `LLM_ANALYSIS_FAILED`, no `LLM_CONTEXT_BUDGET_EXCEEDED` | Approved by `@reviewer` (`2026-04-01`); `MEDIUM` (`FILE_MAGIC_MISMATCH`) accepted because the flagged file is a documented Markdown text label; `HOMOGLYPH_ATTACK` suppression owned by `@reviewer`, expires `2026-07-01` (legitimate Cyrillic prose); rescan on skill, policy, model, scanner, or suppression expiry |
 
 ---
 
