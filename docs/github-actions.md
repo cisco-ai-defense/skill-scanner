@@ -74,6 +74,9 @@ The job fails with "could not run as configured" when the scanner exits 2 (an un
 LLM judge that could not be built, for example a missing key), and with "found findings" when
 findings reach `fail_on_severity`.
 
+Before enabling a skill after a green run, complete the copyable
+[Operator Acceptance Record](https://cisco-ai-defense.github.io/docs/skill-scanner/results-and-tuning#operator-acceptance-record).
+
 ## Secrets
 
 All secrets are optional and only needed for advanced analysis features.

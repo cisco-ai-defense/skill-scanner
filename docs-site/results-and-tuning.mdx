@@ -178,6 +178,42 @@ difference.
 
 ---
 
+### Operator Acceptance Record
+
+A green CI run is not approval: exit `0` only means nothing reached `--fail-on-severity` (for
+example `high`), `MEDIUM` findings still need a person, `LLM_ANALYSIS_FAILED` means the judge did
+not read the skill, and zero findings does not certify that a skill is safe.
+
+Copy this record into the PR or approval ticket before enabling a skill:
+
+```markdown
+| Field | Value |
+|-------|-------|
+| Skill source & pinned revision | `<repo or path>` @ `<commit SHA or tag>` |
+| Scanner & workflow version | `cisco-ai-skill-scanner <version>` / `scan-skills.yml@<tag>` |
+| Policy | `balanced` / `low-noise` / `quiet` / `strict` / `permissive` / `<policy.yaml>@<SHA>` |
+| Judge model | `<SKILL_SCANNER_LLM_MODEL or llm_model>` |
+| Command or workflow inputs | `<exact skill-scanner flags or scan-skills.yml with: inputs>` |
+| Exit code | `0` (below `--fail-on-severity`) / `1` (findings at or above threshold) / `2` (broken setup; fix and rerun) |
+| MEDIUM+ & coverage disposition | `<outcome for every MEDIUM/HIGH/CRITICAL finding, LLM_ANALYSIS_FAILED, and LLM_CONTEXT_BUDGET_EXCEEDED>` |
+| Suppression owner & expiry | `<owner, rule_id, expires YYYY-MM-DD — or none>` |
+| Approver & review date | `<name>` / `<YYYY-MM-DD>` |
+| Rescan triggers | Skill revision, policy edit, judge model, scanner upgrade, or suppression expiry |
+
+- [ ] Exit code verified (`0` = below `--fail-on-severity`; `1` = findings at/above threshold; `2` = broken setup, not clean)
+- [ ] Every `MEDIUM`/`HIGH`/`CRITICAL` finding dispositioned; no unresolved `LLM_ANALYSIS_FAILED`
+- [ ] Any scoped `suppressions` entry has a recorded owner alongside its `reason` and `expires` date
+- [ ] Approval acknowledges that zero findings does not certify safety
+```
+
+#### Sample entry
+
+| Skill and revision | Setup | Result | Decision |
+|--------------------|-------|--------|----------|
+| `vendor/skill` @ `abc1234` | `skill-scanner scan-all ./vendor/skills --recursive --use-llm --policy .github/scan-policy.yaml --fail-on-severity high --format sarif`; scanner `2.3.4` (`scan-skills.yml@2.3.4`); model `anthropic/claude-sonnet-5-5` | Exit `0`, one `MEDIUM`, one dismissed SARIF suppression, no `LLM_ANALYSIS_FAILED` | Approved by `@reviewer` (`2026-04-01`); `MEDIUM` accepted with reason; suppression owned by `@reviewer`, expires `2026-07-01`; rescan on skill, policy, model, or scanner change |
+
+---
+
 ### Related
 
 - [Scan Policies](/docs/skill-scanner/scan-policies): presets, merge behavior and every policy section
