@@ -24,14 +24,16 @@ explicit imports.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-import yaml
 from dotenv import load_dotenv
 
 from skill_scanner.core.analyzer_factory import build_core_analyzers
+from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.models import Skill, SkillFile, SkillManifest
+from skill_scanner.core.rules.yara_scanner import YaraScanner
 from skill_scanner.core.scan_policy import ScanPolicy
 from skill_scanner.core.scanner import SkillScanner
 
@@ -69,6 +71,30 @@ def _isolate_ambient_llm_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep provider defaults deterministic regardless of local ``.env`` values."""
     for variable in _AMBIENT_LLM_CONFIG_VARS:
         monkeypatch.delenv(variable, raising=False)
+
+
+# ---------------------------------------------------------------------------
+# Session-scoped read-only fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def default_static_analyzer() -> StaticAnalyzer:
+    """Session-scoped default StaticAnalyzer with YARA enabled (read-only)."""
+    return StaticAnalyzer(use_yara=True)
+
+
+@pytest.fixture(scope="session")
+def default_yara_scanner() -> YaraScanner:
+    """Session-scoped default YaraScanner (read-only)."""
+    return YaraScanner()
+
+
+@pytest.fixture(scope="session")
+def default_scanner() -> Iterator[SkillScanner]:
+    """Session-scoped default SkillScanner, cleanly closed at session teardown."""
+    with SkillScanner() as scanner:
+        yield scanner
 
 
 # ---------------------------------------------------------------------------
@@ -214,17 +240,7 @@ def make_policy(tmp_path: Path):
     def _make(yaml_str: str) -> ScanPolicy:
         _counter[0] += 1
         p = tmp_path / f"policy-{_counter[0]}.yaml"
-
-        # Parse user YAML so we can merge on top of defaults
-        user_data = yaml.safe_load(yaml_str) or {}
-
-        # Start from defaults, overlay user overrides
-        default = ScanPolicy.default()
-        default_path = tmp_path / f"default-{_counter[0]}.yaml"
-        default.to_yaml(default_path)
-
-        # Write the merged result
-        p.write_text(yaml_str)
+        p.write_text(yaml_str, encoding="utf-8")
         return ScanPolicy.from_yaml(str(p))
 
     return _make
@@ -239,10 +255,15 @@ def make_scanner():
         scanner = make_scanner(policy=my_policy)
         result = scanner.scan_skill(skill_dir)
     """
+    scanners: list[SkillScanner] = []
 
     def _make(policy: ScanPolicy | None = None, **kwargs) -> SkillScanner:
         pol = policy or ScanPolicy.default()
         analyzers = build_core_analyzers(pol)
-        return SkillScanner(analyzers=analyzers, policy=pol, **kwargs)
+        scanner = SkillScanner(analyzers=analyzers, policy=pol, **kwargs)
+        scanners.append(scanner)
+        return scanner
 
-    return _make
+    yield _make
+    for scanner in scanners:
+        scanner.close()
