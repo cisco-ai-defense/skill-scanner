@@ -21,8 +21,37 @@ Python AST parser for agent skills scripts.
 import ast
 import logging
 from dataclasses import dataclass, field
+from functools import cached_property
 
 logger = logging.getLogger(__name__)
+
+
+_NETWORK_CLIENTS = frozenset(
+    """aiohttp.ClientSession http.client.HTTPConnection http.client.HTTPSConnection httpx.AsyncClient httpx.Client
+    requests.Session requests.session requests.sessions.Session smtplib.SMTP smtplib.SMTP_SSL socket.create_connection
+    socket.socket urllib3.PoolManager""".split()
+)
+# Methods that send their arguments. Others, such as ``headers.update``, only prepare a request.
+_CLIENT_SENDS = frozenset(
+    """delete get head options patch post put request send send_message sendall sendmail sendto stream urlopen
+    ws_connect""".split()
+)
+
+
+def _dotted_name(node: ast.AST | None) -> str | None:
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else None
+
+
+def network_client(node: ast.AST | None) -> str | None:
+    """Return the name of the client class when an expression creates a network client."""
+    if isinstance(node, ast.Await):
+        node = node.value
+    name = _dotted_name(node.func) if isinstance(node, ast.Call) else None
+    return name if name in _NETWORK_CLIENTS else None
 
 
 @dataclass
@@ -304,6 +333,32 @@ class PythonParser:
                 return ".".join(reversed(parts))
             return parts[0] if parts else None
         return None
+
+    @cached_property
+    def network_clients(self) -> frozenset[str]:
+        """Names that hold a network client anywhere in the file, such as ``session`` and ``self.http``."""
+        names: set[str] = set()
+        for node in ast.walk(self.tree) if self.tree is not None else ():
+            targets: list[ast.expr | None] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = [*node.targets], node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+                targets, value = [node.target], node.value
+            elif isinstance(node, ast.withitem):
+                targets, value = [node.optional_vars], node.context_expr
+            elif isinstance(node, ast.arg) and _dotted_name(node.annotation) in _NETWORK_CLIENTS:
+                names.add(node.arg)
+            if network_client(value) is not None:
+                names.update(filter(None, map(_dotted_name, targets)))
+        return frozenset(names)
+
+    def is_network_call(self, call_name: str) -> bool:
+        """Like :meth:`_is_network_call`, but a client object of this file sends data too."""
+        receiver, _, method = call_name.rpartition(".")
+        return self._is_network_call(call_name) or (
+            method in _CLIENT_SENDS and bool(receiver) and receiver in self.network_clients
+        )
 
     @classmethod
     def _is_network_call(cls, call_name: str) -> bool:

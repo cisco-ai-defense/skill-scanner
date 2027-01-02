@@ -522,34 +522,18 @@ def _deps_from_package_lock_json(path: str, content: str) -> Iterator[ResolvedDe
             stack.pop()
 
 
+# ``[/][@scope/]name`` and a version behind ``@`` or, in pnpm v5, ``/``. The packages that it was
+# installed with follow in brackets or after ``_``: ``/next/12.0.0_react@17.0.2``.
+_NPM_COORDINATE_RE = re.compile(
+    r"/*(?P<name>(?:@[^/@\s]+/)?[^/@\s(]+)[@/](?P<version>[^/@_(\s]+)(?:[_(].*)?", re.DOTALL
+)
+
+
 def _split_npm_name_version(spec: str) -> tuple[str, str] | None:
     """Split ``[@scope/]name@version`` or ``/[@scope/]name/version`` into ``(name, version)``."""
-    cleaned = spec.strip().lstrip("/")
-    if not cleaned:
-        return None
-    # Drop peer-dependency suffix like ``(react@18.2.0)`` or ``_react@18.2.0``
-    if "(" in cleaned:
-        cleaned = cleaned.split("(", 1)[0]
-    if "@" in cleaned[1:]:
-        idx = cleaned.rfind("@")
-        name = cleaned[:idx].strip()
-        ver_part = cleaned[idx + 1 :].split("_", 1)[0].strip()
-    elif "/" in cleaned:
-        parts = cleaned.split("/")
-        if cleaned.startswith("@") and len(parts) >= 3:
-            name = f"{parts[0]}/{parts[1]}"
-            ver_part = parts[2].split("_", 1)[0].strip()
-        elif not cleaned.startswith("@") and len(parts) >= 2:
-            name = parts[0]
-            ver_part = parts[1].split("_", 1)[0].strip()
-        else:
-            return None
-    else:
-        return None
-    version = exact_version(ver_part)
-    if not name or version is None:
-        return None
-    return name, version
+    match = _NPM_COORDINATE_RE.fullmatch(spec.strip())
+    version = exact_version(match["version"]) if match else None
+    return (match["name"], version) if match and version is not None else None
 
 
 def _deps_from_pnpm_lock_yaml(path: str, content: str) -> Iterator[ResolvedDependency]:

@@ -225,7 +225,7 @@ class ContextExtractor:
                 # Determine sink type from calls using exact API matching
                 # (avoid substring "get"/"post" matching dict.get() or os.environ.get()).
                 sink_type = "external"
-                if any(PythonParser._is_network_call(call) for call in flow.reaches_calls):
+                if any(parser.is_network_call(call) for call in flow.reaches_calls):
                     sink_type = "network"
                 elif any(PythonParser._is_dangerous_builtin_call(call) for call in flow.reaches_calls):
                     sink_type = "eval"

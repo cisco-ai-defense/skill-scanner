@@ -27,7 +27,7 @@ import time
 import httpx
 import pytest
 
-from skill_scanner.core.analyzers.osv_analyzer import OSVAnalyzer
+from skill_scanner.core.analyzers.osv_analyzer import OSVAnalyzer, _split_npm_name_version
 from skill_scanner.core.models import Severity, ThreatCategory
 from skill_scanner.core.scanner import SkillScanner
 from skill_scanner.core.semantic import ScanFactProjector
@@ -607,3 +607,26 @@ def test_known_malware_is_named_as_such():
     assert finding.title.startswith("Known malicious dependency")
     assert "malware" in finding.description
     assert "Remove this package" in finding.remediation
+
+
+@pytest.mark.parametrize(
+    "entry,expected",
+    [
+        ("/next/12.0.0_react@17.0.2", ("next", "12.0.0")),
+        ("/@babel/core/7.1.0_@types+node@12.0.0", ("@babel/core", "7.1.0")),
+        ("/next/12.0.0_biqbaboplfbrettd7655fr4n2y", ("next", "12.0.0")),
+        ("/next@12.0.0(react@17.0.2)", ("next", "12.0.0")),
+        ("@babel/core@7.0.0(a@1.0.0)(b@2.0.0)", ("@babel/core", "7.0.0")),
+        ("/@scope/my_pkg/2.0.0_x@1.0.0", ("@scope/my_pkg", "2.0.0")),
+        ("string_decoder@1.3.0", ("string_decoder", "1.3.0")),
+        ("a@1.0.0-beta.1+build.5", ("a", "1.0.0-beta.1+build.5")),
+        ("registry.npmjs.org/foo/1.0.0", None),
+        ("a@https://example.com/a.tgz", None),
+        ("file:../a", None),
+        ("@scope/a", None),
+        ("", None),
+    ],
+)
+def test_coordinates_of_a_pnpm_entry(entry: str, expected: tuple[str, str] | None) -> None:
+    """The ``@`` of a package it was installed with is not the one in front of the version."""
+    assert _split_npm_name_version(entry) == expected

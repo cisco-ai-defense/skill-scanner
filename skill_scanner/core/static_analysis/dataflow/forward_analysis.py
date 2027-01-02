@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..cfg.builder import CFGNode, DataFlowAnalyzer
-from ..parser.python_parser import PythonParser
+from ..parser.python_parser import PythonParser, network_client
 from ..taint.tracker import ShapeEnvironment, Taint, TaintStatus
 
 
@@ -328,7 +328,7 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                     if source_name not in fact.parameter_flows:
                         fact.parameter_flows[source_name] = FlowPath(parameter_name=source_name)
                     iter_taint = Taint(status=TaintStatus.TAINTED)
-                    iter_taint.add_label(f"source:env_var:{source_name}")
+                    iter_taint.add_label(f"source:{source_name}")
             elif isinstance(node.iter, ast.Attribute) and self._get_attribute_name(node.iter) == "os.environ":
                 source_name = "env_var:os.environ (all)"
                 if source_name not in self.script_sources:
@@ -336,7 +336,7 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                 if source_name not in fact.parameter_flows:
                     fact.parameter_flows[source_name] = FlowPath(parameter_name=source_name)
                 iter_taint = Taint(status=TaintStatus.TAINTED)
-                iter_taint.add_label(f"source:env_var:{source_name}")
+                iter_taint.add_label(f"source:{source_name}")
             if iter_taint.is_tainted():
                 for target_name in self._extract_target_names(node.target):
                     fact.shape_env.set_taint(target_name, iter_taint)
@@ -714,6 +714,8 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                 current = current.value
             if isinstance(current, ast.Name):
                 parts.append(current.id)
+            elif client := network_client(current):
+                parts.append(client)  # ``requests.Session().post``
             return ".".join(reversed(parts))
         try:
             return ast.unparse(node.func) if hasattr(ast, "unparse") else str(node.func)
@@ -764,7 +766,7 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
             "os.popen",
             "shutil.",
         )
-        if call_lower.startswith(external_prefixes):
+        if call_lower.startswith(external_prefixes) or self.parser.is_network_call(call_name):
             return True
         return any(
             call_lower.endswith(suffix)
