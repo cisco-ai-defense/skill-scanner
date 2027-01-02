@@ -67,6 +67,8 @@ class SkillScriptContext:
     # True if the script-level dataflow analysis stopped early (time/iteration budget),
     # so the flows below are a sound under-approximation (possible false negatives).
     dataflow_incomplete: bool = False
+    # Every secret of the file provably goes to its own service, in a login header only.
+    only_provider_login: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for LLM prompt."""

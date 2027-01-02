@@ -162,6 +162,10 @@ class CrossFileAnalyzer:
             if context.has_network:
                 network_files.append(file_name)
 
+        # One other file is enough to take a secret out of a file that only logs in with it.
+        if all(self.file_contexts[name].only_provider_login for name in (*env_var_files, *network_files)):
+            return
+
         # If env vars and network exist (even in same or different files)
         if env_var_files and network_files:
             # Check if they're in different files (more sophisticated)
