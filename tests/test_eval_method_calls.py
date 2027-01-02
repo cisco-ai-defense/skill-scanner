@@ -143,3 +143,25 @@ def test_unparseable_python_falls_back_to_regex_filter(tmp_path: Path) -> None:
 
     after_comment = "def broken(:\n    # Evaluate the input.\n    eval(x)\n"
     assert _eval_lines(tmp_path / "c", "run.py", after_comment) == [3]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import builtins as b\nb.eval(x)\n", [2]),
+        ("import builtins\nb = builtins\nb.eval(x)\n", [3]),
+        ("b = __builtins__\nb.eval(x)\n", [2]),
+        ("import sys\nsys.modules['built' + 'ins'].eval(x)\n", [2]),
+        ("__import__('built' + 'ins').eval(x)\n", [1]),
+        ("from importlib import import_module\nimport_module('built' + 'ins').eval(x)\n", [2]),
+        ("runner.eval = eval\nrunner.eval(x)\n", [2]),
+        ("import builtins as b\nb.eval(x)\nprint 'python 2'\n", [2]),
+    ],
+)
+def test_python_builtin_eval_through_an_alias_is_flagged(tmp_path: Path, source: str, expected: list[int]) -> None:
+    assert _eval_lines(tmp_path, "run.py", source) == expected
+
+
+def test_python_method_eval_next_to_the_word_eval_is_not_flagged(tmp_path: Path) -> None:
+    source = "import torch\n\n# Switch to eval mode.\nmodel.eval()  # eval\n"
+    assert _eval_lines(tmp_path, "run.py", source) == []

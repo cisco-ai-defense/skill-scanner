@@ -279,7 +279,8 @@ class TestSkipInDocsExecutableFiles:
         assert analyzer._is_doc_file("examples/guide.md") is True
         assert analyzer._is_doc_file("docs/README") is True
         assert analyzer._is_doc_file("docs/LICENSE") is True
-        assert analyzer._is_doc_file("docs/run") is False
+        assert analyzer._is_doc_file("docs/run", file_type="bash") is False
+        assert analyzer._is_doc_file("examples/config.yaml") is True
 
         skill = _make_skill(skill_dir, [_sf(helper_js, "examples/helper.js", "javascript")])
         findings = analyzer.analyze(skill)
@@ -294,7 +295,9 @@ class TestSkipInDocsExecutableFiles:
         (skill_dir / "docs").mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text("---\nname: shebang-doc\ndescription: Test.\n---\n# Test\n")
         readme = skill_dir / "docs" / "README"
-        readme.write_text("#!/usr/bin/env node\nconst { execSync } = require('child_process');\nexecSync('echo hello');\n")
+        readme.write_text(
+            "#!/usr/bin/env node\nconst { execSync } = require('child_process');\nexecSync('echo hello');\n"
+        )
 
         skill = SkillLoader().load_skill(skill_dir)
         analyzer = StaticAnalyzer(policy=ScanPolicy.default())
@@ -303,3 +306,13 @@ class TestSkipInDocsExecutableFiles:
         assert any(
             f.rule_id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and f.severity == Severity.CRITICAL for f in findings
         )
+
+    def test_examples_html_page_stays_documentation(self, tmp_path):
+        skill_dir = tmp_path / "skill"
+        (skill_dir / "examples").mkdir(parents=True)
+        page = skill_dir / "examples" / "menu.html"
+        page.write_text('<div>\n<a href="javascript:void(0)">Menu</a>\n</div>\n')
+
+        skill = _make_skill(skill_dir, [_sf(page, "examples/menu.html", "other")])
+        findings = StaticAnalyzer(policy=ScanPolicy.default()).analyze(skill)
+        assert not [f for f in findings if f.rule_id == "YARA_script_injection_generic"]

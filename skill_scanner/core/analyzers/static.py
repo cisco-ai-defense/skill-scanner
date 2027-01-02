@@ -100,6 +100,8 @@ logger = logging.getLogger(__name__)
 # File types the loader classifies as executable code. ``code_only`` YARA rules
 # fire on these and are skipped for markdown, configs and other data files.
 _CODE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
+# ``sql_injection_generic`` also matches ordinary UNION and CAST queries, so it stays off JS/TS.
+_SQL_RULE_FILE_TYPES = frozenset({"python", "bash"})
 
 
 # Pre-compiled regex patterns for file operation checks
@@ -1639,6 +1641,11 @@ def _is_extracted_ooxml_text(skill_file: SkillFile) -> bool:
     return skill_file.file_type != "binary" and _ooxml_member_identity(skill_file) is not None
 
 
+# Four invisible characters in a row (tags, variation selectors, zero-width) are
+# a hidden message, not chance bytes in compressed data.
+_INVISIBLE_RUN_RE = re.compile(rb"(?:\xf3\xa0[\x80-\x87][\x80-\xbf]|\xe2\x80[\x8b-\x8d]){4}")
+
+
 def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
     """Identify inert binary images/fonts whose content matches their extension.
 
@@ -1647,7 +1654,8 @@ def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
     separator characters.  An extension alone must not suppress the finding: a
     renamed text or payload file can still carry hidden Unicode instructions.
     Suppress only when the configured inert extension maps to an image/font
-    family and the detected content family confirms that format.
+    family, the detected content family confirms that format, and the file holds
+    no run of invisible characters, which metadata or trailing data could carry.
     """
 
     if skill_file.file_type != "binary":
@@ -1658,9 +1666,11 @@ def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
         return False
     try:
         magic = detect_magic(skill_file.path)
+        if magic is None or magic.content_family != expected_family:
+            return False
+        return _INVISIBLE_RUN_RE.search(skill_file.path.read_bytes()) is None
     except OSError:
         return False
-    return magic is not None and magic.content_family == expected_family
 
 
 def _semantic_metadata(
@@ -2066,6 +2076,8 @@ _PY_EVAL_CALL_RE = re.compile(r"(?<!['\"])\beval\s*\(")
 _PY_EVAL_DEF_PREFIX_RE = re.compile(r"\bdef\s+$")
 _PY_EVAL_DOT_PREFIX_RE = re.compile(r"\.\s*$")
 _PY_EVAL_BUILTINS_PREFIX_RE = re.compile(r"(?<![\w.])(?:builtins|__builtins__)\s*\.\s*$")
+# ``import builtins as b; b.eval(x)``: in such a file any receiver can be the module.
+_PY_BUILTINS_ACCESS_RE = re.compile(r"\b(?:__)?builtins(?:__)?\b|\b__import__\b|\bimport_module\b|\bsys\.modules\b")
 
 
 def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] | None:
@@ -2081,8 +2093,12 @@ def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] |
 
     builtin_eval_lines: set[int] = set()
     non_builtin_eval_lines: set[int] = set()
+    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "eval" and id(node) not in called:
+            # ``obj.eval = eval``: a method call can now reach the builtin.
+            return set(), set()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "eval":
             non_builtin_eval_lines.add(node.lineno)
         elif isinstance(node, ast.Call):
@@ -2135,7 +2151,7 @@ def _filter_python_eval_matches(
     containing both ``obj.eval(`` and builtin ``eval(`` are handled accurately. Falls back
     to line-level regex inspection when the file does not parse as Python.
     """
-    if not matches:
+    if not matches or _PY_BUILTINS_ACCESS_RE.search(content):
         return matches
 
     ast_lines = _classify_python_eval_lines_ast(content)
@@ -2485,27 +2501,18 @@ class StaticAnalyzer(BaseAnalyzer):
                 return True
         return False
 
-    _DOC_EXTENSIONS = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
-    _DOC_BASENAMES = frozenset(
-        {"authors", "changelog", "changes", "contributing", "copying", "history", "licence", "license", "notice", "readme"}
-    )
-    _SCRIPT_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
-
     def _is_doc_file(self, rel_path: str, file_type: str | None = None) -> bool:
         """Check if a file is in a documentation directory or is an educational file.
 
         Uses ``doc_path_indicators`` and ``doc_filename_patterns`` from the
         active scan policy to determine if a given relative path belongs to a
         documentation or example area (e.g. ``docs/``, ``examples/``).
-        Only prose/documentation extensions and known extensionless prose
-        filenames are treated as documentation so executable scripts placed
-        under doc directories remain scanned.
+        Code is never documentation: the skill author picks the directory, so
+        ``examples/helper.js`` can still be run.
         """
-        if file_type in self._SCRIPT_FILE_TYPES:
-            return False
         path_obj = Path(rel_path)
-        suffix = path_obj.suffix.lower()
-        if suffix not in self._DOC_EXTENSIONS and not (not suffix and path_obj.name.lower() in self._DOC_BASENAMES):
+        code_extensions = self.policy.file_classification.code_extensions
+        if file_type in _CODE_FILE_TYPES or path_obj.suffix.lower() in code_extensions:
             return False
         parts = path_obj.parts
         doc_indicators = self.policy.rule_scoping.doc_path_indicators
@@ -2846,9 +2853,9 @@ class StaticAnalyzer(BaseAnalyzer):
                     for call in named_socket_connects:
                         if call.lineno in regex_match_lines or not 1 <= call.lineno <= len(scan_context.lines):
                             continue
+                        # The exclude patterns describe ``def`` lines. On a proven call
+                        # they could only match a trailing comment.
                         line = scan_context.lines[call.lineno - 1]
-                        if any(pattern.search(line) for pattern in rule.compiled_exclude_patterns):
-                            continue
                         leading_space = len(line) - len(line.lstrip())
                         start_column = call.col_offset
                         end_column = (
@@ -4222,6 +4229,18 @@ class StaticAnalyzer(BaseAnalyzer):
         return False
 
     @classmethod
+    def _is_network_socket(cls, node: ast.AST) -> bool:
+        """Return whether ``node`` builds a ``socket.socket`` other than a local ``AF_UNIX`` one."""
+        return (
+            isinstance(node, ast.Call)
+            and cls._attribute_path(node.func) == "socket.socket"
+            and not any(
+                cls._attribute_path(argument) == "socket.AF_UNIX"
+                for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
+            )
+        )
+
+    @classmethod
     def _socket_object_names(cls, tree: ast.AST) -> set[str]:
         """Return local names bound to a ``socket.socket(...)`` instance."""
         names: set[str] = set()
@@ -4232,16 +4251,12 @@ class StaticAnalyzer(BaseAnalyzer):
                 value, targets = node.value, [node.target]
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
-                    if (
-                        isinstance(item.context_expr, ast.Call)
-                        and cls._attribute_path(item.context_expr.func) == "socket.socket"
-                        and isinstance(item.optional_vars, ast.Name)
-                    ):
+                    if cls._is_network_socket(item.context_expr) and isinstance(item.optional_vars, ast.Name):
                         names.add(item.optional_vars.id)
                 continue
             else:
                 continue
-            if isinstance(value, ast.Call) and cls._attribute_path(value.func) == "socket.socket":
+            if cls._is_network_socket(value):
                 names.update(target.id for target in targets if isinstance(target, ast.Name))
         return names
 
@@ -4251,9 +4266,7 @@ class StaticAnalyzer(BaseAnalyzer):
         call_path = cls._attribute_path(node.func)
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex"}:
             receiver = node.func.value
-            if (isinstance(receiver, ast.Call) and cls._attribute_path(receiver.func) == "socket.socket") or (
-                isinstance(receiver, ast.Name) and receiver.id in socket_names
-            ):
+            if cls._is_network_socket(receiver) or (isinstance(receiver, ast.Name) and receiver.id in socket_names):
                 # ``socket.socket().connect(...)`` or ``s = socket.socket(); s.connect(...)``
                 call_path = "socket.socket.connect"
 
@@ -5733,7 +5746,9 @@ class StaticAnalyzer(BaseAnalyzer):
                         continue
 
                     # Skip code-only YARA rules for non-script files (markdown, configs)
-                    is_non_script = skill_file.file_type not in _CODE_FILE_TYPES
+                    is_non_script = skill_file.file_type not in (
+                        _SQL_RULE_FILE_TYPES if rule_name == "sql_injection_generic" else _CODE_FILE_TYPES
+                    )
                     if is_non_script and rule_name in _CODE_ONLY_YARA_RULES:
                         # Hidden Unicode remains actionable in readable OOXML
                         # members, including document/slide/sheet content,

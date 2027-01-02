@@ -65,8 +65,8 @@ def test_hidden_unicode_is_reported_in_every_script_language(
     assert hits and set(hits) == {f"scripts/{script}"}
 
 
-@pytest.mark.parametrize("script", ["query.py", "query.js", "query.ts"])
-def test_sql_injection_payload_is_reported_in_every_script_language(
+@pytest.mark.parametrize("script", ["query.py", "query.sh"])
+def test_sql_injection_payload_is_reported_in_python_and_bash(
     tmp_path: Path,
     analyzer: StaticAnalyzer,
     script: str,
@@ -76,6 +76,17 @@ def test_sql_injection_payload_is_reported_in_every_script_language(
     hits = _rule_hits(analyzer, tmp_path, script, content, _SQL_RULE_ID)
 
     assert hits and set(hits) == {f"scripts/{script}"}
+
+
+@pytest.mark.parametrize("script", ["query.js", "query.ts"])
+def test_ordinary_union_query_is_not_sql_injection_in_javascript(
+    tmp_path: Path,
+    analyzer: StaticAnalyzer,
+    script: str,
+) -> None:
+    content = 'db.prepare("SELECT name FROM current UNION SELECT name FROM archived").all();\n'
+
+    assert _rule_hits(analyzer, tmp_path, script, content, _SQL_RULE_ID) == []
 
 
 @pytest.mark.parametrize("name", ["notes.md", "settings.json"])

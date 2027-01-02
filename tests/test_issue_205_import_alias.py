@@ -402,12 +402,13 @@ def test_embedded_payloads_share_the_same_cumulative_byte_budget(monkeypatch):
     assert len(embedded) == 1
 
 
-def test_alias_findings_respect_documentation_scoping(make_skill):
+def test_alias_findings_in_documentation_directory_are_reported(make_skill):
     policy = ScanPolicy.default()
     policy.rule_scoping.skip_in_docs = {_RULE_ID}
     source = "import os as operating_system\noperating_system.system('id')\n"
 
-    assert not _shell_findings(make_skill, source, path="docs/example.py", policy=policy)
+    # Code is never documentation, so ``skip_in_docs`` does not exempt it.
+    assert _shell_findings(make_skill, source, path="docs/example.py", policy=policy)
 
 
 def test_same_line_regex_match_does_not_hide_distinct_alias(make_skill):

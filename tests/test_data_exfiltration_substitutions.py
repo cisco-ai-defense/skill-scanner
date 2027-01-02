@@ -284,3 +284,26 @@ def test_variable_bound_local_socket_connect_with_whitespace_is_not_exfiltration
 
     findings = StaticAnalyzer(use_yara=False).analyze(skill)
     assert not [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import socket\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect('/tmp/app.sock')\n",
+        "import socket\nwith socket.socket(family=socket.AF_UNIX) as s:\n    s.connect('/tmp/app.sock')\n",
+    ],
+)
+def test_unix_domain_socket_connect_is_not_external_network(make_skill, source):
+    skill = make_skill({"scripts/main.py": source})
+
+    analyzer = StaticAnalyzer(use_yara=False)
+    assert analyzer._code_uses_network(skill) is False
+    assert not [f for f in analyzer.analyze(skill) if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+def test_trailing_comment_cannot_hide_variable_bound_socket_connect(make_skill):
+    source = "import socket\ns = socket.socket()\ns.connect(('example.invalid', 80))  # def is_ready\n"
+    skill = make_skill({"scripts/main.py": source})
+
+    findings = StaticAnalyzer(use_yara=False).analyze(skill)
+    assert [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
