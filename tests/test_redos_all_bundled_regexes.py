@@ -33,17 +33,6 @@ from skill_scanner.data import DATA_DIR
 BUNDLED_PACKS: tuple[str, ...] = ("core", "atr", "promptguard")
 MAX_REGEX_MS: float = 50.0
 
-# Tracked ATR regexes that exceed 50 ms on 2,000-char adversarial inputs on the
-# pre-merge base commit; removed immediately after ATR pack hardening lands.
-_PENDING_ATR_REDOS_FIXES: frozenset[tuple[str, str, str, int]] = frozenset(
-    {
-        ("atr", "ATR_2026_00535", "pattern", 3),
-        ("atr", "ATR_2026_00256", "pattern", 4),
-        ("atr", "ATR_2026_00091", "pattern", 0),
-        ("atr", "ATR_2026_00139", "pattern", 0),
-    }
-)
-
 ADVERSARIAL_PAYLOADS: dict[str, str] = {
     "whitespace_spaces": " " * 2000 + "!",
     "whitespace_tabs_newlines": (" \t\n" * 666) + "!",
@@ -96,8 +85,6 @@ def test_bundled_pack_regexes_complete_under_50ms(pack_name: str) -> None:
         )
         for kind, compiled_list in pattern_groups:
             for idx, pattern in enumerate(compiled_list):
-                if (pack_name, rule.id, kind, idx) in _PENDING_ATR_REDOS_FIXES:
-                    continue
                 for payload_name, payload in ADVERSARIAL_PAYLOADS.items():
                     started = time.perf_counter()
                     pattern.search(payload)
