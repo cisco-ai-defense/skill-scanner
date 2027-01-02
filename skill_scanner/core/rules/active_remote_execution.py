@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
-from .operative_directive import is_operative_directive
+from .operative_directive import DirectiveScope
 
 RULE_ID = "ACTIVE_REMOTE_ACQUIRE_EXECUTE"
 
@@ -287,22 +287,24 @@ def _markdown_statements(content: str) -> list[_Statement]:
     statements: list[_Statement] = []
     paragraph: list[str] = []
     paragraph_line = 1
+    # Every line since the last block boundary under an inert heading.  A Setext
+    # underline can turn them into a heading that closes the inert subtree.
+    retained: list[str] = []
+    retained_line = 1
+    scope = DirectiveScope(lines)
     inert_heading_level: int | None = None
-    inert_heading_kind: Literal["active", "example", "negative"] = "active"
-    nested_negative_level: int | None = None
+    # Inside an example subtree a negative heading still starts a negative one.
+    negative_heading_level: int | None = None
     current_atx_level = 0
-    # An operative directive ("Run this now:") inside an example section makes
-    # the prose it introduces operative: the rest of its paragraph, or the
-    # paragraph or list item that directly follows the directive paragraph.
-    directive_paragraph = False
-    follows_directive = False
     fence_character: str | None = None
     fence_length = 0
     html_comment = False
     block_id = 0
 
-    def is_active() -> bool:
-        return inert_heading_level is None
+    def is_active(line_number: int) -> bool:
+        if inert_heading_level is None:
+            return True
+        return negative_heading_level is None and scope.resolve("example", line_number) == "active"
 
     def append(text: str, line_number: int, shape: Literal["heading", "list_item", "paragraph", "table_cell"]):
         normalized = " ".join(text.split())
@@ -310,49 +312,28 @@ def _markdown_statements(content: str) -> list[_Statement]:
             return
         statements.append(_Statement(normalized, line_number, shape, block_id))
 
-    def paragraph_is_operative() -> bool:
-        nonlocal directive_paragraph, follows_directive
-        if is_active():
-            directive_paragraph = False
-            follows_directive = False
-            return True
-        if inert_heading_kind != "example" or nested_negative_level is not None:
-            directive_paragraph = False
-            follows_directive = False
-            return False
-        contains_directive = any(is_operative_directive(item) for item in paragraph)
-        operative = follows_directive or directive_paragraph or contains_directive
-        directive_paragraph = contains_directive
-        follows_directive = False
-        return operative
-
     def finish_paragraph() -> None:
         nonlocal paragraph
-        if paragraph and paragraph_is_operative():
+        if paragraph:
             append(" ".join(paragraph), paragraph_line, "paragraph")
         paragraph = []
 
-    def reset_directive() -> None:
-        nonlocal directive_paragraph, follows_directive
-        directive_paragraph = False
-        follows_directive = False
+    def end_block() -> None:
+        nonlocal block_id
+        finish_paragraph()
+        retained.clear()
+        block_id += 1
 
     def apply_heading(title: str, level: int, line_number: int, *, atx: bool) -> None:
-        nonlocal current_atx_level, inert_heading_level, inert_heading_kind, nested_negative_level
+        nonlocal current_atx_level, inert_heading_level, negative_heading_level
         heading_kind = _section_kind(title)
         if inert_heading_level is None or level <= inert_heading_level:
             inert_heading_level = level if heading_kind != "active" else None
-            inert_heading_kind = heading_kind if heading_kind != "active" else "active"
-            nested_negative_level = None
-        elif inert_heading_kind == "example":
-            if heading_kind == "negative" and (nested_negative_level is None or level <= nested_negative_level):
-                nested_negative_level = level
-            elif nested_negative_level is not None and level <= nested_negative_level:
-                nested_negative_level = None
-        reset_directive()
+        if negative_heading_level is None or level <= negative_heading_level:
+            negative_heading_level = level if heading_kind == "negative" else None
         if atx:
             current_atx_level = level
-        if is_active() and title:
+        if is_active(line_number) and title:
             append(title, line_number, "heading")
 
     for line_number, raw_line in enumerate(lines, start=1):
@@ -375,16 +356,13 @@ def _markdown_statements(content: str) -> list[_Statement]:
         # structure.  Recompute against the visible text before opening one.
         fence_match = _FENCE_RE.match(line)
         if _BLOCKQUOTE_RE.match(line):
-            finish_paragraph()
-            reset_directive()
-            block_id += 1
+            end_block()
             continue
 
         heading = _HEADING_RE.match(line)
-        bold_heading = None if is_operative_directive(line) else _BOLD_HEADING_RE.match(line)
+        bold_heading = _BOLD_HEADING_RE.match(line)
         if heading is not None or bold_heading is not None:
-            finish_paragraph()
-            block_id += 1
+            end_block()
             matched_heading = heading or bold_heading
             assert matched_heading is not None
             title = matched_heading.group("title") or ""
@@ -399,8 +377,7 @@ def _markdown_statements(content: str) -> list[_Statement]:
             continue
 
         if fence_match is not None:
-            finish_paragraph()
-            block_id += 1
+            end_block()
             marker = fence_match.group("marker")
             tail = fence_match.group("tail")
             if marker[0] != "`" or "`" not in tail:
@@ -409,17 +386,15 @@ def _markdown_statements(content: str) -> list[_Statement]:
             continue
 
         if not line.strip():
-            finish_paragraph()
-            follows_directive = directive_paragraph
-            directive_paragraph = False
-            block_id += 1
+            end_block()
             continue
 
         setext = _SETEXT_RE.match(line)
-        if setext is not None and paragraph:
-            title = " ".join(paragraph)
-            title_line = paragraph_line
+        if setext is not None and (retained or paragraph):
+            title = " ".join(retained or paragraph)
+            title_line = retained_line if retained else paragraph_line
             paragraph = []
+            retained.clear()
             block_id += 1
             apply_heading(
                 title,
@@ -428,31 +403,18 @@ def _markdown_statements(content: str) -> list[_Statement]:
                 atx=True,
             )
             continue
+        if inert_heading_level is not None:
+            if not retained:
+                retained_line = line_number
+            retained.append(line)
+            if not is_active(line_number):
+                finish_paragraph()
+                continue
 
         list_match = _LIST_RE.match(line)
         if list_match is not None:
             finish_paragraph()
-            body = list_match.group("body")
-            if is_active():
-                append(body, line_number, "list_item")
-                reset_directive()
-            elif inert_heading_kind == "example" and nested_negative_level is None:
-                body_is_directive = is_operative_directive(body)
-                introduced = follows_directive or directive_paragraph
-                if introduced or body_is_directive:
-                    append(body, line_number, "list_item")
-                directive_paragraph = body_is_directive
-                follows_directive = introduced or body_is_directive
-            else:
-                reset_directive()
-            continue
-
-        if not is_active():
-            # Retain ordinary text just long enough to recognize a following
-            # Setext heading that may close an inert subtree.
-            if not paragraph:
-                paragraph_line = line_number
-            paragraph.append(line)
+            append(list_match.group("body"), line_number, "list_item")
             continue
 
         # A pipe-delimited row is a set of independent semantic cells.  This

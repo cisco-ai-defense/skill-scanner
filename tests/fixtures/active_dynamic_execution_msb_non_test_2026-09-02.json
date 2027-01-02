@@ -7,7 +7,7 @@
     "analyzer": "static",
     "category": "command_injection",
     "severity": "HIGH",
-    "implementation_sha256": "4a9c8e87f15199475c7bb5b7ee50a13504e9b91cf389b35fb5d07902d9c1ada9",
+    "implementation_sha256": "7f0d2a866c9a77afbe4c13946855321ff7ff8914b97f8535b61fa1f5398b04cc",
     "tokenizer_sha256": "183d34205637fe70481a4d3949e48ecb74d2398013134bd5198c477b7913b167",
     "reviewed_api_set": {
       "javascript": [
