@@ -843,5 +843,4 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
 
         failing._client = _AlwaysTimeout()
         assert failing.analyze(skill) == []
-        assert failing.last_error is not None
-        assert "timed out" in failing.last_error
+        assert failing.last_error == "OSV did not answer for 10 of 10 dependencies"
