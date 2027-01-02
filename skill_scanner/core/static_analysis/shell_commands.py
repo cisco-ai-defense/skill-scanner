@@ -228,13 +228,18 @@ def command_words(text: str) -> list[str]:
     return words[index:]
 
 
+def writes_file(text: str) -> bool:
+    """Whether a command of :func:`shell_segments` sends output to a file."""
+    return _FILE_REDIRECT.search(_QUOTED_TEXT.sub('""', text)) is not None
+
+
 def _is_inert(segment: ShellSegment, shadowed: frozenset[str]) -> bool:
     """Whether a command can only print, test or store its arguments."""
     words = command_words(segment.text)
     if not words:
         return True  # Only keywords and assignments of one word each
     head = words[0]
-    if head in shadowed or _FILE_REDIRECT.search(_QUOTED_TEXT.sub('""', segment.text)):
+    if head in shadowed or writes_file(segment.text):
         return False
     if head == "command":
         return len(words) > 1 and re.fullmatch(r"-[vV]+", words[1]) is not None
