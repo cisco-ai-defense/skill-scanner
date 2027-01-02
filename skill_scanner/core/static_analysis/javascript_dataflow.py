@@ -1906,6 +1906,7 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         self.functions: dict[int, tuple[int, str]] = {}
         self.returned: set[tuple[int, str]] = set()
         self.staged: dict[str, tuple[_Origin, ...]] = {}
+        self.staged_cut = False  # A file was left out, so the result has a gap
 
     def extract(self) -> JavascriptDataflowResult:
         self._build_structure()
@@ -2247,8 +2248,11 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
             self.staged.pop(path, None)
         if "unpacked_file" in args[1].identities:
             return
-        if (origins := self._decoded_origins(args[1])) and len(self.staged) < _MAX_STAGED_FILES:
-            self.staged[path] = origins
+        if origins := self._decoded_origins(args[1]):
+            if path in self.staged or len(self.staged) < _MAX_STAGED_FILES:
+                self.staged[path] = origins
+            else:
+                self.staged_cut = True
 
     def _record_staged_command(self, identities: frozenset[str], args: list[_Value], line: int) -> None:
         """Report a child process that starts a file holding decoded bytes."""
@@ -2391,13 +2395,14 @@ def _analyze_javascript(
         )
     packed = JavascriptDataflowResult()
     packed_exports = _Value()
-    packed_error = export_error = ""
+    packed_error = export_error = staged_error = ""
     if _DECODE_MARKER_RE.search(source) or (resolve_import is not None and _RELATIVE_IMPORT_RE.search(source)):
         try:
             packed_extractor = _PackedCodeExtractor(tokenization.tokens, resolve_import)
             packed = packed_extractor.extract()
             packed_exports = packed_extractor.exported_namespace(module)
             export_error = "JS_DATAFLOW_EXPORT_LIMIT" if packed_extractor.exports_cut else ""
+            staged_error = "JS_DATAFLOW_STAGED_FILE_LIMIT" if packed_extractor.staged_cut else ""
         except _AnalysisLimit as error:
             packed_error = error.code
         except (MemoryError, RecursionError):
@@ -2406,7 +2411,9 @@ def _analyze_javascript(
             packed = JavascriptDataflowResult()
     try:
         general = _with_packed_flows(_JavascriptDataflowExtractor(tokenization.tokens).extract(), packed)
-        return replace(general, error_codes=tuple(filter(None, (packed_error, export_error)))), packed_exports
+        return replace(
+            general, error_codes=tuple(filter(None, (packed_error, export_error, staged_error)))
+        ), packed_exports
     except (MemoryError, RecursionError):
         error_code = "JS_DATAFLOW_RUNTIME_LIMIT"
     except _AnalysisLimit as error:

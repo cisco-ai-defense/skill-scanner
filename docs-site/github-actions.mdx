@@ -330,7 +330,7 @@ jobs:
 
       - name: Fail on new findings
         run: |
-          if [ -z "$(find .cursor/skills \( -iname SKILL.md -o -type l \) -print -quit 2>/dev/null)" ]; then
+          if [ -z "$(find .cursor/skills \( -iname SKILL.md -o -type l -xtype d \) -print -quit 2>/dev/null)" ]; then
             echo "The pull request leaves no skill to scan."
             exit 0
           fi

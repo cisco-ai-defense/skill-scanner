@@ -369,7 +369,7 @@ class PythonParser:
         """
         module: _Imports = ChainMap({}, *self.outer_imports.maps)
         scopes: dict[ast.AST | None, _Imports] = {None: module}
-        declared: list[tuple[_Imports, list[str]]] = []
+        declared: list[tuple[_Imports, ast.Global | ast.Nonlocal]] = []
         pending: list[tuple[ast.AST, _Imports]] = [] if self.tree is None else [(self.tree, module)]
         while pending:
             node, names = pending.pop()
@@ -378,7 +378,7 @@ class PythonParser:
             elif isinstance(node, ast.Call):
                 scopes[node] = names
             elif isinstance(node, (ast.Global, ast.Nonlocal)):
-                declared.append((names, node.names))
+                declared.append((names, node))
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 for item in node.names:
                     names.maps[0].setdefault(item.asname or item.name, set()).add(f"{node.module}.{item.name}")
@@ -387,10 +387,18 @@ class PythonParser:
                     if item.asname:
                         names.maps[0].setdefault(item.asname, set()).add(item.name)
             pending.extend((child, names) for child in ast.iter_child_nodes(node))
-        for names, outer in declared:
-            for name in outer:
-                if name in names.maps[0]:
-                    module.maps[0].setdefault(name, set()).update(names.maps[0].pop(name))
+        for names, statement in declared:
+            if names is module:
+                continue
+            around = len(names.maps) - len(module.maps)  # Where the maps of the module begin
+            levels = range(around, around + 1) if isinstance(statement, ast.Global) else range(1, around)
+            for name in statement.names:
+                own = names.maps[0].get(name, set())
+                for level in levels:
+                    # The name is the same variable there, so both scopes share what it can stand for.
+                    shared = names.maps[level].setdefault(name, set(ChainMap(*names.maps[level:]).get(name, ())))
+                    shared |= own
+                    own = names.maps[0][name] = shared
         return scopes
 
     def imports_in(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> _Imports:

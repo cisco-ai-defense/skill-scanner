@@ -287,8 +287,9 @@ def _notebook_shell_script(pieces: list[str]) -> str:
     still_open: list[str] = []
     for piece in pieces:
         lines = piece.splitlines()
+        known = set(lines)
         # A shell ends a here-document at the end of its input.
-        endings = [word for word in dict.fromkeys(_HEREDOC_START_RE.findall(piece)) if word not in lines]
+        endings = [word for word in dict.fromkeys(_HEREDOC_START_RE.findall(piece)) if word not in known]
         text = "\n".join([*lines, *endings])
         (closed if shell_segments(text)[1] else still_open).append(text)
     return "\n".join([*closed, *still_open]) + "\n"

@@ -20,6 +20,7 @@ Cross-file correlation analyzer for detecting multi-step attacks.
 Tracks how data flows across multiple Python files in a skill package.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -101,7 +102,7 @@ class CrossFileAnalyzer:
 
         # If we have all three stages across different files
         # The code of one notebook is one file here, also when some of its cells stand apart.
-        files = {name.partition(".ipynb!/")[0] for name in self.file_contexts}
+        files = {re.split(r"\.ipynb!/", name, maxsplit=1, flags=re.IGNORECASE)[0] for name in self.file_contexts}
         if has_collection and has_network and len(files) > 1:
             correlation = CrossFileCorrelation(
                 threat_type="exfiltration_chain",

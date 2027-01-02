@@ -54,9 +54,25 @@ _READ_ONLY_MOUNT_RE: Final = re.compile(r"(?:--volume=)?/etc/passwd:/etc/passwd:
 # Arguments with which a program of these lists writes a file or starts another program.
 _WRITING_ARGUMENTS: Final = {
     "less": re.compile(r"^(?:\+|-[a-zA-Z]*[oOkK]|--(?:log|LOG|lesskey))"),
-    "sed": re.compile(r"(?:^|[;{}\d$/!])\s*[wW]\s*\S"),
+    "mapfile": re.compile(r"^-[a-zA-Z]*C"),
+    "readarray": re.compile(r"^-[a-zA-Z]*C"),
     "sort": re.compile(r"^(?:-[^-]*o|--(?:o|co))"),
 }
+
+
+# ``system(...)``, a pipe to or from a program, and output to a file. ``@name(...)`` can be ``system`` too.
+_AWK_RUNS_OR_WRITES_RE: Final = re.compile(r"\b(?:getline|system)\b|@|[|>]\s*\"|\"\s*\||\bprintf?\b(?s:.*)[|>]")
+# Plain options of ``sed``, and scripts that only print, delete and substitute. A separator inside
+# ``[...]`` does not end the pattern for ``sed``, so such a pattern is not accepted here.
+_SED_PATTERN: Final = r"(?:(?!{0})[^\\\n\[]|\\.|\[\^?+(?:(?!{0})[^\]\[\\\n])++\])*+{0}"
+_SED_ADDRESS: Final = rf"(?:\d++|\$|/{_SED_PATTERN.format('/')})"
+_SED_COMMAND: Final = (
+    rf"\s*+(?:{_SED_ADDRESS}(?:\s*+,\s*+{_SED_ADDRESS})?+\s*+!?+\s*+)?+"
+    rf"(?:[pdqQ=]|s(?P<sep>[/,|#:@]){_SED_PATTERN.format('(?P=sep)')}(?:(?!(?P=sep))[^\\\n]|\\.)*+(?P=sep)[gpiI\d]*+)\s*+"
+)
+_SED_READS_RE: Final = re.compile(
+    rf"-[nErsuz]*+e?|--(?:quiet|silent|regexp-extended|expression|follow-symlinks|posix|separate|unbuffered)|{_SED_COMMAND}(?:;{_SED_COMMAND.replace('sep', 'next')})*+;?\s*+"
+)
 
 
 class _Unclear(Exception):
@@ -194,7 +210,14 @@ def _name_and_arguments(command: _Command) -> tuple[str, list[str]]:
 def _writes_elsewhere(name: str, arguments: list[str]) -> bool:
     """Whether a program that only filters by default gets a file to write to."""
     if name == "uniq":  # ``uniq INPUT OUTPUT``
-        return sum(not re.match(r"-.|\d+$", value) for value in arguments) > 1
+        operands = [
+            value
+            for before, value in zip(["", *arguments], arguments, strict=False)
+            if not re.match("-.", value) and not re.fullmatch(r"-[a-zA-Z]*[fsw]|--(?:skip|check)-?\w*", before)
+        ]
+        return len(operands) > 1 or "--" in arguments
+    if name == "sed":
+        return not all(value == _ACCOUNT_LIST or _SED_READS_RE.fullmatch(value) for value in arguments)
     writing = _WRITING_ARGUMENTS.get(name)
     return writing is not None and any(writing.search(value) for value in arguments)
 
@@ -203,12 +226,10 @@ def _reads_account_list(name: str, arguments: list[str]) -> bool:
     if name not in _READERS:
         return False
     options = [value for value in arguments if value.startswith("-")]
-    # GNU programs accept the start of a long option, such as ``--in-plac``.
-    if name == "sed" and any(re.match(r"-[a-zA-Z]*[if]|--i|--fi", value) for value in options):
-        return False
     if name in {"awk", "gawk", "mawk"} and (
+        # GNU programs accept the start of a long option, such as ``--inclu``.
         any(re.match(r"-[a-zA-Z]*i|-[fEl]|--(?:i|fil|ex|lo)", value) for value in options)
-        or any(re.search(r"system\s*\(|[|>]\s*\"|\"\s*\||\bprintf?\b[^;}\n]*>", value) for value in arguments)
+        or any(_AWK_RUNS_OR_WRITES_RE.search(value) for value in arguments)
     ):
         return False
     # Inside a longer word the path is part of a script: ``sed 'w /etc/passwd'``.

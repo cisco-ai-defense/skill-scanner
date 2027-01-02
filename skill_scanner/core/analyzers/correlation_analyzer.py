@@ -1850,6 +1850,7 @@ class _NameTable(dict[str, _Bound], Generic[_Bound]):
 
 _ABSENT: Any = object()
 _MAX_ALTERNATIVE_URLS = 8
+_UNRESOLVED_URL = "https://unresolved.invalid"  # No service matches it
 
 
 def _first_argument(node: ast.Call) -> ast.expr | None:
@@ -1873,18 +1874,18 @@ def _own_names(node: ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | as
     }
 
 
-def _hidden_names(names: Iterable[str], values: Iterable[ast.AST | None]) -> list[str]:
-    """Return the names whose outer value is gone in a scope that binds them to *values*.
+def _rebound_names(names: Iterable[str], values: Iterable[ast.AST | None]) -> set[str]:
+    """Return the names that can keep their outer value in a scope that binds them to *values*.
 
-    In ``def f(path=path)`` and ``for path in [path]`` the name still stands for the outer value.
+    These are names as in ``def f(path=path)`` and ``for path in [path]``.
     """
     seen: set[str] = set()
     for count, item in enumerate(item for value in values if value is not None for item in ast.walk(value)):
         if count >= _MAX_HIDING_NODES:
-            return []
+            return set(names)
         if isinstance(item, ast.Name):
             seen.add(item.id)
-    return [name for name in names if name not in seen]
+    return seen.intersection(names)
 
 
 def _expression_scopes(
@@ -1984,6 +1985,19 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if name in string_values:
                 return string_values[name]
         return None
+
+    def _enter_string_scope(self, names: Iterable[str], values: Iterable[ast.AST | None]) -> None:
+        """Hide constants behind the *names* that a function, a lambda or a comprehension binds to *values*.
+
+        What such a name holds is not known. Where it can still be the outer text, that text is kept
+        to recognize a sensitive path, but it does not prove where a request goes.
+        """
+        names = tuple(names)
+        rebound = _rebound_names(names, values)
+        self._string_values.append(
+            _NameTable({name: self._lookup_string(name) if name in rebound else None for name in names})
+        )
+        self._other_urls.append(_NameTable(dict.fromkeys(rebound, (_UNRESOLVED_URL,))))
 
     def _lookup_callable_alias(self, name: str) -> str | None:
         for aliases in reversed(self._callable_aliases):
@@ -2097,10 +2111,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._environments.append(_NameTable({name: {f"parameter:{scope}#{name}"} for name in parameter_names}))
         self._object_types.append(_NameTable())
         self._file_handles.append(_NameTable())
-        # A parameter hides the constant of the same name, and its own value is not known.
-        hidden = _hidden_names(parameter_names, [*node.args.defaults, *node.args.kw_defaults])
-        self._string_values.append(_NameTable(dict.fromkeys(hidden)))
-        self._other_urls.append(_NameTable())
+        self._enter_string_scope(parameter_names, [*node.args.defaults, *node.args.kw_defaults])
         self._callable_aliases.append(_NameTable())
         self._partial_bindings.append(_NameTable())
         self._scopes.append(scope)
@@ -2407,8 +2418,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 taints = set().union(*map(self._expr_taints, outside))
                 # Their own names hide the constants of the same name.
                 values = outside if isinstance(node, ast.Lambda) else [part.iter for part in node.generators]
-                self._string_values.append(_NameTable(dict.fromkeys(_hidden_names(_own_names(node), values))))
-                self._other_urls.append(_NameTable())
+                self._enter_string_scope(_own_names(node), values)
                 try:
                     return taints.union(*map(self._expr_taints, inside))
                 finally:
@@ -2935,7 +2945,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             for key in (canonical, name):
                 if key in strings:
                     urls: tuple[str, ...] = others.get(key, ())
-                    return urls if len(urls) <= _MAX_ALTERNATIVE_URLS else (*urls, "https://unresolved.invalid")
+                    return urls if len(urls) <= _MAX_ALTERNATIVE_URLS else (*urls, _UNRESOLVED_URL)
         return ()
 
     def _opened_file_path(self, node: ast.AST | None) -> str | None:

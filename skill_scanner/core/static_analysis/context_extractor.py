@@ -312,7 +312,7 @@ class ContextExtractor:
         contexts: list[SkillFunctionContext] = []
 
         try:
-            tree = ast.parse(source_code)
+            ast.parse(source_code)
         except (SyntaxError, ValueError):
             return contexts  # Not Python. Code that is nested too deep raises: the caller must report it
 
@@ -325,7 +325,8 @@ class ContextExtractor:
         imports = parser.imports
 
         # Process each function
-        for node in ast.walk(tree):
+        # The parser knows the scopes of the nodes in its own tree only.
+        for node in ast.walk(parser.tree) if parser.tree is not None else ():
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 context = self._extract_function_context(node, imports, source_code, file_path, parser)
                 if context:
