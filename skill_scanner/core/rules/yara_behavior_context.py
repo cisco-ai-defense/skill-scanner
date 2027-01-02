@@ -356,21 +356,11 @@ def _is_benign_network_credential_transfer(
     ):
         kv_matches = list(_CREDENTIAL_QUOTED_KV_RE.finditer(stripped))
         if kv_matches:
-            # Verify every remaining credential token on the span belongs to a placeholder literal.
+            # Every credential on the span is a value written out in the call, sent to a login
+            # or registration page. Nothing is read from the machine, so nothing is stolen.
             remaining_without_kv = _CREDENTIAL_QUOTED_KV_RE.sub("", stripped)
             if not _CREDENTIAL_TRANSFER_TOKEN_RE.search(remaining_without_kv):
-                all_placeholders = True
-                for kv in kv_matches:
-                    val = kv.group(2).strip()
-                    val_lower = val.lower()
-                    if not (
-                        _CREDENTIAL_PLACEHOLDER_VALUE_RE.match(val)
-                        or any(marker in val_lower for marker in placeholder_markers)
-                    ):
-                        all_placeholders = False
-                        break
-                if all_placeholders:
-                    return True
+                return True
 
     return False
 
@@ -379,6 +369,27 @@ _CREDENTIAL_DESCRIPTIVE_THREAT_RE: Final = re.compile(
     r"(?i)\b(?:malicious\s+(?:skills?|scripts?|code|actors?|packages?)\s+(?:that\s+)?(?:can|may|could|might|will|attempt\s+to)\s+(?:steal|grab|exfiltrate|dump)|"
     r"(?:may|can|could|might)\s+exfiltrate\s+(?:source\s+code|credentials?|secrets?|tokens?|keys?))\b",
 )
+
+
+_PRIVILEGE_WORDS: Final = frozenset({"doas", "runuser"})
+# What can follow the word when it starts a command: an option, a path, a
+# variable, a quote or a program name. Words that continue a sentence cannot.
+_PRIVILEGE_ARGUMENT_RE: Final = re.compile(
+    r"[ \t]+(?!(?:a|an|and|are|as|binary|by|can|command|commands|for|if|in|instead|is|on|or|rather|rules?|should|"
+    r"the|to|when|will|with)\b)[-\w./~$'\"\\]"
+)
+
+
+def is_privilege_word_mention(string_match: Mapping[str, Any], file_path: str, file_content: str | None) -> bool:
+    """Return True when Markdown prose only names ``doas`` or ``runuser``, as in "sudo, su, doas (6 patterns)"."""
+    if PurePosixPath(file_path).suffix.lower() not in {".md", ".markdown", ".mdx"} or not file_content:
+        return False
+    word = str(string_match.get("matched_data", "")).strip()
+    offset = string_match.get("offset")
+    if word.lower() not in _PRIVILEGE_WORDS or not isinstance(offset, int) or offset < 0:
+        return False
+    after = _encoded(file_content)[offset + len(word) : offset + len(word) + 64].decode("utf-8", errors="ignore")
+    return _PRIVILEGE_ARGUMENT_RE.match(after) is None
 
 
 def is_benign_credential_match_context(

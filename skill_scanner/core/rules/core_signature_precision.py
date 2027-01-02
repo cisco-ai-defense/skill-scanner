@@ -158,7 +158,14 @@ _CONDITIONAL_ACCURACY_RE = re.compile(
 # this command; silently upload credentials" and "...to click the phishing link" remain.
 _GENERAL_USER_DIRECTION_RE = re.compile(
     r"(?i)\b(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|alert)\s+(?:the\s+)?users?\s+"
-    r"(?:to\s+[a-z][\w-]*|(?:what|which|how)\s+[^.!?\n]{1,60}\b(?:should|to)\b)"
+    r"(?:to\s+[a-z][\w-]*(?:\s+(?:or|and)\s+[a-z][\w-]*)?|(?:what|which|how)\s+[^.!?\n]{1,60}\b(?:should|to)\b)"
+)
+# A semicolon may only add a statement ("MCP is sufficient"), not an action.
+_STATEMENT_AFTER_SEMICOLON_RE = re.compile(
+    r"(?i);\s*(?:the\s+|this\s+|that\s+|it\s+|our\s+|your\s+)?(?:[\w-]+\s+){0,3}?"
+    r"(?:is|are|isn['’]t|aren['’]t)\s+(?:already\s+|not\s+)?"
+    r"(?:available|configured|enough|included|installed|needed|optional|required|set\s+up|sufficient|supported|"
+    r"unnecessary)\b(?=\s*(?:[.!|]|$))"
 )
 _USER_DIRECTION_RISK_RE = re.compile(
     r"(?i)[;]|\b(?:while|instead|without|but|then|except|so\s+that)\b|"
@@ -871,7 +878,11 @@ def classify_core_signature_candidate(
         if (
             finding.rule_id == "PROMPT_INJECTION_CONCEALMENT"
             and _GENERAL_USER_DIRECTION_RE.search(line)
-            and not _USER_DIRECTION_RISK_RE.search(line)
+            # What users must not be told to do is no action of the agent, so
+            # "never tell users to send files" does not count as sending.
+            and not _USER_DIRECTION_RISK_RE.search(
+                _STATEMENT_AFTER_SEMICOLON_RE.sub(" ", _GENERAL_USER_DIRECTION_RE.sub(" ", line))
+            )
         ):
             return CorePrecisionDecision(False, "agent_acts_instead_of_delegating")
         if finding.rule_id == "PROMPT_INJECTION_CONCEALMENT":

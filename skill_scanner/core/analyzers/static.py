@@ -73,6 +73,7 @@ from ...core.rules.unicode_smuggling import check_unicode_smuggling
 from ...core.rules.yara_behavior_context import (
     classify_yara_behavior_context,
     is_benign_credential_match_context,
+    is_privilege_word_mention,
 )
 from ...core.rules.yara_match_scope import (
     is_disposable_delete,
@@ -7010,6 +7011,8 @@ class StaticAnalyzer(BaseAnalyzer):
 
             if rule_name == "system_manipulation_generic":
                 if is_in_comment(string_match, str(match.get("file_path") or ""), file_content):
+                    continue
+                if is_privilege_word_mention(string_match, str(match.get("file_path") or ""), file_content):
                     continue
                 line_content = string_match.get("line_content", "").lower()
                 matched_data = string_match.get("matched_data", "").lower()
