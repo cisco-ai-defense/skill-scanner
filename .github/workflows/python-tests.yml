@@ -108,6 +108,10 @@ jobs:
 
       - name: Run unit tests with coverage
         if: matrix.python-version == '3.12'
+        env:
+          # Measures the same lines as the default method, which makes some code a hundred times
+          # slower and lets the tests for slow input run past their limits.
+          COVERAGE_CORE: sysmon
         run: |
           uv run pytest tests/ \
             -n auto -v --tb=short \
