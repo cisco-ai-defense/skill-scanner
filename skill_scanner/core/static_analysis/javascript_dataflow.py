@@ -122,8 +122,31 @@ _FS_MODULES = frozenset({"fs", "node:fs"})
 _FS_PROMISE_MODULES = frozenset({"fs/promises", "node:fs/promises"})
 _FS_READ_METHODS = frozenset({"readFile", "readFileSync"})
 _FS_WRITE_METHODS = frozenset({"appendFile", "appendFileSync", "writeFile", "writeFileSync"})
+_OS_MODULES = frozenset({"node:os", "os"})
 _PATH_MODULES = frozenset({"node:path", "path"})
+_VM_MODULES = frozenset({"node:vm", "vm"})
+_VM_EXEC_METHODS = frozenset({"Script", "compileFunction", "runInContext", "runInNewContext", "runInThisContext"})
+_BUN_EXEC_METHODS = frozenset({"spawn", "spawnSync"})
 _FETCH_MODULES = frozenset({"cross-fetch", "node-fetch"})
+_REGEX_PRECEDING_PUNCTUATION = frozenset({"(", "=", "[", "{", ",", ";", ":", "!", "?", "&", "|", "^", "~"})
+_REGEX_PRECEDING_KEYWORDS = frozenset(
+    {
+        "await",
+        "case",
+        "delete",
+        "do",
+        "else",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    }
+)
 _AXIOS_METHODS = frozenset({"delete", "get", "head", "patch", "post", "put", "request"})
 _RESPONSE_METHODS = frozenset({"arrayBuffer", "blob", "json", "text"})
 _PAYLOAD_PROPERTIES = frozenset({"body", "data", "form", "json", "payload"})
@@ -227,6 +250,8 @@ class JavascriptFlowFact:
     sink_class: Literal["network", "code_execution", "filesystem_write"]
     transforms: tuple[Literal["decode"], ...]
     line: int
+    source_line: int | None = field(default=None, compare=False, hash=False)
+    dataflow_trace: tuple[dict[str, object], ...] = field(default=(), compare=False, hash=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +363,45 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
             position += 1
         return source[start:], len(source), False
 
+    def can_start_regex(position: int, region_start: int) -> bool:
+        previous = position - 1
+        while previous >= region_start and source[previous].isspace():
+            previous -= 1
+        if previous < region_start:
+            return True
+        if source[previous] in _REGEX_PRECEDING_PUNCTUATION:
+            return True
+        if source[previous].isalnum() or source[previous] in {"_", "$"}:
+            word_start = previous
+            while word_start > region_start and (
+                source[word_start - 1].isalnum() or source[word_start - 1] in {"_", "$"}
+            ):
+                word_start -= 1
+            return source[word_start : previous + 1] in _REGEX_PRECEDING_KEYWORDS
+        return False
+
+    def copy_regex(start: int, end: int) -> tuple[str, int, bool]:
+        position = start + 1
+        in_class = False
+        while position < end:
+            character = source[position]
+            if character == "\\":
+                position = min(end, position + 2)
+                continue
+            if character == "\n":
+                return source[start : position + 1], position + 1, False
+            if character == "[":
+                in_class = True
+            elif character == "]":
+                in_class = False
+            elif character == "/" and not in_class:
+                position += 1
+                while position < end and source[position].isalpha():
+                    position += 1
+                return source[start:position], position, True
+            position += 1
+        return source[start:end], end, False
+
     def template_expression_end(start: int) -> tuple[int, bool]:
         depth = 1
         position = start
@@ -357,6 +421,11 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
                 if close < 0:
                     return len(source), False
                 position = close + 2
+                continue
+            if character == "/" and can_start_regex(position, start):
+                _regex, position, closed = copy_regex(position, len(source))
+                if not closed:
+                    return len(source), False
                 continue
             if character == "`":
                 _expanded, position, error = expand_template(position)
@@ -442,6 +511,13 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
                     return "", "JS_DATAFLOW_UNCLOSED_COMMENT"
                 output.append(source[position : close + 2])
                 position = close + 2
+                continue
+            if character == "/" and can_start_regex(position, start):
+                regex_text, following, closed = copy_regex(position, end)
+                if not closed:
+                    return "", "JS_DATAFLOW_UNCLOSED_REGEX"
+                output.append(regex_text)
+                position = following
                 continue
             if character == "`":
                 expanded, following, error = expand_template(position)
@@ -846,6 +922,39 @@ class _JavascriptDataflowExtractor:
 
     def _eval_span(self, start: int, end: int, scope: int, depth: int) -> _Value:
         self._check_depth(depth)
+        if start >= end:
+            return _Value()
+
+        # 1. Ternary conditional: ``cond ? when_true : when_false``
+        # Evaluate condition for side effects only; condition taint must not leak.
+        ternary = self._top_level_ternary(start, end)
+        if ternary is not None:
+            question, colon = ternary
+            self._eval_span(start, question, scope, depth + 1)
+            when_true = self._eval_span(question + 1, colon, scope, depth + 1)
+            when_false = self._eval_span(colon + 1, end, scope, depth + 1)
+            return self._merge([when_true, when_false])
+
+        # 2. Logical AND: ``guard && value`` evaluates guard for side effects,
+        # returning only the final operand's value when truthy.
+        and_pos = self._top_level_double_op(start, end, "&")
+        if and_pos is not None:
+            self._eval_span(start, and_pos, scope, depth + 1)
+            return self._eval_span(and_pos + 2, end, scope, depth + 1)
+
+        # 3. Equality/relational comparisons produce a boolean, not the operand value.
+        comp = self._top_level_comparison(start, end)
+        if comp is not None:
+            op_start, op_end = comp
+            self._eval_span(start, op_start, scope, depth + 1)
+            self._eval_span(op_end, end, scope, depth + 1)
+            return _Value()
+
+        # 4. Unary logical NOT (``!expr`` / ``!!expr``) produces a boolean.
+        if self.tokens[start].value == "!":
+            self._eval_span(start + 1, end, scope, depth + 1)
+            return _Value()
+
         values: list[_Value] = []
         position = start
         while position < end:
@@ -859,6 +968,74 @@ class _JavascriptDataflowExtractor:
                 continue
             position += 1
         return self._merge(values)
+
+    def _top_level_ternary(self, start: int, end: int) -> tuple[int, int] | None:
+        """Locate the first top-level ``? ... :`` ternary operator in ``[start, end)``."""
+        position = start
+        while position < end:
+            token = self.tokens[position]
+            if token.value in _OPEN_TO_CLOSE and position in self.pairs:
+                position = self.pairs[position] + 1
+                continue
+            if token.value == "?":
+                # Skip optional chaining ``?.`` and nullish coalescing ``??``.
+                nxt = self.tokens[position + 1].value if position + 1 < end else ""
+                if nxt in {".", "?"}:
+                    position += 2
+                    continue
+                # Find the matching ``:`` at depth 0.
+                nested = 0
+                scan = position + 1
+                while scan < end:
+                    tok = self.tokens[scan]
+                    if tok.value in _OPEN_TO_CLOSE and scan in self.pairs:
+                        scan = self.pairs[scan] + 1
+                        continue
+                    if tok.value == "?":
+                        scan_nxt = self.tokens[scan + 1].value if scan + 1 < end else ""
+                        if scan_nxt in {".", "?"}:
+                            scan += 2
+                            continue
+                        nested += 1
+                    elif tok.value == ":":
+                        if nested == 0:
+                            return position, scan
+                        nested -= 1
+                    scan += 1
+                return None
+            position += 1
+        return None
+
+    def _top_level_double_op(self, start: int, end: int, char: str) -> int | None:
+        """Find the first top-level doubled operator (e.g. ``&&``) in ``[start, end)``."""
+        position = start
+        while position + 1 < end:
+            token = self.tokens[position]
+            if token.value in _OPEN_TO_CLOSE and position in self.pairs:
+                position = self.pairs[position] + 1
+                continue
+            if token.value == char and self.tokens[position + 1].value == char:
+                return position
+            position += 1
+        return None
+
+    def _top_level_comparison(self, start: int, end: int) -> tuple[int, int] | None:
+        """Find a top-level comparison operator (``===``, ``!==``, ``==``, ``!=``, ``<=``, ``>=``)."""
+        position = start
+        while position + 1 < end:
+            token = self.tokens[position]
+            if token.value in _OPEN_TO_CLOSE and position in self.pairs:
+                position = self.pairs[position] + 1
+                continue
+            nxt = self.tokens[position + 1].value
+            if token.value in {"=", "!"} and nxt == "=":
+                if position + 2 < end and self.tokens[position + 2].value == "=":
+                    return position, position + 3
+                return position, position + 2
+            if token.value in {"<", ">"} and nxt == "=":
+                return position, position + 2
+            position += 1
+        return None
 
     def _parse_atom(self, start: int, end: int, scope: int, depth: int) -> tuple[_Value, int]:
         self._check_depth(depth)
@@ -1009,9 +1186,30 @@ class _JavascriptDataflowExtractor:
             self._append_fact(self.transforms, JavascriptTransformFact("base64_decode", line))
             base = args[0] if args else _Value()
             return self._merge([base, _Value(origins=(_Origin("obfuscation", line),))])
-        if identities & {"builtin_eval", "builtin_function"}:
+        if "builtin_eval" in identities:
             consumed = args[0] if args else _Value()
-            self._record_execution("eval" if "builtin_eval" in identities else "Function", line, consumed)
+            self._record_execution("eval", line, consumed)
+            return _Value()
+        if "builtin_function" in identities:
+            # ``new Function("a", "b", body)`` compiles its LAST argument.
+            consumed = args[-1] if args else _Value()
+            self._record_execution("Function", line, consumed)
+            return _Value()
+        vm_methods = sorted(identity.removeprefix("vm:") for identity in identities if identity.startswith("vm:"))
+        if vm_methods:
+            method = vm_methods[0]
+            consumed = args[0] if args else _Value()
+            self._record_execution(f"vm.{method}", line, consumed)
+            return _Value()
+        bun_methods = sorted(identity.removeprefix("bun:") for identity in identities if identity.startswith("bun:"))
+        if bun_methods:
+            method = bun_methods[0]
+            consumed = args[0] if args else _Value()
+            self._record_execution(f"Bun.{method}", line, consumed)
+            return _Value()
+        if "deno:Command" in identities:
+            consumed = self._merge(args[:2])
+            self._record_execution("Deno.Command", line, consumed)
             return _Value()
         child_methods = sorted(
             identity.removeprefix("child_process:") for identity in identities if identity.startswith("child_process:")
@@ -1039,6 +1237,10 @@ class _JavascriptDataflowExtractor:
         if write_methods:
             self._record_filesystem_write(write_methods[0], line, args)
             return _Value()
+        if "os:homedir" in identities:
+            return _Value(strings=("~",))
+        if "path_join" in identities:
+            return self._join_path_values(args)
         if "network_response_reader" in identities:
             return _Value(origins=callee.origins)
         if identities & {"value_preserving", "json_stringify"}:
@@ -1047,6 +1249,29 @@ class _JavascriptDataflowExtractor:
         # the pass value-provenance based rather than a broad co-occurrence
         # heuristic; reviewed wrappers can be added explicitly with evidence.
         return _Value()
+
+    def _join_path_values(self, args: list[_Value]) -> _Value:
+        """Concatenate known string segments for ``path.join(...)`` and ``path.resolve(...)``."""
+        merged = self._merge(args)
+        segments: list[str] = []
+        for arg in args:
+            if not arg.strings:
+                continue
+            part = arg.strings[0].replace("\\", "/")
+            if not part:
+                continue
+            if part.startswith("/"):
+                segments = [part.rstrip("/") or "/"]
+            else:
+                segments.append(part.strip("/"))
+        joined = ""
+        if segments:
+            if segments[0] == "/":
+                joined = "/" + "/".join(seg for seg in segments[1:] if seg)
+            else:
+                joined = "/".join(seg for seg in segments if seg)
+        strings = tuple(dict.fromkeys(([joined] if joined else []) + list(merged.strings)))[:MAX_VALUE_STRINGS]
+        return _Value(origins=merged.origins, identities=merged.identities, strings=strings, properties=merged.properties)
 
     def _record_network(self, method_identity: str, line: int, args: list[_Value]) -> _Value:
         api_class, method = self._network_api_method(method_identity, args)
@@ -1064,6 +1289,12 @@ class _JavascriptDataflowExtractor:
             axios_method = method_identity.removeprefix("axios.")
             if axios_method in {"patch", "post", "put"} and len(args) >= 2:
                 payload = args[1]
+                if len(args) >= 3:
+                    options = args[2]
+                    authentication = self._authentication_value(options.property("headers"))
+            elif axios_method in {"delete", "get", "head"} and len(args) >= 2:
+                options = args[1]
+                authentication = self._authentication_value(options.property("headers"))
             elif axios_method == "request" and args:
                 url_value = args[0].property("url") or _Value()
                 payload = self._properties_value(args[0], _PAYLOAD_PROPERTIES)
@@ -1103,10 +1334,32 @@ class _JavascriptDataflowExtractor:
         )
         self._append_fact(self.networks, fact)
         for source_class in sorted(payload_sources):
-            self._append_flow(JavascriptFlowFact(source_class, "network", (), line))
+            origin_line = self._origin_line(payload, source_class, line)
+            self._ensure_source_fact(source_class, origin_line)
+            self._append_flow(
+                JavascriptFlowFact(
+                    source_class,
+                    "network",
+                    (),
+                    line,
+                    source_line=origin_line,
+                    dataflow_trace=self._make_trace(source_class, origin_line, (), "network", api_class, line),
+                )
+            )
         if auth_sources and not provider_bound_authentication:
             for source_class in sorted(auth_sources):
-                self._append_flow(JavascriptFlowFact(source_class, "network", (), line))
+                origin_line = self._origin_line(authentication, source_class, line)
+                self._ensure_source_fact(source_class, origin_line)
+                self._append_flow(
+                    JavascriptFlowFact(
+                        source_class,
+                        "network",
+                        (),
+                        line,
+                        source_line=origin_line,
+                        dataflow_trace=self._make_trace(source_class, origin_line, (), "network", api_class, line),
+                    )
+                )
         return _Value(origins=(_Origin("network", line),), identities=frozenset({"network_response"}))
 
     def _network_api_method(self, identity: str, args: list[_Value]) -> tuple[str, str]:
@@ -1150,7 +1403,19 @@ class _JavascriptDataflowExtractor:
         )
         for source_class in source_classes:
             transforms: tuple[Literal["decode"], ...] = ("decode",) if source_class == "obfuscation" else ()
-            self._append_flow(JavascriptFlowFact(source_class, "code_execution", transforms, line))
+            origin_line = self._origin_line(consumed, source_class, line)
+            self._append_flow(
+                JavascriptFlowFact(
+                    source_class,
+                    "code_execution",
+                    transforms,
+                    line,
+                    source_line=origin_line,
+                    dataflow_trace=self._make_trace(
+                        source_class, origin_line, transforms, "code_execution", api_class, line
+                    ),
+                )
+            )
 
     def _record_filesystem_write(self, method: str, line: int, args: list[_Value]) -> None:
         if len(args) < 2:
@@ -1177,7 +1442,45 @@ class _JavascriptDataflowExtractor:
             ),
         )
         for source_class in sensitive_sources:
-            self._append_flow(JavascriptFlowFact(source_class, "filesystem_write", (), line))
+            origin_line = self._origin_line(data, source_class, line)
+            self._ensure_source_fact(source_class, origin_line)
+            self._append_flow(
+                JavascriptFlowFact(
+                    source_class,
+                    "filesystem_write",
+                    (),
+                    line,
+                    source_line=origin_line,
+                    dataflow_trace=self._make_trace(
+                        source_class, origin_line, (), "filesystem_write", f"fs.{method}", line
+                    ),
+                )
+            )
+
+    @staticmethod
+    def _origin_line(value: _Value, source_class: FlowSourceClass, fallback: int) -> int:
+        lines = [origin.line for origin in value.origins if origin.source_class == source_class]
+        return min(lines) if lines else fallback
+
+    def _ensure_source_fact(self, source_class: SourceClass, line: int) -> None:
+        self._append_fact(self.sources, JavascriptSourceFact(source_class, line))
+
+    @staticmethod
+    def _make_trace(
+        source_class: FlowSourceClass,
+        source_line: int,
+        transforms: tuple[Literal["decode"], ...],
+        sink_class: Literal["network", "code_execution", "filesystem_write"],
+        api_class: str,
+        sink_line: int,
+    ) -> tuple[dict[str, object], ...]:
+        hops: list[dict[str, object]] = [
+            {"stage": "source", "line": source_line, "detail": source_class},
+        ]
+        for transform in transforms:
+            hops.append({"stage": "transform", "line": source_line, "detail": transform})
+        hops.append({"stage": "sink", "line": sink_line, "command": api_class, "detail": sink_class})
+        return tuple(hops)
 
     def _member(self, value: _Value, name: str, line: int) -> _Value:
         exact = value.property(name)
@@ -1186,7 +1489,13 @@ class _JavascriptDataflowExtractor:
         identities: set[str] = set()
         for identity in value.identities:
             if identity == "process" and name == "env":
-                identities.add("process_env")
+                # Wholesale ``process.env`` carries environment/sensitive origins
+                # so ``JSON.stringify(process.env) -> fetch()`` is tracked; accessing
+                # a specific member below overrides this with exact member sensitivity.
+                return _Value(
+                    origins=(_Origin("environment_reference", line), _Origin("sensitive_environment", line)),
+                    identities=frozenset({"process_env"}),
+                )
             elif identity == "process_env":
                 origins: list[_Origin] = [_Origin("environment_reference", line)]
                 self._append_fact(self.sources, JavascriptSourceFact("environment_reference", line))
@@ -1212,6 +1521,14 @@ class _JavascriptDataflowExtractor:
                 identities.add("builtin_buffer")
             elif identity == "child_process_namespace" and name in _CHILD_PROCESS_METHODS:
                 identities.add(f"child_process:{name}")
+            elif identity == "vm_namespace" and name in _VM_EXEC_METHODS:
+                identities.add(f"vm:{name}")
+            elif identity == "bun_namespace" and name in _BUN_EXEC_METHODS:
+                identities.add(f"bun:{name}")
+            elif identity == "deno_namespace" and name == "Command":
+                identities.add("deno:Command")
+            elif identity == "os_namespace" and name == "homedir":
+                identities.add("os:homedir")
             elif identity in {"fs_namespace", "fs_promises_namespace"} and name in _FS_READ_METHODS:
                 prefix = "fs_promises" if identity == "fs_promises_namespace" else "fs"
                 identities.add(f"{prefix}:read")
@@ -1230,7 +1547,7 @@ class _JavascriptDataflowExtractor:
             elif identity == "json_namespace" and name == "stringify":
                 identities.add("json_stringify")
             elif identity == "path_namespace" and name in {"join", "resolve"}:
-                identities.add("value_preserving")
+                identities.add("path_join")
             elif identity == "network_response" and name in _RESPONSE_METHODS:
                 identities.add("network_response_reader")
             elif identity == "network_response" and name in {"body", "data"}:
@@ -1250,6 +1567,8 @@ class _JavascriptDataflowExtractor:
             current = item.parent
         builtins = {
             "Buffer": "builtin_buffer",
+            "Bun": "bun_namespace",
+            "Deno": "deno_namespace",
             "Function": "builtin_function",
             "JSON": "json_namespace",
             "String": "value_preserving",
@@ -1271,12 +1590,16 @@ class _JavascriptDataflowExtractor:
     def _module_value(self, module: str) -> _Value:
         if module in _CHILD_PROCESS_MODULES:
             return _Value(identities=frozenset({"child_process_namespace"}))
+        if module in _VM_MODULES:
+            return _Value(identities=frozenset({"vm_namespace"}))
+        if module in _OS_MODULES:
+            return _Value(identities=frozenset({"os_namespace"}))
         if module in _FS_MODULES:
             return _Value(identities=frozenset({"fs_namespace"}))
         if module in _FS_PROMISE_MODULES:
             return _Value(identities=frozenset({"fs_promises_namespace"}))
         if module == "axios":
-            return _Value(identities=frozenset({"axios_namespace"}))
+            return _Value(identities=frozenset({"axios_namespace", "network:axios.request"}))
         if module in _FETCH_MODULES:
             return _Value(identities=frozenset({"network:fetch"}))
         if module == "undici":

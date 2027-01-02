@@ -212,6 +212,30 @@ class AlignmentOrchestrator:
             self.stats["skipped_error"] += 1
             return None
 
+    async def check_alignment_batch(
+        self,
+        func_contexts: list[SkillFunctionContext],
+        skill_description: str | None = None,
+    ) -> list[tuple[dict[str, Any], SkillFunctionContext]]:
+        """Check alignment for multiple functions inside a single event loop.
+
+        Args:
+            func_contexts: Function contexts extracted from one or more scripts
+            skill_description: Overall skill description from SKILL.md
+
+        Returns:
+            List of (analysis_dict, func_context) tuples for detected mismatches
+        """
+        mismatches: list[tuple[dict[str, Any], SkillFunctionContext]] = []
+        for func_context in func_contexts:
+            try:
+                result = await self.check_alignment(func_context, skill_description=skill_description)
+                if result is not None:
+                    mismatches.append(result)
+            except Exception as e:
+                self.logger.warning("Alignment check failed for %s: %s", func_context.name, e)
+        return mismatches
+
     def get_statistics(self) -> dict[str, int]:
         """Get analysis statistics.
 

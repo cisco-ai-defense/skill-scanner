@@ -51,21 +51,76 @@ from ..static_analysis.bash_taint_tracker import BashTaintType, analyze_bash_scr
 from ..static_analysis.javascript_dataflow import analyze_javascript_dataflow
 from ..static_analysis.url_classifier import classify_url, extract_urls
 from .base import BaseAnalyzer
-from .pipeline_analyzer import url_matches_known_installer
+from .pipeline_analyzer import CASE_PATTERN, url_matches_known_installer
 
 _SCRIPT_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
 _CONFIG_SUFFIXES = frozenset({".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf"})
 _MAX_CONFIG_URL_FACTS = 512
 
-_SECRET_NAME_PARTS = (
-    "api_key",
-    "apikey",
-    "auth",
-    "credential",
-    "password",
-    "private_key",
-    "secret",
-    "token",
+_SENSITIVE_NAME_TOKENS = frozenset(
+    {
+        "apikey",
+        "auth",
+        "authorization",
+        "credential",
+        "credentials",
+        "passwd",
+        "password",
+        "passwords",
+        "privatekey",
+        "secret",
+        "secrets",
+        "token",
+    }
+)
+_SENSITIVE_NAME_PAIRS = frozenset(
+    {
+        ("api", "key"),
+        ("access", "key"),
+        ("private", "key"),
+        ("secret", "key"),
+        ("signing", "key"),
+        ("encryption", "key"),
+        ("master", "key"),
+        ("client", "secret"),
+    }
+)
+_NON_SENSITIVE_TOKEN_MODIFIERS = frozenset(
+    {
+        "budget",
+        "chunk",
+        "completion",
+        "context",
+        "cost",
+        "count",
+        "input",
+        "limit",
+        "max",
+        "min",
+        "num",
+        "output",
+        "prompt",
+        "rate",
+        "total",
+        "usage",
+        "window",
+    }
+)
+_SENSITIVE_TOKEN_QUALIFIERS = frozenset(
+    {
+        "access",
+        "api",
+        "auth",
+        "bearer",
+        "csrf",
+        "id",
+        "jwt",
+        "oauth",
+        "refresh",
+        "secret",
+        "session",
+        "xsrf",
+    }
 )
 _SENSITIVE_PATH_PARTS = (
     "/etc/passwd",
@@ -99,6 +154,12 @@ _NETWORK_CALLS = frozenset(
         "aiohttp.ClientSession.put",
         "http.client.HTTPConnection.request",
         "http.client.HTTPSConnection.request",
+        "http.client.HTTPConnection.putrequest",
+        "http.client.HTTPSConnection.putrequest",
+        "smtplib.SMTP.sendmail",
+        "smtplib.SMTP.send_message",
+        "smtplib.SMTP_SSL.sendmail",
+        "smtplib.SMTP_SSL.send_message",
         "httpx.delete",
         "httpx.get",
         "httpx.head",
@@ -122,20 +183,48 @@ _NETWORK_CALLS = frozenset(
 _NETWORK_CLIENT_TYPES = frozenset(
     {
         "aiohttp.ClientSession",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
         "httpx.AsyncClient",
         "httpx.Client",
         "requests.Session",
+        "smtplib.SMTP",
+        "smtplib.SMTP_SSL",
         "socket.socket",
         "urllib3.PoolManager",
     }
 )
-_OUTBOUND_METHODS = frozenset({"delete", "patch", "post", "put", "send", "sendall", "sendto", "upload"})
+_OUTBOUND_METHODS = frozenset(
+    {
+        "delete",
+        "patch",
+        "post",
+        "put",
+        "putrequest",
+        "send",
+        "send_message",
+        "sendall",
+        "sendmail",
+        "sendto",
+        "upload",
+    }
+)
 _EXECUTION_CALLS = frozenset(
     {
+        "__import__",
+        "_pickle.loads",
+        "builtins.__import__",
+        "builtins.compile",
+        "builtins.eval",
+        "builtins.exec",
+        "compile",
         "eval",
         "exec",
+        "importlib.import_module",
         "os.popen",
         "os.system",
+        "pickle.load",
+        "pickle.loads",
         "runpy.run_module",
         "runpy.run_path",
         "subprocess.Popen",
@@ -145,6 +234,19 @@ _EXECUTION_CALLS = frozenset(
         "subprocess.run",
     }
 )
+_SAFE_YAML_LOADERS = frozenset(
+    {
+        "BaseLoader",
+        "CBaseLoader",
+        "CSafeLoader",
+        "SafeLoader",
+        "yaml.BaseLoader",
+        "yaml.CBaseLoader",
+        "yaml.CSafeLoader",
+        "yaml.SafeLoader",
+    }
+)
+_MAX_AST_EXPR_DEPTH = 100
 _OBFUSCATION_CALLS = {
     "base64.b64decode": "base64_decode",
     "base64.urlsafe_b64decode": "base64_decode",
@@ -456,6 +558,8 @@ class _Flow:
     line: int
     cross_file: bool = False
     via_paths: tuple[str, ...] = ()
+    source_line: int | None = field(default=None, compare=False, hash=False)
+    trace: tuple[dict[str, Any], ...] = field(default=(), compare=False, hash=False)
 
     def fact(self) -> dict[str, Any]:
         return {
@@ -545,6 +649,23 @@ def _shell_executable(token: str) -> str:
     if token == ".":
         return "source"
     return Path(token.strip("{}")).name.lower()
+
+
+_PRINTED_HEREDOC = re.compile(
+    r"^([ \t]*cat[ \t]*(?:>&2[ \t]*)?<<-?[ \t]*(['\"]?)(\w+)\2[ \t]*(?:>&2)?[ \t]*)\n(.*?)^(?=[ \t]*\3[ \t]*$)",
+    re.M | re.S,
+)
+
+
+def _without_printed_heredocs(content: str) -> str:
+    """Blank text that a bare ``cat <<EOF`` only prints, keeping line numbers."""
+
+    def blank(m: re.Match[str]) -> str:
+        if not m[2] and ("$(" in m[4] or "`" in m[4]):
+            return m[0]
+        return m[1] + "\n" * (m[4].count("\n") + 1)
+
+    return _PRINTED_HEREDOC.sub(blank, content)
 
 
 def _shell_commands(line: str) -> list[_ShellCommand]:
@@ -939,12 +1060,18 @@ def _literal_fragments(node: ast.AST) -> list[str]:
     return [item.value for item in ast.walk(node) if isinstance(item, ast.Constant) and isinstance(item.value, str)]
 
 
-def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> str | None:
-    """Join the literal segments of a ``pathlib`` chain that uses ``/``; None for any other node."""
+def _joined_path(
+    node: ast.AST,
+    canonical_name: Callable[[str], str],
+    lookup_string: Callable[[str], str | None] | None = None,
+) -> str | None:
+    """Join literal/resolved segments of ``pathlib`` or ``os.path`` path expressions; None for other nodes."""
     divided = False
     segments: list[str] = []
     pending: list[ast.AST] = [node]
-    while pending:
+    steps = 0
+    while pending and steps < 256:
+        steps += 1
         part = pending.pop()
         call = part if isinstance(part, ast.Call) else None
         func = call.func if call else None
@@ -960,14 +1087,36 @@ def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> str | N
                 for item in part.values
             ]
             segments.append("".join(text))
+        elif isinstance(part, ast.Name) and lookup_string is not None:
+            resolved = lookup_string(part.id)
+            if resolved is not None:
+                if resolved.startswith("/"):
+                    segments.clear()
+                segments.append(resolved)
+            else:
+                segments.append(_UNKNOWN_PATH_PART)
         elif isinstance(part, ast.BinOp) and isinstance(part.op, ast.Div):
             divided = True
             pending.extend((part.right, part.left))
+        elif call and canonical_name(_dotted_name(call.func)) in {
+            "os.path.join",
+            "os.path.expanduser",
+            "str",
+            "os.fspath",
+        }:
+            divided = True
+            pending.extend(reversed(call.args))
+        elif call and isinstance(func, ast.Attribute) and func.attr == "home":
+            divided = True
+            segments.append("~")
         elif call and isinstance(func, ast.Attribute) and func.attr in _PATH_WRAPPERS:
+            divided = True
             pending.append(func.value)
         elif call and isinstance(func, ast.Attribute) and func.attr == "joinpath":
+            divided = True
             pending.extend((*reversed(call.args), func.value))
         elif call and canonical_name(_dotted_name(call.func)).rsplit(".", 1)[-1] in _PATH_CLASSES:
+            divided = True
             pending.extend(reversed(call.args))
         else:
             segments.append(_UNKNOWN_PATH_PART)
@@ -992,9 +1141,25 @@ def _is_literal_expr(node: ast.AST) -> bool:
     return False
 
 
+def _name_tokens(value: str) -> tuple[str, ...]:
+    """Split an identifier into lowercase alphanumeric tokens on underscores, hyphens, and camelCase."""
+    expanded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
+    expanded = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", expanded)
+    return tuple(re.findall(r"[a-z0-9]+", expanded.lower()))[:32]
+
+
 def _is_sensitive_name(value: str) -> bool:
-    lowered = value.lower().replace("-", "_")
-    return any(part in lowered for part in _SECRET_NAME_PARTS)
+    tokens = _name_tokens(value)
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    matched_tokens = token_set & _SENSITIVE_NAME_TOKENS
+    if matched_tokens == {"token"}:
+        if token_set & _NON_SENSITIVE_TOKEN_MODIFIERS and not (token_set & _SENSITIVE_TOKEN_QUALIFIERS):
+            return False
+    if matched_tokens:
+        return True
+    return any(pair in _SENSITIVE_NAME_PAIRS for pair in zip(tokens, tokens[1:], strict=False))
 
 
 def _is_sensitive_path(value: str) -> bool:
@@ -1303,6 +1468,28 @@ class _BoundedNetworkFileWriteTracker:
         for node in ast.walk(expression):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
+            if node.func.attr == "write_bytes" and len(node.args) == 1 and not node.keywords:
+                if not self._is_dynamic_path_receiver(node.func.value, state):
+                    continue
+                taints = self._expression_taints(node.args[0], state)
+                if not any(
+                    taint.source_api == "requests.get"
+                    and taint.selector == "content"
+                    and taint.hops <= _NETWORK_WRITE_MAX_HOPS
+                    for taint in taints
+                ):
+                    continue
+                self.flows.append(
+                    _Flow(
+                        source_class="network",
+                        sink_class="filesystem_write",
+                        transforms=(),
+                        source_path=self.signals.path,
+                        sink_path=self.signals.path,
+                        line=node.lineno,
+                    )
+                )
+                continue
             if (
                 node.func.attr != "write"
                 or not isinstance(node.func.value, ast.Name)
@@ -1331,6 +1518,24 @@ class _BoundedNetworkFileWriteTracker:
                     line=node.lineno,
                 )
             )
+
+    def _is_dynamic_path_receiver(self, receiver: ast.expr, state: _NetworkWriteState) -> bool:
+        """Return whether ``receiver`` is a ``Path`` expression targeting a non-literal destination."""
+        if isinstance(receiver, ast.Call):
+            callee = self._canonical_name(_dotted_name(receiver.func), state)
+            if callee.rsplit(".", 1)[-1] in _PATH_CLASSES:
+                return not receiver.args or any(self._literal_string(arg, state) is None for arg in receiver.args)
+            if isinstance(receiver.func, ast.Attribute) and receiver.func.attr in (_PATH_WRAPPERS | {"joinpath"}):
+                return self._is_dynamic_path_receiver(receiver.func.value, state) or any(
+                    self._literal_string(arg, state) is None for arg in receiver.args
+                )
+        if isinstance(receiver, ast.Name):
+            handle = state.handles.get(receiver.id)
+            if handle is not None:
+                return handle.dynamic_path and handle.writable and handle.binary
+        if isinstance(receiver, ast.BinOp) and isinstance(receiver.op, ast.Div):
+            return self._literal_string(receiver.left, state) is None or self._literal_string(receiver.right, state) is None
+        return False
 
     def _expression_taints(
         self,
@@ -1372,6 +1577,9 @@ class _BoundedNetworkFileWriteTracker:
         if not isinstance(node, ast.Call):
             return None
         callee = self._canonical_name(_dotted_name(node.func), state)
+        if callee.rsplit(".", 1)[-1] in _PATH_CLASSES:
+            dynamic = not node.args or any(self._literal_string(arg, state) is None for arg in node.args)
+            return _OpenHandle(dynamic_path=dynamic, writable=True, binary=True)
         if callee not in {"open", "builtins.open"}:
             return None
         keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg is not None}
@@ -1518,6 +1726,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._object_types: list[dict[str, str]] = [{}]
         self._file_handles: list[dict[str, str]] = [{}]
         self._string_values: list[dict[str, str]] = [{}]
+        self._callable_aliases: list[dict[str, str]] = [{}]
+        self._partial_bindings: list[dict[str, tuple[set[str], tuple[str, ...]]]] = [{}]
         self._artifact_taints: dict[str, set[str]] = {}
         self._module_references: dict[str, tuple[str, str | None]] = {}
         self._name_aliases: dict[str, str] = {}
@@ -1525,6 +1735,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._local_classes: set[str] = set()
         self._classes: list[str] = []
         self._scopes: list[str] = [""]
+        self._expr_depth = 0
 
     @property
     def env(self) -> dict[str, set[str]]:
@@ -1561,8 +1772,64 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 return string_values[name]
         return None
 
-    def extract(self, tree: ast.AST) -> None:
+    def _lookup_callable_alias(self, name: str) -> str | None:
+        for aliases in reversed(self._callable_aliases):
+            if name in aliases:
+                return aliases[name]
+        return None
+
+    def _lookup_partial_binding(self, name: str) -> tuple[set[str], tuple[str, ...]] | None:
+        for bindings in reversed(self._partial_bindings):
+            if name in bindings:
+                return bindings[name]
+        return None
+
+    def extract(self, tree: ast.AST, *, _summary_only: bool = False) -> None:
         self._collect_references(tree)
+        if not _summary_only:
+            # Pass 1: collect local function return taints, sink parameters,
+            # and module-level callable aliases so callers defined above their
+            # helpers still see complete local summaries.
+            scratch_signals = _FileSignals(
+                path=self.signals.path,
+                file_type=self.signals.file_type,
+                line_offset=self.signals.line_offset,
+                context_kind=self.signals.context_kind,
+                evidence_kind=self.signals.evidence_kind,
+                role_kind=self.signals.role_kind,
+            )
+            summary_extractor = _PythonSignalExtractor(
+                scratch_signals,
+                self.known_paths,
+                set(self.declared_provider_labels),
+                set(self.declared_domains),
+            )
+            summary_extractor.extract(tree, _summary_only=True)
+            for func_name, taints in summary_extractor._function_taints.items():
+                self._function_taints.setdefault(func_name, set()).update(taints)
+            for func_name, params in scratch_signals.function_parameters.items():
+                self.signals.function_parameters.setdefault(func_name, params)
+            for func_name, sink_map in scratch_signals.sink_parameters.items():
+                target_sink_map = self.signals.sink_parameters.setdefault(func_name, {})
+                for sink_class, param_lines in sink_map.items():
+                    target_params = target_sink_map.setdefault(sink_class, {})
+                    for param, line in param_lines.items():
+                        target_params.setdefault(param, line)
+            for func_name, sink_lines_map in scratch_signals.sink_parameter_lines.items():
+                target_lines_map = self.signals.sink_parameter_lines.setdefault(func_name, {})
+                for sink_class, param_list_map in sink_lines_map.items():
+                    target_param_list = target_lines_map.setdefault(sink_class, {})
+                    for param, lines in param_list_map.items():
+                        existing = target_param_list.setdefault(param, [])
+                        for line in lines:
+                            if line not in existing:
+                                existing.append(line)
+            for alias_name, target in summary_extractor._callable_aliases[0].items():
+                self._callable_aliases[0].setdefault(alias_name, target)
+            for partial_name, binding in summary_extractor._partial_bindings[0].items():
+                self._partial_bindings[0].setdefault(partial_name, binding)
+            for str_name, str_val in summary_extractor._string_values[0].items():
+                self._string_values[0].setdefault(str_name, str_val)
         self.visit(tree)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -1580,6 +1847,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._object_types.append({})
         self._file_handles.append({})
         self._string_values.append({})
+        self._callable_aliases.append({})
+        self._partial_bindings.append({})
         self._scopes.append(scope)
         for default in (*node.args.defaults, *node.args.kw_defaults):
             if default is not None:
@@ -1587,6 +1856,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         for statement in node.body:
             self.visit(statement)
         self._scopes.pop()
+        self._partial_bindings.pop()
+        self._callable_aliases.pop()
         self._file_handles.pop()
         self._string_values.pop()
         self._object_types.pop()
@@ -1600,6 +1871,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._object_types.append({})
         self._file_handles.append({})
         self._string_values.append({})
+        self._callable_aliases.append({})
+        self._partial_bindings.append({})
         self._scopes.append(scope)
         for default in (*node.args.defaults, *node.args.kw_defaults):
             if default is not None:
@@ -1607,6 +1880,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         for statement in node.body:
             self.visit(statement)
         self._scopes.pop()
+        self._partial_bindings.pop()
+        self._callable_aliases.pop()
         self._file_handles.pop()
         self._string_values.pop()
         self._object_types.pop()
@@ -1625,11 +1900,58 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             names.append(arguments.kwarg.arg)
         return tuple(names)
 
+    def _callable_alias_and_partial(
+        self,
+        node: ast.AST | None,
+    ) -> tuple[str | None, tuple[set[str], tuple[str, ...]] | None]:
+        """Resolve variable-aliased callables (``send = requests.post``) and ``functools.partial``."""
+        if node is None:
+            return None, None
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            dotted = _dotted_name(node)
+            if not dotted:
+                return None, None
+            canonical = self._canonical_name(dotted)
+            if (
+                self._is_network_call(canonical)
+                or canonical in _EXECUTION_CALLS
+                or canonical in _OBFUSCATION_CALLS
+                or canonical == "yaml.load"
+            ):
+                return canonical, None
+            return None, None
+        if isinstance(node, ast.Call):
+            callee = self._canonical_name(_dotted_name(node.func))
+            if callee == "functools.partial" and node.args:
+                target_canonical, nested_partial = self._callable_alias_and_partial(node.args[0])
+                if target_canonical is None:
+                    raw_target = _dotted_name(node.args[0])
+                    if raw_target:
+                        target_canonical = self._canonical_name(raw_target)
+                if not target_canonical:
+                    return None, None
+                bound_taints: set[str] = set(nested_partial[0]) if nested_partial is not None else set()
+                bound_fragments: list[str] = list(nested_partial[1]) if nested_partial is not None else []
+                for arg in node.args[1:]:
+                    bound_taints.update(self._expr_taints(arg))
+                    bound_fragments.extend(self._resolved_literal_fragments(arg))
+                for kw in node.keywords:
+                    kw_taints = self._expr_taints(kw.value)
+                    if kw.arg is not None and kw.arg.lower() in {"auth", "authentication"}:
+                        kw_taints = self._as_authentication_taints(kw_taints)
+                    bound_taints.update(kw_taints)
+                    bound_fragments.extend(self._resolved_literal_fragments(kw.value))
+                return target_canonical, (bound_taints, tuple(dict.fromkeys(bound_fragments)))
+        return None, None
+
     def visit_Assign(self, node: ast.Assign) -> None:
         taints = self._expr_taints(node.value)
         object_type = self._constructed_object_type(node.value)
         file_path = self._opened_file_path(node.value)
-        string_value = self._resolved_string(node.value)
+        string_value = self._resolved_string(node.value) or _joined_path(
+            node.value, self._canonical_name, self._lookup_string
+        )
+        callable_alias, partial_binding = self._callable_alias_and_partial(node.value)
         for target in node.targets:
             self._assign_target_taints(target, taints)
             for name in _target_names(target):
@@ -1639,6 +1961,15 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     self._file_handles[-1][name] = file_path
                 if string_value is not None:
                     self._string_values[-1][self._qualified_assignment_name(name)] = string_value
+                if callable_alias is not None:
+                    self._callable_aliases[-1][name] = callable_alias
+                    if partial_binding is not None:
+                        self._partial_bindings[-1][name] = partial_binding
+                    else:
+                        self._partial_bindings[-1].pop(name, None)
+                else:
+                    self._callable_aliases[-1].pop(name, None)
+                    self._partial_bindings[-1].pop(name, None)
                 if self._scopes[-1] == "":
                     self._record_symbol_taints(name, taints)
 
@@ -1646,7 +1977,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         taints = self._expr_taints(node.value) if node.value is not None else set()
         object_type = self._constructed_object_type(node.value)
         file_path = self._opened_file_path(node.value)
-        string_value = self._resolved_string(node.value)
+        string_value = (
+            self._resolved_string(node.value) or _joined_path(node.value, self._canonical_name, self._lookup_string)
+            if node.value is not None
+            else None
+        )
+        callable_alias, partial_binding = self._callable_alias_and_partial(node.value)
         self._assign_target_taints(node.target, taints)
         for name in _target_names(node.target):
             if object_type is not None:
@@ -1655,6 +1991,15 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self._file_handles[-1][name] = file_path
             if string_value is not None:
                 self._string_values[-1][self._qualified_assignment_name(name)] = string_value
+            if callable_alias is not None:
+                self._callable_aliases[-1][name] = callable_alias
+                if partial_binding is not None:
+                    self._partial_bindings[-1][name] = partial_binding
+                else:
+                    self._partial_bindings[-1].pop(name, None)
+            elif node.value is not None:
+                self._callable_aliases[-1].pop(name, None)
+                self._partial_bindings[-1].pop(name, None)
             if self._scopes[-1] == "":
                 self._record_symbol_taints(name, taints)
 
@@ -1704,8 +2049,49 @@ class _PythonSignalExtractor(ast.NodeVisitor):
 
     def visit_If(self, node: ast.If) -> None:
         self._expr_taints(node.test)
-        for statement in (*node.body, *node.orelse):
+        saved_env = {key: set(value) for key, value in self.env.items()}
+        saved_objects = dict(self.object_types)
+        saved_handles = dict(self._file_handles[-1])
+        saved_strings = dict(self._string_values[-1])
+        saved_aliases = dict(self._callable_aliases[-1])
+        saved_partials = dict(self._partial_bindings[-1])
+
+        for statement in node.body:
             self.visit(statement)
+        body_env = {key: set(value) for key, value in self.env.items()}
+        body_objects = dict(self.object_types)
+        body_handles = dict(self._file_handles[-1])
+        body_strings = dict(self._string_values[-1])
+        body_aliases = dict(self._callable_aliases[-1])
+        body_partials = dict(self._partial_bindings[-1])
+
+        self._environments[-1] = {key: set(value) for key, value in saved_env.items()}
+        self._object_types[-1] = dict(saved_objects)
+        self._file_handles[-1] = dict(saved_handles)
+        self._string_values[-1] = dict(saved_strings)
+        self._callable_aliases[-1] = dict(saved_aliases)
+        self._partial_bindings[-1] = dict(saved_partials)
+
+        for statement in node.orelse:
+            self.visit(statement)
+        else_env = self.env
+
+        # Join branch environments: taint survives if either branch can carry it.
+        merged_env: dict[str, set[str]] = {}
+        for name in set(body_env) | set(else_env):
+            merged_env[name] = set(body_env.get(name, set())) | set(else_env.get(name, set()))
+        self._environments[-1] = merged_env
+
+        for name, value in body_objects.items():
+            self.object_types.setdefault(name, value)
+        for name, value in body_handles.items():
+            self._file_handles[-1].setdefault(name, value)
+        for name, value in body_strings.items():
+            self._string_values[-1].setdefault(name, value)
+        for name, value in body_aliases.items():
+            self._callable_aliases[-1].setdefault(name, value)
+        for name, binding in body_partials.items():
+            self._partial_bindings[-1].setdefault(name, binding)
 
     def visit_While(self, node: ast.While) -> None:
         self._expr_taints(node.test)
@@ -1762,8 +2148,43 @@ class _PythonSignalExtractor(ast.NodeVisitor):
     def _expr_taints(self, node: ast.AST | None) -> set[str]:
         if node is None:
             return set()
+        if self._expr_depth >= _MAX_AST_EXPR_DEPTH:
+            return set()
+        self._expr_depth += 1
+        try:
+            return self._expr_taints_inner(node)
+        finally:
+            self._expr_depth -= 1
+
+    def _expr_taints_inner(self, node: ast.AST) -> set[str]:
         if isinstance(node, ast.Name):
             return self._lookup_taints(node.id) | self._value_reference_taints(node.id)
+        if isinstance(node, ast.IfExp):
+            # Evaluate condition for side effects only; ternary condition taint
+            # must not leak into the selected branch value.
+            self._expr_taints(node.test)
+            return self._expr_taints(node.body) | self._expr_taints(node.orelse)
+        if isinstance(node, ast.Compare):
+            # Comparisons produce a boolean, never the compared secret value.
+            self._expr_taints(node.left)
+            for comparator in node.comparators:
+                self._expr_taints(comparator)
+            return set()
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            self._expr_taints(node.operand)
+            return set()
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                # ``cond and value`` yields ``value`` when truthy; leading operands
+                # act as guards and should not leak condition taint.
+                for guard in node.values[:-1]:
+                    self._expr_taints(guard)
+                return self._expr_taints(node.values[-1]) if node.values else set()
+            # ``a or b`` returns one of its operands (e.g. ``os.getenv("A") or os.getenv("B")``).
+            or_taints: set[str] = set()
+            for item in node.values:
+                or_taints.update(self._expr_taints(item))
+            return or_taints
         if isinstance(node, ast.Subscript):
             taints = self._expr_taints(node.value) | self._expr_taints(node.slice)
             dotted_value = self._canonical_name(_dotted_name(node.value))
@@ -1834,20 +2255,27 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 receiver_taints = _append_reference_selector(receiver_taints, str(selector))
         positional_taints = [self._expr_taints(argument) for argument in node.args]
         keyword_taints: dict[str, set[str]] = {}
+        unpacked_kwarg_taints: set[str] = set()
         for keyword in node.keywords:
             if keyword.arg is None:
+                unpacked_kwarg_taints.update(self._expr_taints(keyword.value))
                 continue
             taints = self._expr_taints(keyword.value)
             if keyword.arg.lower() in {"auth", "authentication"}:
                 taints = self._as_authentication_taints(taints)
             keyword_taints[keyword.arg] = taints
-        argument_taints: set[str] = set(receiver_taints) | call_references
+        argument_taints: set[str] = set(receiver_taints) | call_references | unpacked_kwarg_taints
         for taints in positional_taints:
             argument_taints.update(taints)
         for taints in keyword_taints.values():
             argument_taints.update(taints)
+        partial_binding = self._lookup_partial_binding(raw_callee)
+        partial_fragments: tuple[str, ...] = ()
+        if partial_binding is not None:
+            argument_taints.update(partial_binding[0])
+            partial_fragments = partial_binding[1]
         self._record_call_events(node, call_references, positional_taints, keyword_taints)
-        self._record_local_sink_flows(callee, positional_taints, keyword_taints)
+        self._record_local_sink_flows(callee, positional_taints, keyword_taints, unpacked_kwarg_taints)
 
         write_path = self._write_target_path(node)
         if write_path is not None and argument_taints:
@@ -1880,7 +2308,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 credential_use = "payload"
             provisional_urls = tuple(
                 _url_fact(url, self.signals.path, method=method)
-                for fragment in self._resolved_literal_fragments(node)
+                for fragment in (*self._resolved_literal_fragments(node), *partial_fragments)
                 for url in extract_urls(fragment)
             )
             target_node = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
@@ -1893,14 +2321,15 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if target_node is None:
                 target_idx = 1 if callee.endswith(".request") else 0
                 target_node = node.args[target_idx] if len(node.args) > target_idx else None
-            target_urls = (
-                tuple(
-                    _url_fact(url, self.signals.path, method=method)
-                    for fragment in self._resolved_literal_fragments(target_node)
-                    for url in extract_urls(fragment)
-                )
+            target_url_fragments = (
+                (*self._resolved_literal_fragments(target_node), *partial_fragments)
                 if target_node is not None
-                else ()
+                else partial_fragments
+            )
+            target_urls = tuple(
+                _url_fact(url, self.signals.path, method=method)
+                for fragment in target_url_fragments
+                for url in extract_urls(fragment)
             )
             destination_class = _network_destination_class(
                 target_urls,
@@ -1946,7 +2375,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 )
             return {"network"} | call_references
 
-        if callee in _EXECUTION_CALLS:
+        if callee in _EXECUTION_CALLS or self._is_unsafe_yaml_load(callee, node):
             for value in _literal_fragments(node):
                 argument_taints.update(self._artifact_taints.get(_normalise_path(value), set()))
             dynamic = bool(argument_taints) or any(not _is_literal_expr(arg) for arg in node.args)
@@ -2031,14 +2460,29 @@ class _PythonSignalExtractor(ast.NodeVisitor):
     def _canonical_name(self, value: str) -> str:
         if not value:
             return value
+        direct_alias = self._lookup_callable_alias(value)
+        if direct_alias is not None:
+            return direct_alias
         head, separator, remainder = value.partition(".")
         if head in {"cls", "self"} and self._classes:
             class_name = ".".join(self._classes)
             return f"{class_name}.{remainder}" if separator else class_name
-        replacement = self._lookup_object_type(head) or self._name_aliases.get(head)
+        replacement = self._lookup_object_type(head) or self._lookup_callable_alias(head) or self._name_aliases.get(head)
         if replacement is None:
             return value
         return f"{replacement}.{remainder}" if separator else replacement
+
+    def _is_unsafe_yaml_load(self, callee: str, node: ast.Call) -> bool:
+        """Return True for ``yaml.load(...)`` without an explicit safe ``Loader``."""
+        if callee != "yaml.load":
+            return False
+        loader_node = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+        if loader_node is None and len(node.args) >= 2:
+            loader_node = node.args[1]
+        if loader_node is None:
+            return True
+        loader_name = self._canonical_name(_dotted_name(loader_node))
+        return loader_name not in _SAFE_YAML_LOADERS and loader_name.rsplit(".", 1)[-1] not in _SAFE_YAML_LOADERS
 
     def _constructed_object_type(self, node: ast.AST | None) -> str | None:
         if not isinstance(node, ast.Call):
@@ -2173,6 +2617,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         callee: str,
         positional_taints: list[set[str]],
         keyword_taints: dict[str, set[str]],
+        unpacked_kwarg_taints: set[str] | None = None,
     ) -> None:
         """Bind same-file call arguments to parameters consumed by known sinks."""
         parameters = self.signals.function_parameters.get(callee)
@@ -2181,13 +2626,17 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             return
 
         def argument_taints(parameter: str) -> set[str]:
+            result: set[str] = set(unpacked_kwarg_taints or ())
             if parameter in keyword_taints:
-                return keyword_taints[parameter]
+                result.update(keyword_taints[parameter])
+                return result
             try:
                 index = parameters.index(parameter)
             except ValueError:
-                return set()
-            return positional_taints[index] if index < len(positional_taints) else set()
+                return result
+            if index < len(positional_taints):
+                result.update(positional_taints[index])
+            return result
 
         for parameter, sink_line in sink_parameters.get("network", {}).items():
             sensitive = self._sensitive_taints(argument_taints(parameter))
@@ -2368,17 +2817,22 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         prefix, _, method = callee.rpartition(".")
         if prefix in _NETWORK_CLIENT_TYPES and method in {
             "delete",
+            "endheaders",
             "get",
             "head",
             "options",
             "patch",
             "post",
             "put",
+            "putheader",
+            "putrequest",
             "request",
             "recv",
             "recvfrom",
             "send",
+            "send_message",
             "sendall",
+            "sendmail",
             "sendto",
         }:
             return True
@@ -2412,10 +2866,14 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             )
         elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_bytes", "read_text"}:
             path_expression = node.func.value
-        joined = None if path_expression is None else _joined_path(path_expression, self._canonical_name)
+        joined = (
+            None if path_expression is None else _joined_path(path_expression, self._canonical_name, self._lookup_string)
+        )
         # A "/" receiver has no dotted name, so its callee is the bare method name.
         if callee == "open" or callee.endswith((".read_bytes", ".read_text")) or joined is not None:
             values = _literal_fragments(node) + ([joined] if joined is not None else [])
+            if path_expression is not None:
+                values += self._resolved_literal_fragments(path_expression)
             return any(_is_sensitive_path(value) for value in values)
         return False
 
@@ -2537,13 +2995,14 @@ class CorrelationAnalyzer(BaseAnalyzer):
         if not any(marker in content for marker in _SHELL_FENCE_FLOW_MARKERS):
             return False
 
+        content = _without_printed_heredocs(content)
         network = False
         execution = False
         direct_path_execution = False
         obfuscation = False
         sensitive = False
         for line in content.splitlines():
-            stripped = line.strip()
+            stripped = CASE_PATTERN.sub("", line).strip()
             if not stripped or stripped.startswith("#"):
                 continue
             for command in _shell_commands(stripped):
@@ -2733,9 +3192,18 @@ class CorrelationAnalyzer(BaseAnalyzer):
             tree = ast.parse(content)
         except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
             return
-        _PythonSignalExtractor(signals, known_paths, declared_provider_labels, declared_domains).extract(tree)
-        if signals.context_kind == "code" and all(marker in content for marker in _NETWORK_WRITE_PREFILTER_MARKERS):
-            signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
+        try:
+            _PythonSignalExtractor(signals, known_paths, declared_provider_labels, declared_domains).extract(tree)
+            if (
+                signals.context_kind == "code"
+                and "content" in content
+                and "requests" in content
+                and ("write" in content)
+                and ("open" in content or "write_bytes" in content)
+            ):
+                signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
+        except RecursionError:
+            return
 
     @staticmethod
     def _extract_javascript(
@@ -2814,6 +3282,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 source_path=signals.path,
                 sink_path=signals.path,
                 line=flow.line,
+                source_line=flow.source_line,
+                trace=tuple({**hop, "file": signals.path} for hop in flow.dataflow_trace),
             )
             for flow in result.flows
         )
@@ -2825,6 +3295,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         known_paths: set[str],
         declared_domains: set[str] | None = None,
     ) -> None:
+        content = _without_printed_heredocs(content)
         current = PurePosixPath(signals.path)
         commands_by_line: dict[int, set[str]] = {}
         parsed_commands_by_line: dict[int, list[_ShellCommand]] = {}
@@ -2833,7 +3304,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         literal_variables: dict[str, str] = {}
         downloaded_artifacts: set[str] = set()
         for line_number, line in enumerate(content.splitlines(), 1):
-            stripped = line.strip()
+            stripped = CASE_PATTERN.sub("", line).strip()
             if not stripped or stripped.startswith("#"):
                 continue
             assignment = _SHELL_VAR_ASSIGNMENT.match(stripped)
@@ -3116,9 +3587,31 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     source = "sensitive_environment"
                 else:
                     source = "sensitive_file"
-                signals.flows.append(_Flow(source, "network", (), signals.path, signals.path, flow.sink_line))
+                signals.flows.append(
+                    _Flow(
+                        source,
+                        "network",
+                        (),
+                        signals.path,
+                        signals.path,
+                        flow.sink_line,
+                        source_line=flow.source_line,
+                        trace=tuple(flow.dataflow_trace),
+                    )
+                )
             if flow.sink_command in _SHELL_EXECUTION and BashTaintType.NETWORK_INPUT in taints:
-                signals.flows.append(_Flow("network", "code_execution", (), signals.path, signals.path, flow.sink_line))
+                signals.flows.append(
+                    _Flow(
+                        "network",
+                        "code_execution",
+                        (),
+                        signals.path,
+                        signals.path,
+                        flow.sink_line,
+                        source_line=flow.source_line,
+                        trace=tuple(flow.dataflow_trace),
+                    )
+                )
 
     def _flow_findings(
         self,
@@ -3133,6 +3626,27 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 spec = self._flow_spec(flow)
                 if spec is not None:
                     severity = self._same_file_flow_severity(item, flow)
+                    if (
+                        flow.sink_class == "network"
+                        and not self._has_suspicious_url(item)
+                        and (events := [event for event in item.networks if event.line == flow.line])
+                        and all(
+                            event.credential_use == "authentication"
+                            and event.target_urls
+                            and all(
+                                url.get("scheme") == "https"
+                                and url.get("domain_class") != "suspicious"
+                                and any(
+                                    str(url.get("host", "")).rstrip(".") == d
+                                    or str(url.get("host", "")).rstrip(".").endswith(f".{d}")
+                                    for d in mentioned
+                                )
+                                for url in event.target_urls
+                            )
+                            for event in events
+                        )
+                    ):
+                        severity = Severity.MEDIUM
                     findings.append(self._make_flow_finding(flow, severity, spec, signals, graph))
 
         sources = [item for item in signals.values() if item.source_lines]
@@ -3397,6 +3911,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
             identity_values.append(f"line:{physical_line}")
         description = f"Correlated {flow.source_class} → {flow.sink_class} behavior across {', '.join(files)}."
         semantic = self._semantic_facts(files, signals, graph, flow=flow)
+        dataflow_trace = self._build_flow_trace(flow, signals, reference_path)
         return Finding(
             id=self._finding_id(rule_id, identity_values),
             rule_id=rule_id,
@@ -3408,8 +3923,83 @@ class CorrelationAnalyzer(BaseAnalyzer):
             line_number=physical_line,
             remediation=remediation,
             analyzer=self.get_name(),
-            metadata={"files_involved": files, "semantic_facts": semantic},
+            metadata={
+                "files_involved": files,
+                "dataflow_trace": dataflow_trace,
+                "semantic_facts": semantic,
+            },
         )
+
+    def _build_flow_trace(
+        self,
+        flow: _Flow,
+        signals: dict[str, _FileSignals],
+        reference_path: tuple[str, ...] | None,
+    ) -> list[dict[str, Any]]:
+        """Build structured source -> [propagation/transform] -> sink trace hops."""
+        if flow.trace:
+            sink_signals = signals.get(flow.sink_path)
+            offset = sink_signals.line_offset if sink_signals is not None else 0
+            if offset:
+                return [
+                    {**hop, "line": hop["line"] + offset} if isinstance(hop.get("line"), int) else dict(hop)
+                    for hop in flow.trace
+                ]
+            return [dict(hop) for hop in flow.trace]
+
+        source_signals = signals.get(flow.source_path)
+        sink_signals = signals.get(flow.sink_path)
+        source_line = flow.source_line
+        if source_line is None and source_signals is not None:
+            if flow.source_class in source_signals.source_lines:
+                source_line = source_signals.source_lines[flow.source_class]
+            elif flow.source_class == "network":
+                source_line = next((e.line for e in source_signals.networks if e.downloads), None)
+            elif flow.source_class == "obfuscation" and source_signals.obfuscations:
+                source_line = min(source_signals.obfuscations.values())
+        physical_source_line = self._physical_line(source_signals, source_line)
+        physical_sink_line = self._physical_line(sink_signals, flow.line)
+
+        hops: list[dict[str, Any]] = [
+            {
+                "stage": "source",
+                "file": flow.source_path,
+                "line": physical_source_line or physical_sink_line or 1,
+                "detail": flow.source_class,
+            }
+        ]
+        for transform in flow.transforms:
+            hops.append(
+                {
+                    "stage": "transform",
+                    "file": flow.source_path,
+                    "line": physical_source_line or physical_sink_line or 1,
+                    "detail": transform,
+                }
+            )
+        intermediate_paths = [
+            path
+            for path in (*(flow.via_paths), *(reference_path or ()))
+            if path not in {flow.source_path, flow.sink_path}
+        ]
+        for via in dict.fromkeys(intermediate_paths):
+            hops.append(
+                {
+                    "stage": "propagation",
+                    "file": via,
+                    "line": self._first_line(signals[via]) or 1 if via in signals else 1,
+                    "detail": f"cross-file reference via {via}",
+                }
+            )
+        hops.append(
+            {
+                "stage": "sink",
+                "file": flow.sink_path,
+                "line": physical_sink_line or 1,
+                "detail": flow.sink_class,
+            }
+        )
+        return hops
 
     def _hidden_executable_findings(
         self, signals: dict[str, _FileSignals], graph: dict[str, set[str]]
@@ -3737,17 +4327,43 @@ class CorrelationAnalyzer(BaseAnalyzer):
             for target in sorted(graph.get(source, set()))
             if target in signals
         ]
+        deduped_commands = self._dedupe_dicts(commands)
+        deduped_urls = self._dedupe_dicts(urls)
         result: dict[str, Any] = {
             "evidence_kind": candidate_item.evidence_kind if candidate_item is not None else "correlated_behavior",
             "context_kind": candidate_item.context_kind if candidate_item is not None else "code",
-            "commands": self._dedupe_dicts(commands),
-            "urls": self._dedupe_dicts(urls),
+            "commands": deduped_commands,
+            "urls": deduped_urls,
             "flows": [flow.fact()] if flow else [],
             "reference_edges": self._dedupe_dicts(edges),
             "signals": facts,
         }
         if flow is not None:
             result["candidate_flow"] = flow.fact()
+            sink_commands = [
+                cmd
+                for cmd in deduped_commands
+                if cmd.get("file_path") == flow.sink_path and cmd.get("sink_class") == flow.sink_class
+            ]
+            if not sink_commands:
+                sink_commands = [cmd for cmd in deduped_commands if cmd.get("file_path") == flow.sink_path]
+            if sink_commands:
+                result["candidate_command"] = sink_commands[-1]
+            elif deduped_commands:
+                result["candidate_command"] = deduped_commands[-1]
+
+            preferred_url_path = flow.source_path if flow.sink_class == "code_execution" else flow.sink_path
+            candidate_urls = [url for url in deduped_urls if url.get("file_path") == preferred_url_path]
+            if candidate_urls:
+                result["candidate_url"] = candidate_urls[-1]
+            elif deduped_urls:
+                result["candidate_url"] = deduped_urls[-1]
+        elif deduped_commands:
+            result["candidate_command"] = deduped_commands[-1]
+            if deduped_urls:
+                result["candidate_url"] = deduped_urls[-1]
+        elif deduped_urls:
+            result["candidate_url"] = deduped_urls[-1]
         return result
 
     @staticmethod

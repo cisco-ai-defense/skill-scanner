@@ -34,6 +34,25 @@ MAX_JAVASCRIPT_TOKENS = 16_384
 MAX_JAVASCRIPT_STRING_CHARS = 256
 MAX_JAVASCRIPT_TEMPLATE_DEPTH = 64
 _TEMPLATE_BOUNDARY = "/template/"
+_REGEX_PRECEDING_PUNCTUATION = frozenset({"(", "=", "[", "{", ",", ";", ":", "!", "?", "&", "|", "^", "~"})
+_REGEX_PRECEDING_KEYWORDS = frozenset(
+    {
+        "await",
+        "case",
+        "delete",
+        "do",
+        "else",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +150,16 @@ def tokenize_javascript(
         previous = position - 1
         while previous >= start and source[previous].isspace():
             previous -= 1
-        return previous < start or source[previous] in "([={,;:"
+        if previous < start:
+            return True
+        if source[previous] in _REGEX_PRECEDING_PUNCTUATION:
+            return True
+        if source[previous].isalnum() or source[previous] in {"_", "$"}:
+            word_start = previous
+            while word_start > start and (source[word_start - 1].isalnum() or source[word_start - 1] in {"_", "$"}):
+                word_start -= 1
+            return source[word_start : previous + 1] in _REGEX_PRECEDING_KEYWORDS
+        return False
 
     def template_expression_end(
         start: int,
@@ -320,7 +348,9 @@ def tokenize_javascript(
                 position = following
                 continue
             if character == "/" and (
-                len(tokens) == region_token_start or tokens[-1].value in {"(", "=", "[", "{", ",", ";", ":"}
+                len(tokens) == region_token_start
+                or tokens[-1].value in _REGEX_PRECEDING_PUNCTUATION
+                or (tokens[-1].kind == "identifier" and tokens[-1].value in _REGEX_PRECEDING_KEYWORDS)
             ):
                 # Best-effort regex-literal skipping prevents text such as
                 # /eval\(/ from becoming a call token. Division remains
