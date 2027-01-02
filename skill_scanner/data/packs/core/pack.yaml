@@ -1738,6 +1738,20 @@ rules:
       enabled: true
     description: "Suspicious command or remote execution configured in MCP server manifest"
 
+  GIT_CONFIG_COMMAND_EXECUTION:
+    source: python
+    analyzer: static
+    category: command_injection
+    taxonomy: AISubtech-9.1.1
+    # Maximum severity. Aliases and included files need one more step before
+    # they run and are emitted at MEDIUM.
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Packaged Git settings make Git run a command"
+
   PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT:
     source: python
     analyzer: static

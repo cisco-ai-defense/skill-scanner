@@ -54,6 +54,23 @@ ADVERSARIAL_PAYLOADS: dict[str, str] = {
 }
 
 
+def _search_ms(pattern, payload: str) -> float:
+    """Return the best CPU time of a few attempts.
+
+    A busy machine (CI runs the tests in parallel) can only add time, so one
+    attempt under the limit is enough.  A pattern that backtracks badly is over
+    the limit every time.
+    """
+    best = float("inf")
+    for _ in range(5):
+        started = time.thread_time()
+        pattern.search(payload)
+        best = min(best, (time.thread_time() - started) * 1000.0)
+        if best < MAX_REGEX_MS:
+            break
+    return best
+
+
 def _load_pack_rules(pack_name: str):
     signatures_dir = DATA_DIR / "packs" / pack_name / "signatures"
     assert signatures_dir.is_dir(), f"Missing bundled signatures directory: {signatures_dir}"
@@ -86,9 +103,7 @@ def test_bundled_pack_regexes_complete_under_50ms(pack_name: str) -> None:
         for kind, compiled_list in pattern_groups:
             for idx, pattern in enumerate(compiled_list):
                 for payload_name, payload in ADVERSARIAL_PAYLOADS.items():
-                    started = time.perf_counter()
-                    pattern.search(payload)
-                    elapsed_ms = (time.perf_counter() - started) * 1000.0
+                    elapsed_ms = _search_ms(pattern, payload)
                     if elapsed_ms >= MAX_REGEX_MS:
                         slow_findings.append(
                             f"{pack_name}:{rule.id} {kind}[{idx}] took {elapsed_ms:.2f} ms "
