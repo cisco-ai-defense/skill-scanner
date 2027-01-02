@@ -519,11 +519,192 @@ def _magika_result_to_match(result) -> MagicMatch | None:
 # ---------------------------------------------------------------------------
 
 
+_MARKDOWN_FAST_PATH_MAX_BYTES = 256 * 1024
+_DISALLOWED_CONTROL_BYTE_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_EMBEDDED_POLYGLOT_MAGICS: tuple[bytes, ...] = (
+    b"PK\x03\x04",
+    b"\x7fELF",
+    b"%PDF-",
+    b"!<arch>\n",
+    b"GIF87a",
+    b"GIF89a",
+    b"BZh91AY&SY",
+)
+_MARKDOWN_HEADING_LINE_RE = re.compile(r"^#{1,6}\s+\S")
+_PROSE_LINE_RE = re.compile(
+    r"(?:[^\W\d_]{2,}\s+[^\W\d_]{2,}|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0600-\u06ff]{4,})"
+)
+_UNFENCED_CODE_OR_MARKUP_LINE_RE = re.compile(
+    r"(?:"
+    r"^(?:#!|<\?php\b|<script\b|<svg\b|//|/\*|#include\s+[<\"])|"
+    r"<(?:script|svg)\b|"
+    r"^(?:import|from)\s+[A-Za-z_][\w.]*(?:\s+import\b|\s+as\b|\s*$)|"
+    r"^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(|"
+    r"^class\s+[A-Za-z_]\w*\s*[:({]|"
+    r"^(?:export\s+)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*\s*\(|"
+    r"^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=|"
+    r"^(?:try|except|finally|else)\s*:\s*$|"
+    r"^(?:if|elif|while|with|for)\b[^.\n]{1,120}:\s*$|"
+    r"^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\(|$)|"
+    r"^(?:pass|break|continue|fi|done|esac)\s*$|"
+    r"^(?:return\s+[A-Za-z_(\[{'\"]|raise\s+[A-Z]\w*|yield\s+|del\s+[A-Za-z_]\w*|assert\s+|lambda\b|await\s+)|"
+    # Variable, tuple-unpacking, or subscript assignment: x=1, a, b = 1, 2, API="...", d["k"] = v
+    r"^[A-Za-z_][A-Za-z0-9_.]*(?:\[[^\]\n]{1,80}\])?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*){0,8}\s*(?:\+=|-=|\*=|/=|//=|%=|:=|=)\s*\S|"
+    # Bare function, dunder, or method call at line start: __import__(...), os.system(...), print(...)
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*\(|"
+    # Shell command lines and pipelines
+    r"^(?:set\s+-[euox]|export\s+[A-Za-z_]\w*=|unset\s+[A-Za-z_]|alias\s+[A-Za-z_]|"
+    r"(?:local|declare|readonly|trap)\s+[A-Za-z_]|"
+    r"(?:curl|wget|bash|sh|zsh|dash|python3?|node|perl|ruby|php|powershell|pwsh|"
+    r"chmod|chown|mkdir|cp|mv|cat|echo|printf|grep|awk|sed|find|xargs|tar|unzip|"
+    r"nc|ncat|ssh|scp|pip3?|npm|npx|sudo|eval|exec|source)\s+\S|"
+    r"rm\s+-|"
+    r"\.\s+[/~]|"
+    r"if\s+\[|"
+    r"for\s+[A-Za-z_]\w*\s+in\s+|"
+    r"case\s+\S+\s+in\b)|"
+    # Shell substitution / pipe-to-shell / redirection anywhere unfenced
+    r"\$\([^)\n]{1,200}\)|"
+    r"\|\s*(?:ba|z|da)?sh\b|"
+    r"2>&1|/dev/tcp/|"
+    # Standalone braces or statement-terminating semicolons
+    r"^[{}];?\s*$|"
+    r"[A-Za-z0-9_)'\"\]]\s*;\s*$"
+    r")"
+)
+_NON_MARKDOWN_OPENER_PREFIXES = ("#!", "<", "{", "[")
+_VERIFIED_MARKDOWN_MATCH = MagicMatch(
+    content_type="text/markdown",
+    content_family="text",
+    description="Markdown document",
+    score=0.99,
+    mime_type="text/markdown",
+)
+
+
+def _is_verified_plain_markdown(file_path: Path) -> bool:
+    """Return True only when the entire file is provably plain UTF-8 Markdown.
+
+    Any binary/archive magic (header or embedded polyglot), control/NUL byte,
+    invalid UTF-8, leading HTML/XML/JSON opener, inline ``<svg>``/``<script>``,
+    unfenced code or script line (including Python/shell files with ``# Title``
+    comments on top), or code/YAML-dominated file returns False so Magika still
+    classifies it identically under both Magika 1 and Magika 2.
+    """
+    ext = file_path.suffix.lower()
+    if ext not in _MARKDOWN_EXTENSIONS:
+        return False
+    try:
+        size = file_path.stat().st_size
+        if size <= 0 or size > _MARKDOWN_FAST_PATH_MAX_BYTES:
+            return False
+        raw = file_path.read_bytes()
+    except (OSError, PermissionError):
+        return False
+    if not raw or len(raw) > _MARKDOWN_FAST_PATH_MAX_BYTES:
+        return False
+    if _match_magic_bytes(raw[:300]) is not None:
+        return False
+    if _DISALLOWED_CONTROL_BYTE_RE.search(raw) is not None:
+        return False
+    if any(sig in raw for sig in _EMBEDDED_POLYGLOT_MAGICS):
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+    stripped_start = text.lstrip("\ufeff \t\r\n")
+    if not stripped_start or stripped_start.startswith(_NON_MARKDOWN_OPENER_PREFIXES):
+        return False
+
+    lines = text.splitlines()
+    idx = 0
+    has_frontmatter = False
+    frontmatter_lines = 0
+    if lines and lines[0].strip() == "---":
+        for end_idx in range(1, min(len(lines), 200)):
+            if lines[end_idx].strip() == "---":
+                has_frontmatter = True
+                frontmatter_lines = end_idx + 1
+                idx = end_idx + 1
+                break
+
+    non_empty = 0
+    fenced_lines = 0
+    heading_lines = 0
+    prose_lines = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for raw_line in lines[idx:]:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        non_empty += 1
+        if in_fence:
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char) == "":
+                in_fence = False
+            else:
+                fenced_lines += 1
+            continue
+        if stripped.startswith(("```", "~~~")):
+            ch = stripped[0]
+            flen = len(stripped) - len(stripped.lstrip(ch))
+            if flen >= 3:
+                in_fence = True
+                fence_char = ch
+                fence_len = flen
+                continue
+        if _UNFENCED_CODE_OR_MARKUP_LINE_RE.search(stripped):
+            return False
+        if _MARKDOWN_HEADING_LINE_RE.match(stripped):
+            heading_lines += 1
+            continue
+        if _PROSE_LINE_RE.search(stripped):
+            prose_lines += 1
+
+    if in_fence or non_empty == 0:
+        return False
+    if fenced_lines * 2 >= non_empty:
+        return False
+    # Reject comment-only / heading-dominated files (e.g., Python/shell comments).
+    if heading_lines * 2 >= non_empty:
+        return False
+    # Keep YAML-dominated files on Magika so Magika 1/2 classification stays exact.
+    if has_frontmatter and (prose_lines + heading_lines) < frontmatter_lines and prose_lines < 2:
+        return False
+    return (has_frontmatter and prose_lines >= 1 and (prose_lines >= 2 or heading_lines >= 1)) or (
+        heading_lines >= 1 and prose_lines >= 2
+    )
+
+
+def _detect_magic_via_magika(file_path: Path) -> MagicMatch | None:
+    """Detect file content type via Magika with legacy magic-byte fallback."""
+    magika_match: MagicMatch | None = None
+    try:
+        result = _get_magika().identify_path(file_path)
+        magika_match = _magika_result_to_match(result)
+    except Exception:
+        logger.debug("Magika failed on %s, falling back to legacy", file_path)
+
+    if magika_match is not None and magika_match.score >= _MAGIKA_CONFIDENCE_FLOOR:
+        return magika_match
+
+    legacy = _detect_magic_legacy(file_path)
+    if legacy is not None:
+        return legacy
+
+    return magika_match
+
+
 def detect_magic_batch(file_paths: list[Path]) -> dict[Path, MagicMatch | None]:
     """Detect content types for multiple files in a single batched Magika pass.
 
     Produces identical results to calling :func:`detect_magic` per path while
-    amortizing inference overhead across the batch.
+    amortizing inference overhead across the batch and fast-pathing provably
+    plain UTF-8 Markdown files.
     """
     if not file_paths:
         return {}
@@ -532,20 +713,38 @@ def detect_magic_batch(file_paths: list[Path]) -> dict[Path, MagicMatch | None]:
         return {only: detect_magic(only)}
 
     results: dict[Path, MagicMatch | None] = {}
-    magika_matches: list[MagicMatch | None] | None = None
-    try:
-        raw_results = _get_magika().identify_paths(file_paths)
-        if len(raw_results) == len(file_paths):
-            magika_matches = [_magika_result_to_match(res) for res in raw_results]
-    except Exception:
-        logger.debug("Batched Magika failed for %d files; falling back per-file", len(file_paths))
+    needs_magika: list[Path] = []
+    seen: set[Path] = set()
+    for path in file_paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if _is_verified_plain_markdown(path):
+            results[path] = _VERIFIED_MARKDOWN_MATCH
+        else:
+            needs_magika.append(path)
 
-    if magika_matches is None:
-        for path in file_paths:
-            results[path] = detect_magic(path)
+    if not needs_magika:
+        return results
+    if len(needs_magika) == 1:
+        only = needs_magika[0]
+        results[only] = _detect_magic_via_magika(only)
         return results
 
-    for path, magika_match in zip(file_paths, magika_matches, strict=True):
+    magika_matches: list[MagicMatch | None] | None = None
+    try:
+        raw_results = _get_magika().identify_paths(needs_magika)
+        if len(raw_results) == len(needs_magika):
+            magika_matches = [_magika_result_to_match(res) for res in raw_results]
+    except Exception:
+        logger.debug("Batched Magika failed for %d files; falling back per-file", len(needs_magika))
+
+    if magika_matches is None:
+        for path in needs_magika:
+            results[path] = _detect_magic_via_magika(path)
+        return results
+
+    for path, magika_match in zip(needs_magika, magika_matches, strict=True):
         if magika_match is not None and magika_match.score >= _MAGIKA_CONFIDENCE_FLOOR:
             results[path] = magika_match
             continue
@@ -569,24 +768,10 @@ def detect_magic(file_path: Path) -> MagicMatch | None:
     Returns:
         MagicMatch if a content type was identified, None otherwise
     """
-    magika_match: MagicMatch | None = None
-    try:
-        result = _get_magika().identify_path(file_path)
-        magika_match = _magika_result_to_match(result)
-    except Exception:
-        logger.debug("Magika failed on %s, falling back to legacy", file_path)
+    if _is_verified_plain_markdown(file_path):
+        return _VERIFIED_MARKDOWN_MATCH
 
-    # Confident Magika result — use it directly
-    if magika_match is not None and magika_match.score >= _MAGIKA_CONFIDENCE_FLOOR:
-        return magika_match
-
-    # Try legacy magic bytes (always reliable for strong binary signatures)
-    legacy = _detect_magic_legacy(file_path)
-    if legacy is not None:
-        return legacy
-
-    # Return low-confidence Magika result as last resort
-    return magika_match
+    return _detect_magic_via_magika(file_path)
 
 
 def detect_magic_from_bytes(data: bytes) -> MagicMatch | None:
