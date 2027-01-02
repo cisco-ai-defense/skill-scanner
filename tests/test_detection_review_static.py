@@ -124,6 +124,31 @@ def test_listing_accounts_is_ordinary(scan, command: str) -> None:
     assert "TOOL_ABUSE_SYSTEM_MODIFICATION" not in scan(f"#!/bin/bash\n{command}\n", "run.sh")
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x | sudo tee /tmp/log /etc/sudoers",
+        "echo x | sudo tee --append /etc/sudoers",
+        "echo x | tee -a -- /etc/shadow",
+        "echo x | tee $Z/etc/shadow",
+        'echo x > "${Z}"/etc/sudoers',
+        "rm -f /tmp/x /etc/shadow",
+        "cp /tmp/x /etc/passwd",
+        "dd if=/tmp/x of=/etc/passwd",
+        "sed -i -e 's/a;b/c|d/' /etc/passwd",
+    ],
+)
+def test_system_file_changes_in_documents_are_reported(scan, command: str) -> None:
+    assert scan(f"```bash\n{command}\n```\n").get("YARA_system_manipulation_generic") is Severity.HIGH
+
+
+@pytest.mark.parametrize(
+    "command", ["cp /etc/passwd /tmp/x", "grep root /etc/passwd", "rm /tmp/x; id; cat /etc/passwd"]
+)
+def test_reading_accounts_in_documents_is_ordinary(scan, command: str) -> None:
+    assert "YARA_system_manipulation_generic" not in scan(f"```bash\n{command}\n```\n")
+
+
 _DELETE_RULES = {"YARA_command_injection_generic", "YARA_system_manipulation_generic"}
 
 
