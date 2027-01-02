@@ -64,6 +64,7 @@ def build_core_analyzers(
     custom_yara_rules_path: str | Path | None = None,
     extra_rules_dirs: list[Path] | None = None,
     trusted_pack_dirs: list[Path] | None = None,
+    reuse_bundled_yara: bool = False,
 ) -> list[BaseAnalyzer]:
     """Build core analyzers, respecting ``policy.analyzers`` toggles.
 
@@ -75,6 +76,7 @@ def build_core_analyzers(
         policy: The active scan policy.
         custom_yara_rules_path: Optional path to a directory of custom YARA
             rule files (``.yara``).  Forwarded to :class:`StaticAnalyzer`.
+        reuse_bundled_yara: Reuse the installed YARA generation in a long-lived API worker.
         extra_rules_dirs: Additional signature rule directories from
             community/external packs (e.g. ATR).
         trusted_pack_dirs: Administrator-approved v2 rule pack directories.
@@ -92,6 +94,7 @@ def build_core_analyzers(
                 policy=policy,
                 extra_rules_dirs=extra_rules_dirs,
                 trusted_pack_dirs=trusted_pack_dirs,
+                reuse_bundled_yara=reuse_bundled_yara,
             )
         )
     if policy.analyzers.bytecode:
@@ -110,6 +113,7 @@ def build_analyzers(
     custom_yara_rules_path: str | Path | None = None,
     extra_rules_dirs: list[Path] | None = None,
     trusted_pack_dirs: list[Path] | None = None,
+    reuse_bundled_yara: bool = False,
     use_behavioral: bool = False,
     use_llm: bool = False,
     llm_model: str | None = None,
@@ -143,6 +147,7 @@ def build_analyzers(
     construction logic.
 
     Args:
+        reuse_bundled_yara: Reuse the installed YARA generation in a long-lived API worker.
         extra_rules_dirs: Additional signature rule directories from
             community/external packs (e.g. ATR).
         trusted_pack_dirs: Administrator-approved v2 rule pack directories.
@@ -175,6 +180,7 @@ def build_analyzers(
         custom_yara_rules_path=custom_yara_rules_path,
         extra_rules_dirs=extra_rules_dirs,
         trusted_pack_dirs=trusted_pack_dirs,
+        reuse_bundled_yara=reuse_bundled_yara,
     )
 
     # -- Optional analyzers (flag-driven) -----------------------------------

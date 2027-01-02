@@ -144,6 +144,18 @@ server {
 
 ## Monitoring
 
+### Reuse of packaged rules and policies
+
+Each API worker loads packaged policy presets and compiles bundled YARA rules on
+first use. Later scans reuse these resources. Each scan has its own policy copy,
+file limits, metadata and scanner state. Custom policy files and custom YARA rules
+are read on each scan. Restart workers after changing packaged rules or presets.
+
+To measure first and repeated requests, run `python -m scripts.benchmark_api_latency`
+from a source checkout with the CEL helper installed. It sends six in-process
+requests per fixture and reports the median of the last five. Both fixtures share
+one worker, so only the first starts with empty caches.
+
 ### Health Checks
 
 ```bash

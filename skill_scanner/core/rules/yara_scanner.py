@@ -18,6 +18,7 @@
 YARA rule scanner for detecting malicious patterns in agent skills.
 """
 
+import copy
 import logging
 import re
 from pathlib import Path
@@ -88,6 +89,14 @@ class YaraScanner:
         self.rules: yara_x.Rules | None = None
         self._loaded_namespaces: list[str] = []
         self._load_rules()
+
+    def for_scan(self, *, max_scan_file_size: int) -> "YaraScanner":
+        """Share compiled rules only. Each scan owns its limits, metadata and native scanners."""
+        scanner = copy.copy(self)
+        scanner.max_scan_file_size = max_scan_file_size
+        scanner._loaded_namespaces = self._loaded_namespaces.copy()
+        scanner._metadata_overrides = copy.deepcopy(self._metadata_overrides)
+        return scanner
 
     def _load_rules(self):
         """Load all selected YARA directories into one atomic generation."""

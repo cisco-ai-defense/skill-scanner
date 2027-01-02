@@ -22,6 +22,7 @@ applications.  All parameters and behaviour mirror the standalone server for
 full CLI/API parity.
 """
 
+import copy
 import logging
 import os
 import shutil
@@ -32,6 +33,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 try:
@@ -381,14 +383,20 @@ class BatchScanRequest(_RemoteScanConfig):
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=8)
+def _preset_template(name: str) -> ScanPolicy:
+    """Cache only installed presets. Request overrides always apply to a copy."""
+    return ScanPolicy.from_preset(name)
+
+
 def _resolve_policy(policy_str: str | None, *, cel_mode: CelMode | str | None = None) -> ScanPolicy:
     """Resolve a policy string and apply an optional API-level CEL override."""
     if policy_str is None or not policy_str.strip():
-        policy = ScanPolicy.default()
+        policy = copy.deepcopy(_preset_template("balanced"))
     else:
         policy_str = policy_str.strip()
         if policy_str.lower() in ScanPolicy.preset_names():
-            policy = ScanPolicy.from_preset(policy_str)
+            policy = copy.deepcopy(_preset_template(policy_str.lower()))
         else:
             try:
                 policy_path = _validate_path(
@@ -503,6 +511,7 @@ def _build_analyzers(
     return build_analyzers(
         policy,
         custom_yara_rules_path=custom_rules,
+        reuse_bundled_yara=True,
         use_behavioral=use_behavioral,
         use_llm=use_llm,
         llm_provider=llm_provider,

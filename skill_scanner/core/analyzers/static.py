@@ -29,6 +29,7 @@ import os
 import pickletools
 import posixpath
 import re
+import threading
 import tomllib
 import unicodedata
 from collections import deque
@@ -37,7 +38,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, islice
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
 import frontmatter
@@ -93,6 +94,9 @@ from .npm_manifest import (
     is_npm_manifest,
     is_vendored,
 )
+
+if TYPE_CHECKING:
+    from ..rule_registry import RulePack
 
 logger = logging.getLogger(__name__)
 
@@ -2033,6 +2037,31 @@ def _yaml_inline_comment(line: str) -> str:
     return ""
 
 
+def _yara_metadata(pack: "RulePack") -> dict[str, dict[str, Any]]:
+    metadata = {}
+    for definition in pack.rules.values():
+        if definition.source_type == "yara":
+            values = {"category": definition.category, "severity": definition.default_severity}
+            if definition.description:
+                values["description"] = definition.description
+            metadata[definition.id.removeprefix("YARA_")] = values
+    return metadata
+
+
+# lru_cache alone can run the compiler twice on concurrent first requests.
+_bundled_yara_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _bundled_yara_template() -> YaraScanner:
+    from ..rule_registry import PackLoader
+
+    # Full registry validation belongs to scanner construction,
+    # where a broken non-core pack is handled as a service configuration error.
+    core = PackLoader().load_bundled_core()
+    return YaraScanner(metadata_overrides=_yara_metadata(core))
+
+
 class StaticAnalyzer(BaseAnalyzer):
     """Static pattern-based security analyzer."""
 
@@ -2046,6 +2075,7 @@ class StaticAnalyzer(BaseAnalyzer):
         policy: ScanPolicy | None = None,
         extra_rules_dirs: list[Path] | None = None,
         trusted_pack_dirs: list[Path] | None = None,
+        reuse_bundled_yara: bool = False,
     ):
         """
         Initialize static analyzer.
@@ -2066,6 +2096,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 If None, loads built-in defaults.
             extra_rules_dirs: Additional signature rule directories from
                 community/external packs to load alongside the core rules.
+            reuse_bundled_yara: Share compiled release rules across API requests.
             trusted_pack_dirs: Administrator-approved v2 rule pack directories.
         """
         super().__init__("static_analyzer", policy=policy)
@@ -2109,12 +2140,19 @@ class StaticAnalyzer(BaseAnalyzer):
 
         self.use_yara = use_yara
         self.yara_scanner = None
-        if use_yara:
-            if (
-                self.policy.file_limits.max_loader_file_size_bytes
-                > self.policy.file_limits.max_yara_scan_file_size_bytes
-            ):
-                raise ValueError("YARA scan size limit must be at least the content loader size limit")
+        if (
+            use_yara
+            and self.policy.file_limits.max_loader_file_size_bytes
+            > self.policy.file_limits.max_yara_scan_file_size_bytes
+        ):
+            raise ValueError("YARA scan size limit must be at least the content loader size limit")
+        if use_yara and reuse_bundled_yara and self.custom_yara_rules_path is None and not trusted_pack_dirs:
+            with _bundled_yara_lock:
+                template = _bundled_yara_template()
+            self.yara_scanner = template.for_scan(
+                max_scan_file_size=self.policy.file_limits.max_yara_scan_file_size_bytes
+            )
+        elif use_yara:
             trusted_yara_dirs: list[Path] = []
             trusted_yara_metadata: dict[str, dict[str, Any]] = {}
             if self.custom_yara_rules_path is None:
@@ -2124,16 +2162,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 from ...core.rule_registry import PackLoader
 
                 core_pack = PackLoader().load_bundled_pack(DATA_DIR / "packs" / "core")
-                for definition in core_pack.rules.values():
-                    if definition.source_type != "yara":
-                        continue
-                    bundled_metadata: dict[str, Any] = {
-                        "category": definition.category,
-                        "severity": definition.default_severity,
-                    }
-                    if definition.description:
-                        bundled_metadata["description"] = definition.description
-                    trusted_yara_metadata[definition.id.removeprefix("YARA_")] = bundled_metadata
+                trusted_yara_metadata.update(_yara_metadata(core_pack))
             if trusted_pack_dirs:
                 # RuleLoader validates trusted signature implementations.  Load
                 # the same explicit packs here to obtain their validated YARA
@@ -2145,16 +2174,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 for pack_dir in trusted_pack_dirs:
                     pack = pack_loader.load_trusted_pack(pack_dir)
                     trusted_yara_dirs.extend(pack.yara_dirs)
-                    for definition in pack.rules.values():
-                        if definition.source_type != "yara":
-                            continue
-                        local_metadata: dict[str, Any] = {
-                            "category": definition.category,
-                            "severity": definition.default_severity,
-                        }
-                        if definition.description:
-                            local_metadata["description"] = definition.description
-                        trusted_yara_metadata[definition.id.removeprefix("YARA_")] = local_metadata
+                    trusted_yara_metadata.update(_yara_metadata(pack))
 
             try:
                 max_scan_bytes = self.policy.file_limits.max_yara_scan_file_size_bytes

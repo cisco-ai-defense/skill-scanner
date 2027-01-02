@@ -1393,6 +1393,14 @@ class PackLoader:
             promotion_blockers=tuple(blockers),
         )
 
+    def load_bundled_core(self) -> RulePack:
+        """Reuse an installed snapshot if warm, without discovering unrelated packs."""
+        core = self._BUILT_IN_PACKS_DIR / "core"
+        for pack in _BUILT_IN_PACK_SNAPSHOT or ():
+            if pack.path == core:
+                return copy.deepcopy(pack)
+        return self.load_bundled_pack(core)
+
     def load_bundled_pack(self, path: Path | str) -> RulePack:
         """Load one release-owned schema-v2 pack with strict validation.
 

@@ -41,4 +41,5 @@ def test_trusted_pack_dirs_forwarded_to_static_analyzer(factory, tmp_path: Path)
         policy=policy,
         extra_rules_dirs=None,
         trusted_pack_dirs=trusted_dirs,
+        reuse_bundled_yara=False,
     )
