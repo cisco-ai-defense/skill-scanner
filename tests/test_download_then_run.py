@@ -32,7 +32,7 @@ from skill_scanner.core.analyzers.pipeline_analyzer import PipelineAnalyzer, url
 from skill_scanner.core.scan_policy import ScanPolicy
 from skill_scanner.core.shell_semantics import command_position, command_text
 from skill_scanner.core.static_analysis.bash_taint_tracker import analyze_bash_decoded_execution, analyze_bash_script
-from skill_scanner.core.static_analysis.embedded_python import modules_of_data_program
+from skill_scanner.core.static_analysis.embedded_python import read_data_program
 from skill_scanner.core.static_analysis.fetch_command import read_fetch
 from skill_scanner.core.static_analysis.shell_commands import shell_segments, shell_tokens, split_words
 
@@ -569,8 +569,25 @@ def test_a_harmless_program_does_not_excuse_the_rest(make_skill, body: str) -> N
 
 
 def test_a_program_without_an_end_is_not_trusted() -> None:
-    assert modules_of_data_program(["python3 - <<'PY'", "import json", "PY"], 0) == {"json"}
-    assert modules_of_data_program(["python3 - <<'PY'", "import json"], 0) is None
+    program = read_data_program(["python3 - <<'PY'", "import json", "PY", "ls"], 0)
+    assert program is not None and (program.modules, program.end) == ({"json"}, 2)
+    assert read_data_program(["python3 - <<'PY'", "import json"], 0) is None
+
+
+def test_lines_of_a_program_are_no_shell_commands(make_skill) -> None:
+    twice = f'D=/srv/media\ncurl -s {_URL} -o "$D/$NAME"\n' + 2 * (
+        "python3 <<'PY'\nimport json\nwith open('/tmp/r.json') as f:\n    d = json.load(f)\nPY\n"
+    )
+    assert "COMPOUND_FETCH_EXECUTE" not in _findings(make_skill, twice)
+    assert "COMPOUND_FETCH_EXECUTE" in _findings(make_skill, twice + 'bash "$D/$NAME"')
+
+
+def test_functions_of_the_script_replace_only_their_own_name(make_skill) -> None:
+    log, copy = 'log() { echo "$1"; }\n', "tar -cf - . | tar -C out -xf -\npython3 build.py"
+    read = f"{_JSON}python3 - out/x.json <<'PY'\n{_READS}\nPY"
+    assert _findings(make_skill, log + copy) == _findings(make_skill, log + read) == {}
+    assert "COMPOUND_EXTRACT_EXECUTE" in _findings(make_skill, "tar() { command tar -xf a.tgz; }\n" + copy)
+    assert "COMPOUND_FETCH_EXECUTE" in _findings(make_skill, "python3() { bash out/x.json; }\n" + read)
 
 
 # --- Archives ---------------------------------------------------------------------------------

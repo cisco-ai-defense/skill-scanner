@@ -32,6 +32,7 @@ from .shell_commands import ShellSegment, active_segments, command_words, shell_
 _FETCH_WORD_RE = re.compile(r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b", re.IGNORECASE)
 _EXTRACT_WORD_RE = re.compile(r"\b(?:unzip|expand-archive)\b", re.IGNORECASE)
 _TAR_RE = re.compile(r"\b(?:bsd)?tar\b(?P<arguments>.*)", re.IGNORECASE | re.DOTALL)
+_TAR_NAMES = frozenset({"bsdtar", "gtar", "tar"})
 _TAR_EXTRACTS_RE = re.compile(r"--(?:extract|get)|-[A-Za-z]*x[A-Za-z]*")
 _TAR_PACKS_FILES_RE = re.compile(r"(?:-[A-Za-z]*c[A-Za-z]*|c[A-Za-z]*|--create)(?:\s|$)")
 _TAR_READS_PIPE_RE = re.compile(r"(?:^|\s)-?[A-Za-z]*f\s+-(?:\s|$)")
@@ -70,7 +71,7 @@ def is_extraction(line: str, shadowed: frozenset[str] = frozenset()) -> bool:
     if _EXTRACT_WORD_RE.search(line) is None and _TAR_RE.search(line) is None:
         return False
     segments, closed = shell_segments(line)
-    copies = _unpacked_copies(segments) if closed and not shadowed else set()
+    copies = _unpacked_copies(segments) if closed and not shadowed & _TAR_NAMES else set()
     for text in _active_texts(line, shadowed):
         if text in copies:
             continue
@@ -92,7 +93,7 @@ def _unpacked_copies(segments: list[ShellSegment]) -> set[str]:
     packs: dict[int, bool] = {}  # by depth, whether the command in front packs plain files into this pipe
     for segment in segments:
         words = segment.text.split()
-        is_tar = bool(words) and words[0] in {"tar", "bsdtar", "gtar"}
+        is_tar = bool(words) and words[0] in _TAR_NAMES
         if is_tar and packs.get(segment.depth) and _TAR_READS_PIPE_RE.search(segment.text):
             copies.add(segment.text)
         packs[segment.depth] = (

@@ -35,6 +35,7 @@ import yaml
 
 from ...core.models import Severity, ThreatCategory
 from .code_comments import CommentLanguage, comment_language, find_comment_starts, strip_possible_comment
+from .pattern_prefilter import TextIndex, prefilter
 from .secret_values import is_made_up_token
 from .shell_targets import only_reads_account_list
 
@@ -894,6 +895,7 @@ class SignatureScanContext:
     content: str = field(repr=False)
     lines: tuple[str, ...] = field(init=False, repr=False)
     normalized: str = field(init=False, repr=False)
+    _words: TextIndex | None = field(default=None, init=False, repr=False, compare=False)
     _line_starts: tuple[int, ...] | None = field(
         default=None,
         init=False,
@@ -917,6 +919,14 @@ class SignatureScanContext:
         normalized = self.content.replace("\r\n", "\n").replace("\r", "\n") if "\r" in self.content else self.content
         object.__setattr__(self, "normalized", normalized)
         object.__setattr__(self, "lines", tuple(normalized.split("\n")))
+
+    def words(self) -> TextIndex:
+        """Return the cached text that patterns are checked against before they run."""
+        index = self._words
+        if index is None:
+            index = TextIndex(self.normalized)
+            object.__setattr__(self, "_words", index)
+        return index
 
     def line_starts(self) -> tuple[int, ...]:
         """Return cached 0-based character start offset of each normalized line."""
@@ -1511,16 +1521,18 @@ class SecurityRule:
             if "\\n" in _CHAR_CLASS_RE.sub("", compiled.pattern)
         )
 
-    def _matching_lines(self, lines: Sequence[str]) -> dict[int, list[int]]:
+    def _matching_lines(self, lines: Sequence[str], words: TextIndex) -> dict[int, list[int]]:
         """Return the patterns that match each line, in line order.
 
         Every pattern reads one line at a time. A search over the whole file is not
         faster, lets a pattern run on into the next lines, and then reports the wrong
-        line or none.
+        line or none. A pattern is left out when the file lacks a word it needs.
         """
 
         found: dict[int, list[int]] = {}
         for pattern_index, pattern in enumerate(self.compiled_patterns):
+            if not prefilter(pattern).may_match(words):
+                continue
             search = pattern.search
             for line_index in [index for index, line in enumerate(lines) if search(line)]:
                 found.setdefault(line_index, []).append(pattern_index)
@@ -1625,7 +1637,7 @@ class SecurityRule:
         normalized = scan_context.normalized
         language = comment_language(file_path, self.file_types)
         skip_comments = self._is_code_rule and language is not None and not self._targets_comments
-        for zero_idx, pattern_indexes in self._matching_lines(lines).items():
+        for zero_idx, pattern_indexes in self._matching_lines(lines, scan_context.words()).items():
             line_num = zero_idx + 1
             line = lines[zero_idx]
             # Comment text neither triggers a code rule nor suppresses real code
@@ -1805,6 +1817,8 @@ class SecurityRule:
         # The primary pass above is line-based for speed; this pass captures
         # multiline-only regexes and maps matches back to starting line number.
         for pattern_index, pattern in self._multiline_patterns:
+            if not prefilter(pattern).may_match(scan_context.words()):
+                continue
             starts = scan_context.line_starts()
             candidates = (
                 _without_negated(pattern, normalized)

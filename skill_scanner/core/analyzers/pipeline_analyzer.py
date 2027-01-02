@@ -45,7 +45,7 @@ from ..scan_policy import PipelinePolicy, ScanPolicy
 from ..shell_semantics import interpreter_reads_stdin_program, is_wrapper, read_wrapper
 from ..static_analysis.bash_taint_tracker import ScriptFiles, analyze_bash_decoded_execution
 from ..static_analysis.download_trail import DownloadTrail, is_extraction, is_fetch
-from ..static_analysis.embedded_python import modules_of_data_program
+from ..static_analysis.embedded_python import read_data_program
 from ..static_analysis.find_exec import classify_find_exec, has_find_exec
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
 from ..static_analysis.shell_commands import shadowed_commands
@@ -2222,8 +2222,9 @@ class PipelineAnalyzer(BaseAnalyzer):
         block_lines = [line.strip() for line in raw_lines]
         trail = DownloadTrail(shadowed)
         position = fetch_position = 0
+        program_end = -1  # last line of a program in another language
         for index, line in enumerate(block_lines):
-            if not line or line.startswith("#"):
+            if index <= program_end or not line or line.startswith("#"):
                 continue
             position += 1
             code = _strip_inline_comment(line)
@@ -2241,9 +2242,12 @@ class PipelineAnalyzer(BaseAnalyzer):
                     and _ONE_COMMAND_RE.fullmatch(code)
                 ):
                     continue  # A script of the skill, which is scanned itself, reads the saved data
-                modules = modules_of_data_program(raw_lines, index) if not shadowed else None
-                if modules is not None and not trail.may_replace_a_module(modules):
+                written_out = (
+                    None if any("python" in name for name in shadowed) else read_data_program(raw_lines, index)
+                )
+                if written_out is not None and not trail.may_replace_a_module(written_out.modules):
                     trail.reads_data(code)
+                    program_end = written_out.end
                     continue  # So does a program that is written out here
                 source = trail.executed_by(
                     code,

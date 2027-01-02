@@ -26,6 +26,7 @@ import ast
 import re
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from .shell_commands import split_words
 
@@ -53,8 +54,16 @@ _MORE_COMMANDS_RE = re.compile(r"[;&|`]|[$<>]\(")
 _THEN_RE = re.compile(r"\s*;\s*then\s*$")
 
 
-def _program_text(lines: Sequence[str], index: int) -> str | None:
-    """The literal program that line ``index`` hands to Python as its only command."""
+@dataclass(frozen=True)
+class DataProgram:
+    """A program that works on data. ``end`` is the last line of the script that belongs to it."""
+
+    modules: frozenset[str]
+    end: int
+
+
+def _program_text(lines: Sequence[str], index: int) -> tuple[str, int] | None:
+    """The literal program that line ``index`` hands to Python as its only command, and its last line."""
     line = _THEN_RE.sub("", lines[index].strip())
     call = _PYTHON_RE.fullmatch(line)
     if call is None:
@@ -68,7 +77,7 @@ def _program_text(lines: Sequence[str], index: int) -> str | None:
         program = words[1] if len(words) > 1 and words[0] == "-c" else ""
         arguments = rest.replace(f"'{program}'", "", 1)
         # In double quotes the shell would put its own values into the program.
-        return None if arguments == rest or _MORE_COMMANDS_RE.search(arguments) else program
+        return None if arguments == rest or _MORE_COMMANDS_RE.search(arguments) else (program, index)
     heredoc = _HEREDOC_RE.search(rest)
     if heredoc is None or rest.count("<<") != 1 or _MORE_COMMANDS_RE.search(rest):
         return None
@@ -78,15 +87,16 @@ def _program_text(lines: Sequence[str], index: int) -> str | None:
         candidate = lines[end].rstrip("\r")
         if (candidate.lstrip("\t") if heredoc["tabs"] else candidate) == heredoc["end"]:
             body = lines[index + 1 : end]
-            return "\n".join(line.lstrip("\t") for line in body) if heredoc["tabs"] else "\n".join(body)
+            return "\n".join(line.lstrip("\t") if heredoc["tabs"] else line for line in body), end
     return None
 
 
-def modules_of_data_program(lines: Sequence[str], index: int) -> frozenset[str] | None:
-    """Return the modules that the embedded program of a line imports, or ``None`` if it may run its input."""
-    program = _program_text(lines, index)
-    if program is None:
+def read_data_program(lines: Sequence[str], index: int) -> DataProgram | None:
+    """Return the program that is written out behind a line, or ``None`` if it may run its input."""
+    found = _program_text(lines, index)
+    if found is None:
         return None
+    program, end = found
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -115,4 +125,4 @@ def modules_of_data_program(lines: Sequence[str], index: int) -> frozenset[str] 
             names = [] if (of, node.attr) == ("re", "compile") else [node.attr]
         if any(_RUNS_CODE_RE.fullmatch(name) for name in names):
             return None
-    return frozenset(modules) if modules <= _DATA_MODULES else None
+    return DataProgram(frozenset(modules), end) if modules <= _DATA_MODULES else None
