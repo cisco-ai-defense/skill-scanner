@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -104,10 +105,27 @@ _INTERPRETERS: tuple[tuple[re.Pattern[str], _Interpreter], ...] = tuple(
 _AWK_RE = re.compile(r"[gmn]?awk")
 _AWK_RUNS_RE = re.compile(r"\bsystem\s*\(|\|\s*&?\s*(?:getline|[\"'])|[\"']\s*\|\s*getline|@load")
 _SED_RE = re.compile(r"g?sed")
-_SED_RUNS_RE = re.compile(
-    r"(?:^|[;{}\n\d$])\s*e(?:\s+\S|\s*$)"  # ``1e command``
-    r"|s([^\w\s\\])(?:(?!\1).|\\.)*\1(?:(?!\1).|\\.)*\1[gpim0-9]*e"  # ``s/x/y/e``
+_SED_COMMAND_E_RE = re.compile(r"(?:^\s*+|[;{}\d$]\s*+|\n[ \t]*+)e(?:\s+\S|\s*$)")  # ``1e command``
+_MAX_SED_SEPARATORS = 8
+_SED_SUBSTITUTION_RE = re.compile(r"s([^\w\s\\])")
+# ``s/x/y/e``. A backslash always takes the next character with it, so there is one way to read the text.
+_SED_SUBSTITUTION_E_RE = re.compile(
+    r"s([^\w\s\\])(?:(?!\1)[^\\]|\\.)*+\1(?:(?!\1)[^\\]|\\.)*+\1[gpim0-9]*+e", re.DOTALL | re.IGNORECASE
 )
+
+
+def _sed_runs(program: str) -> bool:
+    if _SED_COMMAND_E_RE.search(program):
+        return True
+    counts = Counter(program)
+    # Three separators make a substitution. Trying one takes time in step with the program, so many
+    # different ones would take long. No ordinary script has them, and what is unclear counts as running.
+    starts = [start for start in _SED_SUBSTITUTION_RE.finditer(program) if counts[start[1]] >= 3]
+    return len({start[1] for start in starts}) > _MAX_SED_SEPARATORS or any(
+        _SED_SUBSTITUTION_E_RE.match(program, start.start()) for start in starts
+    )
+
+
 _INFORMATION = frozenset({"--help", "--version", "-h", "-v", "-version", "version", "help"})
 _STANDARD_INPUT = frozenset({"-", "/dev/stdin", "/dev/fd/0"})
 # The folder of the skill itself, in the names agents give it.
@@ -135,9 +153,9 @@ def hidden_program(command: str) -> HiddenProgram | None:
         if interpreter is not None:
             found = _program_of(interpreter, words[index + 1 :])
         elif _AWK_RE.fullmatch(name):
-            found = _filter_program(words[index + 1 :], _AWK_RUNS_RE)
+            found = _filter_program(words[index + 1 :], lambda program: _AWK_RUNS_RE.search(program) is not None)
         elif _SED_RE.fullmatch(name):
-            found = _filter_program(words[index + 1 :], _SED_RUNS_RE)
+            found = _filter_program(words[index + 1 :], _sed_runs)
         else:
             found = None
             if index == start and not _in_place(words[index]):
@@ -221,12 +239,12 @@ def _program_of(interpreter: _Interpreter, arguments: Sequence[str]) -> HiddenPr
     return None
 
 
-def _filter_program(arguments: Sequence[str], runs: re.Pattern[str]) -> HiddenProgram | None:
+def _filter_program(arguments: Sequence[str], runs: Callable[[str], bool]) -> HiddenProgram | None:
     """Check ``awk`` and ``sed``, whose first operand is a program that can start commands."""
     for index, argument in enumerate(arguments):
         if argument in {"-f", "--file"}:
             if index + 1 < len(arguments) and not is_skill_file(arguments[index + 1]):
                 return "outside"
-        elif runs.search(argument):
+        elif runs(argument):
             return "inline"
     return None

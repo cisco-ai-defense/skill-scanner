@@ -23,6 +23,7 @@ import time
 import pytest
 
 from skill_scanner.core.command_safety import CommandRisk, evaluate_command
+from skill_scanner.core.hidden_programs import hidden_program
 
 
 @pytest.mark.parametrize(
@@ -48,6 +49,9 @@ from skill_scanner.core.command_safety import CommandRisk, evaluate_command
         "gawk 'BEGIN{\"id\" | getline x}'",
         "busybox awk 'BEGIN{system(\"id\")}'",
         "sed 's/x/id/e' f",
+        "sed 's/x/id/Ie' f",
+        "sed 's/a\\/b/id/e' f",
+        "sed 's|a|b\\\nid|e' f",
         "sed '1e id' f",
         "Rscript -e 'system(\"id\")'",
         "powershell -NoProfile -EncodedCommand AAAA",
@@ -139,3 +143,26 @@ def test_long_commands_stay_cheap(unit: str) -> None:
     started = time.perf_counter()
     evaluate_command(unit * 40_000)
     assert time.perf_counter() - started < 10  # Each takes well under a second
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "s!" + "\\a" * 20_000,
+        "s!a!" + "\\a" * 20_000,
+        "s!" * 20_000,
+        "\n " * 20_000,
+        "".join("s" + chr(0x2500 + index % 7_000) for index in range(21_000)),
+    ],
+    ids=["first-part", "second-part", "separators", "blank-lines", "many-separators"],
+)
+def test_a_long_sed_program_stays_cheap(program: str) -> None:
+    """CodeQL found that 40 characters more made the first two a million times slower."""
+    started = time.process_time()
+    hidden_program(f"sed '{program}' file")
+    assert time.process_time() - started < 2
+
+
+def test_more_separators_than_any_script_uses_are_suspicious() -> None:
+    assert hidden_program("sed 's/a/b/;s|a|b|;s,a,b,' file") is None
+    assert hidden_program("sed '" + ";".join(f"s{mark}a{mark}b{mark}" for mark in "!#%&*+,-./") + "' file") == "inline"
