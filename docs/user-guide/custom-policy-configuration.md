@@ -613,13 +613,13 @@ finding_output:
 Field behavior:
 
 - `dedupe_exact_findings`: Drops byte-for-byte duplicate finding tuples from overlapping passes.
-- `dedupe_same_issue_per_location`: Collapses same issue on the same file/line/snippet/category into one record when emitted by multiple analyzers.
-- `same_issue_preferred_analyzers`: Preference order for which analyzer's title/description/remediation survives collapse.
+- `dedupe_same_issue_per_location`: Merges findings on the same file, line, snippet and category into one record when several analyzers report them. Also merges a few pairs of deterministic rules that describe the same issue on one line with different snippets. Findings of different categories are never merged. The record keeps the highest severity, and `metadata.merged_findings` lists the rule, analyzer, severity, category, title, file and line of every finding in it.
+- `same_issue_preferred_analyzers`: Preference order for which analyzer's title/description survives a merge. It ranks analyzers of one kind: a finding from the LLM or the meta-analyzer never replaces one from another analyzer, whatever the order.
 - `same_issue_collapse_within_analyzer`: If enabled, also collapses same-issue findings from one analyzer.
 - `annotate_same_path_rule_cooccurrence`: Adds per-finding metadata about other `rule_id`s seen on the same file path (`same_path_other_rule_ids`).
 - `attach_policy_fingerprint`: Adds `scan_policy_*` metadata fields for auditability and reproducibility.
 
-**Impact:** Keeps output concise while preserving richer LLM/meta context, adds traceability (policy fingerprint), and captures co-occurrence signals for future deterministic tuning.
+**Impact:** Keeps output concise without losing a merged finding, adds traceability (policy fingerprint), and captures co-occurrence signals for future deterministic tuning.
 
 </details>
 

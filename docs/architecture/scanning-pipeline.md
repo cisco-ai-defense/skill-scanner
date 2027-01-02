@@ -140,7 +140,7 @@ Between analysis and reporting, the scanner runs a series of normalization and p
 3. **Severity overrides** -- `policy.severity_overrides` are applied, promoting or demoting finding severities
 4. **Analyzability scoring** -- `compute_analyzability()` evaluates how much of the skill content could actually be inspected
 5. **Analyzability findings** -- Fail-closed posture: `UNANALYZABLE_BINARY` (per-file) and `LOW_ANALYZABILITY` (aggregate) findings are generated for opaque content
-6. **Finding normalization** -- Duplicate findings are collapsed based on policy-controlled dedup settings
+6. **Finding normalization** -- Duplicate findings are merged based on policy-controlled dedup settings. An LLM finding that cites a deterministic one stays separate and is linked to it through `metadata.linked_deterministic_rule_ids` and `metadata.linked_llm_rule_ids`
 7. **Co-occurrence metadata** -- Same-path rule co-occurrence annotations are attached (policy-controlled via `finding_output`)
 8. **Policy fingerprint** -- Traceability metadata (policy hash, LLM assessment if available) is attached to findings
 

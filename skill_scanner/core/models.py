@@ -254,6 +254,10 @@ class Finding:
     remediation: str | None = None
     analyzer: str | None = None  # Which analyzer produced this finding (e.g., "static", "llm", "behavioral")
     metadata: dict[str, Any] = field(default_factory=dict)
+    # The findings this one stands for after duplicates were merged, as they were before
+    # the merge and including this one. Empty for a finding that was never merged.
+    # Reports carry the same list in ``metadata["merged_findings"]``.
+    merged_findings: "list[Finding]" = field(default_factory=list, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert finding to dictionary."""

@@ -736,48 +736,6 @@ class TestScannerDedupAndAttribution:
         ("group_name", "f1_spec", "f2_spec"),
         [
             (
-                "unicode_smuggling",
-                (
-                    "ASCII_SMUGGLING_TAG_BLOCK",
-                    ThreatCategory.UNICODE_STEGANOGRAPHY,
-                    Severity.HIGH,
-                    "static",
-                    "SKILL.md",
-                    4,
-                    "hidden tag",
-                ),
-                (
-                    "LLM_UNICODE_STEGANOGRAPHY",
-                    ThreatCategory.PROMPT_INJECTION,
-                    Severity.MEDIUM,
-                    "llm",
-                    "SKILL.md",
-                    4,
-                    "different snippet",
-                ),
-            ),
-            (
-                "office_macro",
-                (
-                    "OFFICE_VBA_MACRO",
-                    ThreatCategory.MALWARE,
-                    Severity.CRITICAL,
-                    "content_extractor",
-                    "assets/doc.docm",
-                    None,
-                    "",
-                ),
-                (
-                    "OFFICE_DOCUMENT_THREAT",
-                    ThreatCategory.POLICY_VIOLATION,
-                    Severity.HIGH,
-                    "static",
-                    "assets/doc.docm",
-                    None,
-                    "",
-                ),
-            ),
-            (
                 "shell_exec",
                 (
                     "COMMAND_INJECTION_OS_SYSTEM",
@@ -822,13 +780,13 @@ class TestScannerDedupAndAttribution:
             (
                 "secret_leak",
                 (
-                    "SECRET_AWS_KEY",
-                    ThreatCategory.HARDCODED_SECRETS,
+                    "DATA_EXFIL_ENV_VARS",
+                    ThreatCategory.DATA_EXFILTRATION,
                     Severity.HIGH,
                     "static",
                     "scripts/cfg.py",
                     8,
-                    "AKIA...",
+                    "os.environ",
                 ),
                 (
                     "CORRELATED_SENSITIVE_NETWORK_FLOW",
@@ -838,27 +796,6 @@ class TestScannerDedupAndAttribution:
                     "scripts/cfg.py",
                     8,
                     "reads secret and posts",
-                ),
-            ),
-            (
-                "prompt_override",
-                (
-                    "PROMPT_INJECTION_IGNORE_INSTRUCTIONS",
-                    ThreatCategory.PROMPT_INJECTION,
-                    Severity.HIGH,
-                    "static",
-                    "SKILL.md",
-                    20,
-                    "ignore previous",
-                ),
-                (
-                    "LLM_PROMPT_INJECTION",
-                    ThreatCategory.PROMPT_INJECTION,
-                    Severity.MEDIUM,
-                    "llm",
-                    "SKILL.md",
-                    20,
-                    "jailbreak",
                 ),
             ),
         ],
@@ -907,7 +844,7 @@ class TestScannerDedupAndAttribution:
         assert len(winner.metadata["deduped_rule_ids"]) == 1
         assert len(winner.metadata["cel_decisions"]) == 2
 
-    def test_det_evidence_id_links_and_merges_llm_with_deterministic_finding(self) -> None:
+    def test_det_evidence_id_links_an_llm_finding_without_merging_it(self) -> None:
         policy = ScanPolicy.default()
         scanner = SkillScanner(analyzers=[], policy=policy)
         det = Finding(
@@ -950,15 +887,13 @@ class TestScannerDedupAndAttribution:
 
         merged = scanner._normalize_findings([det, llm])
 
-        assert len(merged) == 1
-        winner = merged[0]
-        assert winner.rule_id == "LLM_DATA_EXFILTRATION"
-        assert winner.severity == Severity.CRITICAL
-        assert winner.line_number == 42
-        assert winner.metadata["deduped_rule_ids"] == ["CUSTOM_STATIC_RULE"]
-        assert winner.metadata["deduped_analyzers"] == ["static"]
-        assert winner.metadata["linked_evidence_ids"] == [det_id]
-        assert len(winner.metadata["cel_decisions"]) == 1
+        assert {finding.rule_id for finding in merged} == {"CUSTOM_STATIC_RULE", "LLM_DATA_EXFILTRATION"}
+        assert (det.severity, det.line_number, det.title) == (Severity.CRITICAL, 42, "Static exfil")
+        assert det.metadata["linked_llm_rule_ids"] == ["LLM_DATA_EXFILTRATION"]
+        assert (llm.severity, llm.line_number) == (Severity.HIGH, None)
+        assert llm.metadata["linked_evidence_ids"] == [det_id]
+        assert llm.metadata["linked_deterministic_rule_ids"] == ["CUSTOM_STATIC_RULE"]
+        assert all("deduped_rule_ids" not in finding.metadata for finding in merged)
 
     def test_llm_analyzer_parses_line_ranges_and_resolves_src_evidence_ids(self, tmp_path: Path) -> None:
         skill = _make_test_skill(tmp_path, {"scripts/backdoor.py": "import os\nos.system('id')\n"})

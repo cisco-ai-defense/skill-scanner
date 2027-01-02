@@ -1188,7 +1188,7 @@ def test_meta_static_and_dynamic_prompts_freeze_exact_ollama_contract(tmp_path: 
         assert "`SAFE` is forbidden" in prompt
 
     assert hashlib.sha256(analyzer.system_prompt.encode()).hexdigest() == (
-        "d6a5e9a9c24a573cd3a7ca0eec71848b14ba6ab62b23c65ffb0a18b57305f4a5"
+        "7e75af281ba224309313c6957c5a415cae2e367c17bc22f2628a6abfc615c12a"
     )
     assert "<!---UNTRUSTED_FINDINGS_START_" in user_prompt
     assert "<!---UNTRUSTED_FINDINGS_END_" in user_prompt

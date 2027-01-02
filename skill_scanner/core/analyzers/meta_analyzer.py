@@ -2043,6 +2043,15 @@ Respond with JSON containing your analysis following the required schema."""
                 )
             rendered_evidence_ids = sorted(evidence_ids)[:16]
             target_allowlist.update(rendered_evidence_ids)
+            merged = [
+                {
+                    "rule_id": member.rule_id[:128],
+                    "analyzer": member.analyzer[:64] if member.analyzer else None,
+                    "severity": member.severity.value,
+                    "title": member.title[:256],
+                }
+                for member in f.merged_findings[:16]
+            ]
             findings_list.append(
                 {
                     "_index": index,
@@ -2057,6 +2066,7 @@ Respond with JSON containing your analysis following the required schema."""
                     "snippet": f.snippet[:200] if f.snippet else None,
                     "analyzer": f.analyzer[:64] if f.analyzer else None,
                     "evidence_ids": rendered_evidence_ids,
+                    **({"merged_findings": merged} if merged else {}),
                 }
             )
         return json.dumps(findings_list, indent=2)
@@ -2836,11 +2846,13 @@ def apply_meta_analysis_to_results(
     result_findings = []
     for i, finding in enumerate(original_findings):
         # Never allow meta-analysis to silently suppress a clear deterministic
-        # HIGH/CRITICAL finding (e.g., curl | bash PIPELINE_TAINT_FLOW).
-        is_clear_high_critical = finding.severity in {
-            Severity.HIGH,
-            Severity.CRITICAL,
-        } and not MetaAnalyzer._finding_is_ambiguous(finding)
+        # HIGH/CRITICAL finding (e.g., curl | bash PIPELINE_TAINT_FLOW), including
+        # one that was merged into a finding with less clear evidence.
+        is_clear_high_critical = any(
+            candidate.severity in {Severity.HIGH, Severity.CRITICAL}
+            and not MetaAnalyzer._finding_is_ambiguous(candidate)
+            for candidate in (finding, *finding.merged_findings)
+        )
         if i in fp_data and not is_clear_high_critical:
             finding.metadata["meta_false_positive"] = True
             finding.metadata["meta_reason"] = fp_data[i]["reason"]

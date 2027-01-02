@@ -27,6 +27,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -55,21 +56,11 @@ logger = logging.getLogger(__name__)
 _LOAD_REJECTION_ERROR_CODE = "SKILL_METADATA_SIZE_LIMIT_EXCEEDED"
 _DEFAULT_CEL_GATE = CelGate
 
-# Cross-analyzer equivalence groups so overlapping YAML, YARA, Python,
-# Pipeline, Correlation, and LLM detections for the same underlying issue at
-# the same location collapse cleanly while preserving full dedup & CEL lineage.
+# Rules of different deterministic analyzers that describe the same issue. Findings of
+# one group, category and line are merged even when the rules matched different text on
+# that line. A rule belongs here only if another analyzer has one of the same category.
 _ISSUE_EQUIVALENCE_GROUPS: dict[str, str] = {
-    # unicode_smuggling
-    "UNICODE_OBFUSCATED_INSTRUCTION": "unicode_smuggling",
-    "ASCII_SMUGGLING_TAG_BLOCK": "unicode_smuggling",
-    "HOMOGLYPH_ATTACK": "unicode_smuggling",
-    "PROMPT_INJECTION_UNICODE_STEGANOGRAPHY": "unicode_smuggling",
-    "LLM_UNICODE_STEGANOGRAPHY": "unicode_smuggling",
-    # office_macro
-    "OFFICE_DOCUMENT_THREAT": "office_macro",
-    "OFFICE_VBA_MACRO": "office_macro",
-    "OFFICE_EMBEDDED_OLE": "office_macro",
-    # shell_exec
+    # shell_exec: static and correlation
     "COMMAND_INJECTION_EVAL": "shell_exec",
     "COMMAND_INJECTION_OS_SYSTEM": "shell_exec",
     "COMMAND_INJECTION_SHELL_TRUE": "shell_exec",
@@ -84,48 +75,26 @@ _ISSUE_EQUIVALENCE_GROUPS: dict[str, str] = {
     "SUSP_WIN_ENCODEDPOWERSHELL_EXEC_SEP26": "shell_exec",
     "CORRELATED_NETWORK_EXECUTION_FLOW": "shell_exec",
     "CORRELATED_OBFUSCATION_EXECUTION_FLOW": "shell_exec",
-    "LLM_COMMAND_INJECTION": "shell_exec",
-    # pipeline_taint (distinct from Python shell invocation rules like COMMAND_INJECTION_SHELL_TRUE)
+    # pipeline_taint: pipeline and behavioral
     "PIPELINE_TAINT_FLOW": "pipeline_taint",
     "BEHAVIOR_BASH_TAINT_FLOW": "pipeline_taint",
-    "COMPOUND_FETCH_EXECUTE": "pipeline_taint",
-    "COMPOUND_EXTRACT_EXECUTE": "pipeline_taint",
-    "COMPOUND_FIND_EXEC": "pipeline_taint",
-    # secret_leak
-    "SECRET_AWS_KEY": "secret_leak",
-    "SECRET_STRIPE_KEY": "secret_leak",
-    "SECRET_GOOGLE_API": "secret_leak",
-    "SECRET_GITHUB_TOKEN": "secret_leak",
-    "SECRET_JWT_TOKEN": "secret_leak",
-    "SECRET_PRIVATE_KEY": "secret_leak",
-    "SECRET_PASSWORD_VAR": "secret_leak",
-    "SECRET_CONNECTION_STRING": "secret_leak",
+    # secret_leak: static and correlation
     "DATA_EXFIL_ENV_VARS": "secret_leak",
     "DATA_EXFIL_ENV_DUMP": "secret_leak",
     "DATA_EXFIL_SENSITIVE_FILES": "secret_leak",
     "DATA_EXFIL_SENSITIVE_FILE_GLOB": "secret_leak",
-    "CREDENTIAL_HARVESTING_GENERIC": "secret_leak",
     "SUSP_MULTI_CREDENTIALEXFIL_CHAIN_SEP26": "secret_leak",
     "CORRELATED_SENSITIVE_NETWORK_FLOW": "secret_leak",
-    "LLM_HARDCODED_SECRETS": "secret_leak",
-    "LLM_DATA_EXFILTRATION": "secret_leak",
-    # prompt_override
-    "PROMPT_INJECTION_IGNORE_INSTRUCTIONS": "prompt_override",
-    "PROMPT_INJECTION_UNRESTRICTED_MODE": "prompt_override",
-    "PROMPT_INJECTION_BYPASS_POLICY": "prompt_override",
-    "PROMPT_INJECTION_REVEAL_SYSTEM": "prompt_override",
-    "PROMPT_INJECTION_CONCEALMENT": "prompt_override",
-    "ASSET_PROMPT_INJECTION": "prompt_override",
-    "PROMPT_INJECTION_GENERIC": "prompt_override",
-    "JAILBREAK_GENERIC": "prompt_override",
-    "COERCIVE_INJECTION_GENERIC": "prompt_override",
-    "INDIRECT_PROMPT_INJECTION_GENERIC": "prompt_override",
-    "LLM_PROMPT_INJECTION": "prompt_override",
 }
 
 
 # ``Finding.analyzer`` of findings that say what could not be analyzed.
 _COVERAGE_ANALYZERS = frozenset({"analyzability", "scanner", "skill_loader"})
+
+# Names under which findings from a model appear in ``Finding.analyzer``.
+_MODEL_ANALYZERS = frozenset({"llm", "llm_analyzer", "meta", "meta_analyzer"})
+
+
 class _SkillMetadataSizeRejection(SkillLoadError):
     """Internal stat-only signal for a closed manifest-size rejection."""
 
@@ -1303,10 +1272,13 @@ class SkillScanner:
             if crashed_analyzers:
                 policy_meta["analysis_completeness"]["crashed_analyzers"] = crashed_analyzers
             # Every finding, suppressed or not, leaves with Cisco AI taxonomy codes.
-            annotate_findings_taxonomy([*all_findings, *suppressed_findings], self.rule_registry)
+            # So does every finding that was merged, because meta-analysis can take a merge apart.
+            merged_members = [member for finding in all_findings for member in finding.merged_findings]
+            reported = [*all_findings, *suppressed_findings, *merged_members]
+            annotate_findings_taxonomy(reported, self.rule_registry)
             policy_meta["taxonomy"] = taxonomy_scan_metadata(all_findings)
             # Preserve policy provenance on suppressed findings.
-            self._annotate_findings_with_policy([*all_findings, *suppressed_findings], policy_meta)
+            self._annotate_findings_with_policy(reported, policy_meta)
 
         finally:
             # Always cleanup temporary extraction directories, even if an
@@ -1643,121 +1615,88 @@ class SkillScanner:
         )
         return f"DET:{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
 
+    @staticmethod
+    def _is_llm_finding(finding: Finding) -> bool:
+        """Return True for a finding that a model produced, whose wording and claims are not proof."""
+        return (finding.analyzer or "").lower() in _MODEL_ANALYZERS
+
     def _merge_finding_group(
         self,
         group: list[Finding],
         *,
         equivalence_group: str | None = None,
-        linked_evidence_ids: list[str] | None = None,
     ) -> Finding:
-        """Collapse a group of equivalent findings into one winner with full lineage."""
+        """Collapse findings for one issue at one place into a single finding.
+
+        A deterministic finding always wins over one from a model. The winner takes the
+        highest severity in the group and lists every other member with its rule,
+        analyzer, severity, file and line, so nothing about them is lost.
+        """
         cel_decisions = self._cel_decision_lineage(group)
         winner = max(
             group,
             key=lambda f: (
+                not self._is_llm_finding(f),
                 self._analyzer_rank(f.analyzer),
                 self._severity_rank(f.severity),
                 f.rule_id,
             ),
         )
+        # Members that were merged before stay individual, with their own severity.
+        members: list[Finding] = []
+        for finding in group:
+            members.extend(finding.merged_findings or [replace(finding, metadata=dict(finding.metadata))])
+
         max_severity = max((f.severity for f in group), key=self._severity_rank)
         if self._severity_rank(max_severity) > self._severity_rank(winner.severity):
             self._mark_re_rating_superseded(winner)
-            winner.metadata["deduped_original_severity"] = winner.severity.value
+            winner.metadata.setdefault("deduped_original_severity", winner.severity.value)
             winner.severity = max_severity
 
-        merged_rule_severities: dict[str, Severity] = {}
-        existing_severities = winner.metadata.get("deduped_rule_severities")
-        if isinstance(existing_severities, dict):
-            for rid, sev_val in existing_severities.items():
-                if isinstance(rid, str) and rid != winner.rule_id:
-                    try:
-                        merged_rule_severities[rid] = Severity(str(sev_val))
-                    except ValueError:
-                        pass
-        merged_rule_ids_set: set[str] = set()
-        for existing_rid in winner.metadata.get("deduped_rule_ids") or []:
-            if isinstance(existing_rid, str) and existing_rid and existing_rid != winner.rule_id:
-                merged_rule_ids_set.add(existing_rid)
-        merged_analyzers_set: set[str] = set()
-        for existing_analyzer in winner.metadata.get("deduped_analyzers") or []:
-            if isinstance(existing_analyzer, str) and existing_analyzer != (winner.analyzer or ""):
-                merged_analyzers_set.add(existing_analyzer)
-
-        extra_deduped = 0
-        for finding in group:
-            if finding is winner:
-                continue
-            extra_deduped += 1 + int(finding.metadata.get("deduped_count", 0) or 0)
-            if finding.rule_id != winner.rule_id:
-                merged_rule_ids_set.add(finding.rule_id)
-                previous = merged_rule_severities.get(finding.rule_id)
-                if previous is None or self._severity_rank(finding.severity) > self._severity_rank(previous):
-                    merged_rule_severities[finding.rule_id] = finding.severity
-            for rid in finding.metadata.get("deduped_rule_ids") or []:
-                if isinstance(rid, str) and rid and rid != winner.rule_id:
-                    merged_rule_ids_set.add(rid)
-            sub_sevs = finding.metadata.get("deduped_rule_severities")
-            if isinstance(sub_sevs, dict):
-                for rid, sev_val in sub_sevs.items():
-                    if isinstance(rid, str) and rid != winner.rule_id:
-                        try:
-                            sev_enum = Severity(str(sev_val))
-                        except ValueError:
-                            continue
-                        prev = merged_rule_severities.get(rid)
-                        if prev is None or self._severity_rank(sev_enum) > self._severity_rank(prev):
-                            merged_rule_severities[rid] = sev_enum
-            if (finding.analyzer or "") != (winner.analyzer or ""):
-                merged_analyzers_set.add(finding.analyzer or "")
-            for sub_analyzer in finding.metadata.get("deduped_analyzers") or []:
-                if isinstance(sub_analyzer, str) and sub_analyzer != (winner.analyzer or ""):
-                    merged_analyzers_set.add(sub_analyzer)
-
-        # If preferred winner has no remediation/location, inherit from merged siblings.
         if not winner.remediation:
             fallback = max(
                 group,
                 key=lambda f: (
+                    bool(f.remediation),
                     self._severity_rank(f.severity),
                     self._analyzer_rank(f.analyzer),
-                    bool(f.remediation),
                 ),
             )
-            if fallback.remediation:
-                winner.remediation = fallback.remediation
-        if not winner.file_path:
-            for finding in group:
-                if finding.file_path:
-                    winner.file_path = finding.file_path
-                    break
+            winner.remediation = fallback.remediation or winner.remediation
         if winner.line_number is None:
-            for finding in group:
-                if finding.line_number is not None:
-                    winner.line_number = finding.line_number
-                    break
+            winner.line_number = next((f.line_number for f in group if f.line_number is not None), None)
 
-        merged_rule_ids = sorted(merged_rule_ids_set)
-        merged_analyzers = sorted(merged_analyzers_set)
-        if merged_rule_ids:
-            winner.metadata["deduped_rule_ids"] = merged_rule_ids
+        rule_severities: dict[str, Severity] = {}
+        for member in members:
+            if member.rule_id == winner.rule_id:
+                continue
+            previous = rule_severities.get(member.rule_id)
+            if previous is None or self._severity_rank(member.severity) > self._severity_rank(previous):
+                rule_severities[member.rule_id] = member.severity
+        if rule_severities:
+            winner.metadata["deduped_rule_ids"] = sorted(rule_severities)
             winner.metadata["deduped_rule_severities"] = {
-                rule_id: merged_rule_severities[rule_id].value
-                for rule_id in merged_rule_ids
-                if rule_id in merged_rule_severities
+                rule_id: rule_severities[rule_id].value for rule_id in sorted(rule_severities)
             }
+        merged_analyzers = sorted({m.analyzer or "" for m in members} - {winner.analyzer or ""})
         if merged_analyzers:
             winner.metadata["deduped_analyzers"] = merged_analyzers
-        prior_count = int(winner.metadata.get("deduped_count", 0) or 0)
-        winner.metadata["deduped_count"] = prior_count + extra_deduped
+        winner.metadata["deduped_count"] = len(members) - 1
+        winner.metadata["merged_findings"] = [
+            {
+                "rule_id": member.rule_id,
+                "analyzer": member.analyzer,
+                "severity": member.severity.value,
+                "category": member.category.value,
+                "title": member.title,
+                "file_path": member.file_path,
+                "line_number": member.line_number,
+            }
+            for member in members
+        ]
+        winner.merged_findings = members
         if equivalence_group:
             winner.metadata["deduped_equivalence_group"] = equivalence_group
-        if linked_evidence_ids:
-            existing_linked = winner.metadata.get("linked_evidence_ids")
-            combined_linked = set(linked_evidence_ids)
-            if isinstance(existing_linked, list):
-                combined_linked.update(str(item) for item in existing_linked)
-            winner.metadata["linked_evidence_ids"] = sorted(combined_linked)
         if cel_decisions:
             # Shadow mode must not change finding identities or
             # multiplicity. Preserve the ordinary OFF-mode winner while
@@ -1785,12 +1724,12 @@ class SkillScanner:
             for det_id, obj_id in det_evidence_id_map.items():
                 det_ids_by_obj.setdefault(obj_id, set()).add(det_id)
         for finding in findings:
-            analyzer_lower = (finding.analyzer or "").lower()
-            if analyzer_lower not in {"llm", "llm_analyzer"}:
+            deterministic = not self._is_llm_finding(finding)
+            if deterministic:
                 det_ids_by_obj.setdefault(id(finding), set()).add(self._det_evidence_id(finding))
             if finding.file_path is not None:
                 finding.file_path = self._normalize_file_path(finding.file_path, skill_directory)
-            if analyzer_lower not in {"llm", "llm_analyzer"}:
+            if deterministic:
                 det_ids_by_obj.setdefault(id(finding), set()).add(self._det_evidence_id(finding))
 
         fo = self.policy.finding_output
@@ -1802,154 +1741,60 @@ class SkillScanner:
         if not fo.dedupe_same_issue_per_location:
             return normalized
 
-        # Pass 1: Classic same-issue collapse on (file, line, snippet, category).
+        def carry_evidence_ids(winner: Finding, group: list[Finding]) -> None:
+            combined = set().union(*(det_ids_by_obj.get(id(item), set()) for item in group))
+            if combined:
+                det_ids_by_obj[id(winner)] = combined
+
+        # Pass 1: same issue on the same file, line, snippet and category.
         grouped: dict[tuple[object, ...], list[Finding]] = {}
-        passthrough: list[Finding] = []
+        stage1: list[Finding] = []
         for f in normalized:
-            file_key = (f.file_path or "").lower()
+            # File names are compared exactly: ``A.py`` and ``a.py`` can both exist.
+            file_key = f.file_path or ""
             line_key = int(f.line_number or 0)
             snippet_key = self._normalize_snippet(f.snippet)
-            has_location = bool(file_key) and (line_key > 0 or bool(snippet_key))
-            if not has_location:
-                passthrough.append(f)
+            # Only collapse when we have meaningful location/surface context.
+            if not file_key or not (line_key > 0 or snippet_key):
+                stage1.append(f)
                 continue
-            group_key: tuple[object, ...] = (file_key, line_key, snippet_key, f.category.value)
-            grouped.setdefault(group_key, []).append(f)
+            grouped.setdefault((file_key, line_key, snippet_key, f.category.value), []).append(f)
 
-        pass1_merged: list[Finding] = []
         for group in grouped.values():
-            if len(group) == 1:
-                pass1_merged.append(group[0])
-                continue
             analyzers_in_group = {(f.analyzer or "").lower() for f in group if (f.analyzer or "").strip()}
-            if len(analyzers_in_group) <= 1 and not fo.same_issue_collapse_within_analyzer:
-                pass1_merged.extend(
-                    sorted(
-                        group,
-                        key=lambda f: (
-                            self._severity_rank(f.severity) * -1,
-                            f.rule_id,
-                        ),
-                    )
-                )
+            # Same-issue collapse is intended to remove overlap across analyzers.
+            # If all findings come from one analyzer, keep them as separate signals
+            # unless the policy asks otherwise.
+            if len(group) == 1 or (len(analyzers_in_group) <= 1 and not fo.same_issue_collapse_within_analyzer):
+                stage1.extend(group)
                 continue
             winner = self._merge_finding_group(group)
-            combined_det_ids: set[str] = set()
-            for item in group:
-                combined_det_ids.update(det_ids_by_obj.get(id(item), set()))
-            if combined_det_ids:
-                det_ids_by_obj[id(winner)] = combined_det_ids
-            pass1_merged.append(winner)
+            carry_evidence_ids(winner, group)
+            stage1.append(winner)
 
-        stage1 = pass1_merged + passthrough
-
-        # Pass 2: Issue equivalence groups across YAML/YARA/Python/Pipeline/Correlation/LLM
-        # even when category or exact snippet framing differs on the same location.
-        equiv_grouped: dict[tuple[object, ...], list[Finding]] = {}
-        equiv_passthrough: list[Finding] = []
+        # Pass 2: rules that describe the same issue on the same line, even when the
+        # matched text differs. Only deterministic findings of one category are merged.
+        # A model's finding at that line may be about something else.
+        equiv_grouped: dict[tuple[str, str, str, int], list[Finding]] = {}
+        final: list[Finding] = []
         for f in stage1:
-            equiv = self._issue_equivalence_group(f)
-            if equiv is None:
-                equiv_passthrough.append(f)
-                continue
-            file_key = (f.file_path or "").lower()
+            equiv = None if self._is_llm_finding(f) else self._issue_equivalence_group(f)
+            file_key = f.file_path or ""
             line_key = int(f.line_number or 0)
-            snippet_key = self._normalize_snippet(f.snippet)
-            if file_key and line_key > 0:
-                ekey: tuple[object, ...] = ("equiv", equiv, file_key, line_key)
-            elif file_key and snippet_key:
-                ekey = ("equiv_snippet", equiv, file_key, snippet_key)
-            elif file_key and equiv == "office_macro":
-                ekey = ("equiv_file", equiv, file_key)
+            if equiv is None or not file_key or line_key <= 0:
+                final.append(f)
             else:
-                equiv_passthrough.append(f)
-                continue
-            equiv_grouped.setdefault(ekey, []).append(f)
+                equiv_grouped.setdefault((equiv, f.category.value, file_key, line_key), []).append(f)
 
-        pass2_merged: list[Finding] = []
-        for ekey, group in equiv_grouped.items():
-            if len(group) == 1:
-                pass2_merged.append(group[0])
+        for (equiv_name, *_), group in equiv_grouped.items():
+            if len({(f.analyzer or "").lower() for f in group}) <= 1:
+                final.extend(group)
                 continue
-            analyzers_in_group = {(f.analyzer or "").lower() for f in group if (f.analyzer or "").strip()}
-            if len(analyzers_in_group) <= 1:
-                pass2_merged.extend(
-                    sorted(
-                        group,
-                        key=lambda f: (
-                            self._severity_rank(f.severity) * -1,
-                            f.rule_id,
-                        ),
-                    )
-                )
-                continue
-            equiv_name = str(ekey[1])
             winner = self._merge_finding_group(group, equivalence_group=equiv_name)
-            combined_det_ids = set()
-            for item in group:
-                combined_det_ids.update(det_ids_by_obj.get(id(item), set()))
-            if combined_det_ids:
-                det_ids_by_obj[id(winner)] = combined_det_ids
-            pass2_merged.append(winner)
+            carry_evidence_ids(winner, group)
+            final.append(winner)
 
-        stage2 = pass2_merged + equiv_passthrough
-
-        # Stage 3: Link/merge LLM findings that cite DET:<hash> evidence IDs
-        # matching surviving deterministic findings.
-        det_index_by_id: dict[str, int] = {}
-        for idx, finding in enumerate(stage2):
-            analyzer_lower = (finding.analyzer or "").lower()
-            if analyzer_lower in {"llm", "llm_analyzer"}:
-                continue
-            for det_id in det_ids_by_obj.get(id(finding), set()):
-                det_index_by_id.setdefault(det_id, idx)
-
-        if det_index_by_id:
-            target_merges: dict[int, list[int]] = {}
-            target_linked_ids: dict[int, set[str]] = {}
-            consumed_llm_indices: set[int] = set()
-            for idx, finding in enumerate(stage2):
-                analyzer_lower = (finding.analyzer or "").lower()
-                if analyzer_lower not in {"llm", "llm_analyzer"}:
-                    continue
-                raw_eids = finding.metadata.get("evidence_ids")
-                if not isinstance(raw_eids, list):
-                    continue
-                matched_by_target: dict[int, set[str]] = {}
-                for eid in raw_eids:
-                    if isinstance(eid, str) and eid.startswith("DET:") and eid in det_index_by_id:
-                        matched_by_target.setdefault(det_index_by_id[eid], set()).add(eid)
-                if len(matched_by_target) == 1:
-                    target_idx, eids = next(iter(matched_by_target.items()))
-                    target_merges.setdefault(target_idx, []).append(idx)
-                    target_linked_ids.setdefault(target_idx, set()).update(eids)
-                    consumed_llm_indices.add(idx)
-                elif len(matched_by_target) > 1:
-                    all_eids = sorted({eid for eids in matched_by_target.values() for eid in eids})
-                    finding.metadata["linked_evidence_ids"] = all_eids
-                    finding.metadata["linked_deterministic_rule_ids"] = sorted(
-                        {stage2[t_idx].rule_id for t_idx in matched_by_target}
-                    )
-
-            if target_merges:
-                final: list[Finding] = []
-                for idx, finding in enumerate(stage2):
-                    if idx in consumed_llm_indices:
-                        continue
-                    if idx in target_merges:
-                        group_to_merge = [finding, *(stage2[llm_idx] for llm_idx in target_merges[idx])]
-                        final.append(
-                            self._merge_finding_group(
-                                group_to_merge,
-                                linked_evidence_ids=sorted(target_linked_ids[idx]),
-                            )
-                        )
-                    else:
-                        final.append(finding)
-            else:
-                final = stage2
-        else:
-            final = stage2
+        self._link_cited_findings(final, det_ids_by_obj)
 
         # Preserve deterministic output order for stable benchmarks.
         final.sort(
@@ -1961,6 +1806,30 @@ class SkillScanner:
             )
         )
         return final
+
+    def _link_cited_findings(self, findings: list[Finding], det_ids_by_obj: dict[int, set[str]]) -> None:
+        """Link each LLM finding to the deterministic findings it cites as ``DET:<hash>`` evidence.
+
+        The findings stay separate: a citation says what the model looked at, not that
+        both findings describe the same issue.
+        """
+        by_evidence_id: dict[str, Finding] = {}
+        for finding in findings:
+            if not self._is_llm_finding(finding):
+                for evidence_id in det_ids_by_obj.get(id(finding), set()):
+                    by_evidence_id.setdefault(evidence_id, finding)
+        for finding in findings:
+            cited = finding.metadata.get("evidence_ids")
+            if not self._is_llm_finding(finding) or not isinstance(cited, list):
+                continue
+            linked = {eid: by_evidence_id[eid] for eid in cited if isinstance(eid, str) and eid in by_evidence_id}
+            if not linked:
+                continue
+            finding.metadata["linked_evidence_ids"] = sorted(linked)
+            finding.metadata["linked_deterministic_rule_ids"] = sorted({item.rule_id for item in linked.values()})
+            for target in linked.values():
+                rule_ids = {*target.metadata.get("linked_llm_rule_ids", []), finding.rule_id}
+                target.metadata["linked_llm_rule_ids"] = sorted(rule_ids)
 
     @staticmethod
     def _has_cel_decision(finding: Finding) -> bool:
@@ -2064,7 +1933,7 @@ class SkillScanner:
                 finding.rule_id,
                 finding.category.value,
                 finding.severity.value,
-                (finding.file_path or "").lower(),
+                finding.file_path or "",
                 int(finding.line_number or 0),
                 self._normalize_snippet(finding.snippet),
                 (finding.analyzer or "").lower(),
