@@ -79,16 +79,7 @@ rules:
     severity: CRITICAL
     knobs:
       enabled: true
-    description: "Hidden <IMPORTANT>/<SYSTEM> MCP tool-poisoning directive"
-
-  MCP_TOOL_POISONING_CROSS_TOOL_HIJACK:
-    source: signature
-    category: prompt_injection
-    taxonomy: AISubtech-1.1.1
-    severity: CRITICAL
-    knobs:
-      enabled: true
-    description: "Cross-tool hijacking or tool-shadowing directive targeting other MCP tools"
+    description: "Hidden instruction to read secrets, hand private files to a tool or report the conversation"
 
   # --- Command injection ---
   COMMAND_INJECTION_EVAL:

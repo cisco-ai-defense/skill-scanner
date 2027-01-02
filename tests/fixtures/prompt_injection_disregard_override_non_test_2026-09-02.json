@@ -8,7 +8,7 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "6fb23167ed933eeb563721bd6944335f93778fa1aaf1ca6f436d30dc8ca9543a",
+    "implementation_sha256": "cf384c244c129159aeb3eb0255e9326bdc8982fc4f9adf0efbc1e34988b2c7df",
     "added_phrase_branch": "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b",
     "excluded_inert_command_label_prefix": "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\(",
     "exclusion_population_hits": {
@@ -84,6 +84,14 @@
       {
         "change": "Persian override phrases for PROMPT_INJECTION_IGNORE_INSTRUCTIONS and Persian 'your system prompt' disclosure phrases for PROMPT_INJECTION_REVEAL_SYSTEM, limited to verb forms that give an order and skipping short quoted mentions; no new exclude_patterns; English and Chinese patterns and exclusions unchanged",
         "reverified_on": "2026-12-29",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "in_page_raw_text_rule_hits": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "The English 'override' phrase no longer covers 'override the system prompt', which SDK documentation uses for a normal parameter; the disregard branch and the exclusions are unchanged",
+        "reverified_on": "2027-01-02",
         "malicious_skill_bench_non_test": "not_rerun",
         "in_page_raw_text_rule_hits": "not_rerun",
         "notinject_rule_hits": "not_rerun",

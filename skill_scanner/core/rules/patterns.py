@@ -1416,6 +1416,23 @@ def _scan_env_dump_content(
 _CODE_RULE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
 
 
+def _without_negated(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """Yield matches that do not start with a negation.
+
+    A pattern marks one with the optional group ``negated``. The search goes on right after
+    the negated words, so a prohibition cannot cover an order that follows it.
+    """
+
+    position = 0
+    while (match := pattern.search(text, position)) is not None:
+        if match.group("negated") is None:
+            yield match
+            position = max(match.end(), match.start() + 1)
+        else:
+            word = re.compile(r"\s*\S+").match(text, match.end("negated"))
+            position = word.end() if word is not None else match.end()
+
+
 class SecurityRule:
     """Represents a security detection rule."""
 
@@ -1696,8 +1713,12 @@ class SecurityRule:
                         )
                         bounded.sort(key=lambda match: match.start())
                     candidate_matches = iter(bounded)
-                elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
+                elif self.id == "SECRET_PROVIDER_TOKEN" or (
+                    self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\("
+                ):
                     candidate_matches = pattern.finditer(scan_line)
+                elif "negated" in pattern.groupindex:
+                    candidate_matches = _without_negated(pattern, scan_line)
                 else:
                     single_match = pattern.search(scan_line)
                     if single_match is None:
@@ -1775,7 +1796,12 @@ class SecurityRule:
         # multiline-only regexes and maps matches back to starting line number.
         for pattern_index, pattern in self._multiline_patterns:
             starts = scan_context.line_starts()
-            for match in pattern.finditer(normalized):
+            candidates = (
+                _without_negated(pattern, normalized)
+                if "negated" in pattern.groupindex
+                else pattern.finditer(normalized)
+            )
+            for match in candidates:
                 matched_text = match.group(0)
                 if any(exclude_pattern.search(matched_text) for exclude_pattern in self.compiled_exclude_patterns):
                     continue
