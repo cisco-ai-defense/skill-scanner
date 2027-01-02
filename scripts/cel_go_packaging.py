@@ -53,7 +53,7 @@ class CelGoTarget:
         # The helper is an external process, but the package intentionally
         # supports CPython only. A compressed, explicit interpreter set avoids
         # claiming an extension ABI or unbounded future-Python compatibility.
-        return f"cp311.cp312.cp313.cp314-none-{self.wheel_platform}"
+        return f"cp311.cp312.cp313.cp314.cp315-none-{self.wheel_platform}"
 
     @property
     def filename(self) -> str:

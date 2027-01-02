@@ -80,7 +80,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
       - name: Checkout code
@@ -161,6 +161,17 @@ jobs:
       # always reported as "skipped" (not on PyPI from the local checkout).
       - name: Run pip-audit for vulnerability scanning
         run: uv run --no-sync pip-audit
+
+      # Some locked versions are only for Python 3.15. pip-audit does not run on
+      # 3.15 yet, so list that environment and audit the list with Python 3.12.
+      - name: Run pip-audit for the Python 3.15 packages
+        env:
+          PY315_ENV: ${{ runner.temp }}/py315
+        run: |
+          UV_PROJECT_ENVIRONMENT="$PY315_ENV" uv sync --frozen --no-install-project --python 3.15
+          uv pip freeze --python "$PY315_ENV" > "$PY315_ENV.txt"
+          grep -q '^magika==2' "$PY315_ENV.txt"
+          uv run --no-sync pip-audit -r "$PY315_ENV.txt" --no-deps --disable-pip
 
       # liccheck currently fails to import pkg_resources on newer setuptools;
       # tracked separately. Soft-fail until the upstream issue is resolved.

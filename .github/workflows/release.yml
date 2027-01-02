@@ -111,7 +111,7 @@ jobs:
           --smoke
 
       - name: Install every supported CPython runtime
-        run: uv python install 3.11 3.12 3.13 3.14
+        run: uv python install 3.11 3.12 3.13 3.14 3.15
 
       - name: Install, import, and validate the exact built wheel on CPython 3.11
         run: >-
@@ -137,6 +137,12 @@ jobs:
           uv run --no-project --python 3.14 python scripts/smoke_cel_wheel_install.py
           --wheel-dir dist
           --expected-python 3.14
+
+      - name: Install, import, and validate the exact built wheel on CPython 3.15
+        run: >-
+          uv run --no-project --python 3.15 python scripts/smoke_cel_wheel_install.py
+          --wheel-dir dist
+          --expected-python 3.15
 
       - name: Upload platform wheel
         uses: actions/upload-artifact@v4
@@ -208,7 +214,7 @@ jobs:
           test "$(find dist -maxdepth 1 -name '*.tar.gz' -type f | wc -l | tr -d ' ')" = 1
 
       - name: Install every supported CPython runtime for source-install qualification
-        run: uv python install 3.11 3.12 3.13 3.14
+        run: uv python install 3.11 3.12 3.13 3.14 3.15
 
       - name: Clean-install sdist on CPython 3.11 with exact prebuilt helper and validate rules
         run: >-
@@ -241,6 +247,14 @@ jobs:
           --wheel-dir dist
           --target linux-amd64
           --expected-python 3.14
+
+      - name: Clean-install sdist on CPython 3.15 with exact prebuilt helper and validate rules
+        run: >-
+          uv run --no-project --python 3.15 python scripts/smoke_cel_sdist_install.py
+          --sdist-dir dist
+          --wheel-dir dist
+          --target linux-amd64
+          --expected-python 3.15
 
       # Export a hash-pinned requirements.txt so plain `pip` users can reproduce
       # the same locked tree without needing uv. Kept outside dist/ so the PyPI

@@ -115,7 +115,7 @@ def test_supported_python_versions_are_exercised_in_ci() -> None:
     match = re.search(r"python-version:\s*\[([^]]+)]", workflow)
     assert match is not None
     configured = set(re.findall(r'"(3\.\d+)"', match.group(1)))
-    assert configured == {"3.11", "3.12", "3.13", "3.14"}
+    assert configured == {"3.11", "3.12", "3.13", "3.14", "3.15"}
     assert '"3.10"' not in workflow
 
 
