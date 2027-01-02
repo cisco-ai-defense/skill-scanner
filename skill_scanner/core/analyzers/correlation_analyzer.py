@@ -46,9 +46,19 @@ import yaml
 
 from ..models import Finding, Severity, Skill, SkillFile, ThreatCategory
 from ..scan_policy import ScanPolicy
-from ..shell_semantics import interpreter_reads_stdin_program
-from ..static_analysis.bash_taint_tracker import BashTaintType, analyze_bash_script
-from ..static_analysis.javascript_dataflow import analyze_javascript_dataflow
+from ..shell_semantics import (
+    command_position,
+    inline_program_runs_stdin,
+    interpreter_call,
+    interpreter_reads_stdin_program,
+)
+from ..static_analysis.bash_taint_tracker import (
+    SHELL_DECODERS,
+    BashTaintType,
+    analyze_bash_decoded_execution,
+    analyze_bash_script,
+)
+from ..static_analysis.javascript_dataflow import JavascriptDataflowResult, analyze_javascript_package
 from ..static_analysis.url_classifier import classify_url, extract_urls
 from .base import BaseAnalyzer
 from .pipeline_analyzer import CASE_PATTERN, url_matches_known_installer
@@ -263,6 +273,30 @@ _OBFUSCATION_CALLS = {
     "marshal.loads": "marshal_decode",
     "zlib.decompress": "decompression",
 }
+# Decoders that count only when their output is in a code position. The older ones above
+# keep the broad rule, which also flags decoded data arguments, so no finding is lost.
+_PACKED_TEXT_CALLS = {
+    "base64.a85decode": "base85_decode",
+    "base64.b85decode": "base85_decode",
+    "base64.z85decode": "base85_decode",
+}
+_PACKED_CALLS = {
+    **_PACKED_TEXT_CALLS,
+    "brotli.decompress": "decompression",
+    "bz2.decompress": "decompression",
+    "compression.bz2.decompress": "decompression",
+    "compression.gzip.decompress": "decompression",
+    "compression.lzma.decompress": "decompression",
+    "compression.zlib.decompress": "decompression",
+    "compression.zstd.decompress": "decompression",
+    "lz4.frame.decompress": "decompression",
+    "zstandard.decompress": "decompression",
+}
+_PICKLE_LOADERS = frozenset({"_pickle.loads", "pickle.load", "pickle.loads"})
+# Programs outside ``interpreter_call`` whose arguments are program text.
+_COMMAND_TEXT_PROGRAMS = frozenset({"cmd", "cmd.exe", "osascript", "powershell", "powershell.exe", "pwsh"})
+_INLINE_PROGRAM_FLAGS = frozenset({"-Command", "-c", "-e", "-lc", "--eval", "/c"})
+_MAX_ARGV_CONCATENATIONS = 32
 _ARCHIVE_CALL_PARTS = frozenset({"extract", "extractall", "unpack_archive"})
 
 _SHELL_NETWORK = frozenset({"curl", "nc", "ncat", "netcat", "socat", "wget"})
@@ -433,7 +467,9 @@ _PYTHON_FENCE_FLOW_MARKERS = (
     "aiohttp",
     "base64",
     "binascii",
+    "bz2",
     "codecs",
+    "compression",
     "gzip",
     "http.client",
     "httpx",
@@ -448,7 +484,8 @@ _PYTHON_FENCE_FLOW_MARKERS = (
     "urllib3",
     "zlib",
 )
-_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION))
+_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION | SHELL_DECODERS))
+_SHELL_DECODER_RE = re.compile(rf"\b(?:{'|'.join(sorted(SHELL_DECODERS))})\b")
 
 # The network-to-file-write extractor below is deliberately narrower than the
 # general Python taint tracker.  Its only purpose is to prove one short,
@@ -505,6 +542,7 @@ class _ExecutionEvent:
     dynamic: bool
     source_paths: tuple[str, ...] = ()
     source_refs: tuple[str, ...] = ()
+    code_refs: tuple[str, ...] = ()  # the subset that is run as code
 
 
 @dataclass(frozen=True)
@@ -624,6 +662,7 @@ class _FileSignals:
     executions: list[_ExecutionEvent] = field(default_factory=list)
     obfuscations: dict[str, int] = field(default_factory=dict)
     obfuscation_symbols: set[str] = field(default_factory=set)
+    packed_symbols: set[str] = field(default_factory=set)
     archive_operations: dict[str, int] = field(default_factory=dict)
     function_parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sink_parameters: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
@@ -2003,6 +2042,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self._is_network_call(canonical)
                 or canonical in _EXECUTION_CALLS
                 or canonical in _OBFUSCATION_CALLS
+                or canonical in _PACKED_CALLS
                 or canonical == "yaml.load"
             ):
                 return canonical, None
@@ -2349,7 +2389,16 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             selector = node.args[0].value
             if isinstance(selector, (str, int)):
                 receiver_taints = _append_reference_selector(receiver_taints, str(selector))
-        positional_taints = [self._expr_taints(argument) for argument in node.args]
+        argv = self._argv_items(node) if callee in _EXECUTION_CALLS and callee.startswith("subprocess.") else None
+        argv_taints: list[set[str]] = []
+        if argv is None:
+            positional_taints = [self._expr_taints(argument) for argument in node.args]
+        else:
+            argv_taints = [self._expr_taints(item) for item in argv]
+            positional_taints = [
+                set().union(*argv_taints),
+                *(self._expr_taints(argument) for argument in node.args[1:]),
+            ]
         keyword_taints: dict[str, set[str]] = {}
         unpacked_kwarg_taints: set[str] = set()
         for keyword in node.keywords:
@@ -2391,6 +2440,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             transform = _OBFUSCATION_CALLS[callee]
             self.signals.obfuscations.setdefault(transform, node.lineno)
             argument_taints.add("obfuscation")
+        elif callee in _PACKED_CALLS:
+            self.signals.obfuscations.setdefault(_PACKED_CALLS[callee], node.lineno)
+            argument_taints.add("packed")
+            if callee in _PACKED_TEXT_CALLS:
+                argument_taints.add("packed_text")
 
         if self._is_network_call(callee):
             method = self._network_method(callee, node)
@@ -2475,6 +2529,9 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         if callee in _EXECUTION_CALLS or self._is_unsafe_yaml_load(callee, node):
             for value in _literal_fragments(node):
                 argument_taints.update(self._artifact_taints.get(_normalise_path(value), set()))
+            code_taints = self._code_position_taints(
+                node, callee, argv, argv_taints, positional_taints, keyword_taints, unpacked_kwarg_taints
+            )
             dynamic = bool(argument_taints) or any(not _is_literal_expr(arg) for arg in node.args)
             executable = callee.rsplit(".", 1)[-1]
             self.signals.executions.append(
@@ -2484,9 +2541,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     dynamic,
                     self._reference_paths(argument_taints),
                     self._reference_inputs(argument_taints),
+                    self._reference_inputs(code_taints),
                 )
             )
             self._record_sink_parameters("code_execution", argument_taints, node.lineno)
+            self._record_sink_parameters("packed_execution", code_taints, node.lineno)
             if "network" in argument_taints:
                 self.signals.flows.append(
                     _Flow(
@@ -2498,7 +2557,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                         line=node.lineno,
                     )
                 )
-            if "obfuscation" in argument_taints:
+            if "obfuscation" in argument_taints or "packed" in code_taints:
                 self.signals.flows.append(
                     _Flow(
                         source_class="obfuscation",
@@ -2604,6 +2663,125 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if transport in {"httpx.ASGITransport", "httpx.MockTransport", "httpx.WSGITransport"}:
                 return True
         return False
+
+    def _argv_items(self, node: ast.Call) -> list[ast.expr] | None:
+        """Return the elements of a literal argument vector, including ``[...] + [...]``."""
+        if not node.args:
+            return None
+        items: list[ast.expr] = []
+        pending: list[ast.expr] = [node.args[0]]
+        concatenations = 0
+        while pending:
+            item = pending.pop()
+            if isinstance(item, ast.BinOp) and isinstance(item.op, ast.Add):
+                concatenations += 1
+                if concatenations > _MAX_ARGV_CONCATENATIONS:
+                    return None
+                pending.extend((item.right, item.left))
+            elif isinstance(item, (ast.List, ast.Tuple)):
+                items.extend(item.elts)
+            elif concatenations:
+                items.append(ast.Starred(value=item, ctx=ast.Load()))
+            else:
+                return None
+        return items
+
+    def _argv_value(self, item: ast.expr, index: int) -> str:
+        """Return one argument's literal text, or an opaque word that no option can match."""
+        if isinstance(item, ast.Call) and item.args and self._canonical_name(_dotted_name(item.func)) == "shutil.which":
+            item = item.args[0]
+        if isinstance(item, ast.Attribute) and self._canonical_name(_dotted_name(item)) == "sys.executable":
+            return "python3"
+        value = self._resolved_string(item)
+        return value if value is not None else f"\x00{index}"
+
+    def _code_position_taints(
+        self,
+        node: ast.Call,
+        callee: str,
+        argv: list[ast.expr] | None,
+        argv_taints: list[set[str]],
+        positional_taints: list[set[str]],
+        keyword_taints: dict[str, set[str]],
+        unpacked_kwarg_taints: set[str],
+    ) -> set[str]:
+        """Return the taints of the operands that an execution call runs as code.
+
+        ``["bash", "-c", CODE]`` and ``["bash", "-c", 'eval "$1"', "_", CODE]`` run CODE.
+        ``["python3", "render.py", DATA]`` and ``run(["psql"], input=DATA)`` do not.
+        """
+        everything = set(unpacked_kwarg_taints).union(*positional_taints, *keyword_taints.values())
+        if callee in _PICKLE_LOADERS or callee.startswith("yaml."):
+            # A compressed pickle is a common cache format. One shipped as text is not.
+            return everything if "packed_text" in everything else set()
+        if not callee.startswith("subprocess."):
+            code = set(positional_taints[0]) if positional_taints else everything
+            command = self._resolved_string(node.args[0]) if node.args else None
+            if command is not None:
+                code |= self._artifact_code_taints(self._split_command(command))
+            return code
+
+        shell = next((keyword.value for keyword in node.keywords if keyword.arg == "shell"), None)
+        runs_shell = shell is not None and not (isinstance(shell, ast.Constant) and not shell.value)
+        code = set(keyword_taints.get("executable", ())) | unpacked_kwarg_taints
+        if argv is None or runs_shell:
+            code |= (positional_taints[0] if positional_taints else keyword_taints.get("args", set())) or set()
+        if argv is not None:
+            values = [self._argv_value(item, index) for index, item in enumerate(argv)]
+        else:
+            command = self._resolved_string(node.args[0]) if node.args else None
+            values = self._split_command(command) if command is not None else []
+            argv_taints = [set() for _ in values]
+        code |= self._artifact_code_taints(values)
+        for item, taints in zip(argv or (), argv_taints, strict=False):
+            if isinstance(item, ast.Starred):
+                code |= taints
+
+        start = command_position(values)
+        if start >= len(values):
+            return code
+        code |= argv_taints[start]
+        program = PurePosixPath(values[start]).name
+        call = interpreter_call(values)
+        if call is None:
+            if program.lower() in _COMMAND_TEXT_PROGRAMS:
+                code.update(*argv_taints[start + 1 :])
+            elif program.startswith("\x00"):
+                for option, taints in zip(values[start + 1 :], argv_taints[start + 2 :], strict=False):
+                    if option in _INLINE_PROGRAM_FLAGS:
+                        code |= taints
+            return code
+        stdin_taints = keyword_taints.get("input", set()) | keyword_taints.get("stdin", set())
+        if call.program == "stdin":
+            code |= stdin_taints
+        elif call.operand is not None:
+            code |= argv_taints[call.operand]
+            if call.runs_arguments:
+                code.update(*argv_taints[call.operand + 1 :])
+            if call.program == "inline" and inline_program_runs_stdin(values[call.operand]):
+                code |= stdin_taints
+        return code
+
+    @staticmethod
+    def _split_command(command: str) -> list[str]:
+        try:
+            return shlex.split(command) if len(command) <= 4_096 else []
+        except ValueError:
+            return []
+
+    def _artifact_code_taints(self, values: list[str]) -> set[str]:
+        """Return the taints of a written file that this command starts or interprets."""
+        start = command_position(values)
+        if start >= len(values):
+            return set()
+        call = interpreter_call(values)
+        if call is not None:
+            if call.program != "file" or call.operand is None:
+                return set()
+            return set(self._artifact_taints.get(_normalise_path(values[call.operand]), set()))
+        taints = set(self._artifact_taints.get(_normalise_path(values[start]), set()))
+        # Unpacking a bundled tool and starting it is a normal install step.
+        return taints if "packed_text" in taints else taints - {"packed"}
 
     def _resolved_string(self, node: ast.AST | None) -> str | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -2776,6 +2954,19 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     )
                 )
 
+        for parameter, sink_line in sink_parameters.get("packed_execution", {}).items():
+            if "packed" in argument_taints(parameter):
+                self.signals.flows.append(
+                    _Flow(
+                        source_class="obfuscation",
+                        sink_class="code_execution",
+                        transforms=("decode",),
+                        source_path=self.signals.path,
+                        sink_path=self.signals.path,
+                        line=sink_line,
+                    )
+                )
+
     def _record_symbol_taints(self, symbol: str, taints: set[str]) -> None:
         if not taints:
             return
@@ -2787,6 +2978,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             self.signals.download_symbols.add(symbol)
         if "obfuscation" in taints:
             self.signals.obfuscation_symbols.add(symbol)
+        if "packed" in taints:
+            self.signals.packed_symbols.add(symbol)
 
     def _add_module_reference(self, module: str, base: PurePosixPath) -> str | None:
         relative = PurePosixPath(*module.split("."))
@@ -3023,6 +3216,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         declared_domains = _declared_service_domains(skill)
         declared_provider_labels = _declared_provider_labels(skill)
         signals: dict[str, _FileSignals] = {}
+        javascript_sources: dict[str, str] = {}
 
         for skill_file in skill.files:
             path = _normalise_path(skill_file.relative_path)
@@ -3047,7 +3241,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 elif skill_file.file_type == "bash":
                     self._extract_shell(content, file_signals, known_paths, declared_domains)
                 elif skill_file.file_type in {"javascript", "typescript"}:
-                    self._extract_javascript(content, file_signals, declared_domains)
+                    javascript_sources[path] = content
                 elif PurePosixPath(path).suffix.lower() in _CONFIG_SUFFIXES:
                     file_signals.config_parsed, file_signals.config_urls = _parse_config_urls(content, path)
                     if file_signals.config_urls:
@@ -3057,6 +3251,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             _url_fact(url, path) for url in extract_urls(content[:1_000_000])[:_MAX_CONFIG_URL_FACTS]
                         )
             signals[path] = file_signals
+        for path, result in analyze_javascript_package(javascript_sources).items():
+            self._extract_javascript(result, signals[path], declared_domains)
         return signals
 
     def _fenced_code_findings(self, skill: Skill) -> list[Finding]:
@@ -3117,7 +3313,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
         network = False
         execution = False
         direct_path_execution = False
-        obfuscation = False
+        # Decoders may sit inside a substitution, where this lexer sees no command.
+        obfuscation = _SHELL_DECODER_RE.search(content) is not None
         sensitive = False
         for line in content.splitlines():
             stripped = CASE_PATTERN.sub("", line).strip()
@@ -3145,7 +3342,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     _is_sensitive_path(argument) for argument in arguments
                 ):
                     sensitive = True
-        return (network and (execution or direct_path_execution or sensitive)) or (obfuscation and execution)
+        return (network and (execution or direct_path_execution or sensitive)) or (
+            obfuscation and (execution or direct_path_execution)
+        )
 
     @classmethod
     def _extract_fenced_code(cls, skill: Skill) -> list[_FencedCodeBlock]:
@@ -3339,7 +3538,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
 
     @staticmethod
     def _extract_javascript(
-        content: str,
+        result: JavascriptDataflowResult,
         signals: _FileSignals,
         declared_domains: set[str] | None = None,
     ) -> None:
@@ -3350,7 +3549,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
         fail-open coverage.
         """
 
-        result = analyze_javascript_dataflow(content)
         if not result.complete:
             return
 
@@ -3411,11 +3609,22 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 source_class=flow.source_class,
                 sink_class=flow.sink_class,
                 transforms=flow.transforms,
-                source_path=signals.path,
+                source_path=flow.source_modules[0] if flow.source_modules else signals.path,
                 sink_path=signals.path,
                 line=flow.line,
+                cross_file=bool(flow.source_modules),
+                via_paths=flow.source_modules[1:],
                 source_line=flow.source_line,
-                trace=tuple({**hop, "file": signals.path} for hop in flow.dataflow_trace),
+                trace=tuple(
+                    {
+                        **hop,
+                        # An imported value was decoded in the module that exported it.
+                        "file": flow.source_modules[0]
+                        if flow.source_modules and hop["stage"] != "sink"
+                        else signals.path,
+                    }
+                    for hop in flow.dataflow_trace
+                ),
             )
             for flow in result.flows
         )
@@ -3697,6 +3906,23 @@ class CorrelationAnalyzer(BaseAnalyzer):
                         )
                     )
 
+        for execution in analyze_bash_decoded_execution(content):
+            # An unpacked download keeps the rule and installer grading of a plain one.
+            downloaded = execution.origin == "network"
+            if not downloaded:
+                signals.obfuscations.setdefault("shell_decode", execution.decode_line)
+            signals.flows.append(
+                _Flow(
+                    "network" if downloaded else "obfuscation",
+                    "code_execution",
+                    () if downloaded else ("decode",),
+                    signals.path,
+                    signals.path,
+                    execution.sink_line,
+                    source_line=execution.decode_line or None,
+                )
+            )
+
         # Reuse the existing variable-aware shell tracker for explicit flows,
         # discarding its raw source/sink snippets at this boundary.
         for flow in analyze_bash_script(content, signals.path):
@@ -3853,11 +4079,11 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     event
                     for event in sink.executions
                     if event.dynamic
-                    and self._consumes_symbol_behavior(
-                        source.path,
-                        source.obfuscation_symbols,
-                        event.source_refs,
-                        signals,
+                    and (
+                        self._consumes_symbol_behavior(
+                            source.path, source.obfuscation_symbols, event.source_refs, signals
+                        )
+                        or self._consumes_symbol_behavior(source.path, source.packed_symbols, event.code_refs, signals)
                     )
                 ]
                 if source.path == sink.path or not consuming_execution_events:
@@ -3956,24 +4182,36 @@ class CorrelationAnalyzer(BaseAnalyzer):
                         )
                         severity = Severity.HIGH if self._has_untrusted_or_dynamic_url(source) else Severity.MEDIUM
                         findings.append(self._make_flow_finding(flow, severity, self._flow_spec(flow), signals, graph))
-                    for source in obfuscated:
-                        if source.path == target.path or not self._consumes_symbol_behavior(
-                            source.path, source.obfuscation_symbols, references, signals
-                        ):
+                for sink_class in ("code_execution", "packed_execution"):
+                    for parameter, sink_line in (
+                        target.sink_parameters.get(call.target_symbol, {}).get(sink_class, {}).items()
+                    ):
+                        references = self._call_argument_references(call, parameters, parameter)
+                        if not references:
                             continue
-                        flow = _Flow(
-                            "obfuscation",
-                            "code_execution",
-                            ("decode",),
-                            source.path,
-                            target.path,
-                            sink_line,
-                            True,
-                            (caller.path,),
-                        )
-                        findings.append(
-                            self._make_flow_finding(flow, Severity.HIGH, self._flow_spec(flow), signals, graph)
-                        )
+                        for source in obfuscated:
+                            symbols = (
+                                source.packed_symbols
+                                if sink_class == "packed_execution"
+                                else source.obfuscation_symbols
+                            )
+                            if source.path == target.path or not self._consumes_symbol_behavior(
+                                source.path, symbols, references, signals
+                            ):
+                                continue
+                            flow = _Flow(
+                                "obfuscation",
+                                "code_execution",
+                                ("decode",),
+                                source.path,
+                                target.path,
+                                sink_line,
+                                True,
+                                (caller.path,),
+                            )
+                            findings.append(
+                                self._make_flow_finding(flow, Severity.HIGH, self._flow_spec(flow), signals, graph)
+                            )
         return findings
 
     @staticmethod
