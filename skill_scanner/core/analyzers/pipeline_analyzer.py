@@ -42,6 +42,7 @@ from urllib.parse import urlsplit
 from ..models import Finding, Severity, Skill, ThreatCategory
 from ..scan_policy import ScanPolicy
 from ..shell_semantics import interpreter_reads_stdin_program
+from ..static_analysis.bash_taint_tracker import ScriptFiles
 from ..static_analysis.download_trail import DownloadTrail, is_extraction, is_fetch
 from ..static_analysis.find_exec import classify_find_exec, has_find_exec
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
@@ -1215,6 +1216,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         pipelines = []
         line_of = _line_locator(content, line_offset)
 
+        files = ScriptFiles(content)
         regions = self._command_regions(content)
         if source_file.lower().endswith((".md", ".markdown", ".mdx")):
             regions.extend(_root_prompt_commands(content))
@@ -1225,7 +1227,7 @@ class PipelineAnalyzer(BaseAnalyzer):
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                pipelines.extend(self._line_pipelines(line, source_file, first_line + index))
+                pipelines.extend(self._line_pipelines(line, source_file, first_line + index, files=files))
 
         return pipelines
 
@@ -1248,11 +1250,12 @@ class PipelineAnalyzer(BaseAnalyzer):
     ) -> list[PipelineChain]:
         """Extract pipelines from a script whose lines are commands already."""
         pipelines: list[PipelineChain] = []
+        files = ScriptFiles(content)
         for line_number, raw in enumerate(content.splitlines(), 1):
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            pipelines.extend(self._line_pipelines(line, source_file, line_number, from_hook=from_hook))
+            pipelines.extend(self._line_pipelines(line, source_file, line_number, from_hook=from_hook, files=files))
         return pipelines
 
     def _line_pipelines(
@@ -1263,6 +1266,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         *,
         analysis_basis: str | None = None,
         from_hook: bool = False,
+        files: ScriptFiles | None = None,
     ) -> list[PipelineChain]:
         """Parse every pipeline, substituted fetch, or sensitive remote copy on one line."""
         chains: list[PipelineChain] = []
@@ -1284,6 +1288,7 @@ class PipelineAnalyzer(BaseAnalyzer):
                 line_number,
                 analysis_basis=analysis_basis,
                 from_hook=from_hook,
+                files=files,
             )
             if remote_copy is not None:
                 chains.append(remote_copy)
@@ -1310,6 +1315,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         *,
         analysis_basis: str | None = None,
         from_hook: bool = False,
+        files: ScriptFiles | None = None,
     ) -> PipelineChain | None:
         """Detect single-command ``scp``/``rsync`` exfiltration of sensitive files.
 
@@ -1365,6 +1371,7 @@ class PipelineAnalyzer(BaseAnalyzer):
             for src in positionals[:-1]
             if not _is_remote_copy_target(src)
             and (self._has_sensitive_argument([src]) or bool(_PRIVATE_KEY_NAME.search(src)))
+            and not (files is not None and files.is_public(src))
         ]
         if not sensitive_sources:
             return None

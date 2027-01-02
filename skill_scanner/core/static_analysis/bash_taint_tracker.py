@@ -1481,7 +1481,7 @@ def _is_remote_scp_target(token: str) -> bool:
     return bool(_REMOTE_SCP_DEST_RE.match(cleaned))
 
 
-def _is_ordinary_file_read(command: str, files: _ScriptFiles) -> bool:
+def _is_ordinary_file_read(command: str, files: ScriptFiles) -> bool:
     """Return True when ``command`` provably reads only files that describe the project."""
     stages = [part.strip() for part in command.split("|") if part.strip()]
     if not stages:
@@ -1519,7 +1519,7 @@ def _is_ordinary_file_read(command: str, files: _ScriptFiles) -> bool:
     )
 
 
-class _ScriptFiles:
+class ScriptFiles:
     """Answer whether a script leaves a file as it came.
 
     A secret copied to ``VERSION`` or ``public.pem`` is still a secret, so the name of
@@ -1773,7 +1773,7 @@ def _extract_command_sinks(line: str, commands: list[_LineCommand], net_fds: set
     return network_sink, exec_sink
 
 
-def _sensitive_upload(command: _LineCommand, files: _ScriptFiles) -> str | None:
+def _sensitive_upload(command: _LineCommand, files: ScriptFiles) -> str | None:
     """Return the sensitive file a ``curl``, ``wget``, ``scp`` or ``rsync`` command sends, if any."""
     args = command.args
     candidates: list[str] = []
@@ -1826,7 +1826,7 @@ def _check_direct_exfiltration(
     commands: list[_LineCommand],
     literal_vars: dict[str, str],
     net_fds: set[str],
-    files: _ScriptFiles,
+    files: ScriptFiles,
     flows: list[BashTaintFlow],
 ) -> None:
     """Detect direct single-line sensitive file exfiltration without an intermediate variable."""
@@ -1948,7 +1948,7 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
     literal_vars: dict[str, str] = {}
     net_fds: set[str] = set()
     replacements = _Replacements(content)
-    files = _ScriptFiles(content)
+    files = ScriptFiles(content)
     shadowed = shadowed_commands(content)
     # Names a function may hold as locals. An assignment to one of them can
     # change the local and leave the enclosing value as it was.
@@ -2057,7 +2057,7 @@ _COMMANDS_WORTH_KEEPING = _NETWORK_SINK_NAMES | _EXEC_SINK_NAMES | {"scp", "rsyn
 _MAX_TRACE_HOPS = 64
 
 
-def _classify_command_taint(command: str, files: _ScriptFiles) -> set[BashTaintType]:
+def _classify_command_taint(command: str, files: ScriptFiles) -> set[BashTaintType]:
     """Determine what taint types a command introduces."""
     taints: set[BashTaintType] = set()
 
@@ -2318,7 +2318,7 @@ def _track_variable_assignment(
     conditional: bool,
     only_assignments: bool,
     replacements: _Replacements,
-    files: _ScriptFiles,
+    files: ScriptFiles,
 ) -> None:
     """Check if a line is a variable assignment that introduces, propagates, or clears taint."""
 
