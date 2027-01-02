@@ -389,7 +389,7 @@ def test_presets_send_the_same_prompt_when_they_differ_only_in_hygiene(tmp_path:
     assert prompts["strict"] == prompts["balanced"] == prompts["permissive"]
 
 
-def test_primary_contract_accepts_known_id_and_rejects_unknown_id() -> None:
+def test_primary_contract_keeps_a_finding_with_an_unknown_id_as_unverified() -> None:
     analyzer = LLMAnalyzer(
         model="ollama/test",
         provider="ollama",
@@ -401,20 +401,53 @@ def test_primary_contract_accepts_known_id_and_rejects_unknown_id() -> None:
 
     invalid = deepcopy(_valid_primary(known))
     invalid["findings"][0]["evidence_ids"] = ["SRC:0000000000000000"]  # type: ignore[index]
-    with pytest.raises(ValueError, match="unknown evidence"):
-        analyzer._validate_primary_contract(invalid)
+    analyzer._validate_primary_contract(invalid)
+
+    (kept,) = invalid["findings"]
+    assert kept["severity"] == _valid_primary(known)["findings"][0]["severity"]  # type: ignore[index]
+    assert kept["evidence_ids"] == []
+    assert kept["unverified_evidence_ids"] == ["SRC:0000000000000000"]
+    assert "unknown evidence" in kept["unverified_reason"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("aitech", "AITech-99.9", "AITech taxonomy"),
+        ("aisubtech", "AISubtech-99.9.9", "AISubtech taxonomy"),
+        ("title", 7, "title and description"),
+    ],
+)
+def test_primary_contract_removes_an_invalid_field_and_marks_the_finding(
+    field: str,
+    value: object,
+    error: str,
+) -> None:
+    analyzer = LLMAnalyzer(
+        model="ollama/test",
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+    )
+    known = source_evidence_id("SKILL.md")
+    analyzer._allowed_evidence_ids = {known}
+    payload = deepcopy(_valid_primary(known))
+    payload["findings"][0][field] = value  # type: ignore[index]
+
+    analyzer._validate_primary_contract(payload)
+
+    (kept,) = payload["findings"]
+    assert kept[field] != value
+    assert error in kept["unverified_reason"]
 
 
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
         ("severity", "INFO", "severity"),
-        ("aitech", "AITech-99.9", "AITech taxonomy"),
-        ("aisubtech", "AISubtech-99.9.9", "AISubtech taxonomy"),
-        ("title", 7, "title and description"),
+        ("severity", "SEVERE", "severity"),
     ],
 )
-def test_primary_contract_rejects_invalid_schema_owned_finding_fields(
+def test_primary_contract_rejects_an_answer_without_a_usable_finding(
     field: str,
     value: object,
     error: str,
@@ -491,8 +524,9 @@ def test_primary_evidence_allowlist_contains_only_artifacts_in_final_prompt(tmp_
     assert f"evidence_id={source_evidence_id('references/oversized.md')}" not in prompt
     analyzer._validate_primary_contract(_valid_primary(included_script_id))
     for omitted_path in ("oversized.py", "notes.txt", "references/oversized.md"):
-        with pytest.raises(ValueError, match="unknown evidence"):
-            analyzer._validate_primary_contract(_valid_primary(source_evidence_id(omitted_path)))
+        payload = _valid_primary(source_evidence_id(omitted_path))
+        analyzer._validate_primary_contract(payload)
+        assert "unknown evidence" in payload["findings"][0]["unverified_reason"]  # type: ignore[index]
 
 
 def _litellm_primary_response(payload: dict[str, object]) -> SimpleNamespace:
@@ -504,7 +538,7 @@ def _litellm_primary_response(payload: dict[str, object]) -> SimpleNamespace:
     return SimpleNamespace(choices=[choice], usage=None)
 
 
-def test_non_ollama_schema_response_rejects_unknown_request_evidence(tmp_path: Path, monkeypatch) -> None:
+def test_non_ollama_schema_response_marks_unknown_request_evidence(tmp_path: Path, monkeypatch) -> None:
     analyzer = LLMAnalyzer(model="gpt-4o", provider="openai", api_key="test-key")
     known = source_evidence_id("SKILL.md")
     invalid = deepcopy(_valid_primary(known))
@@ -517,14 +551,17 @@ def test_non_ollama_schema_response_rejects_unknown_request_evidence(tmp_path: P
     findings = asyncio.run(analyzer.analyze_async(_skill(tmp_path)))
 
     assert not analyzer.provider_config.is_ollama
-    assert [finding.rule_id for finding in findings] == ["LLM_ANALYSIS_FAILED"]
-    assert findings[0].severity == Severity.INFO
-    assert analyzer.last_error == "Primary finding cites unknown evidence IDs"
+    (finding,) = findings
+    assert finding.severity.value == invalid["findings"][0]["severity"]  # type: ignore[index]
+    assert finding.metadata["evidence_status"] == "unverified"
+    assert finding.metadata["unverified_evidence_ids"] == ["SRC:0000000000000000"]
+    assert "Unverified" in finding.description
+    assert analyzer.last_error is None
     assert completion.await_count == 1
     assert completion.await_args.kwargs["response_format"]["type"] == "json_schema"
 
 
-@pytest.mark.parametrize(("field", "value"), [("severity", "INFO"), ("aitech", "AITech-99.9")])
+@pytest.mark.parametrize(("field", "value"), [("severity", "INFO"), ("severity", "SEVERE")])
 def test_non_ollama_consensus_json_object_fallback_rejects_invalid_schema_fields(
     tmp_path: Path,
     monkeypatch,

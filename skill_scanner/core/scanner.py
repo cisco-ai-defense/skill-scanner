@@ -1197,6 +1197,8 @@ class SkillScanner:
                     if hasattr(analyzer, "last_overall_assessment"):
                         llm_scan_meta["llm_overall_assessment"] = analyzer.last_overall_assessment
                         llm_scan_meta["llm_primary_threats"] = getattr(analyzer, "last_primary_threats", [])
+                    if dropped := getattr(analyzer, "last_dropped_findings", None):
+                        llm_scan_meta["llm_dropped_findings"] = list(dropped)
 
             # Aggregate token usage across all LLM analyzers that ran.
             aggregated_usage = _empty_token_usage()

@@ -361,6 +361,8 @@ The analyzer handles errors gracefully:
 - **API failures**: Returns empty findings, doesn't crash
 - **Invalid JSON**: Multiple parsing strategies with fallbacks
 - **Network errors**: Logged, analysis continues
+- **Findings that break the response contract** (an evidence ID that was not in the prompt, an unknown taxonomy code): Kept with their severity. The broken field is removed, and the finding gets `metadata.evidence_status: "unverified"` with the reason
+- **Findings without a usable severity or any text**: Left out and listed in `scan_metadata.llm_dropped_findings`. When one was HIGH, CRITICAL or of unknown severity, the scan is incomplete
 
 ## Integration with Other Analyzers
 
