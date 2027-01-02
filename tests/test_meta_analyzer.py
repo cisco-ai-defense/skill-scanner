@@ -895,6 +895,44 @@ class TestMetaAnalyzerBudgetGating:
         assert code_content in context
         assert skipped == []
 
+    @pytest.mark.asyncio
+    async def test_content_over_the_budget_is_reported_in_the_result(self, tmp_path):
+        """The notice reaches the output, and does not shift the indices the model answers with."""
+        from skill_scanner.core.analyzers.meta_analyzer import (
+            MetaAnalysisResult,
+            MetaAnalyzer,
+            apply_meta_analysis_to_results,
+        )
+
+        policy = ScanPolicy.default()
+        policy.llm_analysis = LLMAnalysisPolicy(max_instruction_body_chars=10, meta_budget_multiplier=1.0)
+        analyzer = MetaAnalyzer(api_key="test-key", policy=policy)
+        skill = self._make_skill(instruction_body="x" * 50, tmp_path=tmp_path)
+        finding = Finding(
+            id="llm-1",
+            rule_id="LLM_PROMPT_INJECTION",
+            category=ThreatCategory.PROMPT_INJECTION,
+            severity=Severity.MEDIUM,
+            title="Candidate",
+            description="Candidate",
+            file_path="SKILL.md",
+            analyzer="llm",
+        )
+        batches = []
+
+        async def analyze_batch(**kwargs):
+            batches.append((kwargs["indices"], len(kwargs["findings"])))
+            return MetaAnalysisResult(validated_findings=[{"_index": index} for index in kwargs["indices"]])
+
+        analyzer._analyze_batch = analyze_batch
+        findings = [finding]
+        result = await analyzer.analyze_with_findings(skill=skill, findings=findings, analyzers_used=["llm"])
+        output = apply_meta_analysis_to_results(findings, result, skill)
+
+        assert batches == [([0], 1)]
+        assert findings == [finding]
+        assert sorted(item.rule_id for item in output) == ["LLM_PROMPT_INJECTION", "META_CONTEXT_BUDGET_EXCEEDED"]
+
 
 class TestMetaDropParams:
     """Regression: MetaAnalyzer._make_llm_request must pass drop_params=True."""

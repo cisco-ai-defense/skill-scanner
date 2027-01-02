@@ -648,6 +648,8 @@ class MetaAnalysisResult:
         overall_risk_assessment: Summary risk assessment for the skill.
         analysis_warnings: Explicit descriptions of batches that could not be
             fully analyzed. Findings in those batches are retained safely.
+        notices: Findings about content that did not fit into the prompt. They are
+            not part of the indexed findings, and are added to the scan result.
     """
 
     validated_findings: list[dict[str, Any]] = field(default_factory=list)
@@ -659,6 +661,7 @@ class MetaAnalysisResult:
     overall_risk_assessment: dict[str, Any] = field(default_factory=dict)
     analysis_warnings: list[dict[str, Any]] = field(default_factory=list)
     routing: dict[str, Any] = field(default_factory=dict)
+    notices: list[Finding] = field(default_factory=list)
 
     @property
     def failed_calls(self) -> list[dict[str, Any]]:
@@ -1235,14 +1238,13 @@ Respond with JSON containing your analysis following the required schema."""
         # Build skill context with budget gating
         skill_context, budget_skipped = self._build_skill_context(skill)
 
-        # Copy caller's findings list so budget notices never mutate the caller's list in place.
-        working_findings = list(findings)
-
-        # Emit INFO findings for content that exceeded the meta budget
+        # Report content that exceeded the meta budget. The notices travel with the result,
+        # so the caller's list and the indices into it stay as they are.
         lp = self.llm_policy
+        notices: list[Finding] = []
         for item in budget_skipped:
             threshold = item["threshold_name"]
-            working_findings.append(
+            notices.append(
                 Finding(
                     id=f"meta_budget_{item['path']}",
                     rule_id="META_CONTEXT_BUDGET_EXCEEDED",
@@ -1262,11 +1264,11 @@ Respond with JSON containing your analysis following the required schema."""
             )
 
         batch_size = self._max_findings_per_batch()
-        result = MetaAnalysisResult(routing=dict(self.last_routing))
+        result = MetaAnalysisResult(routing=dict(self.last_routing), notices=notices)
 
         batch_specs = [
-            (batch_number, list(range(start, min(start + batch_size, len(working_findings)))))
-            for batch_number, start in enumerate(range(0, len(working_findings), batch_size), start=1)
+            (batch_number, list(range(start, min(start + batch_size, len(findings)))))
+            for batch_number, start in enumerate(range(0, len(findings), batch_size), start=1)
         ]
         semaphore = asyncio.Semaphore(3)
 
@@ -1281,7 +1283,7 @@ Respond with JSON containing your analysis following the required schema."""
                 )
                 return await self._analyze_batch(
                     skill=skill,
-                    findings=working_findings,
+                    findings=findings,
                     indices=indices,
                     skill_context=skill_context,
                     analyzers_used=analyzers_used,
@@ -2881,6 +2883,8 @@ def apply_meta_analysis_to_results(
 
     # Add missed threats as new findings
     missed_findings = meta_result.get_missed_threats(skill)
+    # Content that the meta-analyzer did not see must stay visible in the result.
+    missed_findings = [*missed_findings, *meta_result.notices]
     for mf in missed_findings:
         mf.metadata["meta_false_positive"] = False
     # Missed threats are created after the scanner's taxonomy step has run.
