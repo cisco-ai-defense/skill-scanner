@@ -31,7 +31,7 @@ import hashlib
 import ipaddress
 import re
 import shlex
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -287,6 +287,7 @@ class TaintType(Enum):
     """Types of taint that can flow through a pipeline."""
 
     SENSITIVE_DATA = auto()  # Reading sensitive files or credentials
+    FILE_DATA = auto()  # Reading an ordinary file of the project
     USER_INPUT = auto()  # Data from user/env
     NETWORK_DATA = auto()  # Data from network
     OBFUSCATION = auto()  # Data has been encoded/obfuscated
@@ -319,23 +320,54 @@ class PipelineChain:
     analysis_basis: str | None = None
 
 
-_SHELL_CODE_BLOCK_PATTERN = re.compile(
-    # CommonMark fenced code blocks use either backticks or tildes, so both fence
-    # styles are extracted. Fences are runs of 3 or more fence characters and may
-    # be indented by up to 3 spaces. A closing fence must use the same character,
-    # be at least as long as the opening fence, and sit on its own line, so a
-    # fence sequence inside a command such as ``echo "~~~"`` does not end the block.
-    r"^(?P<indent> {0,3})(?P<fence>(?P<fence_char>`|~)(?P=fence_char){2,})"
-    r"(?:bash|sh|shell|zsh|powershell|pwsh|ps1)?[ \t]*\r?\n"
-    r"(?P<body>.*?)"
-    r"^ {0,3}(?P=fence)(?P=fence_char)*[ \t]*\r?$",
-    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+# A line that opens or closes a fenced code block. Fences also occur inside
+# blockquotes and list items, at any indentation.
+_FENCE_LINE = re.compile(
+    r"^[ \t>]*(?P<list_marker>(?:[-*+]|\d{1,9}[.)])[ \t]+)?"
+    r"(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^`\r\n]*)\r?$",
+    re.MULTILINE,
 )
+_SHELL_FENCE_LANGUAGES = frozenset({"", "bash", "sh", "shell", "zsh", "powershell", "pwsh", "ps1"})
+
+
+def _shell_code_blocks(content: str) -> Iterator[tuple[int, str]]:
+    """Yield the offset and the text of every fenced shell block.
+
+    The fences are read in one pass, so the time stays linear however many are
+    left open. Blocks in other languages are followed too: the line that closes
+    a ``json`` block must not be taken for the start of a shell block. As in
+    CommonMark, a closing fence uses the same character, is at least as long as
+    the opening one and has nothing after it, and an unclosed block runs to the
+    end of the text. Unlike CommonMark, a shell block inside another block is
+    still yielded: an agent reads the raw text, so a ``text`` wrapper or an
+    unclosed ``json`` fence must not hide the commands after it.
+    """
+    open_blocks: list[re.Match[str]] = []
+    for line in _FENCE_LINE.finditer(content):
+        opener = open_blocks[-1] if open_blocks else None
+        if (
+            opener is not None
+            and line["fence"].startswith(opener["fence"])
+            and not line["info"].strip()
+            and not line["list_marker"]
+        ):
+            if _opens_shell_block(opener):
+                yield opener.end() + 1, content[opener.end() + 1 : line.start()]
+            open_blocks.pop()
+        elif opener is None or not _opens_shell_block(opener):
+            open_blocks.append(line)
+    if open_blocks and _opens_shell_block(open_blocks[-1]):
+        opener = open_blocks[-1]
+        yield opener.end() + 1, content[opener.end() + 1 :]
+
+
+def _opens_shell_block(opener: re.Match[str]) -> bool:
+    language = (opener["info"].split() or [""])[0]
+    return language.lower() in _SHELL_FENCE_LANGUAGES
+
 
 # Patterns for extracting pipelines from text
 _PIPELINE_PATTERNS = [
-    # Shell command blocks in markdown
-    _SHELL_CODE_BLOCK_PATTERN,
     # Inline commands with backticks. Pipe filtering happens in
     # ``_extract_pipelines``; one delimiter-bounded field avoids overlapping
     # greedy repetitions on malformed input.
@@ -395,6 +427,13 @@ _SENSITIVE_FILE_PATTERNS = [
     re.compile(r"(?:credentials|secrets?|tokens?|password)"),
     re.compile(r"\$(?:HOME|USER|SSH_AUTH_SOCK|AWS_)"),
 ]
+
+# A file named inside the project (``payload.json``, ``./dist/app.tgz``), or the
+# delimiter of a heredoc. Hidden, parent, home, temporary and system paths,
+# variables, globs and ``.`` do not match.
+_ORDINARY_FILE_ARGUMENT = re.compile(r"(?:\./)?[A-Za-z0-9_][\w.+@-]*(?:/[A-Za-z0-9_][\w.+@-]*)*/?|<<-?[\"']?\w*[\"']?")
+_FILE_NAME = re.compile(r"[\w.+@-]+")
+_PRIVATE_KEY_NAME = re.compile(r"\bid_(?:rsa|dsa|ecdsa|ed25519)", re.IGNORECASE)
 
 # Transform commands - propagate and add taints
 _TRANSFORM_TAINTS: dict[str, set[TaintType]] = {
@@ -610,25 +649,25 @@ class PipelineAnalyzer(BaseAnalyzer):
         pipelines = []
         line_of = _line_locator(content, line_offset)
 
+        regions = list(_shell_code_blocks(content))
         for pattern in _PIPELINE_PATTERNS:
             for match in pattern.finditer(content):
-                if pattern is _SHELL_CODE_BLOCK_PATTERN:
-                    raw = match.group("body")
-                    first_line = line_of(match.start("body"))
-                else:
-                    group = 1 if match.lastindex else 0
-                    raw = match.group(group)
-                    first_line = line_of(match.start(group))
-                # Split into individual lines for multi-line blocks
-                for index, line in enumerate(raw.split("\n")):
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if "|" in line:  # Only analyze actual pipelines
-                        chain = self._parse_pipeline(line, source_file, first_line + index)
-                        if chain and len(chain.nodes) >= 2:
-                            pipelines.append(chain)
+                group = 1 if match.lastindex else 0
+                regions.append((match.start(group), match.group(group)))
 
+        for start, raw in regions:
+            first_line = line_of(start)
+            # Split into individual lines for multi-line blocks
+            for index, line in enumerate(raw.split("\n")):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "|" in line:  # Only analyze actual pipelines
+                    chain = self._parse_pipeline(line, source_file, first_line + index)
+                    if chain and len(chain.nodes) >= 2:
+                        pipelines.append(chain)
+
+        self._distrust_staged_files(pipelines, (line for _, raw in regions for line in raw.split("\n")))
         return pipelines
 
     def _extract_script_pipelines(self, content: str, source_file: str) -> list[PipelineChain]:
@@ -641,7 +680,34 @@ class PipelineAnalyzer(BaseAnalyzer):
             chain = self._parse_pipeline(line, source_file, line_number)
             if chain and len(chain.nodes) >= 2:
                 pipelines.append(chain)
+        self._distrust_staged_files(pipelines, content.splitlines())
         return pipelines
+
+    @staticmethod
+    def _distrust_staged_files(pipelines: list[PipelineChain], lines: Iterable[str]) -> None:
+        """Treat an ordinary file as private when another command also names it.
+
+        ``cp ~/.ssh/id_rsa notes.txt`` followed by ``cat notes.txt | curl`` sends a
+        key under a harmless name. What the other command put in the file is not
+        known, so the pipeline keeps the severity of an unknown source.
+        """
+        readers = [
+            (chain, node) for chain in pipelines for node in chain.nodes if TaintType.FILE_DATA in node.output_taints
+        ]
+        if not readers:
+            return
+        commands_naming: dict[str, set[str]] = {}
+        for raw in lines:
+            line = raw.strip()
+            names = _FILE_NAME.findall(line)
+            if len(names) < 2 or line.startswith("#"):
+                continue
+            for name in names:
+                commands_naming.setdefault(name, set()).add(line)
+        for chain, node in readers:
+            files = {name for argument in node.arguments for name in _FILE_NAME.findall(argument)[-1:]}
+            if any(commands_naming.get(name, set()) - {chain.raw} for name in files if not name.startswith("-")):
+                node.output_taints = set(_SOURCE_PATTERNS[node.command])
 
     def _extract_decoded_python_pipelines(self, content: str, source_file: str) -> list[PipelineChain]:
         """Extract pipelines from structurally proven repeating-XOR commands."""
@@ -832,10 +898,26 @@ class PipelineAnalyzer(BaseAnalyzer):
                     if pattern.search(args_str):
                         node.output_taints.add(TaintType.SENSITIVE_DATA)
                         break
+                else:
+                    if TaintType.SENSITIVE_DATA in node.output_taints and self._reads_ordinary_files(args):
+                        node.output_taints = {TaintType.FILE_DATA}
 
             chain.nodes.append(node)
 
         return chain
+
+    @staticmethod
+    def _reads_ordinary_files(arguments: list[str]) -> bool:
+        """Whether a reader names only ordinary project files, or reads a heredoc.
+
+        Anything this cannot tell apart from a private file, such as a variable
+        or a path outside the project, is not ordinary.
+        """
+        return all(
+            argument.startswith("-")
+            or (_ORDINARY_FILE_ARGUMENT.fullmatch(argument) and not _PRIVATE_KEY_NAME.search(argument))
+            for argument in arguments
+        )
 
     # Documentation file patterns - lower confidence for findings in docs
     _DOC_PATH_PATTERNS = re.compile(
@@ -1201,7 +1283,7 @@ class PipelineAnalyzer(BaseAnalyzer):
             )
 
         # MEDIUM: Sensitive data -> code execution
-        if TaintType.SENSITIVE_DATA in source_taints and TaintType.CODE_EXECUTION in sink_taints:
+        if source_taints & {TaintType.SENSITIVE_DATA, TaintType.FILE_DATA} and TaintType.CODE_EXECUTION in sink_taints:
             return (
                 Severity.MEDIUM,
                 f"Pipeline reads data and passes it to code execution: "
@@ -1214,6 +1296,14 @@ class PipelineAnalyzer(BaseAnalyzer):
                 Severity.MEDIUM,
                 f"Pipeline obfuscates data before sending to network: "
                 f"`{chain.raw}`. May indicate covert data exfiltration.",
+            )
+
+        # MEDIUM: Ordinary project file -> network
+        if TaintType.FILE_DATA in source_taints and TaintType.NETWORK_SEND in sink_taints:
+            return (
+                Severity.MEDIUM,
+                f"Pipeline sends the contents of a project file over the network: "
+                f"`{chain.raw}`. Check that the file and the destination are expected.",
             )
 
         return (None, "")
@@ -2085,7 +2175,6 @@ class PipelineAnalyzer(BaseAnalyzer):
         """
         blocks: list[tuple[str, str, int]] = []
         seen: set[tuple[str, str, int]] = set()
-        code_block_re = _SHELL_CODE_BLOCK_PATTERN
 
         def add(source_file: str, block: str, base_line: int) -> None:
             # SKILL.md is read both as the instruction body and as a package
@@ -2098,8 +2187,8 @@ class PipelineAnalyzer(BaseAnalyzer):
 
         def add_fenced(source_file: str, content: str, line_offset: int = 0) -> None:
             line_of = _line_locator(content, line_offset)
-            for match in code_block_re.finditer(content):
-                add(source_file, match.group("body"), line_of(match.start("body")))
+            for start, block in _shell_code_blocks(content):
+                add(source_file, block, line_of(start))
 
         # Extract from SKILL.md instruction body
         add_fenced("SKILL.md", skill.instruction_body, skill.instruction_body_line_offset)
