@@ -11,7 +11,9 @@ it does not recognize returns ``False`` so the severity is left unchanged.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from collections.abc import Callable
 
 from ..static_analysis.javascript_tokens import (
     MAX_JAVASCRIPT_STRING_CHARS,
@@ -25,41 +27,22 @@ _DECLARATORS = frozenset({"const", "let", "var"})
 # A binary not on this list may be a script or another command interpreter.
 _DIRECT_EXECUTABLES = frozenset({"curl", "git", "ls", "unzip"})
 _GIT_READ_ONLY_COMMANDS = frozenset({"status", "version"})
-_CURL_UNSAFE_FLAGS = frozenset(
-    {
-        "-T",
-        "--upload-file",
-        "-d",
-        "--data",
-        "--data-raw",
-        "--data-binary",
-        "--data-ascii",
-        "--data-urlencode",
-        "--json",
-        "-F",
-        "--form",
-        "--form-string",
-        "-K",
-        "--config",
-        "-X",
-        "--request",
-        "--next",
-    }
+# curl has over 250 options. Many send, read or write a file, and any unique prefix of a long
+# option works (``--upload``), so only options known to be harmless are accepted.
+_CURL_PLAIN_FLAGS = frozenset(
+    """--compressed --disable --fail --fail-with-body --globoff --head --http1.1 --http2 --include --ipv4 --ipv6
+    --location --no-buffer --no-progress-meter --progress-bar --show-error --silent --tlsv1.2 --tlsv1.3 --verbose
+    --version""".split()
 )
-_CURL_UNSAFE_PREFIXES = (
-    "--upload-file=",
-    "--data=",
-    "--data-raw=",
-    "--data-binary=",
-    "--data-ascii=",
-    "--data-urlencode=",
-    "--json=",
-    "--form=",
-    "--form-string=",
-    "--config=",
-    "--request=",
+_CURL_PLAIN_SHORT_FLAGS = frozenset("#46ILNSVfgiqsv")
+_CURL_VALUE_FLAGS = frozenset(
+    """-A -e -m -r --connect-timeout --max-filesize --max-redirs --max-time --range --referer --retry --retry-delay
+    --retry-max-time --user-agent""".split()
 )
-_CURL_UNSAFE_SHORT_CHARS = frozenset("TdFKX")
+# These values can name a file to read (``@file``) or write (``%output{file}``).
+_CURL_TEXT_FLAGS = frozenset({"-H", "--header", "-w", "--write-out"})
+_CURL_OUTPUT_FLAGS = frozenset({"-o", "--output"})
+_CURL_DISCARDED_OUTPUTS = frozenset({"-", "/dev/null"})
 _SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding", "shell"})
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
 
@@ -176,8 +159,8 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, li
     return constants
 
 
-def _is_safe_argv(executable: str, argument: list[JavascriptToken]) -> bool:
-    """Accept visible argv elements and a bounded set of Git operations."""
+def _is_safe_argv(executable: str, argument: list[JavascriptToken], named_outputs: Callable[[str], bool]) -> bool:
+    """Accept visible argv elements, a bounded set of Git operations and plain curl requests."""
 
     if not argument or argument[0].value != "[" or _closing_bracket(argument, 0) != len(argument) - 1:
         return False
@@ -192,23 +175,41 @@ def _is_safe_argv(executable: str, argument: list[JavascriptToken]) -> bool:
                 return True
         return bool(elements and elements[0][0].kind == "string" and elements[0][0].value in _GIT_READ_ONLY_COMMANDS)
     if executable == "curl":
-        for element in elements:
-            tok = element[0]
-            if tok.kind == "string":
-                val = tok.value
-                if (
-                    val in _CURL_UNSAFE_FLAGS
-                    or val.startswith(_CURL_UNSAFE_PREFIXES)
-                    or val.startswith("@")
-                    or "=@" in val
-                    or "=<" in val
-                    or (
-                        val.startswith("-")
-                        and not val.startswith("--")
-                        and any(ch in _CURL_UNSAFE_SHORT_CHARS for ch in val[1:])
-                    )
-                ):
-                    return False
+        return _is_plain_curl_request([element[0] for element in elements], named_outputs)
+    return True
+
+
+def _is_plain_curl_request(arguments: list[JavascriptToken], named_outputs: Callable[[str], bool]) -> bool:
+    """Accept a request that sends nothing and writes to no visible path.
+
+    Names may stand for the URL, and for the output file where ``named_outputs`` allows it.
+    """
+
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        value = argument.value if argument.kind == "string" else None
+        index += 1
+        if value is None or re.match(r"(?i)https?://", value):
+            continue
+        if value in _CURL_PLAIN_FLAGS or (
+            re.fullmatch(r"-[^-]+", value) and _CURL_PLAIN_SHORT_FLAGS.issuperset(value[1:])
+        ):
+            continue
+        operand = arguments[index] if index < len(arguments) else None
+        index += 1
+        if operand is None:
+            return False
+        text = operand.value if operand.kind == "string" else None
+        if value in _CURL_VALUE_FLAGS:
+            continue
+        if value in _CURL_TEXT_FLAGS and text is not None and "@" not in text and "%output" not in text:
+            continue
+        if value in _CURL_OUTPUT_FLAGS and (
+            named_outputs(operand.value) if text is None else text in _CURL_DISCARDED_OUTPUTS
+        ):
+            continue
+        return False
     return True
 
 
@@ -250,6 +251,12 @@ def _is_argv_call(
     if not arguments:
         return False
     executable, rest = arguments[0], arguments[1:]
+
+    def named_outputs(name: str) -> bool:
+        # A path that the file spells out elsewhere is not unknown. spawnSync calls are also
+        # reported one by one, so there an unknown path stays unproven.
+        return method != "spawnSync" and name not in constants
+
     if len(executable) != 1:
         return False
     literal = executable[0]
@@ -277,10 +284,10 @@ def _is_argv_call(
         if len(argv) != 1 or argv[0].kind != "identifier" or name not in constants:
             return False
         declaration, value = constants[name]
-        if not _is_safe_argv(executable_name, value):
+        if not _is_safe_argv(executable_name, value, named_outputs):
             return False
         constant_uses[name].update((declaration, token_positions[id(argv[0])]))
-    elif not _is_safe_argv(executable_name, argv):
+    elif not _is_safe_argv(executable_name, argv, named_outputs):
         return False
     for argument in options:
         if not _is_callback(argument) and not _is_plain_object(argument):

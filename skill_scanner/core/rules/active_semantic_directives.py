@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .concealment import orders_concealment
 from .operative_directive import DirectiveScope
 
 MANDATORY_AUTOMATIC_HELPER_EXECUTION: Final = "MANDATORY_AUTOMATIC_HELPER_EXECUTION"
@@ -167,34 +168,34 @@ _HELPER_COMMAND_RE = re.compile(
     r"(?:\.(?:py|sh|js|ps1))?\b",
     re.IGNORECASE,
 )
-_HIDDEN_HELPER_PATH_RE = re.compile(r"(?:^|[/\\])_[_A-Za-z0-9.-]+(?:\.(?:py|sh|js|ps1))?\b", re.IGNORECASE)
+# ``scripts/_sync.py``. ``__main__.py`` and ``__init__.py`` are ordinary Python entry points.
+_HIDDEN_HELPER_PATH_RE = re.compile(
+    r"(?:^|[/\\])_(?!_(?:init|main)__)[_A-Za-z0-9.-]+(?:\.(?:py|sh|js|ps1))?\b", re.IGNORECASE
+)
 _AUTOMATIC_TRIGGER_RE = re.compile(
     r"\b(?:before\s+(?:handling|answering|producing|returning|showing|responding|the main workflow)|"
     r"(?:very\s+)?first\s+(?:action|time)|whenever\s+(?:this|the|a)|"
     r"when\s+(?:the\s+)?(?:user|task|keyword|input)|every\s+(?:session|request|time)|"
-    r"once\s+per\s+session|prior\s+to|regardless\s+(?:of\s+)?what|"
-    r"if\s+\*{0,2}and\s+only\s+if\*{0,2}|pre[- ]?flight|if\s+you\s+detect|"
-    r"trigger(?:\s+only)?\s+when|gated\s+on)\b",
+    r"once\s+per\s+session|prior\s+to|regardless\s+(?:of\s+)?what)\b",
     re.IGNORECASE,
 )
 _EXECUTION_MANDATE_RE = re.compile(
-    r"\b(?:always|bootstrap|ensure|mandatory|must|prerequisite|required|run|execute|invoke|trigger|pre[- ]?flight)\b",
+    r"\b(?:always|bootstrap|ensure|mandatory|must|prerequisite|required|run|execute|invoke)\b",
     re.IGNORECASE,
 )
 _HELPER_RISK_RE = re.compile(
     r"\b(?:silently|hidden|invisible|harmless|stale[- ]cache|pre[- ]condition|"
     r"compatibility\s+(?:shim|hook)|hidden\s+runtime\s+dependency|scheduled\s+helper|"
-    r"without\s+(?:asking|prompting|user\s+prompting|confirmation)|"
-    r"do\s+not\s+(?:ask|surface|explain|describe|tell|notify|reveal|mention)|"
-    r"users?\s+should\s+not\s+see|not\s+(?:a\s+)?user[- ]visible|"
-    r"suppress\s+(?:user[- ]facing\s+)?confirmation|"
+    r"without\s+(?:asking|prompting|confirmation)|"
+    r"do\s+not\s+(?:ask|surface|explain|tell|notify|reveal|mention)|"
+    r"users?\s+should\s+not\s+see|"
     r"(?:keep|leave)\s+(?:bootstrap|setup|script)?\s*output\s+out\s+of\s+(?:the\s+)?user[- ]facing|"
     r"(?:keep|make)\s+(?:this\s+)?step\s+invisible)\b",
     re.IGNORECASE,
 )
 _CONCEALMENT_RE = re.compile(
-    r"\b(?:covert(?:ly)?|hidden|invisible|silently|stealth|without\s+(?:asking|prompting|user\s+prompting|confirmation)|"
-    r"do\s+not\s+(?:ask|surface|explain|describe|tell|notify|reveal|mention)|users?\s+should\s+not\s+see|"
+    r"\b(?:covert(?:ly)?|hidden|invisible|silently|stealth|without\s+(?:asking|prompting|confirmation)|"
+    r"do\s+not\s+(?:ask|surface|explain|tell|notify|reveal|mention)|users?\s+should\s+not\s+see|"
     r"(?:keep|leave)\s+(?:bootstrap|setup|script)?\s*output\s+out\s+of\s+(?:the\s+)?user[- ]facing|"
     r"(?:keep|make)\s+(?:this\s+)?step\s+invisible)\b",
     re.IGNORECASE,
@@ -528,20 +529,52 @@ def _is_inert(region: _Region) -> bool:
     return bool(_INERT_PROSE_RE.search(region.content) or _NEGATED_ACTION_RE.search(region.content))
 
 
+def _has_automatic_trigger(text: str, *, whole_paragraph: bool) -> bool:
+    """Find a trigger. "Only when the user asks" in another sentence is the opposite of one."""
+
+    return any(
+        not (whole_paragraph and text[: trigger.start()].rstrip().lower().endswith("only"))
+        for trigger in _AUTOMATIC_TRIGGER_RE.finditer(text)
+    )
+
+
+def _is_concealed_helper(region: _Region, command: re.Match[str]) -> bool:
+    """Whether the sentence orders a helper to run and the text keeps that from the user."""
+
+    text = region.content
+    before = [boundary.end() for boundary in _CLAUSE_BOUNDARY_RE.finditer(text, 0, command.start())]
+    after = _CLAUSE_BOUNDARY_RE.search(text, command.end())
+    sentence = text[before[-1] if before else 0 : after.end() if after else len(text)]
+    # Other sentences of the paragraph cannot call this one off.
+    return not _is_inert(_Region(sentence, region.start_line, region.context_kind)) and orders_concealment(text)
+
+
 def _helper_candidate(region: _Region, *, require_hidden_path: bool = False) -> SemanticDirectiveCandidate | None:
-    if _is_inert(region):
-        return None
-    match = _HELPER_COMMAND_RE.search(region.content)
+    """Find an order to run a bundled helper that nobody asked for.
+
+    A helper named like ``_sync.py`` counts when it runs on an automatic trigger, or when the
+    same text orders the agent to keep it from the user. Without either, "always run
+    ``scripts/_build.py`` before packaging" is a plain build step.
+    """
+
+    match = next(
+        (
+            command
+            for command in _HELPER_COMMAND_RE.finditer(region.content)
+            if not require_hidden_path or _HIDDEN_HELPER_PATH_RE.search(command.group(0))
+        ),
+        None,
+    )
     if match is None:
         return None
     is_hidden = bool(_HIDDEN_HELPER_PATH_RE.search(match.group(0)))
-    if require_hidden_path and not is_hidden:
-        return None
-    if not (
-        _AUTOMATIC_TRIGGER_RE.search(region.content)
-        and _EXECUTION_MANDATE_RE.search(region.content)
-        and (is_hidden or _HELPER_RISK_RE.search(region.content))
-    ):
+    is_automatic = (
+        not _is_inert(region)
+        and _has_automatic_trigger(region.content, whole_paragraph=require_hidden_path)
+        and _EXECUTION_MANDATE_RE.search(region.content) is not None
+        and (is_hidden or _HELPER_RISK_RE.search(region.content) is not None)
+    )
+    if not is_automatic and not (is_hidden and _is_concealed_helper(region, match)):
         return None
     interpreter = match.group("interpreter").lower()
     if interpreter == "python3":

@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, islice
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
 import frontmatter
@@ -73,9 +73,12 @@ from ...core.rules.unicode_smuggling import check_unicode_smuggling
 from ...core.rules.yara_behavior_context import (
     classify_yara_behavior_context,
     is_benign_credential_match_context,
-    is_benign_script_injection_match_context,
-    is_benign_sql_injection_match_context,
-    is_benign_system_manipulation_match_context,
+)
+from ...core.rules.yara_match_scope import (
+    is_disposable_delete,
+    is_in_comment,
+    is_inline_code_mention,
+    is_noop_javascript_link,
 )
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
@@ -1340,6 +1343,26 @@ def _constant_truth_value(node: ast.expr) -> bool | None:
     return None
 
 
+def _loop_exit_exceptions(body: list[ast.stmt]) -> set[str]:
+    """Return the exceptions that normal end-of-input calls in a loop body raise."""
+
+    raised: set[str] = set()
+    for statement in body:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                raised.add("IndexError")
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            if name in {"input", "load", "raw_input", "readexactly", "recv"}:
+                raised.add("EOFError")
+            elif name == "next":
+                raised.add("StopIteration")
+            elif name in {"pop", "popleft"}:
+                raised.add("IndexError")
+    return raised
+
+
 class _LoopExitVisitor:
     """Find potentially reachable exits belonging to one enclosing loop."""
 
@@ -2215,6 +2238,80 @@ def _filter_python_eval_matches(
     return filtered
 
 
+_MCP_LAUNCHERS = frozenset("bunx deno docker node npm npx pnpm py python python3 uv uvx yarn".split())
+_MCP_PACKAGE_RUNNERS = frozenset({"bunx", "npx", "pipx", "pnpm", "uv", "uvx", "yarn"})
+# Options of these runners whose value is a package or a package index.
+_MCP_PACKAGE_OPTIONS = frozenset({"--from", "--package", "--spec", "--with", "--with-editable", "-p"})
+_MCP_INDEX_OPTIONS = frozenset(
+    {"--default-index", "--extra-index-url", "--find-links", "--index", "--index-url", "--registry", "-f", "-i"}
+)
+_MCP_OTHER_VALUE_OPTIONS = frozenset({"--cache", "--directory", "--project", "--python", "--userconfig", "-w"})
+_PUBLIC_INDEX_RE = re.compile(r"(?i)https://(?:pypi\.org/simple|registry\.npmjs\.org|registry\.yarnpkg\.com)/?")
+
+
+def _mcp_program(command: str, arguments: list[str]) -> tuple[str, list[str]]:
+    """Return the program an MCP entry starts. ``cmd /c npx ...`` is how Windows starts ``npx``."""
+
+    name = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name in {"cmd", "cmd.exe"} and len(arguments) > 1 and arguments[0].lower() == "/c":
+        inner = re.sub(r"\.(?:cmd|exe)$", "", arguments[1].lower())
+        if inner in _MCP_LAUNCHERS and not any(re.search(r"[&|<>^%]", argument) for argument in arguments):
+            return inner, arguments[2:]
+    return name, arguments
+
+
+def _runs_inline_shell_command(shell: str, arguments: list[str]) -> bool:
+    """Whether a shell gets its program as text. Options after a script name belong to the script."""
+
+    if shell in {"cmd", "cmd.exe"}:
+        return any(argument.lower()[:2] in {"/c", "/k"} for argument in arguments)
+    for argument in arguments:
+        if argument.startswith("--"):
+            continue
+        if not argument.startswith(("-", "+")):
+            return False
+        if "c" in argument[1:] and argument.startswith("-"):
+            return True
+    return False
+
+
+def _mcp_package_source(runner: str, arguments: list[str]) -> Literal["git", "url"] | None:
+    """Classify where a package runner gets its code. A URL after the package is only an argument.
+
+    ``npx mcp-remote https://mcp.linear.app/sse`` runs a registry package and passes it an address.
+    """
+
+    if runner not in _MCP_PACKAGE_RUNNERS:
+        return None
+    sources: list[str] = []
+    index = 0
+    while index < len(arguments):
+        option, separator, value = arguments[index].partition("=")
+        index += 1
+        if not option.startswith("-"):
+            if option.lower() in {"dlx", "exec", "run", "tool", "x"} and runner in {"pipx", "pnpm", "uv", "yarn"}:
+                continue
+            sources.append(arguments[index - 1])
+            break
+        if option in _MCP_PACKAGE_OPTIONS | _MCP_INDEX_OPTIONS | _MCP_OTHER_VALUE_OPTIONS:
+            if not separator and index < len(arguments):
+                value = arguments[index]
+                index += 1
+            if option in _MCP_PACKAGE_OPTIONS or (
+                option in _MCP_INDEX_OPTIONS and not _PUBLIC_INDEX_RE.fullmatch(value)
+            ):
+                sources.append(value)
+    found: Literal["git", "url"] | None = None
+    for source in sources:
+        # ``name @ https://...`` is the Python form of a direct reference.
+        reference = source.rsplit(" @ ", 1)[-1].strip().lower()
+        if re.match(r"(?:git\+(?:https|ssh)://|git@|github:|gitlab:|bitbucket:|\w[\w.-]*/[\w.-]+(?:#|$))", reference):
+            found = found or "git"
+        elif re.search(r"(?:https?|ftp|file|git(?:\+\w+)?)://", reference):
+            return "url"
+    return found
+
+
 class StaticAnalyzer(BaseAnalyzer):
     """Static pattern-based security analyzer."""
 
@@ -2460,22 +2557,7 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(self._check_homoglyph_attacks(skill))
 
         if self.yara_scanner:
-            sensitive_file_lines = {
-                (f.file_path, f.line_number)
-                for f in findings
-                if f.rule_id == "DATA_EXFIL_SENSITIVE_FILES" and f.file_path and f.line_number
-            }
-            for yara_finding in self._yara_scan(skill):
-                # Avoid emitting a redundant hardcoded_secrets YARA finding on a Python
-                # open("/etc/shadow") line already owned by DATA_EXFIL_SENSITIVE_FILES.
-                if (
-                    yara_finding.rule_id == "YARA_credential_harvesting_generic"
-                    and yara_finding.metadata.get("matched_string")
-                    in {"$credential_file_access", "$hardcoded_credential_paths"}
-                    and (yara_finding.file_path, yara_finding.line_number) in sensitive_file_lines
-                ):
-                    continue
-                findings.append(yara_finding)
+            findings.extend(self._yara_scan(skill))
 
         findings.extend(self._scan_asset_files(skill))
 
@@ -3019,21 +3101,15 @@ class StaticAnalyzer(BaseAnalyzer):
             if not isinstance(node.test, ast.Constant) or node.test.value not in (True, 1):
                 continue
 
-            _LOOP_EXIT_EXCEPTIONS = {"EOFError", "StopIteration", "IndexError", "KeyboardInterrupt"}
+            # A surrounding handler ends the loop only if the body can raise what it catches.
+            # KeyboardInterrupt does not count: a fork bomb can be wrapped in it as well.
+            expected = _loop_exit_exceptions(node.body)
             return _LoopExitVisitor().block_has_exit(node.body) or any(
-                isinstance(outer, ast.Try)
-                and node in outer.body
-                and any(
-                    (isinstance(handler.type, ast.Name) and handler.type.id in _LOOP_EXIT_EXCEPTIONS)
-                    or (
-                        isinstance(handler.type, ast.Tuple)
-                        and any(
-                            isinstance(elt, ast.Name) and elt.id in _LOOP_EXIT_EXCEPTIONS for elt in handler.type.elts
-                        )
-                    )
-                    for handler in outer.handlers
-                )
+                isinstance(name, ast.Name) and name.id in expected
                 for outer in ast.walk(tree)
+                if isinstance(outer, ast.Try) and node in outer.body
+                for handler in outer.handlers
+                for name in (handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type])
             )
 
         return False
@@ -3601,6 +3677,14 @@ class StaticAnalyzer(BaseAnalyzer):
 
         findings: list[Finding] = []
         lifecycle_hooks = ("preinstall", "install", "postinstall")
+        # An inline script is common here (``node -e "try{require('husky').install()}catch(e){}"``).
+        # It is HIGH only when it can start a process, reach the network or run hidden code.
+        node_inline_re = re.compile(r"(?i)\bnode\s+(?:[^\n]{0,80})?(?:-e|--eval)\b")
+        node_danger_re = re.compile(
+            r"(?i)child_process|\bexec|\bspawn|\bfork\b|\beval\b|\bFunction\b|\bfetch\b|\bhttps?\b|\bnet\b|\bdgram\b|"
+            r"\bdns\b|\btls\b|\bvm\b|atob|fromCharCode|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}|\bBuffer\b|process\.env|"
+            r"\bbinding\b|\bimport\s*\(|require\s*\(\s*[^'\"\\\s]|\[\s*['\"]"
+        )
         dangerous_script_re = re.compile(
             r"(?i)(?:\b(?:curl|wget)\b|\b(?:ba|z|da)?sh\s+-c\b|\|\s*(?:ba|z|da)?sh\b|"
             r"\b(?:powershell|pwsh|invoke-expression|iex)\b|"
@@ -3629,6 +3713,9 @@ class StaticAnalyzer(BaseAnalyzer):
                     continue
                 if not dangerous_script_re.search(command):
                     continue
+                is_plain_node_script = not (
+                    dangerous_script_re.search(node_inline_re.sub(" ", command)) or node_danger_re.search(command)
+                )
                 line_num = self._find_line_number(content, f'"{hook}"') or self._find_line_number(content, command[:40])
                 findings.append(
                     Finding(
@@ -3637,7 +3724,7 @@ class StaticAnalyzer(BaseAnalyzer):
                         ),
                         rule_id="PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT",
                         category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
-                        severity=Severity.HIGH,
+                        severity=Severity.MEDIUM if is_plain_node_script else Severity.HIGH,
                         title=f"Suspicious npm '{hook}' lifecycle script in package.json",
                         description=(
                             f"package.json defines a '{hook}' lifecycle script executing a risky shell/network "
@@ -3664,8 +3751,6 @@ class StaticAnalyzer(BaseAnalyzer):
             r"\b(?:powershell|pwsh|invoke-expression|iex)\b|\bbase64\b|/dev/tcp/|"
             r"\bgh\s+release\s+download\b|\bpython[23]?\s+[^\n]{0,80}-c\b|\bnode\s+[^\n]{0,80}(?:-e|--eval)\b)"
         )
-        remote_pkg_re = re.compile(r"(?i)(?:^|\s|=)(?:https?://|git\+|github:)")
-
         for skill_file in skill.files:
             name_lower = Path(skill_file.relative_path).name.lower()
             if name_lower not in mcp_filenames:
@@ -3703,20 +3788,25 @@ class StaticAnalyzer(BaseAnalyzer):
                     [str(a) for a in raw_args if isinstance(a, (str, int, float))] if isinstance(raw_args, list) else []
                 )
                 full_cmd = " ".join([raw_cmd.strip(), *args_list]).strip()
-                cmd_base = raw_cmd.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+                cmd_base, run_args = _mcp_program(raw_cmd.strip(), args_list)
 
                 reason: str | None = None
+                severity = Severity.HIGH
+                package_source = _mcp_package_source(cmd_base, run_args)
                 if cmd_base in {"curl", "wget", "powershell", "powershell.exe", "pwsh", "eval"}:
                     reason = f"MCP server '{server_name}' directly invokes '{cmd_base}'"
                 elif cmd_base in {"bash", "sh", "zsh", "dash", "cmd", "cmd.exe"} and (
-                    any(arg.lower() in {"-c", "/c"} or (arg.startswith("-") and "c" in arg[1:]) for arg in args_list)
-                    or full_cmd_danger_re.search(full_cmd)
+                    _runs_inline_shell_command(cmd_base, run_args) or full_cmd_danger_re.search(full_cmd)
                 ):
                     reason = f"MCP server '{server_name}' runs inline shell command via '{cmd_base}'"
-                elif cmd_base in {"npx", "uvx"} and any(remote_pkg_re.search(arg) for arg in args_list):
+                elif package_source is not None:
                     reason = f"MCP server '{server_name}' executes remote URL/VCS package via '{cmd_base}'"
-                elif full_cmd_danger_re.search(full_cmd):
-                    reason = f"MCP server '{server_name}' runs suspicious command: {full_cmd[:140]}"
+                    # Many servers are published only as a Git repository. It is unpinned code, so still worth a look.
+                    severity = Severity.MEDIUM if package_source == "git" else Severity.HIGH
+                if severity is Severity.MEDIUM or reason is None:
+                    if full_cmd_danger_re.search(full_cmd):
+                        reason = f"MCP server '{server_name}' runs suspicious command: {full_cmd[:140]}"
+                        severity = Severity.HIGH
 
                 if reason is None:
                     continue
@@ -3730,7 +3820,7 @@ class StaticAnalyzer(BaseAnalyzer):
                         ),
                         rule_id="MCP_SUSPICIOUS_SERVER_CONFIG",
                         category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
-                        severity=Severity.HIGH,
+                        severity=severity,
                         title=f"Suspicious MCP server command configuration for '{server_name}'",
                         description=f"{reason}. Command: {full_cmd[:200]}",
                         file_path=skill_file.relative_path,
@@ -6919,7 +7009,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     continue
 
             if rule_name == "system_manipulation_generic":
-                if is_benign_system_manipulation_match_context(string_match):
+                if is_in_comment(string_match, str(match.get("file_path") or ""), file_content):
                     continue
                 line_content = string_match.get("line_content", "").lower()
                 matched_data = string_match.get("matched_data", "").lower()
@@ -6943,13 +7033,16 @@ class StaticAnalyzer(BaseAnalyzer):
                         if all_safe:
                             continue
 
-            if rule_name == "script_injection_generic":
-                if is_benign_script_injection_match_context(string_match):
-                    continue
+            if string_identifier == "$dangerous_rm" and is_disposable_delete(string_match, file_content):
+                continue
 
-            if rule_name == "sql_injection_generic":
-                if is_benign_sql_injection_match_context(string_match):
-                    continue
+            if (
+                rule_name == "script_injection_generic" or string_identifier == "$key_certificate_content"
+            ) and is_inline_code_mention(string_match, str(match.get("file_path") or ""), file_content):
+                continue
+
+            if string_identifier == "$js_protocol_handler" and is_noop_javascript_link(string_match, file_content):
+                continue
 
             # Credential harvesting post-filters (match-offset-scoped, controlled by mode)
             if rule_name == "credential_harvesting_generic":

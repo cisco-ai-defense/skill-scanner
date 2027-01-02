@@ -9,7 +9,7 @@
     "severity": "HIGH",
     "implementation_sha256": "7f0d2a866c9a77afbe4c13946855321ff7ff8914b97f8535b61fa1f5398b04cc",
     "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
-    "tokenizer_sha256": "183d34205637fe70481a4d3949e48ecb74d2398013134bd5198c477b7913b167",
+    "tokenizer_sha256": "56172a8c100d1ba6b6d7ff9fd08c655763bf2ad75e01151c4e40da486fe84cf5",
     "reviewed_api_set": {
       "javascript": [
         "eval",
@@ -27,6 +27,12 @@
     "changes_since_measurement": [
       {
         "change": "Text under an example heading is now judged when an order introduces it (issue #343); the shared check is in operative_directive.py; text under other headings is judged as before",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "The shared JavaScript lexer reads a slash after a property name or a TypeScript non-null assertion as a division, and a regex literal must close on its line; the rule itself is unchanged",
         "changed_on": "2027-01-02",
         "malicious_skill_bench_non_test": "not_rerun",
         "determinism_report_recomputed": false

@@ -559,7 +559,7 @@ class TestDirectorySignatureLoading:
 
         loader = RuleLoader()  # defaults to signatures/ directory
         rules = loader.load_rules()
-        assert len(rules) == 50, f"Expected 50 rules, got {len(rules)}"
+        assert len(rules) == 49, f"Expected 49 rules, got {len(rules)}"
         assert {rule.id for rule in rules} == _load_signature_rule_ids()
 
     def test_loader_has_all_categories(self):

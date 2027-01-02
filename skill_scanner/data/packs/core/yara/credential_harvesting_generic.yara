@@ -43,8 +43,9 @@ rule credential_harvesting_generic{
         // AI/ML model API key names with actual values (not placeholders)
         $ai_model_credential_names = /\b(OPENAI_API_KEY|ANTHROPIC_API_KEY|CLAUDE_API_KEY|GOOGLE_AI_KEY|GEMINI_API_KEY|COHERE_API_KEY|HUGGINGFACE_TOKEN|HF_TOKEN|TOGETHER_API_KEY|REPLICATE_API_TOKEN|MISTRAL_API_KEY)\s*=\s*['\"][A-Za-z0-9\-_]{20,}['\"]/
 
-        // Suspicious environment variable theft (same-line or adjacent-line read + network send)
-        $env_var_theft = /\b(os\.environ\s*\[\s*['"][A-Z0-9_]*(AWS_SECRET|SECRET_KEY|PASSWORD)[A-Z0-9_]*['"]\s*\]|getenv\s*\(\s*['"][A-Z0-9_]*(AWS_SECRET|SECRET_KEY|PASSWORD)[A-Z0-9_]*['"]\s*\))[^\n]{0,160}(\n[^\n]{0,160})?(requests\.|urllib\.|socket\.|httpx\.)/i
+        // Suspicious environment variable theft (read + network send close together). The exact names
+        // may be followed by blank lines or more code than names with a prefix or ending.
+        $env_var_theft = /\b(os\.environ\s*\[\s*['"]?(AWS_SECRET|SECRET_KEY|PASSWORD)['"]?\s*\]|getenv\s*\(\s*['"]?(AWS_SECRET|SECRET_KEY|PASSWORD)['"]?\s*\))\s{0,16}.{0,256}\s{0,16}(requests\.|urllib\.|socket\.|httpx\.)|\b(os\.environ\s*\[\s*['"][A-Z0-9_]*(AWS_SECRET|SECRET_KEY|PASSWORD)[A-Z0-9_]*['"]\s*\]|getenv\s*\(\s*['"][A-Z0-9_]*(AWS_SECRET|SECRET_KEY|PASSWORD)[A-Z0-9_]*['"]\s*\))[^\n]{0,160}(\n[^\n]{0,160})?(requests\.|urllib\.|socket\.|httpx\.)/i
 
         ////////////////////////////////////////////////
         //// Specific credential file access (full paths only)

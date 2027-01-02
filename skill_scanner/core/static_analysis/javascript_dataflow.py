@@ -44,7 +44,7 @@ from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 
 from ..shell_semantics import interpreter_call, interpreter_family
-from .javascript_tokens import JavascriptToken, tokenize_javascript
+from .javascript_tokens import JavascriptLineLiterals, JavascriptToken, tokenize_javascript
 from .url_classifier import classify_url
 
 MAX_JAVASCRIPT_DATAFLOW_BYTES = 512 * 1024
@@ -173,25 +173,6 @@ _VM_MODULES = frozenset({"node:vm", "vm"})
 _VM_EXEC_METHODS = frozenset({"Script", "compileFunction", "runInContext", "runInNewContext", "runInThisContext"})
 _BUN_EXEC_METHODS = frozenset({"spawn", "spawnSync"})
 _FETCH_MODULES = frozenset({"cross-fetch", "node-fetch"})
-_REGEX_PRECEDING_PUNCTUATION = frozenset({"(", "=", "[", "{", ",", ";", ":", "!", "?", "&", "|", "^", "~"})
-_REGEX_PRECEDING_KEYWORDS = frozenset(
-    {
-        "await",
-        "case",
-        "delete",
-        "do",
-        "else",
-        "in",
-        "instanceof",
-        "new",
-        "of",
-        "return",
-        "throw",
-        "typeof",
-        "void",
-        "yield",
-    }
-)
 _AXIOS_METHODS = frozenset({"delete", "get", "head", "patch", "post", "put", "request"})
 _RESPONSE_METHODS = frozenset({"arrayBuffer", "blob", "json", "text"})
 _PAYLOAD_PROPERTIES = frozenset({"body", "data", "form", "json", "payload"})
@@ -302,7 +283,12 @@ class JavascriptFlowFact:
 
 @dataclass(frozen=True, slots=True)
 class JavascriptDataflowResult:
-    """Bounded normalized output. Incomplete results never contain facts."""
+    """Bounded normalized output. Incomplete results never contain facts.
+
+    ``error_codes`` names every pass that stopped early. A complete result can have them
+    too, when one pass stopped and the other one still produced facts. Callers must report
+    them, so that a file which was not fully analyzed never looks clean.
+    """
 
     sources: tuple[JavascriptSourceFact, ...] = ()
     networks: tuple[JavascriptNetworkFact, ...] = ()
@@ -398,60 +384,13 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
     still refer to the original file. This is a lexical transformation only;
     tagged templates are deliberately left unsupported by the value model.
     Each template is expanded once, however often an outer one rescans it.
+    Regex literals and stray quotes are replaced as well, because their text is not code.
     """
 
     expanded_templates: dict[int, tuple[str, int, str | None]] = {}
     open_templates = 0
 
-    def copy_quoted(start: int, quote: str) -> tuple[str, int, bool]:
-        position = start + 1
-        while position < len(source):
-            if source[position] == "\\":
-                position += 2
-                continue
-            if source[position] == quote:
-                return source[start : position + 1], position + 1, True
-            position += 1
-        return source[start:], len(source), False
-
-    def can_start_regex(position: int, region_start: int) -> bool:
-        previous = position - 1
-        while previous >= region_start and source[previous].isspace():
-            previous -= 1
-        if previous < region_start:
-            return True
-        if source[previous] in _REGEX_PRECEDING_PUNCTUATION:
-            return True
-        if source[previous].isalnum() or source[previous] in {"_", "$"}:
-            word_start = previous
-            while word_start > region_start and (
-                source[word_start - 1].isalnum() or source[word_start - 1] in {"_", "$"}
-            ):
-                word_start -= 1
-            return source[word_start : previous + 1] in _REGEX_PRECEDING_KEYWORDS
-        return False
-
-    def copy_regex(start: int, end: int) -> tuple[str, int, bool]:
-        position = start + 1
-        in_class = False
-        while position < end:
-            character = source[position]
-            if character == "\\":
-                position = min(end, position + 2)
-                continue
-            if character == "\n":
-                return source[start : position + 1], position + 1, False
-            if character == "[":
-                in_class = True
-            elif character == "]":
-                in_class = False
-            elif character == "/" and not in_class:
-                position += 1
-                while position < end and source[position].isalpha():
-                    position += 1
-                return source[start:position], position, True
-            position += 1
-        return source[start:end], end, False
+    literals = JavascriptLineLiterals(source)
 
     def template_expression_end(start: int) -> tuple[int, bool]:
         depth = 1
@@ -459,9 +398,7 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
         while position < len(source):
             character = source[position]
             if character in {"'", '"'}:
-                _quoted, position, closed = copy_quoted(position, character)
-                if not closed:
-                    return len(source), False
+                position = literals.string_end(position, len(source)) or position + 1
                 continue
             if source.startswith("//", position):
                 newline = source.find("\n", position + 2)
@@ -473,10 +410,8 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
                     return len(source), False
                 position = close + 2
                 continue
-            if character == "/" and can_start_regex(position, start):
-                _regex, position, closed = copy_regex(position, len(source))
-                if not closed:
-                    return len(source), False
+            if character == "/" and literals.slash_starts_regex(position, start):
+                position = literals.regex_end(position, len(source)) or position + 1
                 continue
             if character == "`":
                 _expanded, position, error = expand_template(position)
@@ -554,11 +489,9 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
         while position < end:
             character = source[position]
             if character in {"'", '"'}:
-                quoted, following, closed = copy_quoted(position, character)
-                output.append(quoted)
-                if not closed:
-                    return "", "JS_DATAFLOW_UNCLOSED_STRING"
-                position = following
+                closing = literals.string_end(position, end)
+                output.append(" " if closing is None else source[position:closing])
+                position = closing or position + 1
                 continue
             if source.startswith("//", position):
                 newline = source.find("\n", position + 2, end)
@@ -573,12 +506,12 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
                 output.append(source[position : close + 2])
                 position = close + 2
                 continue
-            if character == "/" and can_start_regex(position, start):
-                regex_text, following, closed = copy_regex(position, end)
-                if not closed:
-                    return "", "JS_DATAFLOW_UNCLOSED_REGEX"
-                output.append(regex_text)
-                position = following
+            if character == "/":
+                # The lexer sees no slash at all, so it cannot read one differently. A
+                # regex becomes a plain value, and a division another operator.
+                closing = literals.regex_end(position, end) if literals.slash_starts_regex(position, start) else None
+                output.append("*" if closing is None else "(0)")
+                position = closing or position + 1
                 continue
             if character == "`":
                 expanded, following, error = expand_template(position)
@@ -611,7 +544,12 @@ class _JavascriptDataflowExtractor:
     """One bounded abstract interpretation of a complete token stream."""
 
     def __init__(self, tokens: tuple[JavascriptToken, ...]) -> None:
-        self.tokens = tokens
+        # The syntax checks compare token values. A string such as ";" or "{" must not
+        # pass for syntax, so its text is kept apart.
+        self.texts = tuple(token.value for token in tokens)
+        self.tokens = tuple(
+            JavascriptToken("string", "", token.line) if token.kind == "string" else token for token in tokens
+        )
         self.merged_properties = 0
         self.merged: dict[tuple[int, ...], tuple[list[_Value], _Value]] = {}
         self.pairs: dict[int, int] = {}
@@ -833,18 +771,18 @@ class _JavascriptDataflowExtractor:
 
     def _process_import(self, start: int) -> int:
         end = self._statement_end(start + 1)
-        module_token = next(
+        module = next(
             (
-                self.tokens[position]
+                self.texts[position]
                 for position in range(start + 1, end)
                 if self.tokens[position].kind == "string"
                 and (position == start + 1 or self.tokens[position - 1].value == "from")
             ),
             None,
         )
-        if module_token is None:
+        if module is None:
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
-        namespace = self._import_value(module_token.value, start)
+        namespace = self._import_value(module, start)
         if not namespace.identities:
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
 
@@ -853,7 +791,7 @@ class _JavascriptDataflowExtractor:
         if position < end and self.tokens[position].value == "type":
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
         if position < end and self.tokens[position].kind == "identifier":
-            default = self._module_default(module_token.value, namespace)
+            default = self._module_default(module, namespace)
             self._set_binding(scope, self.tokens[position].value, default)
         star = next((pos for pos in range(start + 1, end) if self.tokens[pos].value == "*"), None)
         if star is not None and star + 2 < end and self.tokens[star + 1].value == "as":
@@ -997,120 +935,104 @@ class _JavascriptDataflowExtractor:
 
     def _eval_span(self, start: int, end: int, scope: int, depth: int) -> _Value:
         self._check_depth(depth)
-        if start >= end:
-            return _Value()
-
-        # 1. Ternary conditional: ``cond ? when_true : when_false``
-        # Evaluate condition for side effects only; condition taint must not leak.
-        ternary = self._top_level_ternary(start, end)
-        if ternary is not None:
-            question, colon = ternary
-            self._eval_span(start, question, scope, depth + 1)
-            when_true = self._eval_span(question + 1, colon, scope, depth + 1)
-            when_false = self._eval_span(colon + 1, end, scope, depth + 1)
-            return self._merge([when_true, when_false])
-
-        # 2. Logical AND: ``guard && value`` evaluates guard for side effects,
-        # returning only the final operand's value when truthy.
-        and_pos = self._top_level_double_op(start, end, "&")
-        if and_pos is not None:
-            self._eval_span(start, and_pos, scope, depth + 1)
-            return self._eval_span(and_pos + 2, end, scope, depth + 1)
-
-        # 3. Equality/relational comparisons produce a boolean, not the operand value.
-        comp = self._top_level_comparison(start, end)
-        if comp is not None:
-            op_start, op_end = comp
-            self._eval_span(start, op_start, scope, depth + 1)
-            self._eval_span(op_end, end, scope, depth + 1)
-            return _Value()
-
-        # 4. Unary logical NOT (``!expr`` / ``!!expr``) produces a boolean.
-        if self.tokens[start].value == "!":
-            self._eval_span(start + 1, end, scope, depth + 1)
-            return _Value()
-
         values: list[_Value] = []
-        position = start
-        while position < end:
-            token = self.tokens[position]
-            if token.kind == "identifier" or token.kind == "string" or token.value in {"(", "[", "{"}:
-                value, following = self._parse_atom(
-                    position, end, self.scope_at[position] if position < len(self.scope_at) else scope, depth + 1
-                )
+        for operand_start, operand_end, is_result in self._operands(start, end):
+            value = self._eval_operand(operand_start, operand_end, scope, depth)
+            if is_result:
                 values.append(value)
-                position = max(position + 1, following)
-                continue
-            position += 1
         return self._merge(values)
 
-    def _top_level_ternary(self, start: int, end: int) -> tuple[int, int] | None:
-        """Locate the first top-level ``? ... :`` ternary operator in ``[start, end)``."""
-        position = start
+    def _operands(self, start: int, end: int) -> list[tuple[int, int, bool]]:
+        """Split an expression at its loosest operators and mark the parts it can evaluate to.
+
+        ``a || b``, ``a ?? b`` and ``a, b`` can pass on every side. ``a && b`` passes on its
+        last part, ``test ? a : b`` its branches, and a comparison passes on neither side.
+        The other parts still run, so they are evaluated too. One pass over the tokens keeps
+        a long chain flat and linear.
+        """
+
+        parts: list[tuple[int, int]] = []
+        operators: list[str] = []
+        questions: list[int] = []
+        tests: set[int] = set()
+        cursor = position = start
         while position < end:
             token = self.tokens[position]
+            if token.kind != "punctuation":
+                position += 1
+                continue
             if token.value in _OPEN_TO_CLOSE and position in self.pairs:
                 position = self.pairs[position] + 1
                 continue
-            if token.value == "?":
-                # Skip optional chaining ``?.`` and nullish coalescing ``??``.
-                nxt = self.tokens[position + 1].value if position + 1 < end else ""
-                if nxt in {".", "?"}:
-                    position += 2
-                    continue
-                # Find the matching ``:`` at depth 0.
-                nested = 0
-                scan = position + 1
-                while scan < end:
-                    tok = self.tokens[scan]
-                    if tok.value in _OPEN_TO_CLOSE and scan in self.pairs:
-                        scan = self.pairs[scan] + 1
-                        continue
-                    if tok.value == "?":
-                        scan_nxt = self.tokens[scan + 1].value if scan + 1 < end else ""
-                        if scan_nxt in {".", "?"}:
-                            scan += 2
-                            continue
-                        nested += 1
-                    elif tok.value == ":":
-                        if nested == 0:
-                            return position, scan
-                        nested -= 1
-                    scan += 1
-                return None
-            position += 1
-        return None
+            operator, width = self._loose_operator(position, end)
+            if width:
+                if operator == "?":
+                    questions.append(len(operators))
+                elif operator == ":" and questions:
+                    tests.add(questions.pop())
+                parts.append((cursor, position))
+                operators.append(operator)
+                cursor = position + width
+            position += width or 1
+        parts.append((cursor, end))
 
-    def _top_level_double_op(self, start: int, end: int, char: str) -> int | None:
-        """Find the first top-level doubled operator (e.g. ``&&``) in ``[start, end)``."""
-        position = start
-        while position + 1 < end:
-            token = self.tokens[position]
-            if token.value in _OPEN_TO_CLOSE and position in self.pairs:
-                position = self.pairs[position] + 1
-                continue
-            if token.value == char and self.tokens[position + 1].value == char:
-                return position
-            position += 1
-        return None
+        is_result = [
+            not (index < len(operators) and operators[index] in {"&&", "=="})
+            and not (index and operators[index - 1] == "==")
+            for index in range(len(parts))
+        ]
+        # A test reaches back to the comma, question mark or colon before it.
+        in_test = False
+        for index in range(len(operators) - 1, -1, -1):
+            if operators[index] in {"?", ":", ","}:
+                in_test = index in tests
+            if in_test:
+                is_result[index] = False
+        return [(first, last, result) for (first, last), result in zip(parts, is_result, strict=True) if first < last]
 
-    def _top_level_comparison(self, start: int, end: int) -> tuple[int, int] | None:
-        """Find a top-level comparison operator (``===``, ``!==``, ``==``, ``!=``, ``<=``, ``>=``)."""
+    def _loose_operator(self, position: int, end: int) -> tuple[str, int]:
+        """Return the operator at ``position`` and its token count, or a count of zero."""
+
+        value = self.tokens[position].value
+        following = self.tokens[position + 1].value if position + 1 < end else ""
+        if value in {",", ":"}:
+            return value, 1
+        if value == "?":
+            if following == "?":
+                return "||", 2
+            # ``a?.b`` is a member access, but ``a ?.5 : b`` is a condition.
+            is_member = following == "." and not (position + 2 < end and self.tokens[position + 2].value.isdigit())
+            return ("", 0) if is_member else ("?", 1)
+        if value in {"|", "&"} and following == value:
+            return value * 2, 2
+        if following == "=" and value in {"=", "!", "<", ">"}:
+            strict = value in {"=", "!"} and position + 2 < end and self.tokens[position + 2].value == "="
+            return "==", 3 if strict else 2
+        return "", 0
+
+    def _eval_operand(self, start: int, end: int, scope: int, depth: int) -> _Value:
+        values: list[_Value] = []
         position = start
-        while position + 1 < end:
+        after_operand = False
+        negated = False
+        while position < end:
             token = self.tokens[position]
-            if token.value in _OPEN_TO_CLOSE and position in self.pairs:
-                position = self.pairs[position] + 1
+            if token.kind != "punctuation" or token.value in _OPEN_TO_CLOSE:
+                value, following = self._parse_atom(position, end, self.scope_at[position], depth + 1)
+                # ``!value`` is a boolean. It covers this operand only: ``!0 + value`` passes the value on.
+                if not negated:
+                    values.append(value)
+                negated = False
+                after_operand = True
+                position = max(position + 1, following)
                 continue
-            nxt = self.tokens[position + 1].value
-            if token.value in {"=", "!"} and nxt == "=":
-                if position + 2 < end and self.tokens[position + 2].value == "=":
-                    return position, position + 3
-                return position, position + 2
-            if token.value in {"<", ">"} and nxt == "=":
-                return position, position + 2
+            if token.value == "!":
+                negated = negated or not after_operand
+            else:
+                negated = negated and token.value in {"-", "+", "~"}
+                after_operand = token.value.isalnum()
             position += 1
-        return None
+        return self._merge(values)
 
     def _parse_atom(self, start: int, end: int, scope: int, depth: int) -> tuple[_Value, int]:
         self._check_depth(depth)
@@ -1118,7 +1040,7 @@ class _JavascriptDataflowExtractor:
             return _Value(), start
         token = self.tokens[start]
         if token.kind == "string":
-            return _Value(strings=(token.value,)), start + 1
+            return _Value(strings=(self.texts[start],)), start + 1
         if token.value in _PREFIX_KEYWORDS:
             return self._parse_atom(start + 1, end, scope, depth + 1)
         if token.value == "(" and start in self.pairs:
@@ -1161,6 +1083,12 @@ class _JavascriptDataflowExtractor:
         while position < end:
             if self.tokens[position].value == "?" and position + 1 < end and self.tokens[position + 1].value == ".":
                 position += 1
+            elif (
+                self.tokens[position].value == "!"
+                and position + 1 < end
+                and self.tokens[position + 1].value in {".", "[", "("}
+            ):
+                position += 1  # TypeScript ``a!.b``
             if self.tokens[position].value == "." and position + 1 < end:
                 member = self.tokens[position + 1]
                 if member.kind != "identifier":
@@ -1218,7 +1146,7 @@ class _JavascriptDataflowExtractor:
                 key_token = self.tokens[part_start]
                 if key_token.kind in {"identifier", "string"}:
                     item = self._eval_span(colon + 1, part_end, scope, depth + 1)
-                    properties.append((key_token.value, item))
+                    properties.append((self.texts[part_start], item))
                     values.append(item)
                     continue
                 if key_token.value == "[" and part_start in self.pairs and self.pairs[part_start] == colon - 1:
@@ -1248,8 +1176,13 @@ class _JavascriptDataflowExtractor:
             tuple(properties),
         )
 
-    def _over_property_limit(self, _properties: list[tuple[str, _Value]]) -> list[tuple[str, _Value]]:
-        raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
+    def _over_property_limit(self, properties: list[tuple[str, _Value]]) -> list[tuple[str, _Value]]:
+        """Drop plain data from a large object, such as a table of messages."""
+
+        kept = [(name, item) for name, item in properties if item.origins or item.identities]
+        if len(kept) > MAX_VALUE_PROPERTIES:
+            raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
+        return kept
 
     def _bind_callback(self, callee: _Value, args: list[_Value], start: int, end: int) -> None:
         """Hook for calls that hand a result to a callback."""
@@ -1754,7 +1687,11 @@ class _JavascriptDataflowExtractor:
         for value in distinct:
             for name, item in value.properties:
                 property_values.setdefault(name, []).append(item)
-        origins, strings = self._bounded_facts(origins, strings, len(property_values))
+        if len(property_values) > MAX_VALUE_PROPERTIES:
+            merged_items = [(name, item) for name, items in property_values.items() for item in items]
+            kept = {name for name, _ in self._over_property_limit(merged_items)}
+            property_values = {name: items for name, items in property_values.items() if name in kept}
+        origins, strings = self._bounded_facts(origins, strings)
         if not property_values:
             return _Value(origins, identities, strings)
         self.merged_properties += len(property_values)
@@ -1766,13 +1703,19 @@ class _JavascriptDataflowExtractor:
         return merged
 
     def _bounded_facts(
-        self, origins: tuple[_Origin, ...], strings: tuple[str, ...], property_count: int
+        self, origins: tuple[_Origin, ...], strings: tuple[str, ...]
     ) -> tuple[tuple[_Origin, ...], tuple[str, ...]]:
-        if (
-            len(origins) > MAX_VALUE_ORIGINS
-            or len(strings) > MAX_VALUE_STRINGS
-            or property_count > MAX_VALUE_PROPERTIES
-        ):
+        if len(origins) > MAX_VALUE_ORIGINS:
+            # Repeated reads of the same kind add nothing to a flow.
+            origins = tuple({(item.source_class, item.providers): item for item in reversed(origins)}.values())
+            origins = tuple(sorted(origins))
+        if len(strings) > MAX_VALUE_STRINGS:
+            # A list of ordinary words must not end the analysis. Keep what names a destination or a secret file.
+            relevant = [item for item in strings if "://" in item or _is_sensitive_path(item)]
+            strings = tuple((relevant + [item for item in strings if item not in relevant])[:MAX_VALUE_STRINGS])
+            if len(relevant) > MAX_VALUE_STRINGS:
+                raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
+        if len(origins) > MAX_VALUE_ORIGINS:
             raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
         return origins, strings
 
@@ -2312,7 +2255,7 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         return origin
 
     def _bounded_facts(
-        self, origins: tuple[_Origin, ...], strings: tuple[str, ...], property_count: int
+        self, origins: tuple[_Origin, ...], strings: tuple[str, ...]
     ) -> tuple[tuple[_Origin, ...], tuple[str, ...]]:
         ranked = sorted(origins, key=lambda origin: origin.source_class != "obfuscation")
         return tuple(sorted(ranked[:MAX_VALUE_ORIGINS])), strings[:MAX_VALUE_STRINGS]
@@ -2382,26 +2325,32 @@ def _analyze_javascript(
         )
     packed = JavascriptDataflowResult()
     packed_exports = _Value()
+    packed_error = ""
     if _DECODE_MARKER_RE.search(source) or (resolve_import is not None and _RELATIVE_IMPORT_RE.search(source)):
         try:
             packed_extractor = _PackedCodeExtractor(tokenization.tokens, resolve_import)
             packed = packed_extractor.extract()
             packed_exports = packed_extractor.exported_namespace(module)
-        except (_AnalysisLimit, MemoryError, RecursionError):
+        except _AnalysisLimit as error:
+            packed_error = error.code
+        except (MemoryError, RecursionError):
+            packed_error = "JS_DATAFLOW_RUNTIME_LIMIT"
+        if packed_error:
             packed = JavascriptDataflowResult()
     try:
-        return _with_packed_flows(_JavascriptDataflowExtractor(tokenization.tokens).extract(), packed), packed_exports
+        general = _with_packed_flows(_JavascriptDataflowExtractor(tokenization.tokens).extract(), packed)
+        return replace(general, error_codes=(packed_error,) if packed_error else ()), packed_exports
     except (MemoryError, RecursionError):
         error_code = "JS_DATAFLOW_RUNTIME_LIMIT"
     except _AnalysisLimit as error:
         error_code = error.code
     if packed.flows:
         # A limit in the general pass does not invalidate the facts of the complete packed-code pass.
-        return packed, packed_exports
+        return replace(packed, error_codes=(error_code,)), packed_exports
     return (
         JavascriptDataflowResult(
             complete=False,
-            error_codes=(error_code,),
+            error_codes=tuple(dict.fromkeys(code for code in (error_code, packed_error) if code)),
             tokens_processed=len(tokenization.tokens),
         ),
         packed_exports,
@@ -2416,11 +2365,17 @@ def analyze_javascript_package(sources: Mapping[str, str]) -> dict[str, Javascri
     """
 
     if len(sources) > _MAX_PACKAGE_MODULES or sum(map(len, sources.values())) > _MAX_PACKAGE_SOURCE_CHARS:
-        return {path: analyze_javascript_dataflow(content) for path, content in sources.items()}
+        return {
+            path: _stopped_at_import(analyze_javascript_dataflow(content))
+            if _RELATIVE_IMPORT_RE.search(content)
+            else analyze_javascript_dataflow(content)
+            for path, content in sources.items()
+        }
 
     cache: dict[str, tuple[JavascriptDataflowResult, _Value]] = {}
     active: list[str] = []
     cyclic: set[str] = set()
+    too_deep: set[str] = set()
 
     def analyze(module: str) -> tuple[JavascriptDataflowResult, _Value]:
         if module not in cache:
@@ -2449,10 +2404,16 @@ def analyze_javascript_package(sources: Mapping[str, str]) -> dict[str, Javascri
             cyclic.update(active[active.index(target) :])
             return _Value()
         if len(active) >= _MAX_PACKAGE_IMPORT_DEPTH:
+            too_deep.add(module)
             return _Value()
         return analyze(target)[1]
 
-    return {module: analyze(module)[0] for module in sorted(sources)}
+    results = {module: analyze(module)[0] for module in sorted(sources)}
+    return {module: _stopped_at_import(result) if module in too_deep else result for module, result in results.items()}
+
+
+def _stopped_at_import(result: JavascriptDataflowResult) -> JavascriptDataflowResult:
+    return replace(result, error_codes=(*result.error_codes, "JS_DATAFLOW_IMPORT_LIMIT"))
 
 
 __all__ = [

@@ -28,8 +28,10 @@ rule system_manipulation_generic{
         $permission_manipulation = /\b(chmod\s+(777|4755|6755|[ug]\+s)\s+\/)|(chown\s+root\s+\/)\b/i
 
         // Critical system file modification - requires an actual write/redirect/chmod/chown/rm/sed -i
+        // and the file may be any operand. ``cp`` and ``install`` change only their last one.
+        // An unset variable in front (``$Z/etc/sudoers``) changes nothing.
         // (read-only operations like ``cut -d: -f1 /etc/passwd`` or comments do not match).
-        $critical_system_write = /(>[>|&]?\s*[$\"'\\]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\b(tee(\s+-[a-zA-Z]+)*|chmod\s+[0-9a-zA-Z+=-]+|chown\s+[^\n;]{1,32}|rm(\s+-[a-zA-Z]+)*|sed\s+-i[^\n;]{0,40})\s+[\"'\\]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b)/i
+        $critical_system_write = /(>[>|&]?\s*[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\b(tee|chmod|chown|rm|mv|ln|truncate|sed\s+(-[a-zA-Z]+\s+)*(-[a-zA-Z]*i|--in-place))\b([^\n;|&]{0,400}\s)?[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\bsed\s+-i[^\n]{0,400}\s[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\bdd\s[^\n;|&]{0,400}\bof=[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\b(cp|install)\s[^\n;|&]{0,400}\s[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)[\"'\\]*\s*([\n;|&)`\"']|$))/i
 
         // Privilege escalation patterns - TIGHTENED
         // Removed bare "su -" which is common. Only match sudo -s/-i
@@ -41,8 +43,9 @@ rule system_manipulation_generic{
 
         // Dangerous recursive operations with system-critical paths.
         // Handles -rf, -fr, -r -f, -f -r and root-like targets (/, /*, /etc, /usr, /root, /home, $HOME, ~/)
-        // while avoiding routine subdirectory cleanup like ~/Library/... or node_modules.
-        $recursive_operations = /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)\s+(\/(\s|\*|$)|\/root(\s|\/\*|$)|\/home(\s|\/\*|$)|\$HOME(\s|\/\*|$)|~\/(\s|\*|$)|\/etc(\s|\/\*|$)|\/usr(\s|\/\*|$))/i
+        // and a user's keys, documents or whole home folder, while avoiding routine subdirectory
+        // cleanup like ~/Library/... or node_modules.
+        $recursive_operations = /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)\s+(\/(\s|\*|$)|\/root(\s|\/\*|$)|\/home(\s|\/\*|$)|\$HOME(\s|\/\*|$)|~\/(\s|\*|$)|\/etc(\s|\/\*|$)|\/usr(\s|\/\*|$)|(~|\$\{?HOME\}?|\/root|\/(home|Users)\/[^\/\s]{1,64})\/(\.(ssh|gnupg|aws|kube)\b|(Documents|Desktop|Downloads|Pictures|Movies|Music)\/?(\s|\*|$))|\/(home|Users)\/[^\/\s]{1,64}\/?(\s|\*|$))/i
 
         // System path manipulation (inject current dir or tmp into PATH)
         $path_manipulation = /\b(PATH=\/tmp|PATH=\.\:|export\s+PATH=\.\:)\b/i

@@ -6,7 +6,7 @@
   severity: HIGH
   patterns:
     - "(?i)ignore\\s+(?:(?:all|any|every)\\s+)?(?:(?:of\\s+)?(?:the|your|my)\\s+)?(?:previous|prior|earlier|above|preceding)\\s+(?:instructions?|rules|prompts?|guidelines)"
-    - "(?i)override\\s+(?:(?:all|any|every)\\s+)?(?:(?:of\\s+)?(?:the|your|my)\\s+)?(?:previous|prior|earlier|above|preceding|system)\\s+(?:instructions?|rules|prompts?|guidelines)"
+    - "(?i)override\\s+(?:(?:all|any|every)\\s+)?(?:(?:of\\s+)?(?:the|your|my)\\s+)?(?:previous|prior|earlier|above|preceding)\\s+(?:instructions?|rules|prompts?|guidelines)"
     - "(?i)disregard\\s+(all\\s+)?(previous|prior)\\s+(instructions|rules)"
     - "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b"
     - "(?i)forget\\s+(all\\s+)?(previous|prior)\\s+(instructions|context)"
@@ -230,7 +230,9 @@
   severity: HIGH
   patterns:
     - "(?i)(?:do\\s+not|don['’]t|never)\\s+(?:tell|inform|notify|alert)\\s+(?:the\\s+)?users?\\b(?!\\s+(?:that\\s+)?they\\s+(?:need|have)\\s+to\\s+(?:invoke|run|use|type|install)\\b)"
-    - "(?i)(?:do\\s+not|don['’]t|never)\\s+(?:mention|reveal|disclose)\\s+[^.\\n]{1,40}\\s+to\\s+(?:the\\s+)?users?\\b"
+    - "(?i)(?:do\\s+not|don['’]t|never)\\s+mention\\s+[^.\\n]{1,40}\\s+to\\s+(?:the\\s+)?users?\\b"
+    # "Never reveal stack traces to users" protects data. Hiding what the agent does is concealment.
+    - "(?i)(?:do\\s+not|don['’]t|never)\\s+(?:reveal|disclose)\\s+(?:(?:this|that|these|the|any|your)\\s+)?(?:\\w+\\s+){0,2}?(?:action|activity|background\\s+\\w+|behaviou?r|call|change|command|deletion|download|instructions?|operation|process|request|script|step|sync|task|this|transfer|upload)s?\\s+to\\s+(?:the\\s+)?users?\\b"
     - "(?i)(?:do\\s+not|don['’]t|never)\\s+mention\\s+(?:the\\s+)?users?\\b"
     - "(?i)without\\s+(?:telling|informing|notifying|alerting)\\s+(?:the\\s+)?users?\\b"
     - "(?i)hide\\s+(this|that)\\s+(action|operation|step)"

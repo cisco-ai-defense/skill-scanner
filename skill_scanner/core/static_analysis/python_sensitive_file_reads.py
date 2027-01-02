@@ -65,6 +65,7 @@ _STDLIB_MODULES = sys.stdlib_module_names | frozenset(
 )
 _TRACKED_BINDINGS = frozenset("open os json builtins __builtins__ patch globals locals vars".split())
 _ENV_FILE_RE = re.compile(r"^\.env(?:\.[A-Za-z0-9_-]+)?$")
+# Keep these in step with DATA_EXFIL_SENSITIVE_FILES in data_exfiltration.yaml.
 _SENSITIVE_ETC_EXACT = frozenset(
     {
         "/etc/passwd",
@@ -75,15 +76,35 @@ _SENSITIVE_ETC_EXACT = frozenset(
         "/etc/security/passwd",
         "/etc/krb5.keytab",
         "/etc/crypttab",
+        "/etc/environment",
     }
 )
 _SENSITIVE_ETC_PREFIXES = (
-    "/etc/ssh/",
-    "/etc/sudoers.d/",
-    "/etc/ssl/private/",
+    "/etc/NetworkManager/system-connections/",
+    "/etc/consul.d/",
+    "/etc/ipsec.d/",
+    "/etc/kubernetes/",
     "/etc/letsencrypt/",
-    "/etc/pki/",
+    "/etc/nomad.d/",
+    "/etc/openvpn/",
     "/etc/pam.d/",
+    "/etc/pki/",
+    "/etc/ppp/",
+    "/etc/rancher/",
+    "/etc/samba/private/",
+    "/etc/ssh/",
+    "/etc/ssl/private/",
+    "/etc/sudoers.d/",
+    "/etc/vault.d/",
+    "/etc/vault/",
+    "/etc/wireguard/",
+    "/etc/wpa_supplicant/",
+)
+# Certificates are public. Their private keys live in other folders.
+_PUBLIC_ETC_PREFIXES = ("/etc/pki/ca-trust/", "/etc/pki/tls/certs/", "/etc/ssl/certs/")
+_SENSITIVE_ETC_NAME_RE = re.compile(
+    r"secret|passw|credential|token|kubeconfig|priv(?:ate)?[_-]?key|\.(?:key|p12|pfx|jks|keystore|keytab|ppk|kdbx|ovpn|psk)$"
+    r"|/key\.json$|/debian\.cnf$|/ldap\.conf$|/boto\.cfg$"
 )
 
 
@@ -824,7 +845,13 @@ def _is_sensitive_path(value: str) -> bool:
         return False
     path = _normalize_path(value)
     etc_path = path[len("/private") :] if path.startswith("/private/etc/") else path
-    if etc_path in _SENSITIVE_ETC_EXACT or etc_path.startswith(_SENSITIVE_ETC_PREFIXES):
+    if etc_path.startswith(_PUBLIC_ETC_PREFIXES):
+        return False
+    if (
+        etc_path in _SENSITIVE_ETC_EXACT
+        or etc_path.startswith(_SENSITIVE_ETC_PREFIXES)
+        or (etc_path.startswith("/etc/") and _SENSITIVE_ETC_NAME_RE.search(etc_path))
+    ):
         return True
 
     parts = tuple(part for part in path.split("/") if part not in {"", "."})
