@@ -203,8 +203,8 @@ _BACKTICK_SPAN_RE: Final = re.compile(r"`[^`\n]{1,512}`")
 
 
 _CREDENTIAL_HTTP_AUTH_HEADER_RE: Final = re.compile(
-    r"(?is)\b(?:headers\s*=\s*\{[^}]*(?:authorization|bearer|x[-_]?api[-_]?key|api[-_]?key|x[-_]?auth[-_]?token)[^}]*\}|"
-    r"auth\s*=\s*\([^)]*\))",
+    r"(?is)\b(?:headers\s*=\s*\{[^}]*(?:authorization|bearer|x[-_]?api[-_]?key|api[-_]?key|x[-_]?auth[-_]?token)|"
+    r"auth\s*=\s*\()",
 )
 _CREDENTIAL_EXFIL_PAYLOAD_RE: Final = re.compile(
     r"(?is)\b(?:data|json|params|body)\s*=\s*[^)]*\b(?:credential|password|private_key|secret_key|api_key)\b|"

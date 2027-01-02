@@ -189,6 +189,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
 
         # Alignment verification (LLM-powered)
         self.alignment_orchestrator = None
+        self.last_error: str | None = None
         if use_alignment_verification:
             try:
                 from .apple_fm import is_apple_fm_model
@@ -232,6 +233,13 @@ class BehavioralAnalyzer(BaseAnalyzer):
             except ImportError as e:
                 logger.warning("Alignment verification not available: %s", e)
 
+    def _record_error(self, message: str) -> None:
+        """Record a per-file or batch failure so scans are not reported complete."""
+        if self.last_error:
+            self.last_error = f"{self.last_error}; {message}"
+        else:
+            self.last_error = message
+
     def analyze(self, skill: Skill) -> list[Finding]:
         """
         Analyze skill using static dataflow analysis.
@@ -246,6 +254,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
         Returns:
             List of behavioral findings
         """
+        self.last_error = None
         return self._analyze_static(skill)
 
     def _analyze_static(self, skill: Skill) -> list[Finding]:
@@ -291,6 +300,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
 
             except Exception as e:
                 logger.warning("Failed to analyze %s: %s", rel_path, e)
+                self._record_error(f"Failed to analyze {rel_path}: {e}")
 
         # Run all LLM alignment verification checks across the skill in one event loop
         if self.alignment_orchestrator and alignment_targets:
@@ -301,6 +311,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
                 findings.extend(alignment_findings)
             except Exception as e:
                 logger.warning("Alignment verification batch failed: %s", e)
+                self._record_error(f"Alignment verification batch failed: {e}")
 
         # Analyze bash scripts for taint flows
         for script_file in skill.get_scripts():
@@ -316,6 +327,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
                 findings.extend(self._generate_findings_from_bash_downloads(content, rel_path))
             except Exception as e:
                 logger.warning("Failed to analyze bash script %s: %s", rel_path, e)
+                self._record_error(f"Failed to analyze bash script {rel_path}: {e}")
 
         findings = elevate_automatic_downloads(findings, skill)
 

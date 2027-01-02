@@ -69,7 +69,8 @@ class _SocketFlow:
         nested: list[_Function] = []
         self._block(body, live, nested)
         # A nested function can run whenever a name of this scope is a socket.
-        visible = enclosing | self._shared | _socket_names(body, self._is_socket)
+        base = enclosing | self._shared
+        visible = base | _socket_names(body, self._is_socket, base)
         for function in nested:
             own = (_parameters(function.args) | _stored_names(function.body)) - _declared_outside(function)
             self._scope(function.body, visible - own, visible - own)
@@ -84,7 +85,7 @@ class _SocketFlow:
         for child in ast.iter_child_nodes(statement):
             if isinstance(child, ast.expr):
                 self._expression(child, live)
-                live = live | _walrus_sockets(child, self._is_socket)
+                live = live | _walrus_sockets(child, self._is_socket, live)
         if isinstance(statement, _Function):
             for default in (*statement.args.defaults, *filter(None, statement.args.kw_defaults)):
                 self._expression(default, live)
@@ -105,11 +106,11 @@ class _SocketFlow:
                     after |= self._block(rest, set(live), nested)
                 else:
                     self._expression(branch.test, live)
-                    live = live | _walrus_sockets(branch.test, self._is_socket)
+                    live = live | _walrus_sockets(branch.test, self._is_socket, live)
             return after
         if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
             # What one round binds is there in the next one.
-            entry = live | _socket_names(statement.body, self._is_socket)
+            entry = live | _socket_names(statement.body, self._is_socket, live)
             if isinstance(statement, ast.While):
                 self._expression(statement.test, entry)
             else:
@@ -123,7 +124,7 @@ class _SocketFlow:
                     live = self._bind([item.optional_vars], item.context_expr, live)
             return self._block(statement.body, live, nested)
         if isinstance(statement, (ast.Try, ast.TryStar)):
-            failed = live | _socket_names(statement.body, self._is_socket)
+            failed = live | _socket_names(statement.body, self._is_socket, live)
             after = self._block(statement.orelse, self._block(statement.body, set(live), nested), nested)
             for handler in statement.handlers:
                 after |= self._block(handler.body, self._without(failed, {handler.name or ""}), nested)
@@ -139,21 +140,22 @@ class _SocketFlow:
                     live = live | captured  # Also when the guard fails
                 if case.guard is not None:
                     self._expression(case.guard, entry)
-                    entry = entry | _walrus_sockets(case.guard, self._is_socket)
+                    entry = entry | _walrus_sockets(case.guard, self._is_socket, entry)
                 after |= self._block(case.body, entry, nested)
             return after | live
         if isinstance(statement, ast.Assign):
             return self._bind(statement.targets, statement.value, live)
         if isinstance(statement, ast.AnnAssign):
             return self._bind([statement.target], statement.value, live) if statement.value else live
-        return self._without(live, _stored_names([statement])) | _socket_names([statement], self._is_socket)
+        return self._without(live, _stored_names([statement])) | _socket_names([statement], self._is_socket, live)
 
     def _bind(self, targets: list[ast.expr], value: ast.expr, live: set[str]) -> set[str]:
-        holds_socket = self._holds_socket(value, live)
+        walrus = _walrus_sockets(value, self._is_socket, live)
+        holds_socket = self._holds_socket(value, live | walrus)
         live = self._without(live, _stored_names(targets))
         if holds_socket:
             live |= {target.id for target in targets if isinstance(target, ast.Name)}
-        return live | _walrus_sockets(value, self._is_socket)
+        return live | walrus
 
     def _holds_socket(self, value: ast.expr, live: set[str]) -> bool:
         while isinstance(value, ast.NamedExpr):
@@ -165,7 +167,7 @@ class _SocketFlow:
 
     def _expression(self, expression: ast.expr, live: set[str]) -> None:
         pending: list[tuple[ast.AST, frozenset[str]]] = [(expression, frozenset())]
-        live = live | _walrus_sockets(expression, self._is_socket)
+        live = live | _walrus_sockets(expression, self._is_socket, live)
         first_iterables: set[ast.AST] = set()
         while pending:
             node, hidden = pending.pop()
@@ -200,32 +202,83 @@ def _same_scope(nodes: Iterable[ast.AST]) -> Iterator[ast.AST]:
             pending.extend(ast.iter_child_nodes(node))
 
 
-def _socket_names(nodes: Iterable[ast.AST], is_socket: Callable[[ast.AST], bool]) -> set[str]:
-    """Every name that these statements bind to a socket somewhere."""
+def _unwrap_named_expr(expr: ast.expr) -> ast.expr:
+    while isinstance(expr, ast.NamedExpr):
+        expr = expr.value
+    return expr
+
+
+def _socket_names(
+    nodes: Iterable[ast.AST],
+    is_socket: Callable[[ast.AST], bool],
+    seed: Iterable[str] = (),
+) -> set[str]:
+    """Every name that these statements bind to a socket (directly or via alias)."""
     names: set[str] = set()
+    aliases: dict[str, set[str]] = {}
+
+    def record(value: ast.expr, targets: Iterable[str]) -> None:
+        target_list = list(targets)
+        if not target_list:
+            return
+        unwrapped = _unwrap_named_expr(value)
+        if is_socket(unwrapped):
+            names.update(target_list)
+        elif isinstance(unwrapped, ast.Name):
+            aliases.setdefault(unwrapped.id, set()).update(target_list)
+
     for node in _same_scope(nodes):
-        if isinstance(node, ast.Assign) and is_socket(node.value):
-            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
-        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None and is_socket(node.value):
-            names.update({node.target.id} if isinstance(node.target, ast.Name) else ())
-        elif (
-            isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name) and is_socket(node.context_expr)
-        ):
-            names.add(node.optional_vars.id)
-        elif isinstance(node, ast.Match) and is_socket(node.subject):
+        if isinstance(node, ast.Assign):
+            record(node.value, (target.id for target in node.targets if isinstance(target, ast.Name)))
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            if isinstance(node.target, ast.Name):
+                record(node.value, (node.target.id,))
+        elif isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name):
+            record(node.context_expr, (node.optional_vars.id,))
+        elif isinstance(node, ast.Match):
+            captured: set[str] = set()
             for case in node.cases:
-                names |= _whole_subject_names(case.pattern)
+                captured |= _whole_subject_names(case.pattern)
+            record(node.subject, captured)
         elif isinstance(node, ast.ClassDef):
-            names |= _socket_names(node.body, is_socket)
+            names |= _socket_names(node.body, is_socket, names | set(seed))
+
+    if aliases:
+        frontier = list(names | set(seed))
+        visited = set(frontier)
+        while frontier:
+            src = frontier.pop()
+            for dst in aliases.get(src, ()):
+                names.add(dst)
+                if dst not in visited:
+                    visited.add(dst)
+                    frontier.append(dst)
     return names
 
 
-def _walrus_sockets(expression: ast.expr, is_socket: Callable[[ast.AST], bool]) -> set[str]:
-    return {
-        node.target.id
-        for node in _same_scope([expression])
-        if isinstance(node, ast.NamedExpr) and is_socket(node.value)
-    }
+def _walrus_sockets(
+    expression: ast.expr,
+    is_socket: Callable[[ast.AST], bool],
+    live: Iterable[str] = (),
+) -> set[str]:
+    walrus_nodes = [node for node in _same_scope([expression]) if isinstance(node, ast.NamedExpr)]
+    if not walrus_nodes:
+        return set()
+    known = set(live)
+    found: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in walrus_nodes:
+            target = node.target.id
+            if target in found:
+                continue
+            val = _unwrap_named_expr(node.value)
+            if is_socket(val) or (isinstance(val, ast.Name) and val.id in known):
+                found.add(target)
+                known.add(target)
+                changed = True
+    return found
 
 
 def _stored_names(nodes: Iterable[ast.AST]) -> set[str]:

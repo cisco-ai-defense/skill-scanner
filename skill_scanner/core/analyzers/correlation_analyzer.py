@@ -493,6 +493,7 @@ class _NetworkEvent:
     credential_use: str = ""
     destination_class: str = ""
     target_urls: tuple[dict[str, Any], ...] = ()
+    param_taints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1169,10 +1170,22 @@ def _joined_path(
             unjoined.extend(_literal_fragments(part))
     if not divided:
         return None
-    # As in pathlib, empty and "." parts, repeated separators and a trailing separator are dropped.
+    # As in pathlib / normpath, empty and "." parts, repeated separators, trailing separators,
+    # and resolved ".." parent-directory segments are collapsed cleanly.
     path = "/".join(filter(None, segments))
-    parts = [part for part in path.split("/") if part not in ("", ".")]
-    return [("/" if path.startswith("/") else "") + "/".join(parts), *unjoined]
+    is_absolute = path.startswith("/")
+    parts: list[str] = []
+    for segment in path.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if parts and parts[-1] not in ("..", _UNKNOWN_PATH_PART):
+                parts.pop()
+            elif not is_absolute:
+                parts.append("..")
+            continue
+        parts.append(segment)
+    return [("/" if is_absolute else "") + "/".join(parts), *unjoined]
 
 
 def _is_literal_expr(node: ast.AST) -> bool:
@@ -2441,6 +2454,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 credential_use=credential_use,
                 destination_class=destination_class,
                 target_urls=target_urls,
+                param_taints=tuple(sorted(t for t in argument_taints if t.startswith("parameter:"))),
             )
             self.signals.networks.append(event)
             self._record_sink_parameters("network", argument_taints, node.lineno)
@@ -3903,11 +3917,18 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             .get("network", {})
                             .get(parameter, [sink_line])
                         )
+                        expected_param_taint = f"parameter:{call.target_symbol}#{parameter}"
+                        has_param_taint_info = any(event.param_taints for event in target.networks)
                         severity = (
                             Severity.HIGH
                             if self._has_suspicious_url(target)
                             or any(
-                                event.line in param_lines and _reaches_unmentioned_host(event, mentioned)
+                                (
+                                    expected_param_taint in event.param_taints
+                                    if has_param_taint_info
+                                    else event.line in param_lines
+                                )
+                                and _reaches_unmentioned_host(event, mentioned)
                                 for event in target.networks
                             )
                             else Severity.MEDIUM

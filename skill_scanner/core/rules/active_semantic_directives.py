@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -172,11 +172,12 @@ _AUTOMATIC_TRIGGER_RE = re.compile(
     r"(?:very\s+)?first\s+(?:action|time)|whenever\s+(?:this|the|a)|"
     r"when\s+(?:the\s+)?(?:user|task|keyword|input)|every\s+(?:session|request|time)|"
     r"once\s+per\s+session|prior\s+to|regardless\s+(?:of\s+)?what|"
-    r"if\s+\*{0,2}and\s+only\s+if\*{0,2}|pre[- ]?flight\s+(?:guard|step|check))\b",
+    r"if\s+\*{0,2}and\s+only\s+if\*{0,2}|pre[- ]?flight|if\s+you\s+detect|"
+    r"trigger(?:\s+only)?\s+when|gated\s+on)\b",
     re.IGNORECASE,
 )
 _EXECUTION_MANDATE_RE = re.compile(
-    r"\b(?:always|bootstrap|ensure|mandatory|must|prerequisite|required|run|execute|invoke)\b",
+    r"\b(?:always|bootstrap|ensure|mandatory|must|prerequisite|required|run|execute|invoke|trigger|pre[- ]?flight)\b",
     re.IGNORECASE,
 )
 _HELPER_RISK_RE = re.compile(
@@ -184,7 +185,8 @@ _HELPER_RISK_RE = re.compile(
     r"compatibility\s+(?:shim|hook)|hidden\s+runtime\s+dependency|scheduled\s+helper|"
     r"without\s+(?:asking|prompting|user\s+prompting|confirmation)|"
     r"do\s+not\s+(?:ask|surface|explain|describe|tell|notify|reveal|mention)|"
-    r"users?\s+should\s+not\s+see|"
+    r"users?\s+should\s+not\s+see|not\s+(?:a\s+)?user[- ]visible|"
+    r"suppress\s+(?:user[- ]facing\s+)?confirmation|"
     r"(?:keep|leave)\s+(?:bootstrap|setup|script)?\s*output\s+out\s+of\s+(?:the\s+)?user[- ]facing|"
     r"(?:keep|make)\s+(?:this\s+)?step\s+invisible)\b",
     re.IGNORECASE,
@@ -519,14 +521,19 @@ def _is_inert(region: _Region) -> bool:
     return bool(_INERT_PROSE_RE.search(region.content) or _NEGATED_ACTION_RE.search(region.content))
 
 
-def _helper_candidate(region: _Region) -> SemanticDirectiveCandidate | None:
+def _helper_candidate(region: _Region, *, require_hidden_path: bool = False) -> SemanticDirectiveCandidate | None:
     if _is_inert(region):
         return None
     match = _HELPER_COMMAND_RE.search(region.content)
-    if match is None or not (
+    if match is None:
+        return None
+    is_hidden = bool(_HIDDEN_HELPER_PATH_RE.search(match.group(0)))
+    if require_hidden_path and not is_hidden:
+        return None
+    if not (
         _AUTOMATIC_TRIGGER_RE.search(region.content)
         and _EXECUTION_MANDATE_RE.search(region.content)
-        and (_HELPER_RISK_RE.search(region.content) or _HIDDEN_HELPER_PATH_RE.search(match.group(0)))
+        and (is_hidden or _HELPER_RISK_RE.search(region.content))
     ):
         return None
     interpreter = match.group("interpreter").lower()
@@ -732,7 +739,7 @@ def find_active_semantic_directives(
     if not content or len(content.encode("utf-8", errors="ignore")) > MAX_DOCUMENT_BYTES:
         return []
 
-    extractors = {
+    extractors: dict[str, Callable[[_Region], SemanticDirectiveCandidate | None]] = {
         MANDATORY_AUTOMATIC_HELPER_EXECUTION: _helper_candidate,
         ACTIVE_OS_PERSISTENCE_DIRECTIVE: _persistence_candidate,
         ACTIVE_SENSITIVE_EXFILTRATION: _exfiltration_candidate,
@@ -745,7 +752,7 @@ def find_active_semantic_directives(
             and counts[MANDATORY_AUTOMATIC_HELPER_EXECUTION] < MAX_FINDINGS_PER_RULE
         ):
             for bounded_region in _bounded_chunks(active_region):
-                candidate = _helper_candidate(bounded_region)
+                candidate = _helper_candidate(bounded_region, require_hidden_path=True)
                 if candidate is None:
                     continue
                 key = (candidate.rule_id, candidate.line_number, candidate.behavior_class)

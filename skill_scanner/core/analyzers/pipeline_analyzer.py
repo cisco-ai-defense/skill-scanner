@@ -177,16 +177,102 @@ def _command_substitution_text(lines: list[str]) -> list[str]:
     return kept
 
 
-def _can_run_its_input(line: str) -> bool:
+_SHADOWED_WRITER_RE = re.compile(
+    r"(?m)(?:^|[;&|]\s*)(?:function\s+(?P<fn1>cat|tee)\b|(?P<fn2>cat|tee)\s*\(\s*\)|alias\s+(?P<al>cat|tee)=)"
+)
+_HEREDOC_REDIRECT_TARGET_RE = re.compile(r"(?:\d*>{1,2}\|?)\s*(['\"]?)([^\s;&|<>'\"]+)\1")
+_SHELL_EXEC_VERBS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "source", "."})
+
+
+def _shadowed_input_writers(content: str) -> frozenset[str]:
+    """Return any ``cat`` / ``tee`` names redefined as shell functions or aliases in ``content``."""
+    found: set[str] = set()
+    for match in _SHADOWED_WRITER_RE.finditer(content):
+        name = match.group("fn1") or match.group("fn2") or match.group("al")
+        if name:
+            found.add(name)
+    return frozenset(found)
+
+
+def _normalize_shell_target(token: str) -> str:
+    cleaned = token.strip().strip("'\"")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _heredoc_output_targets(command: str) -> set[str]:
+    """Return normalized file paths written by a heredoc command (redirection or ``tee``)."""
+    targets: set[str] = set()
+    for match in _HEREDOC_REDIRECT_TARGET_RE.finditer(command):
+        target = _normalize_shell_target(match.group(2))
+        if target and target != "/dev/null" and not target.startswith("&"):
+            targets.add(target)
+    for segment in re.split(r"[|;&()<>`]+", _REDIRECTION_TARGET.sub(" ", command)):
+        words = segment.split()
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        if head == "tee":
+            for arg in words[1:]:
+                if arg == "--":
+                    continue
+                if arg.startswith("-"):
+                    continue
+                target = _normalize_shell_target(arg)
+                if target and target != "/dev/null":
+                    targets.add(target)
+    return targets
+
+
+def _target_is_executed_later(targets: set[str], remaining_lines: list[str]) -> bool:
+    """Return True if any line in ``remaining_lines`` runs or sources one of ``targets``."""
+    if not targets:
+        return False
+    for raw_line in remaining_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for segment in re.split(r"[|;&()]+", stripped):
+            words = segment.split()
+            if not words:
+                continue
+            first_raw = words[0].strip("'\"")
+            first_norm = _normalize_shell_target(first_raw)
+            # Direct execution such as ``./helper.sh`` or ``/tmp/helper.sh``.
+            if (first_raw.startswith("./") or first_raw.startswith("/")) and first_norm in targets:
+                return True
+            # Shell / source invocation such as ``bash helper.sh``, ``bash ./bash``, ``source helper.sh``, ``. ./helper.sh``.
+            for idx, word in enumerate(words):
+                cmd = word.rsplit("/", 1)[-1]
+                if cmd in _SHELL_EXEC_VERBS:
+                    for arg in words[idx + 1 :]:
+                        if arg == "--":
+                            continue
+                        if arg.startswith("-"):
+                            continue
+                        if _normalize_shell_target(arg) in targets:
+                            return True
+                        break
+    return False
+
+
+def _can_run_its_input(line: str, shadowed_writers: frozenset[str] = frozenset()) -> bool:
     """Whether one of the commands in an unquoted shell line can be a shell.
 
     Any other word may be a wrapper (``sudo -u x bash``, ``docker exec -i box sh``),
     so a shell name counts anywhere. ``cat > bash`` and ``tee bash`` only write a
-    file with that name.
+    file with that name unless ``cat`` or ``tee`` is shadowed by a function/alias.
     """
+    exempt_writers = _INPUT_WRITERS - shadowed_writers
     for command in re.split(r"[|;&()<>`]+", _REDIRECTION_TARGET.sub(" ", line)):
         words = command.split()
-        if words and words[0] not in _INPUT_WRITERS and any(w.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for w in words):
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        if head in shadowed_writers:
+            return True
+        if head not in exempt_writers and any(w.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for w in words):
             return True
     return False
 
@@ -196,9 +282,12 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
 
     A body is only blanked once its terminator line is found, so an opener that
     is misread can never hide the rest of the script. Command substitutions in
-    unquoted data heredocs are kept, since the shell runs them. Line positions
-    are preserved, so pipelines keep their physical line number.
+    unquoted data heredocs are kept, since the shell runs them. Heredoc bodies
+    written to a file that is later executed or sourced in the script are kept
+    as commands. Line positions are preserved, so pipelines keep their physical
+    line number.
     """
+    shadowed_writers = _shadowed_input_writers(content)
     lines = content.splitlines()
     index = 0
     while index < len(lines):
@@ -209,7 +298,8 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
         if not parsed or not parsed[0]:
             continue
         openers, command = parsed
-        executes = _can_run_its_input(command)
+        executes = _can_run_its_input(command, shadowed_writers)
+        output_targets = set() if executes else _heredoc_output_targets(command)
         for opener in openers:
             body_start = index
             while index < len(lines):
@@ -219,7 +309,8 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
                 index += 1
             else:
                 return "\n".join(lines)  # unterminated: leave the rest as commands
-            if not executes:
+            keep_as_commands = executes or _target_is_executed_later(output_targets, lines[index + 1 :])
+            if not keep_as_commands:
                 body = lines[body_start:index]
                 lines[body_start:index] = [""] * len(body) if opener.quoted else _command_substitution_text(body)
             lines[index] = ""
