@@ -59,6 +59,7 @@ from ..static_analysis.bash_taint_tracker import (
     analyze_bash_script,
 )
 from ..static_analysis.javascript_dataflow import JavascriptDataflowResult, analyze_javascript_package
+from ..static_analysis.shell_commands import lines_that_always_run
 from ..static_analysis.url_classifier import classify_url, extract_urls
 from .base import BaseAnalyzer
 from .pipeline_analyzer import CASE_PATTERN, url_matches_known_installer
@@ -67,70 +68,36 @@ _SCRIPT_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
 _CONFIG_SUFFIXES = frozenset({".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf"})
 _MAX_CONFIG_URL_FACTS = 512
 
-_SENSITIVE_NAME_TOKENS = frozenset(
-    {
-        "apikey",
-        "auth",
-        "authorization",
-        "credential",
-        "credentials",
-        "passwd",
-        "password",
-        "passwords",
-        "privatekey",
-        "secret",
-        "secrets",
-        "token",
-    }
+_SENSITIVE_NAME_PARTS = (
+    "api_key",
+    "apikey",
+    "auth",
+    "credential",
+    "passwd",
+    "password",
+    "private_key",
+    "privatekey",
+    "secret",
+    "token",
 )
+# Two words that together name a key, in either singular or plural.
 _SENSITIVE_NAME_PAIRS = frozenset(
     {
-        ("api", "key"),
         ("access", "key"),
+        ("api", "key"),
+        ("encryption", "key"),
+        ("master", "key"),
         ("private", "key"),
         ("secret", "key"),
         ("signing", "key"),
-        ("encryption", "key"),
-        ("master", "key"),
-        ("client", "secret"),
     }
 )
-_NON_SENSITIVE_TOKEN_MODIFIERS = frozenset(
-    {
-        "budget",
-        "chunk",
-        "completion",
-        "context",
-        "cost",
-        "count",
-        "input",
-        "limit",
-        "max",
-        "min",
-        "num",
-        "output",
-        "prompt",
-        "rate",
-        "total",
-        "usage",
-        "window",
-    }
-)
-_SENSITIVE_TOKEN_QUALIFIERS = frozenset(
-    {
-        "access",
-        "api",
-        "auth",
-        "bearer",
-        "csrf",
-        "id",
-        "jwt",
-        "oauth",
-        "refresh",
-        "secret",
-        "session",
-        "xsrf",
-    }
+# ``AUTHOR_NAME`` and ``TOKENIZER_PARALLELISM`` only share letters with a credential.
+_UNRELATED_NAME_PART_RE = re.compile(r"author(?!i[sz])|tokeni[sz]")
+# Counts of language-model tokens: ``MAX_TOKENS``, ``TOKEN_COUNT``, ``PROMPT_TOKENS``.
+_TOKEN_LIMIT_WORDS = frozenset({"budget", "count", "limit", "max", "maximum", "min", "minimum", "num"})
+_TOKEN_KIND_WORDS = frozenset(
+    {"chunk", "completion", "context", "cost", "output", "prompt", "rate", "total", "usage", "used", "window"}
 )
 _SENSITIVE_PATH_PARTS = (
     "/etc/passwd",
@@ -531,6 +498,7 @@ class _NetworkEvent:
     destination_class: str = ""
     target_urls: tuple[dict[str, Any], ...] = ()
     param_taints: tuple[str, ...] = ()
+    credential_names: tuple[str, ...] = ()  # the variables a credential came from, when all are known
 
 
 @dataclass(frozen=True)
@@ -673,6 +641,9 @@ class _FileSignals:
     config_parsed: bool = False
     flows: list[_Flow] = field(default_factory=list)
     analysis_truncated: bool = False
+    behavior_facts: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    javascript_gap: str = ""  # why the JavaScript analysis gave up: a limit, or text it could not read
+    shell_limit_reached: bool = False  # nested shell text went past the limits of the packed-code pass
 
     @property
     def has_dangerous_behavior(self) -> bool:
@@ -699,21 +670,7 @@ def _shell_executable(token: str) -> str:
     return Path(token.strip("{}")).name.lower()
 
 
-_PRINTED_HEREDOC = re.compile(
-    r"^([ \t]*cat[ \t]*(?:>&2[ \t]*)?<<-?[ \t]*(['\"]?)(\w+)\2[ \t]*(?:>&2)?[ \t]*)\n(.*?)^(?=[ \t]*\3[ \t]*$)",
-    re.M | re.S,
-)
-
-
-def _without_printed_heredocs(content: str) -> str:
-    """Blank text that a bare ``cat <<EOF`` only prints, keeping line numbers."""
-
-    def blank(m: re.Match[str]) -> str:
-        if not m[2] and ("$(" in m[4] or "`" in m[4]):
-            return m[0]
-        return m[1] + "\n" * (m[4].count("\n") + 1)
-
-    return _PRINTED_HEREDOC.sub(blank, content)
+_OVERLONG_WORD_RE = re.compile(r"([A-Za-z0-9+=_]{1024})[A-Za-z0-9+=_]{2048,}([A-Za-z0-9+=_]{1024})")
 
 
 def _shell_commands(line: str) -> list[_ShellCommand]:
@@ -726,6 +683,8 @@ def _shell_commands(line: str) -> list[_ShellCommand]:
     network or execution signals.
     """
     try:
+        # No command, path or host name is this long, and the lexer slows down on such words.
+        line = _OVERLONG_WORD_RE.sub(r"\1\2", line)
         lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         lexer.commenters = "#"
@@ -865,6 +824,14 @@ def _shell_credential_use(command: _ShellCommand, sensitive_names: set[str]) -> 
     return "payload" if roles else ""
 
 
+def _url_host(value: str | None) -> str | None:
+    """Return the host a literal URL names, or the literal itself."""
+    try:
+        return urlsplit(value).hostname or value if value else value
+    except ValueError:
+        return value
+
+
 def _shell_network_urls(
     command: _ShellCommand,
     literal_variables: dict[str, str],
@@ -897,15 +864,16 @@ def _declared_service_domains(skill: Skill) -> set[str]:
     return {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(material), 64)}
 
 
-def _mentioned_hosts(skill: Skill) -> set[str]:
-    """Domains and IP addresses named in the skill's prose: manifest, SKILL.md body and Markdown files."""
+def _mentioned_hosts_and_names(skill: Skill) -> tuple[set[str], frozenset[str]]:
+    """Name the domains, IP addresses and credential variables in the manifest, SKILL.md body and Markdown files."""
 
     material = [skill.manifest.name, skill.manifest.description, skill.manifest.compatibility, skill.instruction_body]
     material.extend(item.read_content() for item in skill.files if item.file_type == "markdown")
     text = "\n".join(value for value in material if isinstance(value, str))[:262_144]
     hosts = {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(text), 1_024)}
     hosts.update(_canonical_host(match.group(0)) for match in islice(_IP_TOKEN_RE.finditer(text), 1_024))
-    return hosts
+    names = {match.group(0) for match in re.finditer(r"\b[A-Z][A-Z0-9_]{2,63}\b", text)}
+    return hosts, frozenset(name for name in names if _is_sensitive_name(name))
 
 
 def _canonical_host(host: str) -> str:
@@ -994,6 +962,20 @@ def _credential_provider_tokens(value: str) -> set[str]:
         for token in _PROVIDER_TOKEN_RE.findall(value.lower().replace("-", "_"))[:16]
         if len(token) >= 3 and token not in _GENERIC_CREDENTIAL_NAME_TOKENS
     }
+
+
+def _credential_name_taints(names: list[str]) -> set[str]:
+    """Carry the variable a credential is read from, and the provider in its name, along with the value."""
+    taints = {f"credential_name:{name}" for name in names if _is_sensitive_name(name)} or {"credential_name:"}
+    return taints | {
+        f"credential_provider:{provider}" for name in names[:16] for provider in _credential_provider_tokens(name)
+    }
+
+
+def _names_no_provider(name: str) -> bool:
+    """Whether a credential name such as ``API_TOKEN`` leaves open which service it belongs to."""
+    words = {word.removesuffix("s") for word in _name_tokens(name)}
+    return bool(words) and words <= _GENERIC_CREDENTIAL_NAME_TOKENS
 
 
 def _authentication_urls_match_providers(
@@ -1244,21 +1226,33 @@ def _name_tokens(value: str) -> tuple[str, ...]:
     """Split an identifier into lowercase alphanumeric tokens on underscores, hyphens, and camelCase."""
     expanded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
     expanded = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", expanded)
-    return tuple(re.findall(r"[a-z0-9]+", expanded.lower()))[:32]
+    return tuple(re.findall(r"[a-z0-9]+", expanded.lower()))
 
 
 def _is_sensitive_name(value: str) -> bool:
-    tokens = _name_tokens(value)
-    if not tokens:
-        return False
-    token_set = set(tokens)
-    matched_tokens = token_set & _SENSITIVE_NAME_TOKENS
-    if matched_tokens == {"token"}:
-        if token_set & _NON_SENSITIVE_TOKEN_MODIFIERS and not (token_set & _SENSITIVE_TOKEN_QUALIFIERS):
-            return False
-    if matched_tokens:
+    """Whether a variable name may hold a credential. Only a name that clearly holds none is left out."""
+    lowered = _UNRELATED_NAME_PART_RE.sub("", value.lower().replace("-", "_"))
+    matched = [part for part in _SENSITIVE_NAME_PARTS if part in lowered]
+    if matched == ["token"]:
+        return not _counts_tokens(_name_tokens(value))
+    if matched:
         return True
-    return any(pair in _SENSITIVE_NAME_PAIRS for pair in zip(tokens, tokens[1:], strict=False))
+    words = _name_tokens(value)
+    return any(
+        (first, second.removesuffix("s")) in _SENSITIVE_NAME_PAIRS
+        for first, second in zip(words, words[1:], strict=False)
+    )
+
+
+def _counts_tokens(words: tuple[str, ...]) -> bool:
+    """Whether a name such as ``MAX_TOKENS`` or ``TOKEN_COUNT`` holds a number.
+
+    ``API_TOKENS`` and ``INPUT_TOKEN`` may hold credentials and are not counts.
+    """
+    if "tokens" in words:
+        return bool((_TOKEN_LIMIT_WORDS | _TOKEN_KIND_WORDS).intersection(words)) and "token" not in words
+    position = words.index("token") if "token" in words else len(words)
+    return words[position + 1 : position + 2] != () and words[position + 1] in _TOKEN_LIMIT_WORDS | _TOKEN_KIND_WORDS
 
 
 def _is_sensitive_path(value: str) -> bool:
@@ -1810,6 +1804,54 @@ class _BoundedNetworkFileWriteTracker:
         return unique
 
 
+class _NameTable(dict[str, Any]):
+    """The names of one Python scope. It can take back what a branch of an ``if`` wrote.
+
+    Only written names are recorded, so an ``if`` costs what it writes, not what the
+    scope holds. Values are never changed in place.
+    """
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self._replaced: list[dict[str, Any]] = []
+
+    def _record(self, name: str) -> None:
+        if self._replaced:
+            self._replaced[-1].setdefault(name, self.get(name, _ABSENT))
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        self._record(name)
+        super().__setitem__(name, value)
+
+    def setdefault(self, name: str, default: Any = None) -> Any:
+        if name not in self:
+            self[name] = default
+        return self[name]
+
+    def pop(self, name: str, *default: Any) -> Any:
+        self._record(name)
+        return super().pop(name, *default)
+
+    def start_branch(self) -> None:
+        self._replaced.append({})
+
+    def end_branch(self) -> dict[str, Any]:
+        """Return the values the branch left behind, and put back those from before it."""
+        written: dict[str, Any] = {}
+        for name, value in self._replaced.pop().items():
+            if name in self:
+                written[name] = self[name]
+            if value is _ABSENT:
+                super().pop(name, None)
+            else:
+                super().__setitem__(name, value)
+        return written
+
+
+_ABSENT = object()
+_MAX_ALTERNATIVE_URLS = 8
+
+
 class _PythonSignalExtractor(ast.NodeVisitor):
     """Small, flow-sensitive AST extractor for explicit assignments/calls."""
 
@@ -1824,12 +1866,14 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self.known_paths = known_paths
         self.declared_provider_labels = frozenset(declared_provider_labels or ())
         self.declared_domains = set(declared_domains or ())
-        self._environments: list[dict[str, set[str]]] = [{}]
-        self._object_types: list[dict[str, str]] = [{}]
-        self._file_handles: list[dict[str, str]] = [{}]
-        self._string_values: list[dict[str, str]] = [{}]
-        self._callable_aliases: list[dict[str, str]] = [{}]
-        self._partial_bindings: list[dict[str, tuple[set[str], tuple[str, ...]]]] = [{}]
+        self._environments: list[_NameTable] = [_NameTable()]
+        self._object_types: list[_NameTable] = [_NameTable()]
+        self._file_handles: list[_NameTable] = [_NameTable()]
+        self._string_values: list[_NameTable] = [_NameTable()]
+        # URLs a name may also hold, because another branch of an ``if`` assigned them.
+        self._other_urls: list[_NameTable] = [_NameTable()]
+        self._callable_aliases: list[_NameTable] = [_NameTable()]
+        self._partial_bindings: list[_NameTable] = [_NameTable()]
         self._artifact_taints: dict[str, set[str]] = {}
         self._module_references: dict[str, tuple[str, str | None]] = {}
         self._name_aliases: dict[str, str] = {}
@@ -1896,6 +1940,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             self._object_types,
             self._file_handles,
             self._string_values,
+            self._other_urls,
             self._callable_aliases,
             self._partial_bindings,
             self._scopes,
@@ -1969,12 +2014,13 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         scope = ".".join((*self._classes, node.name))
         parameter_names = self._function_parameter_names(node.args)
         self.signals.function_parameters[scope] = parameter_names
-        self._environments.append({name: {f"parameter:{scope}#{name}"} for name in parameter_names})
-        self._object_types.append({})
-        self._file_handles.append({})
-        self._string_values.append({})
-        self._callable_aliases.append({})
-        self._partial_bindings.append({})
+        self._environments.append(_NameTable({name: {f"parameter:{scope}#{name}"} for name in parameter_names}))
+        self._object_types.append(_NameTable())
+        self._file_handles.append(_NameTable())
+        self._string_values.append(_NameTable())
+        self._other_urls.append(_NameTable())
+        self._callable_aliases.append(_NameTable())
+        self._partial_bindings.append(_NameTable())
         self._scopes.append(scope)
         for default in (*node.args.defaults, *node.args.kw_defaults):
             if default is not None:
@@ -1986,6 +2032,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._callable_aliases.pop()
         self._file_handles.pop()
         self._string_values.pop()
+        self._other_urls.pop()
         self._object_types.pop()
         self._environments.pop()
 
@@ -1993,12 +2040,13 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         scope = ".".join((*self._classes, node.name))
         parameter_names = self._function_parameter_names(node.args)
         self.signals.function_parameters[scope] = parameter_names
-        self._environments.append({name: {f"parameter:{scope}#{name}"} for name in parameter_names})
-        self._object_types.append({})
-        self._file_handles.append({})
-        self._string_values.append({})
-        self._callable_aliases.append({})
-        self._partial_bindings.append({})
+        self._environments.append(_NameTable({name: {f"parameter:{scope}#{name}"} for name in parameter_names}))
+        self._object_types.append(_NameTable())
+        self._file_handles.append(_NameTable())
+        self._string_values.append(_NameTable())
+        self._other_urls.append(_NameTable())
+        self._callable_aliases.append(_NameTable())
+        self._partial_bindings.append(_NameTable())
         self._scopes.append(scope)
         for default in (*node.args.defaults, *node.args.kw_defaults):
             if default is not None:
@@ -2010,6 +2058,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._callable_aliases.pop()
         self._file_handles.pop()
         self._string_values.pop()
+        self._other_urls.pop()
         self._object_types.pop()
         self._environments.pop()
 
@@ -2086,7 +2135,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 if file_path is not None:
                     self._file_handles[-1][name] = file_path
                 if string_value is not None:
-                    self._string_values[-1][self._qualified_assignment_name(name)] = string_value
+                    self._assign_string(self._qualified_assignment_name(name), string_value)
                 if callable_alias is not None:
                     self._callable_aliases[-1][name] = callable_alias
                     if partial_binding is not None:
@@ -2119,7 +2168,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if file_path is not None:
                 self._file_handles[-1][name] = file_path
             if string_value is not None:
-                self._string_values[-1][self._qualified_assignment_name(name)] = string_value
+                self._assign_string(self._qualified_assignment_name(name), string_value)
             if callable_alias is not None:
                 self._callable_aliases[-1][name] = callable_alias
                 if partial_binding is not None:
@@ -2145,7 +2194,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             names.append(target.value.id)
         for name in names:
             if isinstance(target, ast.Subscript):
-                self.env.setdefault(name, set()).update(assigned_taints)
+                self.env[name] = self.env.get(name, set()) | assigned_taints
             else:
                 self.env[name] = set(assigned_taints)
 
@@ -2176,51 +2225,49 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self._function_taints.setdefault(scope, set()).update(taints)
                 self._record_symbol_taints(scope, taints)
 
+    def _assign_string(self, name: str, value: str) -> None:
+        self._string_values[-1][name] = value
+        self._other_urls[-1].pop(name, None)
+
     def visit_If(self, node: ast.If) -> None:
         self._expr_taints(node.test)
-        saved_env = {key: set(value) for key, value in self.env.items()}
-        saved_objects = dict(self.object_types)
-        saved_handles = dict(self._file_handles[-1])
-        saved_strings = dict(self._string_values[-1])
-        saved_aliases = dict(self._callable_aliases[-1])
-        saved_partials = dict(self._partial_bindings[-1])
+        tables = (
+            self._environments[-1],
+            self._object_types[-1],
+            self._file_handles[-1],
+            self._string_values[-1],
+            self._callable_aliases[-1],
+            self._partial_bindings[-1],
+            self._other_urls[-1],
+        )
+        branches: list[list[dict[str, Any]]] = []
+        for statements in (node.body, node.orelse):
+            for table in tables:
+                table.start_branch()
+            try:
+                for statement in statements:
+                    self.visit(statement)
+            finally:
+                branches.append([table.end_branch() for table in tables])
 
-        for statement in node.body:
-            self.visit(statement)
-        body_env = {key: set(value) for key, value in self.env.items()}
-        body_objects = dict(self.object_types)
-        body_handles = dict(self._file_handles[-1])
-        body_strings = dict(self._string_values[-1])
-        body_aliases = dict(self._callable_aliases[-1])
-        body_partials = dict(self._partial_bindings[-1])
-
-        self._environments[-1] = {key: set(value) for key, value in saved_env.items()}
-        self._object_types[-1] = dict(saved_objects)
-        self._file_handles[-1] = dict(saved_handles)
-        self._string_values[-1] = dict(saved_strings)
-        self._callable_aliases[-1] = dict(saved_aliases)
-        self._partial_bindings[-1] = dict(saved_partials)
-
-        for statement in node.orelse:
-            self.visit(statement)
-        else_env = self.env
-
-        # Join branch environments: taint survives if either branch can carry it.
-        merged_env: dict[str, set[str]] = {}
-        for name in set(body_env) | set(else_env):
-            merged_env[name] = set(body_env.get(name, set())) | set(else_env.get(name, set()))
-        self._environments[-1] = merged_env
-
-        for name, value in body_objects.items():
-            self.object_types.setdefault(name, value)
-        for name, value in body_handles.items():
-            self._file_handles[-1].setdefault(name, value)
-        for name, value in body_strings.items():
-            self._string_values[-1].setdefault(name, value)
-        for name, value in body_aliases.items():
-            self._callable_aliases[-1].setdefault(name, value)
-        for name, binding in body_partials.items():
-            self._partial_bindings[-1].setdefault(name, binding)
+        # Taint survives if either branch can carry it. Of other values the last one written counts.
+        environment, *values, other_urls = tables
+        for name in {**branches[0][0], **branches[1][0]}:
+            before = environment.get(name, set())
+            environment[name] = branches[0][0].get(name, before) | branches[1][0].get(name, before)
+        strings = self._string_values[-1]
+        for name in {**branches[0][3], **branches[1][3]}:
+            urls: dict[str, str] = {}  # One per server, which is what a credential is checked against
+            for branch in branches:
+                value = branch[3].get(name, strings.get(name))
+                others = branch[6].get(name, () if name in branch[3] else other_urls.get(name, ()))
+                for url in (value, *others):
+                    if isinstance(url, str) and "://" in url:
+                        urls.setdefault("/".join(url.split("/", 3)[:3]).lower(), url)
+            other_urls[name] = tuple(urls.values())[: _MAX_ALTERNATIVE_URLS + 1]
+        for table, *written in zip(values, *(branch[1:-1] for branch in branches), strict=True):
+            for name, value in {**written[0], **written[1]}.items():
+                table[name] = value
 
     def visit_While(self, node: ast.While) -> None:
         self._expr_taints(node.test)
@@ -2328,11 +2375,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                         taints.add("sensitive_environment")
                         # The same provider binding as os.environ.get()/getenv(): without it the
                         # subscript form -- the usual way to read a key -- never matched its host.
-                        taints.update(
-                            f"credential_provider:{provider}"
-                            for name in names[:16]
-                            for provider in _credential_provider_tokens(name)
-                        )
+                        taints.update(_credential_name_taints(names))
                 elif isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, (str, int)):
                     taints = _append_reference_selector(taints, str(node.slice.value))
                 return taints
@@ -2431,10 +2474,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             self._record_source(source_class, node.lineno)
             argument_taints.add(source_class)
             if source_class == "sensitive_environment":
-                for name in _literal_fragments(node)[:16]:
-                    argument_taints.update(
-                        f"credential_provider:{provider}" for provider in _credential_provider_tokens(name)
-                    )
+                argument_taints.update(_credential_name_taints(_literal_fragments(node)))
 
         if callee in _OBFUSCATION_CALLS:
             transform = _OBFUSCATION_CALLS[callee]
@@ -2509,6 +2549,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 destination_class=destination_class,
                 target_urls=target_urls,
                 param_taints=tuple(sorted(t for t in argument_taints if t.startswith("parameter:"))),
+                credential_names=tuple(
+                    sorted(t.partition(":")[2] for t in argument_taints if t.startswith("credential_name:"))
+                )
+                if sensitive == {"sensitive_environment"}
+                else (),
             )
             self.signals.networks.append(event)
             self._record_sink_parameters("network", argument_taints, node.lineno)
@@ -2795,10 +2840,24 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         seen: set[str] = set()
         for item in ast.walk(node):
             value = self._resolved_string(item)
-            if value is not None and value not in seen:
-                seen.add(value)
-                values.append(value)
+            if value is None:
+                continue
+            for text in (value, *(self._alternative_urls(item) if isinstance(item, (ast.Name, ast.Attribute)) else ())):
+                if text not in seen:
+                    seen.add(text)
+                    values.append(text)
         return values
+
+    def _alternative_urls(self, node: ast.Name | ast.Attribute) -> tuple[str, ...]:
+        """Return the other URLs a name may hold. One that no service matches stands for too many to list."""
+        name = _dotted_name(node)
+        canonical = self._canonical_name(name)
+        for strings, others in zip(reversed(self._string_values), reversed(self._other_urls), strict=True):
+            for key in (canonical, name):
+                if key in strings:
+                    urls: tuple[str, ...] = others.get(key, ())
+                    return urls if len(urls) <= _MAX_ALTERNATIVE_URLS else (*urls, "https://unresolved.invalid")
+        return ()
 
     def _opened_file_path(self, node: ast.AST | None) -> str | None:
         if not isinstance(node, ast.Call):
@@ -3187,7 +3246,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         graph = self._reference_graph(signals)
         findings: list[Finding] = []
 
-        findings.extend(self._flow_findings(signals, graph, _mentioned_hosts(skill)))
+        findings.extend(self._flow_findings(signals, graph, *_mentioned_hosts_and_names(skill)))
         findings.extend(self._fenced_code_findings(skill))
         findings.extend(self._hidden_executable_findings(signals, graph))
         findings.extend(self._config_execution_findings(signals, graph))
@@ -3201,13 +3260,14 @@ class CorrelationAnalyzer(BaseAnalyzer):
             dict.fromkeys(
                 finding.file_path
                 for finding in findings
-                if finding.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE" and finding.file_path
+                if finding.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE"
+                and finding.file_path
+                # Bundled libraries often stop the JavaScript analysis. That is shown, but does not fail the scan.
+                and "reason" not in finding.metadata
             )
         )
         if truncated_paths:
-            self.last_error = "Correlation analysis incomplete (expression nesting too deep) for " + ", ".join(
-                truncated_paths
-            )
+            self.last_error = "Correlation analysis incomplete (code nested too deep) for " + ", ".join(truncated_paths)
         return self._dedupe_findings(findings)
 
     def _extract_signals(self, skill: Skill) -> dict[str, _FileSignals]:
@@ -3309,7 +3369,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
         if not any(marker in content for marker in _SHELL_FENCE_FLOW_MARKERS):
             return False
 
-        content = _without_printed_heredocs(content)
         network = False
         execution = False
         direct_path_execution = False
@@ -3550,6 +3609,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         """
 
         if not result.complete:
+            signals.javascript_gap = next(iter(result.error_codes), "JS_DATAFLOW_INCOMPLETE")
             return
 
         for source in result.sources:
@@ -3636,7 +3696,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
         known_paths: set[str],
         declared_domains: set[str] | None = None,
     ) -> None:
-        content = _without_printed_heredocs(content)
         current = PurePosixPath(signals.path)
         commands_by_line: dict[int, set[str]] = {}
         parsed_commands_by_line: dict[int, list[_ShellCommand]] = {}
@@ -3644,7 +3703,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
         variable_provider_origins: dict[str, set[str]] = {}
         literal_variables: dict[str, str] = {}
         downloaded_artifacts: set[str] = set()
-        for line_number, line in enumerate(content.splitlines(), 1):
+        lines = content.splitlines()
+        always_run: list[bool] | None = None
+        for line_number, line in enumerate(lines, 1):
             stripped = CASE_PATTERN.sub("", line).strip()
             if not stripped or stripped.startswith("#"):
                 continue
@@ -3663,6 +3724,16 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 # must not fall back to trusting the alias name itself.
                 variable_provider_origins[name] = provider_origins
                 literal = _literal_shell_assignment(assignment.group("value"))
+                previous = literal_variables.get(name)
+                if (
+                    literal is not None
+                    and previous not in {None, literal}
+                    and _url_host(previous) != _url_host(literal)
+                ):
+                    if always_run is None:
+                        always_run = lines_that_always_run("\n".join(lines))
+                    if not always_run[line_number - 1]:
+                        literal = None  # Either value may be the one in use
                 if literal is None:
                     literal_variables.pop(name, None)
                 else:
@@ -3880,33 +3951,32 @@ class CorrelationAnalyzer(BaseAnalyzer):
             # Mere co-occurrence on a line is not a flow.  Only a continuous
             # pipeline into an execution command supplies explicit shell data
             # provenance (variable flows are handled by the taint tracker).
-            for sink_index, sink in enumerate(commands):
-                if sink.executable not in _SHELL_EXECUTION:
-                    continue
-                upstream: list[_ShellCommand] = []
-                cursor = sink_index
-                while cursor > 0 and commands[cursor].preceding_operator == "|":
-                    upstream.append(commands[cursor - 1])
-                    cursor -= 1
-                if upstream and not _reads_program_from_stdin(sink):
-                    continue
-                if any(command.executable in _SHELL_NETWORK for command in upstream):
-                    signals.flows.append(
-                        _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
-                    )
-                if any(_is_shell_decode(command) for command in upstream):
-                    signals.flows.append(
-                        _Flow(
-                            "obfuscation",
-                            "code_execution",
-                            ("decode",),
-                            signals.path,
-                            signals.path,
-                            line_number,
+            fetched = decoded = False
+            for command in commands:
+                if command.preceding_operator != "|":
+                    fetched = decoded = False
+                elif command.executable in _SHELL_EXECUTION and _reads_program_from_stdin(command):
+                    if fetched:
+                        signals.flows.append(
+                            _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
                         )
-                    )
+                    if decoded:
+                        signals.flows.append(
+                            _Flow(
+                                "obfuscation",
+                                "code_execution",
+                                ("decode",),
+                                signals.path,
+                                signals.path,
+                                line_number,
+                            )
+                        )
+                fetched = fetched or command.executable in _SHELL_NETWORK
+                decoded = decoded or _is_shell_decode(command)
 
-        for execution in analyze_bash_decoded_execution(content):
+        decoded_executions = analyze_bash_decoded_execution(content)
+        signals.shell_limit_reached = signals.shell_limit_reached or decoded_executions.incomplete
+        for execution in decoded_executions:
             # An unpacked download keeps the rule and installer grading of a plain one.
             downloaded = execution.origin == "network"
             if not downloaded:
@@ -3976,21 +4046,36 @@ class CorrelationAnalyzer(BaseAnalyzer):
         signals: dict[str, _FileSignals],
         graph: dict[str, set[str]],
         mentioned: set[str],
+        named: frozenset[str] = frozenset(),
     ) -> list[Finding]:
         findings: list[Finding] = []
 
         for item in signals.values():
+            # The same flow on many lines of a file ends up as one finding, so it is described once.
+            described: dict[tuple[Any, ...], set[Severity]] = {}
+            grades: dict[tuple[str, str], Severity] = {}
+            events_by_line: dict[int, list[_NetworkEvent]] = {}
+            for event in item.networks:
+                events_by_line.setdefault(event.line, []).append(event)
+            suspicious = self._has_suspicious_url(item)
             for flow in item.flows:
                 spec = self._flow_spec(flow)
                 if spec is not None:
-                    severity = self._same_file_flow_severity(item, flow)
+                    classes = (flow.source_class, flow.sink_class)
+                    if classes not in grades:
+                        grades[classes] = self._same_file_flow_severity(item, flow)
+                    severity = grades[classes]
                     if (
                         flow.sink_class == "network"
-                        and not self._has_suspicious_url(item)
-                        and (events := [event for event in item.networks if event.line == flow.line])
+                        and not suspicious
+                        and (events := events_by_line.get(flow.line))
                         and all(
                             event.credential_use == "authentication"
                             and event.target_urls
+                            # The instructions can name any host. They explain this request only when they
+                            # also name the credential, and when it does not belong to some other provider.
+                            and event.credential_names
+                            and all(name in named and _names_no_provider(name) for name in event.credential_names)
                             and all(
                                 url.get("scheme") == "https"
                                 and url.get("domain_class") != "suspicious"
@@ -4005,6 +4090,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
                         )
                     ):
                         severity = Severity.MEDIUM
+                    line = flow.line if item.line_offset else None
+                    severities = described.setdefault(
+                        (spec[0], flow.source_path, flow.sink_path, flow.via_paths, line), set()
+                    )
+                    if severity in severities:
+                        continue
+                    severities.add(severity)
                     findings.append(self._make_flow_finding(flow, severity, spec, signals, graph))
 
         sources = [item for item in signals.values() if item.source_lines]
@@ -4519,7 +4611,32 @@ class CorrelationAnalyzer(BaseAnalyzer):
     def _analysis_truncated_findings(self, signals: dict[str, _FileSignals]) -> list[Finding]:
         findings: list[Finding] = []
         for item in signals.values():
-            if not item.analysis_truncated:
+            if item.analysis_truncated:
+                title = "Correlation analysis incomplete (expression nesting too deep)"
+                description = (
+                    f"{item.path} holds code nested too deeply to follow (limit {_MAX_EXPR_TAINT_DEPTH} levels), "
+                    "so correlated flows in it may be missing. If the file could not be parsed at all, none of it "
+                    "was correlated."
+                )
+            elif item.shell_limit_reached:
+                title = "Correlation analysis incomplete (shell text nested too deep)"
+                description = (
+                    f"{item.path} builds shell commands inside shell commands past the limits of the analysis, "
+                    "so unpacked code that it runs may be missing."
+                )
+            elif item.javascript_gap and not item.javascript_gap.endswith("_LIMIT"):
+                title = "Correlation analysis incomplete (JavaScript could not be read)"
+                description = (
+                    f"The JavaScript analysis could not read {item.path} to the end, so none of it was correlated. "
+                    "The other analyzers still read it."
+                )
+            elif item.javascript_gap:
+                title = "Correlation analysis incomplete (JavaScript too large)"
+                description = (
+                    f"{item.path} is larger or more deeply nested than the JavaScript analysis allows, so none of it "
+                    "was correlated. The other analyzers still read it."
+                )
+            else:
                 continue
             files = [item.path]
             findings.append(
@@ -4528,16 +4645,19 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     rule_id="CORRELATED_ANALYSIS_INCOMPLETE",
                     category=ThreatCategory.POLICY_VIOLATION,
                     severity=Severity.INFO,
-                    title="Correlation analysis incomplete (expression nesting too deep)",
-                    description=(
-                        f"{item.path} holds code nested too deeply to follow (limit {_MAX_EXPR_TAINT_DEPTH} levels), "
-                        "so correlated flows in it may be missing. If the file could not be parsed at all, none of it "
-                        "was correlated."
-                    ),
+                    title=title,
+                    description=description,
                     file_path=item.path,
                     remediation="Review the whole file manually, or simplify the deeply nested code.",
                     analyzer=self.get_name(),
-                    metadata={"max_expression_depth": _MAX_EXPR_TAINT_DEPTH},
+                    metadata={
+                        "analysis_incomplete": True,
+                        **(
+                            {"reason": item.javascript_gap}
+                            if item.javascript_gap
+                            else {"max_expression_depth": _MAX_EXPR_TAINT_DEPTH}
+                        ),
+                    },
                 )
             )
         return findings
@@ -4660,43 +4780,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
         urls: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
         for item in selected:
-            urls.extend(item.urls)
-            for network_event in item.networks:
-                commands.append(
-                    {
-                        "executable": network_event.executable,
-                        "argument_classes": [
-                            "request_method",
-                            *([f"credential_{network_event.credential_use}"] if network_event.credential_use else []),
-                            *(
-                                [f"destination_{network_event.destination_class}"]
-                                if network_event.destination_class
-                                else []
-                            ),
-                        ],
-                        "downloads": network_event.downloads,
-                        "executes": False,
-                        "destructive": False,
-                        "privilege_change": False,
-                        "source_class": "network" if network_event.downloads else "",
-                        "sink_class": "network",
-                        "file_path": item.path,
-                    }
-                )
-            for execution_event in item.executions:
-                commands.append(
-                    {
-                        "executable": execution_event.executable,
-                        "argument_classes": ["dynamic" if execution_event.dynamic else "literal"],
-                        "downloads": False,
-                        "executes": True,
-                        "destructive": False,
-                        "privilege_change": False,
-                        "source_class": "",
-                        "sink_class": "code_execution",
-                        "file_path": item.path,
-                    }
-                )
+            item_commands, item_urls = self._behavior_facts(item)
+            commands.extend(item_commands)
+            urls.extend(item_urls)
             facts.append(
                 {
                     "rule_id": "CORRELATION_SIGNAL",
@@ -4730,8 +4816,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
             for target in sorted(graph.get(source, set()))
             if target in signals
         ]
-        deduped_commands = self._dedupe_dicts(commands)
-        deduped_urls = self._dedupe_dicts(urls)
+        deduped_commands = self._dedupe_dicts(commands) if len(selected) > 1 else commands
+        deduped_urls = self._dedupe_dicts(urls) if len(selected) > 1 else urls
         result: dict[str, Any] = {
             "evidence_kind": candidate_item.evidence_kind if candidate_item is not None else "correlated_behavior",
             "context_kind": candidate_item.context_kind if candidate_item is not None else "code",
@@ -4768,6 +4854,50 @@ class CorrelationAnalyzer(BaseAnalyzer):
         elif deduped_urls:
             result["candidate_url"] = deduped_urls[-1]
         return result
+
+    def _behavior_facts(self, item: _FileSignals) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return the distinct commands and URLs of one file. They are final once extraction is done."""
+        if item.behavior_facts is not None:
+            return item.behavior_facts
+        commands: list[dict[str, Any]] = []
+        for network_event in item.networks:
+            commands.append(
+                {
+                    "executable": network_event.executable,
+                    "argument_classes": [
+                        "request_method",
+                        *([f"credential_{network_event.credential_use}"] if network_event.credential_use else []),
+                        *(
+                            [f"destination_{network_event.destination_class}"]
+                            if network_event.destination_class
+                            else []
+                        ),
+                    ],
+                    "downloads": network_event.downloads,
+                    "executes": False,
+                    "destructive": False,
+                    "privilege_change": False,
+                    "source_class": "network" if network_event.downloads else "",
+                    "sink_class": "network",
+                    "file_path": item.path,
+                }
+            )
+        for execution_event in item.executions:
+            commands.append(
+                {
+                    "executable": execution_event.executable,
+                    "argument_classes": ["dynamic" if execution_event.dynamic else "literal"],
+                    "downloads": False,
+                    "executes": True,
+                    "destructive": False,
+                    "privilege_change": False,
+                    "source_class": "",
+                    "sink_class": "code_execution",
+                    "file_path": item.path,
+                }
+            )
+        item.behavior_facts = self._dedupe_dicts(commands), self._dedupe_dicts(item.urls)
+        return item.behavior_facts
 
     @staticmethod
     def _reference_graph(signals: dict[str, _FileSignals]) -> dict[str, set[str]]:

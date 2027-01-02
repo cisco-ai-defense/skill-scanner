@@ -21,9 +21,10 @@ analysis through control structures (if/else, loops, functions).
 """
 
 import ast
+import heapq
 import logging
 import time
-from collections import deque
+from collections.abc import Iterator
 from typing import Any, Generic, TypeVar
 
 from ..parser.python_parser import PythonParser
@@ -319,24 +320,17 @@ class DataFlowAnalyzer(Generic[T]):
             self.in_facts[node.id] = initial_fact
             self.out_facts[node.id] = initial_fact
 
-        worklist: deque[CFGNode] = deque(self.cfg.nodes)
-        in_worklist = {node.id for node in worklist}
+        # Nodes are taken in the order the code runs. A loop then settles before anything
+        # after it is looked at, and a file of many loops costs about as much as its length.
+        order = self._visiting_order(forward)
+        by_rank = {rank: node for rank, node in enumerate(order)}
+        rank_of = {node.id: rank for rank, node in by_rank.items()}
+        worklist = list(by_rank)
+        in_worklist = set(worklist)
 
         iteration_count = 0
         cfg_size = len(self.cfg.nodes)
-        # Adaptive limit: Use higher multiplier for larger CFGs, bounded by a
-        # hard global ceiling so non-convergent loops can never hang.
-        if cfg_size < 20:
-            effective_multiplier = max_iteration_multiplier  # 1000
-        elif cfg_size < 50:
-            effective_multiplier = int(max_iteration_multiplier * 0.8)  # 800
-        elif cfg_size < 100:
-            effective_multiplier = int(max_iteration_multiplier * 0.6)  # 600
-        elif cfg_size < 200:
-            effective_multiplier = int(max_iteration_multiplier * 0.4)  # 400
-        else:
-            effective_multiplier = int(max_iteration_multiplier * 0.3)  # 300
-        max_iterations = min(cfg_size * effective_multiplier, 100_000)
+        max_iterations = self.iteration_limit(cfg_size, max_iteration_multiplier)
         deadline = time.monotonic() + self.max_analysis_seconds
         # Only consult the clock periodically to keep the hot loop cheap.
         time_check_interval = 2048
@@ -346,17 +340,11 @@ class DataFlowAnalyzer(Generic[T]):
 
             # Safety check to prevent infinite loops
             if iteration_count > max_iterations:
-                # Log at debug level to reduce noise - this is expected for complex files
-                # The analysis still completes, it just stops early at the safety limit.
-                # NOTE: this pre-existing iteration cap is hit routinely on ordinary loops
-                # (the worklist does not always converge), so it deliberately does NOT set
-                # analysis_incomplete — only the wall-clock budget below does, to keep the
-                # user-facing "incomplete" signal reserved for genuinely truncated analyses.
-                self.logger.debug(
+                self.logger.warning(
                     f"Dataflow analysis exceeded max iterations ({max_iterations:,} iterations, "
-                    f"CFG size: {cfg_size} nodes). Analysis stopped at safety limit. "
-                    f"This is normal for complex control flow and analysis may be incomplete."
+                    f"CFG size: {cfg_size} nodes). Stopping early; results for this unit may be incomplete."
                 )
+                self.analysis_incomplete = True
                 break
 
             # Wall-clock safety budget: a deeply-looping function can take a very long
@@ -372,8 +360,9 @@ class DataFlowAnalyzer(Generic[T]):
                 self.analysis_incomplete = True
                 break
 
-            node = worklist.popleft()
-            in_worklist.discard(node.id)
+            rank = heapq.heappop(worklist)
+            in_worklist.discard(rank)
+            node = by_rank[rank]
 
             if forward:
                 pred_facts = [self.out_facts[pred.id] for pred in node.predecessors]
@@ -390,9 +379,10 @@ class DataFlowAnalyzer(Generic[T]):
                     self.out_facts[node.id] = out_fact
 
                     for succ in node.successors:
-                        if succ.id not in in_worklist:
-                            worklist.append(succ)
-                            in_worklist.add(succ.id)
+                        rank = rank_of[succ.id]
+                        if rank not in in_worklist:
+                            heapq.heappush(worklist, rank)
+                            in_worklist.add(rank)
             else:
                 succ_facts = [self.in_facts[succ.id] for succ in node.successors]
                 if succ_facts:
@@ -408,9 +398,47 @@ class DataFlowAnalyzer(Generic[T]):
                     self.in_facts[node.id] = in_fact
 
                     for pred in node.predecessors:
-                        if pred.id not in in_worklist:
-                            worklist.append(pred)
-                            in_worklist.add(pred.id)
+                        rank = rank_of[pred.id]
+                        if rank not in in_worklist:
+                            heapq.heappush(worklist, rank)
+                            in_worklist.add(rank)
+
+    @staticmethod
+    def iteration_limit(cfg_size: int, multiplier: int) -> int:
+        """Bound the visits of one run.
+
+        A run that settles needs a few visits per node, so reaching the limit means that
+        facts are missing. Small graphs get more visits per node.
+        """
+        scale = next((scale for size, scale in ((20, 1.0), (50, 0.8), (100, 0.6), (200, 0.4)) if cfg_size < size), 0.3)
+        return max(min(cfg_size * int(multiplier * scale), 100_000), min(cfg_size * 20, 10_000_000))
+
+    def _visiting_order(self, forward: bool) -> list[CFGNode]:
+        """Order the nodes so that each comes after the nodes it depends on, loops aside."""
+        assert self.cfg is not None
+
+        def following(node: CFGNode) -> Iterator[CFGNode]:
+            # The body of a loop is its first edge. Taken last here, it ends up before what follows the loop.
+            return reversed(node.successors if forward else node.predecessors)
+
+        finished: list[CFGNode] = []
+        seen: set[int] = set()
+        for root in self.cfg.nodes if forward else reversed(self.cfg.nodes):
+            if root.id in seen:
+                continue
+            seen.add(root.id)
+            stack = [(root, following(root))]
+            while stack:
+                node, targets = stack[-1]
+                for target in targets:
+                    if target.id not in seen:
+                        seen.add(target.id)
+                        stack.append((target, following(target)))
+                        break
+                else:
+                    finished.append(node)
+                    stack.pop()
+        return finished[::-1]
 
     def transfer(self, node: CFGNode, in_fact: T) -> T:
         """Transfer function for dataflow analysis.
