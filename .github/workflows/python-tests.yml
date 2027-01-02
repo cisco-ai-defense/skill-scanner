@@ -75,6 +75,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      # Report every version, and never cancel the required 3.12 run because
+      # another version failed.
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
@@ -165,7 +168,7 @@ jobs:
         env:
           PY315_ENV: ${{ runner.temp }}/py315
         run: |
-          UV_PROJECT_ENVIRONMENT="$PY315_ENV" uv sync --frozen --no-install-project --python 3.15
+          UV_PROJECT_ENVIRONMENT="$PY315_ENV" uv sync --all-extras --frozen --no-install-project --python 3.15
           uv pip freeze --python "$PY315_ENV" > "$PY315_ENV.txt"
           grep -q '^magika==2' "$PY315_ENV.txt"
           uv run --no-sync pip-audit -r "$PY315_ENV.txt" --no-deps --disable-pip
