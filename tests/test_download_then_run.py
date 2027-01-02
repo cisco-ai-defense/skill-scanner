@@ -23,6 +23,7 @@ text. No test runs them.
 from __future__ import annotations
 
 import shlex
+from pathlib import Path
 
 import pytest
 
