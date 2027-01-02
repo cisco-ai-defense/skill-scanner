@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -1234,3 +1235,29 @@ def test_meta_contract_repair_policy_identity_is_bounded_and_frozen() -> None:
         "max_attempts_per_batch": 1,
         "instruction_set_sha256": "5f325cf951ce6e36997ba1257988099a5df62447db99f831d017fa6bcaaea4c7",
     }
+
+
+@pytest.mark.parametrize("wrapper", ['{"result": %s}', '{"results": [{"label": "a {{ b"}, %s]}'])
+def test_analysis_wrapped_in_another_object_is_found(wrapper: str) -> None:
+    analysis = '{"findings": [{"id": 1}], "verdict": "MALICIOUS"}'
+
+    assert ResponseParser.parse("Result: " + wrapper % analysis)["findings"] == [{"id": 1}]
+
+
+def test_braces_in_a_reply_are_read_in_linear_time() -> None:
+    analysis = '{"findings": [], "verdict": "SAFE", "overall_assessment": "ok", "primary_threats": []}'
+    started = time.monotonic()
+
+    assert ResponseParser.parse(f'{analysis} {{"label": "{"{" * 200_000}"}} {"{" * 200_000}x')["verdict"] == "SAFE"
+    assert time.monotonic() - started < 3
+
+
+def test_object_nested_too_deeply_does_not_discard_the_analysis_before_it() -> None:
+    threat = '{"findings": [{"id": 1}], "verdict": "MALICIOUS"}'
+    clean = '{"findings": [], "verdict": "SAFE", "overall_assessment": "ok", "primary_threats": []}'
+    deep = '{"x":' * 50_000 + "0" + "}" * 50_000
+
+    assert ResponseParser.parse(f"```json\n{threat}\n```\n{deep}")["verdict"] == "MALICIOUS"
+    for reply in (f"{clean}\n{deep}", deep):  # What could not be read may report a threat
+        with pytest.raises(ValueError):
+            ResponseParser.parse(reply)

@@ -385,6 +385,10 @@ class SkillScanner:
             return "MISSING_REQUIRED_MANIFEST_FIELD"
         return None
 
+    def load_skill(self, skill_directory: Path, *, lenient: bool = False, skill_file: str | None = None) -> Skill:
+        """Load a skill exactly as a scan does, recovering a malformed or incomplete manifest."""
+        return self._load_skill_for_scan(skill_directory, lenient=lenient, skill_file=skill_file)[0]
+
     def _load_skill_for_scan(
         self,
         skill_directory: Path,

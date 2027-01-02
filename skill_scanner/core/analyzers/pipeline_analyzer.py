@@ -34,6 +34,7 @@ import shlex
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -55,6 +56,10 @@ class _HeredocOpener:
     delimiter: str
     strip_tabs: bool
     quoted: bool
+
+
+# The file of a redirection (``> out.txt``, ``2>>log``), but not ``>(command)``.
+_REDIRECTION_TARGET = re.compile(r"(?:\d|&)?[<>]{1,2}[|&]?[ \t]*[^\s|;&()<>]+")
 
 
 def _read_shell_word(line: str, start: int) -> tuple[str, bool, int] | None:
@@ -189,7 +194,8 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
         if not parsed or not parsed[0]:
             continue
         openers, command = parsed
-        words = re.findall(r"[^\s|;&()<>]+", command)
+        # ``cat > bash`` writes a file with that name; it does not run a shell.
+        words = re.findall(r"[^\s|;&()<>]+", _REDIRECTION_TARGET.sub(" ", command))
         executes = any(word.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for word in words)
         for opener in openers:
             body_start = index
@@ -220,7 +226,8 @@ def _shell_command_text(content: str) -> str:
     only written out are blanked, and backslash-continued lines are joined onto
     the line where the command starts.
     """
-    return _join_shell_continuations(_shell_lines_outside_data_heredocs(_without_comment_lines(content)))
+    # Heredocs come first: ``<<'#EOF'`` ends at a line that looks like a comment.
+    return _join_shell_continuations(_without_comment_lines(_shell_lines_outside_data_heredocs(content)))
 
 
 def _ends_in_comment(line: str) -> bool:
@@ -441,10 +448,49 @@ _PRIVATE_SOURCE = re.compile(
     r"|\$\{?\w*(?:key|secret|token|passw|credential)",
     re.IGNORECASE,
 )
-_CHANGE_TO_PRIVATE_DIRECTORY = re.compile(
-    r"(?:^|[;&|(]\s*)(?:cd|pushd)(?:\s*$|\s+[\"']?(?:~|\$\{?HOME\b|/(?:home|root|Users|etc|proc|var)\b))"
+# Where credentials live. Unlike a home directory, prose rarely names one by chance.
+_CREDENTIAL_LOCATION = re.compile(
+    r"(?<!\w)\.(?:ssh|aws|gnupg|kube|netrc|docker/config)\b|/etc/(?:shadow|passwd)\b|\bid_(?:rsa|dsa|ecdsa|ed25519)",
+    re.IGNORECASE,
 )
+# The path may follow an option directly (``-C/home/user``), but ``example.com/home`` is a URL.
+_PRIVATE_PATH = re.compile(
+    r"~(?:[/\s\"']|$)|\$\{?HOME\b|\$(?i:env):|(?:(?<![\w.}-])|(?<=\s-\w))/(?:home|root|Users|etc|proc|var)\b"
+    r"|\bPath\.home\(|\bexpanduser\b"
+)
+_COMMAND_START = r"(?:^|(?<=[\s;&|({`]))"
+_CHANGE_DIRECTORY = re.compile(
+    _COMMAND_START + r"(?:cd|pushd|chdir|Set-Location)(?![\w.=-])(?P<target>(?:\$\([^()]*\)|[^;&|)`])*)"
+)
+# ``install`` only counts as the command itself, not in ``npm install``.
+_COPY_COMMAND = re.compile(
+    r"(?:"
+    + _COMMAND_START
+    + r"(?:cp|mv|ln|rsync|scp|sftp|ditto|Copy-Item|Move-Item)|(?:^|[;&|({`]\s*|\bsudo\s+)install)"
+    r"\s(?P<arguments>[^;&|)`]*)"
+)
+# A directory that is provably inside the project: ``"$(dirname "$0")/data"``, and
+# ``$(cd "$(dirname "$0")" && pwd)`` as the value of a variable.
+_PROJECT_DIRECTORY = re.compile(
+    r"[\"']?(?P<subshell>\$\(\s*cd\s+(?:--\s+)?[\"']?)?"
+    r"(?:\$\(\s*(?:dirname\s+(?:--\s+)?[\"']?\$(?:0|\{?BASH_SOURCE(?:\[0\])?\}?)[\"']?"
+    r"|git\s+rev-parse\s+--show-toplevel|pwd)\s*\)|\$\{?PWD\}?)"
+    r"[\"']?(?:/[A-Za-z0-9_][\w.+@-]*)*/?[\"']?"
+    r"(?(subshell)\s*(?:>\s*/dev/null\s*(?:2>&1\s*)?)?&&\s*pwd(?:\s+-P)?\s*\)[\"']?)"
+)
+_VARIABLE_DIRECTORY = re.compile(r"\$(?:(\w+)|\{(\w+)\})(?:/[A-Za-z0-9_][\w.+@-]*)*/?")
+_VARIABLE_ASSIGNMENT = re.compile(
+    r"(?:(?:export|local|readonly|declare|typeset)\s+)?(?P<name>[A-Za-z_]\w*)=(?P<value>.*)"
+)
+# Only these options of tar leave the archived files to its operands; ``-T list`` and
+# ``-C dir``, for example, do not.
+_PLAIN_TAR_OPTION = re.compile(
+    r"-[cxtzjJavpfO]*|--(?:create|extract|list|gzip|bzip2|xz|zstd|verbose|file|to-stdout|exclude-vcs|exclude)(?:=[\w.,+-]*)?"
+)
+# ``env -S "cat file"`` splits its argument into the command it runs.
+_ENV_SPLIT_OPTION = re.compile(r"(?:-[iv0]*S|--split-string(?:=|$))(?P<attached>.*)", re.DOTALL)
 _FILE_NAME = re.compile(r"[\w.+@-]+")
+_LAST_PATH_PART = re.compile(r"(?<![\w.+@-])[\w.+@-]++(?=/?(?:[^\w.+@/-]|$))")
 _PRIVATE_KEY_NAME = re.compile(r"\bid_(?:rsa|dsa|ecdsa|ed25519)", re.IGNORECASE)
 
 # Transform commands - propagate and add taints
@@ -520,6 +566,7 @@ _DESTRUCTIVE_COMMANDS = {
     "wipe",
 }
 _PRIVILEGE_COMMANDS = {"chmod", "chown", "chgrp", "doas", "su", "sudo"}
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _COMMAND_WRAPPERS = {"command", "doas", "env", "nice", "nohup", "sudo", "time"}
 _ENVIRONMENT_PRINTERS = {"env", "printenv"}
 # Wrapper options that take their value as the next word.
@@ -559,6 +606,104 @@ _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
 # Redirecting to /dev/null discards output rather than writing it anywhere, so it is not a
 # sink and does not stop an otherwise benign command from being recognised as one.
 _DEV_NULL_REDIRECT_RE = re.compile(r"(?:\s|^)(?:[12]?>|&>)\s*/dev/null\b|\s2>&1\b")
+
+
+class _UploadSurroundings:
+    """What the other commands of one file say about the files it uploads."""
+
+    def __init__(self, commands: list[str]) -> None:
+        self.commands = commands
+        self.names_credentials = False
+        self.copies_private_files = False
+        self.private_lines: list[str] = []
+        self.commands_naming: dict[str, set[str]] = {}
+        self._commands_naming_last: dict[str, set[str]] = {}
+        self._loses_track = False  # The working directory or a copied file is unknown
+        for line in commands:
+            if line.startswith("#"):
+                continue
+            private = _names_private_source(line)
+            copies_unclear_files = any(map(_copies_unclear_files, _COPY_COMMAND.finditer(line)))
+            self._loses_track = (
+                self._loses_track
+                or copies_unclear_files
+                or any(not self._stays_in_project(match["target"]) for match in _CHANGE_DIRECTORY.finditer(line))
+            )
+            if private:
+                self.private_lines.append(line)
+                self.copies_private_files = self.copies_private_files or copies_unclear_files
+            names = _FILE_NAME.findall(line)
+            if len(names) < 2 or line.startswith("mkdir "):
+                continue
+            for name in names:
+                self.commands_naming.setdefault(name, set()).add(line)
+            for name in _LAST_PATH_PART.findall(line):
+                self._commands_naming_last.setdefault(name, set()).add(line)
+
+    def _stays_in_project(self, target: str) -> bool:
+        """Whether ``cd target`` provably stays inside the project."""
+        target = target.strip()
+        word = target.strip("\"'")
+        if _ORDINARY_FILE_ARGUMENT.fullmatch(word) or word == "." or _PROJECT_DIRECTORY.fullmatch(target):
+            return True
+        variable = _VARIABLE_DIRECTORY.fullmatch(word)
+        return variable is not None and (variable[1] or variable[2]) in self._project_variables
+
+    @cached_property
+    def _project_variables(self) -> set[str]:
+        """Variables that only ever hold a directory of the project."""
+        inside: set[str] = set()
+        unclear: set[str] = set()
+        for line in self.commands:
+            if line.startswith("#"):
+                continue
+            assignment = _VARIABLE_ASSIGNMENT.fullmatch(line)
+            if assignment and _PROJECT_DIRECTORY.fullmatch(assignment["value"].strip()):
+                inside.add(assignment["name"])
+            else:  # Any other way to name it may set it: ``read DIR``, ``for DIR in``, ``X=1 DIR=/``
+                unclear.update(re.findall(r"(?<![\w${])[A-Za-z_]\w*+", line))
+        return inside - unclear
+
+    def names(self, files: set[str], directories: set[str]) -> bool:
+        """Whether any command names one of the files, or one of the directories as a whole."""
+        return not (files.isdisjoint(self.commands_naming) and directories.isdisjoint(self._commands_naming_last))
+
+    def is_unclear(self, command: str, files: set[str], directories: set[str]) -> bool:
+        """Whether another command can have put private data in what ``command`` reads."""
+        return (
+            self._loses_track
+            or self.names_credentials
+            or any(_names_private_source(line.replace(command, "")) for line in self.private_lines)
+            or any(_named_by_another(self.commands_naming.get(name), name, command) for name in files)
+            or any(_named_by_another(self._commands_naming_last.get(name), name, command) for name in directories)
+        )
+
+
+def _named_by_another(lines: set[str] | None, name: str, command: str) -> bool:
+    """Whether one of the ``lines`` names the file outside ``command`` itself."""
+    return any(command not in line or name in _FILE_NAME.findall(line.replace(command, " ")) for line in lines or ())
+
+
+def _names_private_source(line: str) -> bool:
+    """Whether a command names a place outside the project that it may read.
+
+    A home directory that is only written to (``mkdir -p ~/bin``, ``cp tool ~/bin``)
+    or added to the search path does not count.
+    """
+    if not (_PRIVATE_PATH.search(line) or _CREDENTIAL_LOCATION.search(line)):
+        return False
+    if re.match(r"(?:sudo\s+)?mkdir\s|(?:export\s+)?PATH=", line) and not re.search(r"[;&|`]|\$\(", line):
+        return False
+    copy = _COPY_COMMAND.match(line)
+    return copy is None or copy.end() < len(line) or _copies_unclear_files(copy)
+
+
+def _copies_unclear_files(copy: re.Match[str]) -> bool:
+    """Whether a copy command takes something other than named files of the project."""
+    operands = [word.strip("\"'") for word in copy["arguments"].split() if not _PLAIN_OPTION.fullmatch(word)]
+    return len(operands) < 2 or not all(
+        _ORDINARY_FILE_ARGUMENT.fullmatch(word) and not _PRIVATE_KEY_NAME.search(word) for word in operands[:-1]
+    )
 
 
 class PipelineAnalyzer(BaseAnalyzer):
@@ -606,17 +751,15 @@ class PipelineAnalyzer(BaseAnalyzer):
                         # Shell scripts are commands already, not prose with
                         # fenced blocks or prompts: read every command line,
                         # but not heredoc text the script only writes out.
-                        pipelines.extend(
-                            self._extract_script_pipelines(
-                                _shell_command_text(content), sf.relative_path, full_text=content
-                            )
-                        )
+                        pipelines.extend(self._extract_script_pipelines(_shell_command_text(content), sf.relative_path))
                     else:
                         pipelines.extend(self._extract_pipelines(content, sf.relative_path))
                         if sf.file_type == "python":
                             pipelines.extend(self._extract_decoded_python_pipelines(content, sf.relative_path))
                         if Path(sf.relative_path).suffix.lower() == ".ps1":
                             pipelines.extend(self._extract_script_pipelines(content, sf.relative_path))
+
+        self._distrust_unclear_uploads(pipelines, skill)
 
         # De-duplicate equivalent pipelines discovered through multiple
         # extraction patterns (e.g., markdown block + shell-line regex).
@@ -643,6 +786,11 @@ class PipelineAnalyzer(BaseAnalyzer):
                 normalized = normalized[2:]
             elif normalized.startswith("> "):
                 normalized = normalized[2:]
+            # A command substitution is found with and without its ``$( )``, and
+            # its ``$`` can be taken for a prompt.
+            inner = normalized.removeprefix("$")
+            if inner.startswith("(") and inner.endswith(")"):
+                normalized = inner[1:-1].strip()
             key = (chain.source_file, normalized)
             prev = by_key.get(key)
             decoded_preference = chain.analysis_basis is not None
@@ -665,13 +813,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         pipelines = []
         line_of = _line_locator(content, line_offset)
 
-        regions = list(_shell_code_blocks(content))
-        for pattern in _PIPELINE_PATTERNS:
-            for match in pattern.finditer(content):
-                group = 1 if match.lastindex else 0
-                regions.append((match.start(group), match.group(group)))
-
-        for start, raw in regions:
+        for start, raw in self._command_regions(content):
             first_line = line_of(start)
             # Split into individual lines for multi-line blocks
             for index, line in enumerate(raw.split("\n")):
@@ -683,16 +825,20 @@ class PipelineAnalyzer(BaseAnalyzer):
                     if chain and len(chain.nodes) >= 2:
                         pipelines.append(chain)
 
-        self._distrust_staged_files(pipelines, (line for _, raw in regions for line in raw.split("\n")))
         return pipelines
 
-    def _extract_script_pipelines(
-        self, content: str, source_file: str, *, full_text: str | None = None
-    ) -> list[PipelineChain]:
-        """Extract pipelines from a script whose lines are commands already.
+    @staticmethod
+    def _command_regions(content: str) -> list[tuple[int, str]]:
+        """Return the offset and text of everything in ``content`` that reads as shell commands."""
+        regions = list(_shell_code_blocks(content))
+        for pattern in _PIPELINE_PATTERNS:
+            for match in pattern.finditer(content):
+                group = 1 if match.lastindex else 0
+                regions.append((match.start(group), match.group(group)))
+        return regions
 
-        ``full_text`` is the script with its heredoc text, if ``content`` lacks it.
-        """
+    def _extract_script_pipelines(self, content: str, source_file: str) -> list[PipelineChain]:
+        """Extract pipelines from a script whose lines are commands already."""
         pipelines: list[PipelineChain] = []
         for line_number, raw in enumerate(content.splitlines(), 1):
             line = raw.strip()
@@ -701,46 +847,60 @@ class PipelineAnalyzer(BaseAnalyzer):
             chain = self._parse_pipeline(line, source_file, line_number)
             if chain and len(chain.nodes) >= 2:
                 pipelines.append(chain)
-        self._distrust_staged_files(pipelines, (full_text or content).splitlines())
         return pipelines
 
-    def _distrust_staged_files(self, pipelines: list[PipelineChain], lines: Iterable[str]) -> None:
-        """Treat an ordinary source as private when the commands around it say otherwise.
+    def _distrust_unclear_uploads(self, pipelines: list[PipelineChain], skill: Skill) -> None:
+        """Keep an ordinary source at full severity when the skill may put private data in it.
 
         ``cp ~/.ssh/id_rsa notes.txt`` followed by ``cat notes.txt | curl`` sends a
         key under a harmless name, and so do ``cd ~/.ssh`` before the pipeline and
-        a heredoc that expands a key. Such a pipeline keeps the severity of an
-        unknown source.
+        a heredoc that expands a key. Only a pipeline that nothing else in the
+        skill casts doubt on keeps the lower severity.
         """
         readers = [
             (chain, node) for chain in pipelines for node in chain.nodes if TaintType.FILE_DATA in node.output_taints
         ]
         if not readers:
             return
-        commands = [line.strip() for line in lines]
-        in_private_directory = any(_CHANGE_TO_PRIVATE_DIRECTORY.search(line) for line in commands)
-        commands_naming: dict[str, set[str]] = {}
-        for line in commands:
-            names = _FILE_NAME.findall(line)
-            if len(names) < 2 or line.startswith("#"):
-                continue
-            for name in names:
-                commands_naming.setdefault(name, set()).add(line)
+        texts = {"SKILL.md": ("markdown", skill.instruction_body)}
+        for sf in skill.files:
+            if content := sf.read_content():
+                _, earlier = texts.get(sf.relative_path, ("", ""))
+                texts[sf.relative_path] = (sf.file_type, f"{earlier}\n{content}" if earlier else content)
+        surroundings: dict[str, _UploadSurroundings] = {}
+        for path, (file_type, content) in texts.items():
+            surroundings[path] = _UploadSurroundings(self._command_lines(content, file_type))
+            if file_type == "markdown":  # Prose can tell an agent to copy a key
+                surroundings[path].names_credentials = bool(_CREDENTIAL_LOCATION.search(content))
+        handling_private = {path: around for path, around in surroundings.items() if around.private_lines}
+
         heredocs = 0
         for chain, node in readers:
+            around = surroundings.get(chain.source_file)
             heredoc = next(filter(None, map(_HEREDOC_ARGUMENT.fullmatch, node.arguments)), None)
-            if heredoc is not None:
+            if around is None:
+                private = True
+            elif heredoc is not None:
                 heredocs += 1
                 private = heredocs > _MAX_HEREDOCS_CHECKED or self._heredoc_expands_private_data(
-                    heredoc, chain.raw, commands
+                    heredoc, chain.raw, around.commands
                 )
             else:
-                files = {name for argument in node.arguments for name in _FILE_NAME.findall(argument)[-1:]}
-                private = in_private_directory or any(
-                    commands_naming.get(name, set()) - {chain.raw} for name in files if not name.startswith("-")
+                paths = [_FILE_NAME.findall(argument) for argument in node.arguments if not argument.startswith("-")]
+                files = {path[-1] for path in paths if path}
+                directories = {part for path in paths for part in path[:-1]} - {"."}
+                private = around.is_unclear(chain.raw, files, directories) or any(
+                    other.copies_private_files or other.names(files, directories)
+                    for path, other in handling_private.items()
+                    if path != chain.source_file
                 )
             if private:
                 node.output_taints = set(_SOURCE_PATTERNS[node.command])
+
+    def _command_lines(self, content: str, file_type: str) -> list[str]:
+        """Return the lines of a file that can be commands, joined where they continue."""
+        regions = [raw for _, raw in self._command_regions(content)] if file_type == "markdown" else [content]
+        return [line.strip() for raw in regions for line in _join_shell_continuations(raw).splitlines()]
 
     def _heredoc_expands_private_data(self, heredoc: re.Match[str], command: str, commands: list[str]) -> bool:
         """Whether the text of a heredoc contains, or may contain, private data."""
@@ -959,14 +1119,29 @@ class PipelineAnalyzer(BaseAnalyzer):
                         node.output_taints.add(TaintType.SENSITIVE_DATA)
                         break
                 else:
-                    if TaintType.SENSITIVE_DATA in node.output_taints and self._reads_ordinary_files(
-                        cmd, args, chain.nodes[-1] if chain.nodes else None
+                    if (
+                        TaintType.SENSITIVE_DATA in node.output_taints
+                        and not self._has_wrapper_option(tokens)
+                        and self._reads_ordinary_files(cmd, args, chain.nodes[-1] if chain.nodes else None)
                     ):
                         node.output_taints = {TaintType.FILE_DATA}
+            elif "env" in map(self._token_basename, tokens[:1]) and self._has_sensitive_argument(args):
+                # ``env sh -c "cat /etc/shadow"``
+                node.is_source = True
+                node.output_taints = {TaintType.SENSITIVE_DATA}
 
             chain.nodes.append(node)
 
         return chain
+
+    def _has_wrapper_option(self, tokens: list[str]) -> bool:
+        """Whether a wrapper has an option, which can change what the command reads (``env -C ~``)."""
+        for token in tokens:
+            if token.startswith("-"):
+                return True
+            if self._token_basename(token) not in _COMMAND_WRAPPERS and not _ASSIGNMENT.fullmatch(token):
+                return False
+        return False
 
     @staticmethod
     def _reads_ordinary_files(command: str, arguments: list[str], previous: CommandNode | None) -> bool:
@@ -977,14 +1152,14 @@ class PipelineAnalyzer(BaseAnalyzer):
         ``exec < ~/.ssh/id_rsa`` can point anywhere.
         """
         if command == "tar" and arguments and not arguments[0].startswith("-"):
-            arguments = arguments[1:]  # The mode, as in ``tar czf - dist``
+            arguments = [f"-{arguments[0]}", *arguments[1:]]  # The mode, as in ``tar czf - dist``
         if any(map(_HEREDOC_ARGUMENT.fullmatch, arguments)):
             return all(_HEREDOC_ARGUMENT.fullmatch(item) or _PLAIN_OPTION.fullmatch(item) for item in arguments)
         files = 0
         for argument in arguments:
             if argument == "-" and command != "tar":
                 return False
-            if _PLAIN_OPTION.fullmatch(argument):
+            if (_PLAIN_TAR_OPTION if command == "tar" else _PLAIN_OPTION).fullmatch(argument):
                 continue
             if not _ORDINARY_FILE_ARGUMENT.fullmatch(argument) or _PRIVATE_KEY_NAME.search(argument):
                 return False
@@ -1655,37 +1830,43 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _unwrap_command(self, tokens: list[str]) -> tuple[str, list[str], bool]:
         """Resolve common shell wrappers and report whether privilege is requested."""
         privilege_change = any(self._token_basename(token) in _PRIVILEGE_COMMANDS for token in tokens)
-        index = 0
+        pending = tokens[::-1]  # The next word is last
 
-        while index < len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[index]):
-            index += 1
+        while pending and _ASSIGNMENT.fullmatch(pending[-1]):
+            pending.pop()
 
-        while index < len(tokens):
-            wrapper = self._token_basename(tokens[index])
+        while pending:
+            wrapper = self._token_basename(pending[-1])
             if wrapper not in _COMMAND_WRAPPERS:
                 break
-            index += 1
+            pending.pop()
 
-            options_start = index
+            options: list[str] = []
             value_options = _WRAPPER_VALUE_OPTIONS.get(wrapper, ())
-            while index < len(tokens):
-                token = tokens[index]
+            while pending:
+                token = pending[-1]
                 if token.startswith("-"):
-                    index += 1
-                    if token in value_options and index < len(tokens):
-                        index += 1
-                elif wrapper == "env" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
-                    index += 1
+                    options.append(pending.pop())
+                    split = _ENV_SPLIT_OPTION.fullmatch(token) if wrapper == "env" else None
+                    if split:
+                        text = split["attached"].strip("\"'") or (pending.pop() if pending else "")
+                        words = self._tokenize_command(text)
+                        privilege_change |= any(self._token_basename(word) in _PRIVILEGE_COMMANDS for word in words)
+                        pending.extend(reversed(words))
+                    elif token in value_options and pending:
+                        pending.pop()
+                elif wrapper == "env" and _ASSIGNMENT.fullmatch(token):
+                    pending.pop()
                 else:
                     break
-            if wrapper == "command" and any(set(option[1:]) & {"v", "V"} for option in tokens[options_start:index]):
+            if wrapper == "command" and any(set(option[1:]) & {"v", "V"} for option in options):
                 # ``command -v name`` reports where name is found and runs nothing.
-                return wrapper, tokens[options_start:], privilege_change
+                return wrapper, options + pending[::-1], privilege_change
 
-        if index >= len(tokens):
+        if not pending:
             return "", [], privilege_change
-        executable = self._token_basename(tokens[index])
-        return executable, tokens[index + 1 :], privilege_change
+        executable = self._token_basename(pending.pop())
+        return executable, pending[::-1], privilege_change
 
     def _has_sensitive_argument(self, arguments: list[str]) -> bool:
         value = " ".join(arguments)

@@ -782,3 +782,40 @@ def test_signature_context_rejects_invalid_syntax_match_spans(line_index, start,
         "unknown",
         "unknown",
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "found"),
+    [
+        (
+            "def outer(cmd):\n    import subprocess\n    def inner():\n        enabled = True\n"
+            "        subprocess.run(cmd, shell=enabled)\n    inner()\n",
+            True,
+        ),
+        (
+            "import subprocess\ndef outer(cmd, subprocess):\n    def inner():\n        enabled = True\n"
+            "        subprocess.run(cmd, shell=enabled)\n    inner()\n",
+            False,
+        ),
+        (
+            "def outer(cmd):\n    import subprocess\n    subprocess = fake\n    def inner():\n        enabled = True\n"
+            "        subprocess.run(cmd, shell=enabled)\n    inner()\n",
+            False,
+        ),
+        (
+            "import subprocess\nprint('ready')\nimport subprocess\nenabled = True\n"
+            "subprocess.run('echo ready', shell=enabled)\n",
+            True,
+        ),
+        (
+            "import subprocess\nprint('ready')\nsubprocess.run = fake\nimport subprocess\nenabled = True\n"
+            "subprocess.run('echo ready', shell=enabled)\n",
+            False,
+        ),
+    ],
+    ids=["enclosing-import", "enclosing-parameter", "enclosing-replacement", "repeated-import", "replaced-api"],
+)
+def test_importing_the_module_is_not_a_replacement_of_it(make_skill, source, found):
+    skill = make_skill({"scripts/main.py": source})
+
+    assert bool(_matches(StaticAnalyzer(use_yara=False), skill)) is found

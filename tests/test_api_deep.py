@@ -409,7 +409,7 @@ class TestBatchScan:
 
         class DummyScanner:
             def __init__(self, *args, **kwargs):
-                self.loader = DummyLoader()
+                self.load_skill = DummyLoader.load_skill
 
             @staticmethod
             def close():

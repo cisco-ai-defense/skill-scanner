@@ -307,3 +307,56 @@ def test_trailing_comment_cannot_hide_variable_bound_socket_connect(make_skill):
 
     findings = StaticAnalyzer(use_yara=False).analyze(skill)
     assert [f for f in findings if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+_REMOTE = "s.connect(('example.invalid', 80))"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "s = socket.socket()\ns.close()\ns = sqlite3\ns.connect(':memory:')\n",
+        "s = socket.socket()\ndef query(s):\n    s.connect('app.db')\n",
+        "s = socket.socket()\ndef query():\n    s = sqlite3\n    s.connect('app.db')\n",
+        "def ping():\n    s = socket.socket()\n    s.close()\ndef query():\n    s = sqlite3\n    s.connect('app.db')\n",
+        "s = socket.socket()\nfor s in databases:\n    s.connect('app.db')\n",
+    ],
+    ids=["reassigned", "parameter", "local", "other-function", "loop-variable"],
+)
+def test_name_that_no_longer_holds_a_socket_is_not_networking(make_skill, source):
+    skill = make_skill({"scripts/main.py": f"import socket\nimport sqlite3\ndatabases = []\n{source}"})
+
+    assert not [f for f in StaticAnalyzer(use_yara=False).analyze(skill) if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"s = None\nif ready:\n    s = socket.socket()\n{_REMOTE}\n",
+        f"s = socket.socket()\nif ready:\n    s = None\n{_REMOTE}\n",
+        f"s = socket.socket()\ndef send():\n    {_REMOTE}\n",
+        f"s = None\ndef start():\n    global s\n    s = socket.socket()\nstart()\n{_REMOTE}\n",
+        f"s = None\nwhile ready:\n    if s:\n        {_REMOTE}\n    s = socket.socket()\n",
+        f"try:\n    s = socket.socket()\nexcept OSError:\n    s = None\n{_REMOTE}\n",
+        f"if (s := socket.socket()):\n    {_REMOTE}\n",
+        "class Client:\n    def send(self):\n        s = socket.socket()\n        " + _REMOTE + "\n",
+        "".join(f"{'el' if i else ''}if ready == {i}:\n    s = socket.socket()\n" for i in range(1500))
+        + _REMOTE
+        + "\n",
+        "".join(f"s{i} = socket.socket()\n" for i in range(300)) + f"s = socket.socket()\n{_REMOTE}\n",
+    ],
+    ids=["branch", "maybe-cleared", "closure", "global", "loop", "try", "walrus", "method", "long-elif", "many-names"],
+)
+def test_name_that_may_hold_a_socket_is_networking(make_skill, source):
+    skill = make_skill({"scripts/main.py": f"import socket\nready = 1\n{source}"})
+
+    assert [f for f in StaticAnalyzer(use_yara=False).analyze(skill) if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+def test_socket_evidence_is_cut_at_characters_not_bytes(make_skill):
+    source = 'import socket\ns = socket.socket()\nlabel = "é"; s.connect(("example.org", 443))\n'
+    skill = make_skill({"scripts/main.py": source})
+
+    (finding,) = [f for f in StaticAnalyzer(use_yara=False).analyze(skill) if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+    assert finding.metadata["matched_text"] == 's.connect(("example.org", 443))'

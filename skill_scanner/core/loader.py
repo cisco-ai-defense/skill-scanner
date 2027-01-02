@@ -306,48 +306,58 @@ def _command_tokens(instructions: str) -> list[list[str]]:
     return commands
 
 
-def _script_after_options(family: str, args: list[str]) -> str | None:
+def _script_after_options(family: str, tokens: list[str], start: int, known: dict[int, str | None]) -> str | None:
     """Return the script file an interpreter runs, skipping its options, or None.
 
-    Options that take a value (``-W ignore``, ``-X utf8``, ``-Wignore``, ``-W=ignore``)
-    are skipped together with their value. ``-c`` and ``-m`` run inline code or a module,
-    so no file follows them as a script.
+    The options begin at ``tokens[start]``. Options that take a value (``-W ignore``,
+    ``-X utf8``, ``-Wignore``, ``-W=ignore``) are skipped together with their value.
+    ``-c`` and ``-m`` run inline code or a module, so no file follows them as a script.
+
+    ``known`` holds the answer for every position already visited in ``tokens`` for
+    this family, so a line that repeats an interpreter is still read only once.
     """
     value_options = _INTERPRETER_VALUE_OPTIONS.get(family, {})
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            index += 1
+    visited: list[int] = []
+    script: str | None = None
+    index = start
+    while index < len(tokens):
+        if index in known:
+            script = known[index]
             break
-        if arg == "-" or not arg.startswith("-"):
+        visited.append(index)
+        arg = tokens[index]
+        if arg == "--":
+            following = tokens[index + 1] if index + 1 < len(tokens) else "-"
+            script = None if following.startswith("-") else following
+            break
+        if arg == "-":
+            break
+        if not arg.startswith("-"):
+            script = arg
             break
         option, equals, _ = arg.partition("=")
         if not equals and option not in value_options and len(arg) > 2 and arg[:2] in value_options:
             option = arg[:2]  # attached value, such as -Wignore
         if option in value_options:
             if value_options[option] is None:
-                return None
+                break
             index += 1 if equals or option != arg else 2
             continue
         index += 1
-    if index >= len(args):
-        return None
-    target = args[index]
-    if target.startswith("-"):
-        return None
-    return target
+    known.update(dict.fromkeys(visited, script))
+    return script
 
 
 def _interpreter_invoked_types(instructions: str) -> dict[str, str]:
     """Map each path SKILL.md runs with an explicit interpreter to the script type it runs as."""
     invoked: dict[str, str] = {}
     for tokens in _command_tokens(instructions):
+        known: dict[str, dict[int, str | None]] = {}
         for position, token in enumerate(tokens):
             family = _interpreter_family(token)
             if family is None:
                 continue
-            target = _script_after_options(family, tokens[position + 1 :])
+            target = _script_after_options(family, tokens, position + 1, known.setdefault(family, {}))
             if target is None:
                 continue
             target = target.removeprefix("./")
@@ -801,7 +811,7 @@ class SkillLoader:
                     # A Python file may declare a non-UTF-8 source encoding (PEP 263).
                     # Decode it the way Python does before treating it as binary.
                     if file_type == "python":
-                        content = read_python_source(resolved)
+                        content = read_python_source(resolved, max_size_bytes=self.max_file_size_bytes)
                     if content is None:
                         # Treat as binary if can't read as text
                         file_type = "binary"

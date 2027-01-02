@@ -283,14 +283,20 @@ class ScanResult:
 
         This is reported separately from ``is_safe``, which only reflects findings.
         A ``skill_loader`` entry means the manifest was malformed or missing a
-        field. The skill was still scanned, so that entry does not count.
+        field. The skill was still scanned, so that entry does not count. A skill
+        that could not be loaded at all was not scanned, so it is never complete.
         """
         return not self.failed_analyzers
 
     @property
     def failed_analyzers(self) -> list[dict[str, str]]:
-        """Entries of ``analyzers_failed`` that make the scan incomplete."""
-        return [entry for entry in self.analyzers_failed if entry.get("analyzer") != "skill_loader"]
+        """The failures that make the scan incomplete."""
+        failed = [entry for entry in self.analyzers_failed if entry.get("analyzer") != "skill_loader"]
+        loader = (self.scan_metadata or {}).get("loader")
+        if not failed and isinstance(loader, dict) and loader.get("content_scanned") is False:
+            # Loading stopped before any analyzer could run.
+            return [{"analyzer": "skill_loader", "error": str(loader.get("strict_error_code") or "SKILL_LOAD_FAILED")}]
+        return failed
 
     @property
     def status_tag(self) -> str:

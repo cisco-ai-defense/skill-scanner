@@ -152,6 +152,14 @@ class TestAnalyzabilityScoring:
         assert detail.is_analyzable is True
         assert report.score == 100.0
 
+    def test_svg_with_a_namespace_prefix_stays_inert(self, tmp_path):
+        content = '<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect/></s:svg>'
+        skill = _make_skill(tmp_path, {"assets/logo.svg": ("other", content)})
+
+        detail = next(d for d in compute_analyzability(skill).file_details if d.relative_path == "assets/logo.svg")
+
+        assert detail.is_analyzable is True
+
     def _add_svg(self, skill, data: bytes):
         svg_path = skill.directory / "assets" / "logo.svg"
         svg_path.parent.mkdir(parents=True, exist_ok=True)

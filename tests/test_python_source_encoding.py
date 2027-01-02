@@ -148,3 +148,12 @@ def test_read_python_source_rejects_codecs_that_decode_in_quadratic_time(tmp_pat
     path.write_bytes(f"# coding: {codec}\nx = 1\n#-".encode())  # decodes without error in both codecs
 
     assert read_python_source(path) is None
+
+
+def test_declared_encoding_does_not_lift_the_size_limit(tmp_path: Path) -> None:
+    """The file can grow between the size check and the read."""
+    path = tmp_path / "grown.py"
+    path.write_bytes(b"# -*- coding: latin-1 -*-\nname = '\xe9'\n" + b"x = 1\n" * 100)
+
+    assert read_python_source(path, max_size_bytes=10_000)
+    assert read_python_source(path, max_size_bytes=128) is None

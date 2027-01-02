@@ -2095,12 +2095,12 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             # json_schema response format, so leave the prompt unconstrained.
             handler.response_schema = None
             try:
-                content = await handler.make_request(messages, context="meta-analysis")
+                reply = await handler.make_request(messages, context="meta-analysis")
             except AppleFMContextWindowError as exc:
                 _add_token_usage(self._llm_usage, handler.last_usage)
                 raise MetaAnalysisContextWindowError(str(exc)) from exc
             _add_token_usage(self._llm_usage, handler.last_usage)
-            return content
+            return reply
 
         api_params: dict[str, Any] = {
             "model": self.model,

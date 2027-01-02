@@ -740,6 +740,7 @@ _BARE_DECLARATION = re.compile(
     r"^(?P<declaration>(?:local|declare|typeset)\s+(?:[-+][A-Za-z]+\s+)*(?:--\s+)?)"
     r"(?P<names>[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*)\s*$"
 )
+_FUNCTION_START = re.compile(r"^(?:function\s+[\w:.-]+\s*(?:\(\s*\))?|[\w:.-]+\s*\(\s*\))\s*(?:\{.*)?$")
 # A backtick behind a backslash is nested in the substitution and does not end it.
 _UNESCAPED_BACKTICK = re.compile(r"(?<!\\)(?:\\\\)*`")
 
@@ -767,6 +768,8 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
     # Names a function may hold as locals. An assignment to one of them can
     # change the local and leave the enclosing value as it was.
     local_names: set[str] = set()
+    function_indent: int | None = None
+    open_braces = 0
 
     lines = content.split("\n")
 
@@ -807,6 +810,21 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
 
         # --- Phase 2: Check for tainted data reaching sinks ---
         _check_sinks(line, line_num, referenced, flows)
+
+        # The locals end with the function. Where its end is not clear they are
+        # kept, so that an assignment to a local never clears the outer value.
+        indent = len(raw_line) - len(raw_line.lstrip())
+        if function_indent is None:
+            if not _FUNCTION_START.match(line):
+                continue
+            if "{" in line and line.endswith("}"):
+                local_names.clear()
+                continue
+            function_indent, open_braces = indent, 0
+        open_braces += line.endswith("{") - line.startswith("}")
+        if line.startswith("}") and open_braces == 0 and indent == function_indent:
+            local_names.clear()
+            function_indent = None
 
     return flows
 

@@ -141,23 +141,27 @@ def read_text_strict(
 _SLOW_SOURCE_CODECS = frozenset({"idna", "punycode"})
 
 
-def read_python_source(path: Path) -> str | None:
+def read_python_source(path: Path, *, max_size_bytes: int | None = None) -> str | None:
     """Decode a Python source file using the encoding Python itself would use.
 
     Python reads source as UTF-8 unless a PEP 263 declaration (for example
     ``# -*- coding: latin-1 -*-``) on the first or second line names another
-    encoding. Returns ``None`` when the file cannot be read or decoded that way,
+    encoding. Returns ``None`` when the file is larger than ``max_size_bytes``,
+    when it cannot be read or decoded that way,
     when the decoded text contains NUL bytes, or when the decoded text cannot be
     encoded back to UTF-8 (for example lone surrogates produced by a
     ``unicode_escape`` declaration), so such files stay binary.
     """
     try:
         with path.open("rb") as handle:
-            encoding, _ = tokenize.detect_encoding(handle.readline)
+            limit = -1 if max_size_bytes is None else max_size_bytes + 1
+            encoding, _ = tokenize.detect_encoding(lambda: handle.readline(limit))
             if codecs.lookup(encoding).name in _SLOW_SOURCE_CODECS:
                 return None
             handle.seek(0)
-            raw = handle.read()
+            raw = handle.read(limit)
+        if max_size_bytes is not None and len(raw) > max_size_bytes:
+            return None
         text = raw.decode(encoding)
         text.encode("utf-8")
     except (OSError, SyntaxError, UnicodeError, LookupError):

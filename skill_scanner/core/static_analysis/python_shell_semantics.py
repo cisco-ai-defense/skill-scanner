@@ -38,6 +38,9 @@ from typing import Literal
 MAX_PYTHON_SHELL_SOURCE_BYTES = 1024 * 1024
 MAX_PYTHON_SHELL_AST_NODES = 50_000
 MAX_PYTHON_SHELL_BINDINGS = 4_096
+# Recorded with the poisoned modules once the code assigns to the API itself
+# (``subprocess.run = fake``), which importing the module again does not undo.
+_REPLACED_SUBPROCESS_API = "subprocess:replaced"
 MAX_PYTHON_SHELL_CANDIDATES = 256
 MAX_PYTHON_SHELL_SCOPE_DEPTH = 32
 MAX_PYTHON_SHELL_IDENTIFIER_CHARS = 128
@@ -962,6 +965,13 @@ class _StraightLineShellScanner:
                 if "subprocess" in self._function_global_names(statement):
                     child_enclosing_shadows = False
                 child_shadows = set(local_names)
+                # A function nested in this one still sees the real module if
+                # this function only imports it.
+                replaced_names = (
+                    self._function_shadowed_names(statement, ignored_import="subprocess")
+                    if "subprocess" in local_names
+                    else local_names
+                )
                 if child_enclosing_shadows:
                     child_shadows.add("subprocess")
                 # Delayed scopes receive no outer identities: a module alias
@@ -976,7 +986,7 @@ class _StraightLineShellScanner:
                         embedded_method_name=None,
                         poisoned_modules=set(poisoned_modules),
                         shadowed_names=child_shadows,
-                        function_local_names=local_names,
+                        function_local_names=replaced_names,
                         enclosing_function_shadows=child_enclosing_shadows,
                     )
                 elif (
@@ -1008,7 +1018,7 @@ class _StraightLineShellScanner:
                         initial_identities=invoked_identities,
                         poisoned_modules=poisoned_modules,
                         shadowed_names=child_shadows,
-                        function_local_names=local_names,
+                        function_local_names=replaced_names,
                         enclosing_function_shadows=child_enclosing_shadows,
                     )
                 # Defaults, annotations, and decorators may run while the
@@ -2749,7 +2759,10 @@ class _StraightLineShellScanner:
         return True
 
     @staticmethod
-    def _function_shadowed_names(statement: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    def _function_shadowed_names(
+        statement: ast.FunctionDef | ast.AsyncFunctionDef, *, ignored_import: str | None = None
+    ) -> set[str]:
+        """Names the function binds, other than by ``import ignored_import``."""
         names = {
             parameter.arg
             for parameter in (
@@ -2792,7 +2805,11 @@ class _StraightLineShellScanner:
             elif isinstance(node, ast.MatchMapping) and node.rest is not None:
                 names.add(node.rest)
             elif isinstance(node, ast.Import):
-                names.update(alias.asname or alias.name.partition(".")[0] for alias in node.names)
+                names.update(
+                    alias.asname or alias.name.partition(".")[0]
+                    for alias in node.names
+                    if alias.name != ignored_import or alias.asname not in (None, ignored_import)
+                )
             elif isinstance(node, ast.ImportFrom):
                 names.update(alias.asname or alias.name for alias in node.names if alias.name != "*")
             pending.extend(ast.iter_child_nodes(node))
@@ -3739,6 +3756,8 @@ class _StraightLineShellScanner:
             target = pending.pop()
             if isinstance(target, ast.Attribute):
                 module = cls._identity_module(cls._resolve_identity(target, identities))
+                if module == "subprocess" or (isinstance(target.value, ast.Name) and target.value.id == "subprocess"):
+                    poisoned_modules.add(_REPLACED_SUBPROCESS_API)
                 if module is not None:
                     poisoned_modules.add(module)
                 else:
@@ -3768,10 +3787,12 @@ class _StraightLineShellScanner:
             local_name = imported.asname or imported.name.split(".", 1)[0]
             identities.pop(local_name, None)
             if local_name == "subprocess":
-                if imported.name == "subprocess" and "subprocess" not in poisoned_modules:
-                    shadowed_names.discard(local_name)
-                else:
+                if imported.name != "subprocess" or _REPLACED_SUBPROCESS_API in poisoned_modules:
                     shadowed_names.add(local_name)
+                elif "subprocess" not in poisoned_modules:
+                    shadowed_names.discard(local_name)
+                # Otherwise a call with unknown effects came before the import. It
+                # does not replace the name, so what was known about it still holds.
             if imported.name == "os" and "os" not in poisoned_modules:
                 identities[local_name] = "module:os"
             elif imported.name == "subprocess" and "subprocess" not in poisoned_modules:
