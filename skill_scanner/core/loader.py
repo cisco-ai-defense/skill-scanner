@@ -18,11 +18,13 @@
 Skill package loader and SKILL.md parser.
 """
 
+import codecs
 import json
 import logging
 import os
 import re
 import shlex
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -102,6 +104,135 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:node|nodejs|bun|deno)$"), "javascript"),
 )
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
+_EXTRA_FILE_TYPE_MAPPING: dict[str, str] = {
+    ".zsh": "bash",
+    ".ksh": "bash",
+    ".command": "bash",
+    ".pyw": "python",
+}
+_PEP263_CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+_UTF8_COMPATIBLE_CODECS = frozenset({"utf-8", "utf8", "utf-8-sig", "utf8-sig", "ascii", "us-ascii"})
+
+
+def _has_non_utf8_pep263_cookie(text: str) -> bool:
+    """Return True when the first two lines declare a non-UTF-8 PEP 263 source encoding."""
+    for line in text.splitlines()[:2]:
+        match = _PEP263_CODING_RE.match(line)
+        if match:
+            declared = match.group(1).strip().lower().replace("_", "-")
+            return declared not in _UTF8_COMPATIBLE_CODECS
+    return False
+
+
+def _read_utf16_bom_text(
+    path: Path,
+    *,
+    max_size_bytes: int | None = None,
+    root: str | Path | None = None,
+) -> str | None:
+    """Decode a UTF-16 file that begins with a UTF-16 LE or BE BOM.
+
+    Returns ``None`` if the file does not start with a UTF-16 BOM or cannot be
+    decoded cleanly as UTF-8-representable text without embedded NUL characters.
+    Oversized files or paths escaping *root* still raise ``FileValidationError``.
+    """
+    candidate = (
+        resolve_path_within_root(path, root=root, must_exist=True)
+        if root is not None
+        else Path(os.path.realpath(os.path.expanduser(os.fspath(path))))
+    )
+    try:
+        with candidate.open("rb") as handle:
+            descriptor = os.fstat(handle.fileno())
+            if not stat.S_ISREG(descriptor.st_mode):
+                return None
+            if max_size_bytes is not None and descriptor.st_size > max_size_bytes:
+                raise FileValidationError(
+                    f"{path.name} exceeds maximum size ({max_size_bytes} bytes): {path}",
+                    size_bytes=descriptor.st_size,
+                    limit_bytes=max_size_bytes,
+                )
+            prefix = handle.read(4)
+            if not prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                return None
+            # Exclude UTF-32 LE BOM (\xff\xfe\x00\x00) which shares the first 2 bytes of UTF-16 LE BOM.
+            if prefix.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+                return None
+            remaining = (
+                handle.read()
+                if max_size_bytes is None
+                else handle.read(max(0, max_size_bytes - len(prefix) + 1))
+            )
+            raw = prefix + remaining
+    except FileValidationError:
+        raise
+    except OSError:
+        return None
+    if max_size_bytes is not None and len(raw) > max_size_bytes:
+        raise FileValidationError(
+            f"{path.name} exceeds maximum size ({max_size_bytes} bytes): {path}",
+            size_bytes=len(raw),
+            limit_bytes=max_size_bytes,
+        )
+    try:
+        text = raw.decode("utf-16")
+        text.encode("utf-8")
+    except UnicodeError:
+        return None
+    if "\x00" in text:
+        return None
+    return text
+
+
+def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | None]:
+    """Extract executable code cells from a Jupyter notebook (.ipynb).
+
+    Returns ``(python_source, shell_bang_source)`` where Jupyter ``%magic`` lines
+    are commented out so the extracted Python parses cleanly with ``ast.parse``,
+    and ``!shell`` escape lines are collected into a virtual bash script.
+    """
+    try:
+        notebook = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(notebook, dict):
+        return None, None
+    cells = notebook.get("cells")
+    if not isinstance(cells, list):
+        return None, None
+
+    py_chunks: list[str] = []
+    sh_lines: list[str] = []
+    for cell_idx, cell in enumerate(cells):
+        if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+            continue
+        source = cell.get("source")
+        if isinstance(source, list):
+            cell_text = "".join(str(part) for part in source)
+        elif isinstance(source, str):
+            cell_text = source
+        else:
+            continue
+        if not cell_text.strip():
+            continue
+
+        cleaned_lines: list[str] = []
+        for raw_line in cell_text.splitlines():
+            stripped = raw_line.lstrip()
+            if stripped.startswith("!"):
+                cmd = stripped[1:].strip()
+                if cmd:
+                    sh_lines.append(cmd)
+                cleaned_lines.append(f"# jupyter-shell: {raw_line}")
+            elif stripped.startswith("%"):
+                cleaned_lines.append(f"# jupyter-magic: {raw_line}")
+            else:
+                cleaned_lines.append(raw_line)
+        py_chunks.append(f"# cell {cell_idx}\n" + "\n".join(cleaned_lines))
+
+    python_source = "\n\n".join(py_chunks) + "\n" if py_chunks else None
+    shell_source = "\n".join(sh_lines) + "\n" if sh_lines else None
+    return python_source, shell_source
 
 
 def _is_uv_script_invocation(args: list[str]) -> bool:
@@ -243,8 +374,15 @@ def _classify_extensionless_script(
 
 
 # ``python3 helper.txt`` in SKILL.md: the interpreter, not the file suffix, decides how it runs.
-_INTERPRETER_TYPES = {"python": "python", "node": "javascript", "bash": "bash", "sh": "bash", "zsh": "bash"}
-_INTERPRETER_NAME_RE = re.compile(r"(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh)")
+_INTERPRETER_TYPES = {
+    "python": "python",
+    "node": "javascript",
+    "bash": "bash",
+    "sh": "bash",
+    "zsh": "bash",
+    "ksh": "bash",
+}
+_INTERPRETER_NAME_RE = re.compile(r"(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh|ksh)")
 # Options that take a separate value. ``None`` marks options whose value is code or a module, not a script file.
 _INTERPRETER_VALUE_OPTIONS: dict[str, dict[str, str | None]] = {
     "python": {
@@ -588,10 +726,11 @@ class SkillLoader:
         return primary_md, manifest, body, body_line_offset
 
     def _read_skill_text_file(self, path: Path, *, package_root: Path) -> str:
-        """Read a skill metadata or markdown file as strict UTF-8 text.
+        """Read a skill metadata or markdown file as strict UTF-8 or UTF-16 BOM text.
 
-        Delegates to :func:`~skill_scanner.utils.file_utils.read_text_strict`
-        and converts failures to :class:`SkillLoadError`.
+        Delegates to :func:`~skill_scanner.utils.file_utils.read_text_strict`,
+        falling back to UTF-16 BOM decoding when a BOM-marked UTF-16 file is
+        encountered, and converts failures to :class:`SkillLoadError`.
         """
         try:
             return read_text_strict(
@@ -600,6 +739,17 @@ class SkillLoader:
                 root=package_root,
             )
         except FileValidationError as e:
+            if e.limit_bytes is None:
+                try:
+                    utf16_text = _read_utf16_bom_text(
+                        path,
+                        max_size_bytes=self.max_file_size_bytes,
+                        root=package_root,
+                    )
+                except FileValidationError as utf16_exc:
+                    raise SkillLoadError(str(utf16_exc)) from utf16_exc
+                if utf16_text is not None:
+                    return utf16_text
             raise SkillLoadError(str(e)) from e
 
     def _parse_skill_md(
@@ -802,7 +952,8 @@ class SkillLoader:
                 continue
 
             relative_path = str(resolved.relative_to(skill_root))
-            file_type = get_file_type(resolved)
+            suffix_lower = resolved.suffix.lower()
+            file_type = _EXTRA_FILE_TYPE_MAPPING.get(suffix_lower, get_file_type(resolved))
             size_bytes = resolved.stat().st_size
 
             # Read content if not too large and not binary
@@ -819,12 +970,32 @@ class SkillLoader:
                     # Decode it the way Python does before treating it as binary.
                     if file_type == "python":
                         content = read_python_source(resolved)
+                    elif file_type == "markdown":
+                        try:
+                            content = _read_utf16_bom_text(
+                                resolved,
+                                max_size_bytes=self.max_file_size_bytes,
+                                root=skill_root,
+                            )
+                        except FileValidationError:
+                            content = None
                     if content is None:
                         # Treat as binary if can't read as text
                         file_type = "binary"
 
             if content is not None and file_type == "other":
                 file_type = _classify_extensionless_script(resolved, file_type, content=content)
+
+            # Even pure-ASCII Python files can declare a non-UTF-8 PEP 263 codec
+            # such as ``# coding: unicode_escape``, where raw ASCII ``\u0065val``
+            # is valid UTF-8 text on disk but executes as ``eval`` in Python.
+            if content is not None and file_type == "python" and _has_non_utf8_pep263_cookie(content):
+                decoded = read_python_source(resolved)
+                if decoded is None:
+                    content = None
+                    file_type = "binary"
+                else:
+                    content = decoded
 
             skill_file = SkillFile(
                 path=resolved,
@@ -834,6 +1005,33 @@ class SkillLoader:
                 size_bytes=size_bytes,
             )
             files.append(skill_file)
+
+            # Extract Jupyter notebook (.ipynb) code cells as virtual executable files
+            # so Python AST, static regex, YARA, and bash analyzers inspect them.
+            if suffix_lower == ".ipynb" and content is not None:
+                py_cells, sh_cells = _extract_ipynb_virtual_sources(content)
+                if py_cells:
+                    files.append(
+                        SkillFile(
+                            path=resolved,
+                            relative_path=f"{relative_path}!/cells.py",
+                            file_type="python",
+                            content=py_cells,
+                            size_bytes=len(py_cells.encode("utf-8")),
+                            extracted_from=relative_path,
+                        )
+                    )
+                if sh_cells:
+                    files.append(
+                        SkillFile(
+                            path=resolved,
+                            relative_path=f"{relative_path}!/shell_magics.sh",
+                            file_type="bash",
+                            content=sh_cells,
+                            size_bytes=len(sh_cells.encode("utf-8")),
+                            extracted_from=relative_path,
+                        )
+                    )
 
         return files
 
@@ -900,7 +1098,7 @@ class SkillLoader:
         # Match "see FILE.md" or "refer to FILE.md" patterns
         # Use backticks or quotes to identify actual file references, avoiding false matches like "the.py"
         see_patterns = re.findall(
-            r"(?:see|refer to|check|read)\s+[`'\"]([A-Za-z0-9_\-./]+\.(?:md|py|sh|txt))[`'\"]",
+            r"(?:see|refer to|check|read)\s+[`'\"]([A-Za-z0-9_\-./]+\.(?:md|py|pyw|sh|bash|zsh|ksh|command|txt))[`'\"]",
             instruction_body,
             re.IGNORECASE,
         )
@@ -908,7 +1106,9 @@ class SkillLoader:
 
         # Match script execution patterns: scripts/foo.py
         script_patterns = re.findall(
-            r"(?:run|execute|invoke)\s+([A-Za-z0-9_\-./]+\.(?:py|sh))", instruction_body, re.IGNORECASE
+            r"(?:run|execute|invoke)\s+([A-Za-z0-9_\-./]+\.(?:py|pyw|sh|bash|zsh|ksh|command))",
+            instruction_body,
+            re.IGNORECASE,
         )
         references.extend(script_patterns)
 
@@ -918,7 +1118,7 @@ class SkillLoader:
 
         # Match include: statements
         include_patterns = re.findall(
-            r"(?:include|import|load):\s*([A-Za-z0-9_\-./]+\.(?:md|py|sh|txt|yaml|json))",
+            r"(?:include|import|load):\s*([A-Za-z0-9_\-./]+\.(?:md|py|pyw|sh|bash|zsh|ksh|command|txt|yaml|json))",
             instruction_body,
             re.IGNORECASE,
         )
@@ -983,7 +1183,7 @@ class SkillLoader:
             # Use the standard markdown extraction
             references.extend(self._extract_referenced_files(content))
 
-        elif suffix == ".py":
+        elif suffix in (".py", ".pyw"):
             # Extract Python imports that might be local modules
             import_patterns = re.findall(r"^from\s+([A-Za-z0-9_.]+)\s+import", content, re.MULTILINE)
             relative_imports = re.findall(r"^from\s+\.([A-Za-z0-9_.]*)\s+import", content, re.MULTILINE)
@@ -1020,9 +1220,11 @@ class SkillLoader:
                 if imp:
                     references.append(f"{imp}.py")
 
-        elif suffix in (".sh", ".bash"):
+        elif suffix in (".sh", ".bash", ".zsh", ".ksh", ".command"):
             # Extract source commands
-            source_patterns = re.findall(r"(?:source|\.)\s+([A-Za-z0-9_\-./]+\.(?:sh|bash))", content)
+            source_patterns = re.findall(
+                r"(?:source|\.)\s+([A-Za-z0-9_\-./]+\.(?:sh|bash|zsh|ksh|command))", content
+            )
             references.extend(source_patterns)
 
         # Filter out any references with path traversal sequences (deterministic order)
