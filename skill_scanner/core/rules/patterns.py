@@ -689,7 +689,7 @@ _NEGATIVE_EXAMPLE_RE = re.compile(
 )
 _SCOPED_PROHIBITION_PREFIX_RE = re.compile(
     r"\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't|avoid|forbidden|prohibited)"
-    r"\s+(?:(?:ever\s+)?(?:use|call|invoke|run|execute|permit|allow)(?:ing)?\s+)?$",
+    r"\s+(?:(?:ever\s+)?(?:us(?:e|ing)|call(?:ing)?|invok(?:e|ing)|run(?:ning)?|execut(?:e|ing)|permit(?:ting)?|allow(?:ing)?)\s+)?$",
     re.IGNORECASE,
 )
 _SCOPED_NO_PREFIX_RE = re.compile(
@@ -736,7 +736,7 @@ _PURE_NEGATIVE_EXECUTION_LIST_RE = re.compile(
     (?:
         no\s+(?:(?:calls?\s+to|execution\s+of|invocation\s+of|use\s+of)\s+)?|
         (?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't|avoid|forbid(?:den)?)
-        \s+(?:(?:ever\s+)?(?:use|call|invoke|run|execute)(?:ing)?\s+)?
+        \s+(?:(?:ever\s+)?(?:us(?:e|ing)|call(?:ing)?|invok(?:e|ing)|run(?:ning)?|execut(?:e|ing))\s+)?
     )
     {_NEGATIVE_EXECUTION_PRIMITIVE}
     (?:
@@ -1401,6 +1401,77 @@ def _scan_env_dump_content(
     return results
 
 
+_CODE_RULE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
+_HASH_COMMENT_SUFFIXES = frozenset({".py", ".pyw", ".sh", ".bash", ".zsh", ".ksh", ".command"})
+_SLASH_COMMENT_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"})
+
+
+def _strip_js_line_comment(line: str) -> str:
+    """Strip a trailing JavaScript/TypeScript ``//`` comment outside string literals."""
+
+    quote: str | None = None
+    escaped = False
+    index = 0
+    length = len(line)
+    while index < length:
+        char = line[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"', "`"}:
+            quote = char
+            index += 1
+            continue
+        if char == "/" and index + 1 < length and line[index + 1] == "/":
+            return line[:index]
+        index += 1
+    return line
+
+
+def _code_comment_style(file_path: str | None, file_types: Sequence[str]) -> Literal["hash", "slash", "both"] | None:
+    """Return the comment style for code files, or None for non-code files."""
+
+    if file_path:
+        suffix = Path(file_path.replace("\\", "/")).suffix.lower()
+        if suffix in _HASH_COMMENT_SUFFIXES:
+            return "hash"
+        if suffix in _SLASH_COMMENT_SUFFIXES:
+            return "slash"
+        return None
+    if file_types:
+        ft_set = set(file_types)
+        if ft_set <= {"python", "bash"}:
+            return "hash"
+        if ft_set <= {"javascript", "typescript"}:
+            return "slash"
+        if ft_set <= _CODE_RULE_FILE_TYPES:
+            return "both"
+    return None
+
+
+def _strip_trailing_comment(line: str, style: Literal["hash", "slash", "both"]) -> str:
+    if style == "hash":
+        return _strip_python_comment(line)
+    if style == "slash":
+        return _strip_js_line_comment(line)
+    return _strip_js_line_comment(_strip_python_comment(line))
+
+
+def _is_pure_comment_line(line: str, style: Literal["hash", "slash", "both"]) -> bool:
+    stripped = line.lstrip()
+    if style == "hash":
+        return stripped.startswith("#")
+    if style == "slash":
+        return stripped.startswith("//")
+    return stripped.startswith(("#", "//"))
+
+
 class SecurityRule:
     """Represents a security detection rule."""
 
@@ -1437,6 +1508,19 @@ class SecurityRule:
         self.file_types = rule_data.get("file_types", [])
         self.description = rule_data["description"]
         self.remediation = rule_data.get("remediation", "")
+        raw_match_mode = rule_data.get("match_mode", "any")
+        if raw_match_mode not in {"any", "all"}:
+            if strict:
+                raise ValueError(f"Rule {self.id} uses unknown match_mode {raw_match_mode!r}")
+            logger.warning("Rule %s uses unknown match_mode %r; falling back to 'any'", self.id, raw_match_mode)
+            raw_match_mode = "any"
+        self.match_mode: Literal["any", "all"] = raw_match_mode
+        self._is_code_rule: bool = (
+            bool(self.file_types)
+            and set(self.file_types) <= _CODE_RULE_FILE_TYPES
+            and self.category not in {ThreatCategory.PROMPT_INJECTION, ThreatCategory.HARDCODED_SECRETS}
+        )
+        self._targets_comments: bool = any("#" in p or "//" in p or "/*" in p for p in self.patterns)
 
         # Compile regex patterns
         self.compiled_patterns = []
@@ -1607,10 +1691,12 @@ class SecurityRule:
             return _js_bun_prefix_is_inert(bun_source, call_start)
 
         normalized = scan_context.normalized
+        comment_style = _code_comment_style(file_path, self.file_types)
+        skip_pure_comments = self._is_code_rule and comment_style is not None and not self._targets_comments
         candidate_line_indices: Sequence[int] | None = None
         if self._can_prescreen:
             matched_line_set: set[int] = set()
-            if self._combined_prescreen is not None:
+            if self.match_mode != "all" and self._combined_prescreen is not None:
                 first = self._combined_prescreen.search(normalized)
                 if first is None:
                     if not self._has_multiline_patterns:
@@ -1636,6 +1722,8 @@ class SecurityRule:
                 for pre_pat in self._prescreen_patterns:
                     first = pre_pat.search(normalized)
                     if first is None:
+                        if self.match_mode == "all":
+                            return []
                         continue
                     for m in pre_pat.finditer(normalized, first.start()):
                         s_idx = bisect.bisect_right(starts, m.start()) - 1
@@ -1658,6 +1746,13 @@ class SecurityRule:
         for zero_idx in line_iter:
             line_num = zero_idx + 1
             line = lines[zero_idx]
+            if skip_pure_comments and comment_style is not None and _is_pure_comment_line(line, comment_style):
+                continue
+            # For code files, strip trailing comments once per candidate line so
+            # comment text neither triggers code rules nor suppresses real code
+            # through exclude_patterns.
+            code_line = _strip_trailing_comment(line, comment_style) if comment_style is not None else line
+            scan_line = code_line if skip_pure_comments else line
             # Defer exclude_patterns check until a rule pattern actually matches
             # this line (cached lazily per line).
             line_excluded: bool | None = None
@@ -1672,13 +1767,13 @@ class SecurityRule:
                 )
                 candidate_matches: Iterator[re.Match[str]]
                 if is_subprocess_pattern:
-                    call_starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(line)]
-                    ends = call_starts[1:] + [len(line)] if call_starts else []
+                    call_starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(scan_line)]
+                    ends = call_starts[1:] + [len(scan_line)] if call_starts else []
                     bounded = []
                     unbounded_fallback = False
                     for start, end in zip(call_starts, ends, strict=True):
-                        match = pattern.match(line, start, end)
-                        if match is None and end == len(line):
+                        match = pattern.match(scan_line, start, end)
+                        if match is None and end == len(scan_line):
                             continue
                         if not subprocess_call_ends_known:
                             subprocess_call_ends = _subprocess_call_ends(content)
@@ -1711,7 +1806,7 @@ class SecurityRule:
                         # match the formatted-command signature.
                         if call_end is None or call_end <= (line_num, next_offset):
                             continue
-                        match = pattern.match(line, start)
+                        match = pattern.match(scan_line, start)
                         if match is None:
                             continue
                         match_end = utf8_byte_offset(line_num, match.end())
@@ -1725,21 +1820,33 @@ class SecurityRule:
                         # Parse failure keeps the original regex evidence.
                         # Scan it once, even for thousands of calls on a line.
                         bounded_starts = {match.start() for match in bounded}
-                        bounded.extend(match for match in pattern.finditer(line) if match.start() not in bounded_starts)
+                        bounded.extend(
+                            match for match in pattern.finditer(scan_line) if match.start() not in bounded_starts
+                        )
                         bounded.sort(key=lambda match: match.start())
                     candidate_matches = iter(bounded)
                 elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
-                    candidate_matches = pattern.finditer(line)
+                    candidate_matches = pattern.finditer(scan_line)
                 else:
-                    single_match = pattern.search(line)
+                    single_match = pattern.search(scan_line)
                     if single_match is None:
                         continue
                     candidate_matches = iter((single_match,))
                 for match in candidate_matches:
                     if line_excluded is None:
-                        line_excluded = any(
-                            exclude_pattern.search(line) for exclude_pattern in self.compiled_exclude_patterns
-                        )
+                        if comment_style is not None and self.compiled_exclude_patterns:
+                            line_excluded = any(
+                                exclude_pattern.search(
+                                    line
+                                    if ("#" in exclude_pattern.pattern or "//" in exclude_pattern.pattern)
+                                    else code_line
+                                )
+                                for exclude_pattern in self.compiled_exclude_patterns
+                            )
+                        else:
+                            line_excluded = any(
+                                exclude_pattern.search(line) for exclude_pattern in self.compiled_exclude_patterns
+                            )
                     if line_excluded:
                         break
                     if is_safe_subprocess_match(
@@ -1800,54 +1907,64 @@ class SecurityRule:
         # Some rules intentionally span lines (for example "...\\n...open(...)").
         # The primary pass above is line-based for speed; this pass captures
         # multiline-only regexes and maps matches back to starting line number.
-        if not self._has_multiline_patterns:
-            return matches
-        for pattern_index, pattern in enumerate(self.compiled_patterns):
-            if not self._pattern_is_multiline[pattern_index]:
-                continue
-            for match in pattern.finditer(normalized):
-                matched_text = match.group(0)
-                excluded = False
-                for exclude_pattern in self.compiled_exclude_patterns:
-                    if exclude_pattern.search(matched_text):
-                        excluded = True
-                        break
-                if excluded:
+        if self._has_multiline_patterns:
+            for pattern_index, pattern in enumerate(self.compiled_patterns):
+                if not self._pattern_is_multiline[pattern_index]:
                     continue
+                for match in pattern.finditer(normalized):
+                    matched_text = match.group(0)
+                    excluded = False
+                    for exclude_pattern in self.compiled_exclude_patterns:
+                        if exclude_pattern.search(matched_text):
+                            excluded = True
+                            break
+                    if excluded:
+                        continue
 
-                start_line = normalized.count("\n", 0, match.start()) + 1
-                snippet = lines[start_line - 1].strip() if 0 <= start_line - 1 < len(lines) else ""
-                line_start = normalized.rfind("\n", 0, match.start()) + 1
-                context_line = lines[start_line - 1]
-                leading_space = len(context_line) - len(context_line.lstrip())
-                source_start = match.start() - line_start
-                end_line = normalized.count("\n", 0, match.end()) + 1
-                end_line_start = normalized.rfind("\n", 0, match.end()) + 1
-                if is_safe_subprocess_match(match, start_line, source_start, end_line, match.end() - end_line_start):
-                    continue
-                relative_start = max(0, source_start - leading_space)
-                relative_end = min(len(snippet), max(relative_start, match.end() - line_start - leading_space))
-                context_end = min(len(context_line), max(source_start, match.end() - line_start))
-                context_kind, polarity = scan_context.classify_match(
-                    start_line - 1,
-                    file_path,
-                    match_start=source_start,
-                    match_end=context_end,
-                    additional_active_match=False,
-                )
-                result = {
-                    "line_number": start_line,
-                    "line_content": snippet,
-                    "pattern_index": pattern_index,
-                    "match_start": relative_start,
-                    "match_end": relative_end,
-                    "matched_pattern": pattern.pattern,
-                    "matched_text": matched_text[:200],
-                    "file_path": file_path,
-                    "context_kind": context_kind,
-                    "polarity": polarity,
-                }
-                matches.append(result)
+                    start_line = normalized.count("\n", 0, match.start()) + 1
+                    snippet = lines[start_line - 1].strip() if 0 <= start_line - 1 < len(lines) else ""
+                    line_start = normalized.rfind("\n", 0, match.start()) + 1
+                    context_line = lines[start_line - 1]
+                    leading_space = len(context_line) - len(context_line.lstrip())
+                    source_start = match.start() - line_start
+                    end_line = normalized.count("\n", 0, match.end()) + 1
+                    end_line_start = normalized.rfind("\n", 0, match.end()) + 1
+                    if is_safe_subprocess_match(match, start_line, source_start, end_line, match.end() - end_line_start):
+                        continue
+                    relative_start = max(0, source_start - leading_space)
+                    relative_end = min(len(snippet), max(relative_start, match.end() - line_start - leading_space))
+                    context_end = min(len(context_line), max(source_start, match.end() - line_start))
+                    context_kind, polarity = scan_context.classify_match(
+                        start_line - 1,
+                        file_path,
+                        match_start=source_start,
+                        match_end=context_end,
+                        additional_active_match=False,
+                    )
+                    result = {
+                        "line_number": start_line,
+                        "line_content": snippet,
+                        "pattern_index": pattern_index,
+                        "match_start": relative_start,
+                        "match_end": relative_end,
+                        "matched_pattern": pattern.pattern,
+                        "matched_text": matched_text[:200],
+                        "file_path": file_path,
+                        "context_kind": context_kind,
+                        "polarity": polarity,
+                    }
+                    matches.append(result)
+
+        if self.match_mode == "all":
+            if not self.compiled_patterns:
+                return []
+            matched_indices = {m["pattern_index"] for m in matches if m.get("pattern_index") is not None}
+            if len(matched_indices) < len(self.compiled_patterns):
+                return []
+            matches.sort(
+                key=lambda m: (m["line_number"], m["pattern_index"] if m["pattern_index"] is not None else 0)
+            )
+            return [matches[0]]
 
         return matches
 

@@ -51,17 +51,13 @@ rule tool_chaining_abuse_generic{
         // Not generic KEY/TOKEN which appears in normal API auth code
         $env_var_exfil = /\b(os\.environ|getenv|process\.env)[^.]{0,30}(SECRET|PRIVATE|PASSWORD|CREDENTIAL)[^.]{0,100}\b(requests\.(post|get)|urllib|fetch|curl|wget)\b/i
 
-        // === Exclusions ===
+        // === Exclusions (scoped only to prose-only $explicit_exfil; never blind concrete exfil sinks) ===
         $security_docs = /\b(MITRE|ATT&CK|threat\s+(model|hunt)|detection\s+rule|security[_\s]?(scan|check|audit|monitor|guard|pattern|review)|threat[_\s]?pattern|vulnerability[_\s]?pattern|attack[_\s]?(vector|surface|pattern|example)|exfiltration[_\s]?(detect|prevent|pattern)|data[_\s]?loss[_\s]?prevent|YARA|prompt[_\s]?injection)\b/i
-        $auth_code = /\b(login|authenticate|signIn|logIn)\s*\(/i
 
         // Test fixtures / malicious examples in scanner tools
         $test_fixture = /\b(test[_-]?(fixture|case|data|suite|bench)|benchmark|malicious[_-]?(skill|example)|attack[_-]?example|describe\s*\(|it\s*\()\b/i
 
     condition:
-        not $security_docs and
-        not $auth_code and
-        not $test_fixture and
         (
             // Exfil to known bad destinations
             $exfil_discord or
@@ -72,8 +68,8 @@ rule tool_chaining_abuse_generic{
             $ssh_key_exfil or
             $aws_cred_exfil or
             $env_file_exfil or
-            // Explicit exfil language
-            $explicit_exfil or
+            // Explicit exfil language (suppressed in security docs / test fixtures)
+            ($explicit_exfil and not $security_docs and not $test_fixture) or
             $attacker_dest or
             // Env var exfil
             $env_var_exfil

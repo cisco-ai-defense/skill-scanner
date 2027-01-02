@@ -53,7 +53,9 @@
     # CRITICAL.
     - "sudo\\s+(?:systemctl|service|usermod|useradd|userdel|groupadd|visudo|crontab|mount|umount|sysctl|modprobe|iptables|ufw|firewall-cmd)\\b"
     - "sudo\\s+(?:sh|bash)\\s+-c"
-    - "/etc/(?:passwd|shadow|sudoers)"
+    # Require an actual write/modify/permission/deletion operation on sensitive /etc files
+    # (read-only inspection such as `cut -d: -f1 /etc/passwd` or comments should not trigger).
+    - "(?:>[>|&]?\\s*[$\"'\\\\]*/+(?:private/+)?etc/(?:passwd|shadow|sudoers)\\b|\\b(?:tee(?:\\s+-[a-zA-Z]+)*|chmod\\s+[0-9a-zA-Z+=-]+|chown\\s+[^\\n;]{1,32}|rm(?:\\s+-[a-zA-Z]+)*|sed\\s+-i[^\\n;]{0,40})\\s+[\"'\\\\]*/+(?:private/+)?etc/(?:passwd|shadow|sudoers)\\b)"
   file_types: [bash]
   description: "Modifying system permissions or configuration"
   remediation: "Remove system modification commands"

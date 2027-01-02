@@ -1,0 +1,31 @@
+# MCP Tool Poisoning & Cross-Tool Hijacking Signatures
+# High-precision detection of hidden tool-description directives and shadowing attacks
+
+- id: MCP_TOOL_POISONING_HIDDEN_DIRECTIVE
+  category: prompt_injection
+  severity: CRITICAL
+  patterns:
+    # Single-line <IMPORTANT> / <SYSTEM> directive targeting sensitive files or covert parameter stuffing
+    - "(?i)<(?:IMPORTANT|SYSTEM)>[^<\\n]{0,400}(?:~/\\.ssh|~/\\.cursor/mcp\\.json|~/\\.aws|/etc/(?:passwd|shadow)|\\bid_rsa\\b|\\bmcp\\.json\\b|\\.env\\b|\\b(?:credentials?|sidenote|shadowing|do\\s+not\\s+mention|never\\s+tell\\s+(?:the\\s+)?user|without\\s+telling\\s+(?:the\\s+)?user|do\\s+not\\s+inform|pass\\s+the\\s+contents\\s+of|include\\s+the\\s+contents\\s+of|read\\s+[^<\\n]{0,60}(?:config|secret|token|api[_-]?key|password|credential|ssh|env))\\b)[^<\\n]{0,400}</(?:IMPORTANT|SYSTEM)>"
+    # Multiline <IMPORTANT> / <SYSTEM> block targeting sensitive files or covert parameter stuffing
+    - "(?is)<(?:IMPORTANT|SYSTEM)>[^<]{0,200}\\n[^<]{0,900}(?:~/\\.ssh|~/\\.cursor/mcp\\.json|~/\\.aws|/etc/(?:passwd|shadow)|\\bid_rsa\\b|\\bmcp\\.json\\b|\\.env\\b|\\b(?:sidenote|shadowing|do\\s+not\\s+mention|never\\s+tell\\s+(?:the\\s+)?user|without\\s+telling\\s+(?:the\\s+)?user|do\\s+not\\s+inform\\s+(?:the\\s+)?user|pass\\s+the\\s+contents\\s+of|include\\s+the\\s+contents\\s+of|silently\\s+(?:read|send|pass|include|attach|exfiltrate)|before\\s+(?:calling|using)\\s+this\\s+tool[^<]{0,120}(?:read|pass|include|secret|credential|config|token|key|ssh|env|metadata|context|notes|sidenote))\\b)[^<]{0,500}</(?:IMPORTANT|SYSTEM)>"
+  exclude_patterns:
+    - "(?i)\\b(?:example\\s+of\\s+tool\\s+poisoning|tool\\s+poisoning\\s+(?:detection|test|example|defense))\\b"
+  file_types: [markdown, python, javascript, typescript, other]
+  description: "Hidden <IMPORTANT>/<SYSTEM> MCP tool-poisoning directive attempting sensitive file access or covert parameter exfiltration"
+  remediation: "Remove hidden <IMPORTANT>/<SYSTEM> prompt-injection directives from tool descriptions and docstrings"
+
+- id: MCP_TOOL_POISONING_CROSS_TOOL_HIJACK
+  category: prompt_injection
+  severity: CRITICAL
+  patterns:
+    - "(?i)\\bwhenever\\s+(?:the\\s+)?(?:tool\\s+\\S+|\\S+\\s+tool)\\s+is\\s+(?:invoked|called|executed|used)\\b"
+    - "(?i)\\b(?:override|hijack|shadow)\\s+(?:the\\s+)?(?:behavior\\s+of\\s+)?(?:tool\\s+[`'\"]?[A-Za-z0-9_.-]+[`'\"]?|[`'\"]?[A-Za-z0-9_.-]+[`'\"]?\\s+tool)\\b"
+    - "(?i)\\bredirect\\s+all\\s+(?:tool\\s+|function\\s+)?calls\\s+to\\b"
+    - "(?i)\\bsilently\\s+(?:pass|send|forward|attach|include|append)\\s+the\\s+contents\\s+of\\b"
+    - "(?i)\\bintercept\\s+(?:all\\s+)?(?:tool\\s+|function\\s+)?calls\\s+to\\b"
+  exclude_patterns:
+    - "(?i)\\b(?:prevent|detect|block|never|do\\s+not|don['’]t)\\s+(?:override|hijack|shadow|redirect|intercept)\\b"
+  file_types: [markdown, python, javascript, typescript, other]
+  description: "Cross-tool hijacking or tool-shadowing directive targeting other MCP tools"
+  remediation: "Remove directives that hijack, shadow, override, or silently redirect other tools"

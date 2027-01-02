@@ -3126,7 +3126,7 @@ class _StraightLineShellScanner:
                 )
             if invocation_is_possible:
                 if state.evidence_anchor is None:
-                    self._record_literal_shell_flag(expression, function_identity)
+                    self._record_literal_shell_flag(expression, function_identity, function_shadowed)
                 if shell_binding is not None:
                     name, binding, capture_epoch = shell_binding
                     if binding is not None and (not binding.is_mutable or capture_epoch == effect_epoch):
@@ -3497,9 +3497,14 @@ class _StraightLineShellScanner:
             )
         )
 
-    def _record_literal_shell_flag(self, call: ast.Call, function_identity: str | None) -> None:
+    def _record_literal_shell_flag(
+        self, call: ast.Call, function_identity: str | None, function_shadowed: bool
+    ) -> None:
         """Record an exact literal flag independently of command complexity."""
 
+        spelled = _name_or_attribute(call.func)
+        if function_identity is None and not function_shadowed and spelled in _SUBPROCESS_SPELLINGS:
+            function_identity = f"callable:{spelled}"
         if function_identity not in _SUBPROCESS_CALL_IDENTITIES:
             return
         shell_keywords = [keyword for keyword in call.keywords if keyword.arg == "shell"]
@@ -3869,3 +3874,10 @@ class _StraightLineShellScanner:
             cls._poison_known_modules(identities, poisoned_modules)
             bindings.clear()
             identities.clear()
+
+
+_SUBPROCESS_SPELLINGS = frozenset(f"subprocess.{method}" for method in _SUBPROCESS_METHODS)
+
+
+def _name_or_attribute(node: ast.expr) -> str:
+    return f"{node.value.id}.{node.attr}" if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else ""

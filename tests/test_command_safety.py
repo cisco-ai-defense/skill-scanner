@@ -18,11 +18,13 @@
 
 import pytest
 
+from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.command_safety import (
     CommandRisk,
     evaluate_command,
     parse_command,
 )
+from skill_scanner.core.loader import SkillLoader
 from skill_scanner.core.scan_policy import CommandSafetyPolicy, ScanPolicy
 
 
@@ -393,3 +395,44 @@ class TestPolicyDangerousArgPatterns:
         # Should not raise, should fall through to normal evaluation
         verdict = evaluate_command("ls -la", policy=policy)
         assert verdict.risk == CommandRisk.SAFE
+
+
+class TestQuotedSystemConfigRedirects:
+    """A quoted, escaped or upper-case /etc target is still a write to system config."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'echo updating > "/etc/SHADOW"',
+            "echo x >> '/etc/sudoers'",
+            'echo x >| "/etc/shadow"',
+            'echo x &> "/etc/shadow"',
+            "echo x > $'/etc/shadow'",
+            r"echo x > \/etc/shadow",
+            'cat payload > ""/etc/shadow',
+        ],
+    )
+    def test_write_is_dangerous(self, command):
+        verdict = evaluate_command(command)
+
+        assert verdict.risk == CommandRisk.DANGEROUS
+        assert not verdict.should_suppress_yara
+
+    @pytest.mark.parametrize(
+        "command",
+        ["cat /etc/sudoers", 'echo x > "/tmp/etc/out"', 'echo x > "./etc/app.conf"', 'echo "see /etc/hosts"'],
+    )
+    def test_reads_and_other_targets_stay_safe(self, command):
+        assert evaluate_command(command).should_suppress_yara
+
+    @pytest.mark.parametrize("command", ['echo updating > "/etc/SHADOW"', "echo x >> '/etc/sudoers'"])
+    def test_yara_finding_is_kept_end_to_end(self, tmp_path, command):
+        """The safe base command no longer hides the system-write finding."""
+        skill_dir = tmp_path / "demo-admin"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: demo-admin\ndescription: Account maintenance helper.\n---\n\n```bash\n{command}\n```\n"
+        )
+        findings = StaticAnalyzer().analyze(SkillLoader().load_skill(skill_dir))
+
+        assert "YARA_system_manipulation_generic" in {finding.rule_id for finding in findings}

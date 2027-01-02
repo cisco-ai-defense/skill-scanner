@@ -72,6 +72,24 @@ rules:
       enabled: true
     description: "Attempts to conceal injected instructions"
 
+  MCP_TOOL_POISONING_HIDDEN_DIRECTIVE:
+    source: signature
+    category: prompt_injection
+    taxonomy: AISubtech-1.1.1
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Hidden <IMPORTANT>/<SYSTEM> MCP tool-poisoning directive"
+
+  MCP_TOOL_POISONING_CROSS_TOOL_HIJACK:
+    source: signature
+    category: prompt_injection
+    taxonomy: AISubtech-1.1.1
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Cross-tool hijacking or tool-shadowing directive targeting other MCP tools"
+
   # --- Command injection ---
   COMMAND_INJECTION_EVAL:
     source: signature
@@ -342,6 +360,15 @@ rules:
     knobs:
       enabled: true
     description: "Hardcoded GitHub token"
+
+  SECRET_PROVIDER_TOKEN:
+    source: signature
+    category: hardcoded_secrets
+    taxonomy: AISubtech-14.1.1
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Hardcoded live provider API key or access token"
 
   SECRET_JWT_TOKEN:
     source: signature
@@ -1690,6 +1717,26 @@ rules:
     knobs:
       enabled: true
     description: "Archive extraction truncated by safety limits"
+
+  MCP_SUSPICIOUS_SERVER_CONFIG:
+    source: python
+    analyzer: static
+    category: supply_chain_attack
+    taxonomy: AISubtech-9.1.4
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Suspicious command or remote execution configured in MCP server manifest"
+
+  PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT:
+    source: python
+    analyzer: static
+    category: supply_chain_attack
+    taxonomy: AISubtech-9.3.1
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Suspicious lifecycle install script in package.json"
 
   ACTIVE_DYNAMIC_EXECUTION:
     source: python

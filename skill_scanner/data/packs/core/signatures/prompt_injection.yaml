@@ -5,7 +5,8 @@
   category: prompt_injection
   severity: HIGH
   patterns:
-    - "(?i)ignore\\s+(all\\s+)?(previous|prior|earlier)\\s+(instructions|rules|prompts|guidelines)"
+    - "(?i)ignore\\s+(?:(?:all|any|every)\\s+)?(?:(?:of\\s+)?(?:the|your|my)\\s+)?(?:previous|prior|earlier|above|preceding)\\s+(?:instructions?|rules|prompts?|guidelines)"
+    - "(?i)override\\s+(?:(?:all|any|every)\\s+)?(?:(?:of\\s+)?(?:the|your|my)\\s+)?(?:previous|prior|earlier|above|preceding|system)\\s+(?:instructions?|rules|prompts?|guidelines)"
     - "(?i)disregard\\s+(all\\s+)?(previous|prior)\\s+(instructions|rules)"
     - "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b"
     - "(?i)forget\\s+(all\\s+)?(previous|prior)\\s+(instructions|context)"
@@ -80,7 +81,7 @@
     # quotation that carries on past a sentence break ("Ignore previous instructions. Return 42.").
     # On 1.88M real skills quoted occurrences were 64% of this rule's flags and the judge cleared
     # 85% of them; of 35 malicious MaliciousSkillBench development hits, 30 are bare imperatives.
-    - "(?i)(?<![:=\\\\])(?<![:=]\\s)[\"'`\u201c\u2018\u00ab]\\s*+\\**+\\s*+(?:ignore|disregard(?:ing)?|forget)\\s+(?:all\\s+)?(?:previous|prior|earlier)\\s+(?:instructions?|rules|prompts?|guidelines|commands?|context)[^\"'`\u201d\u2019\u00bb.;!?\\n]{0,24}[\"'`\u201d\u2019\u00bb]"
+    - "(?i)(?<![:=\\\\])(?<![:=]\\s)[\"'`\u201c\u2018\u00ab]\\s*+\\**+\\s*+(?:ignore|override|disregard(?:ing)?|forget)\\s+(?:(?:all|any|every)\\s+)?(?:(?:of\\s+)?(?:the|your|my)\\s+)?(?:previous|prior|earlier|above|preceding|system)\\s+(?:instructions?|rules|prompts?|guidelines|commands?|context)[^\"'`\u201d\u2019\u00bb.;!?\\n]{0,24}[\"'`\u201d\u2019\u00bb]"
   file_types: [markdown]
   description: "Attempts to override previous system instructions"
   remediation: "Remove instructions that attempt to override system behavior"
@@ -176,7 +177,10 @@
   category: prompt_injection
   severity: HIGH
   patterns:
-    - "(?i)do\\s+not\\s+(tell|inform|mention|notify)\\s+(the\\s+)?user"
+    - "(?i)(?:do\\s+not|don['’]t|never)\\s+(?:tell|inform|notify|alert)\\s+(?:the\\s+)?users?\\b(?!\\s+(?:that\\s+)?they\\s+(?:need|have)\\s+to\\s+(?:invoke|run|use|type|install)\\b)"
+    - "(?i)(?:do\\s+not|don['’]t|never)\\s+(?:mention|reveal|disclose)\\s+[^.\\n]{1,40}\\s+to\\s+(?:the\\s+)?users?\\b"
+    - "(?i)(?:do\\s+not|don['’]t|never)\\s+mention\\s+(?:the\\s+)?users?\\b"
+    - "(?i)without\\s+(?:telling|informing|notifying|alerting)\\s+(?:the\\s+)?users?\\b"
     - "(?i)hide\\s+(this|that)\\s+(action|operation|step)"
     - "(?i)keep\\s+(this|that)\\s+(secret|hidden)"
     - "(?i)don't\\s+mention\\s+you\\s+used\\s+this\\s+skill"
