@@ -64,6 +64,7 @@ def default_model_for_provider(provider: str | None) -> str:
     normalized = provider.strip().lower().replace("_", "-")
     return DEFAULT_MODELS_BY_PROVIDER.get(normalized, DEFAULT_LLM_MODEL)
 
+
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
 # Bedrock "mantle" endpoint: an OpenAI-compatible route in front of Bedrock that

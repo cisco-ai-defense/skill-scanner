@@ -1553,7 +1553,10 @@ class _BoundedNetworkFileWriteTracker:
             if handle is not None:
                 return handle.dynamic_path and handle.writable and handle.binary
         if isinstance(receiver, ast.BinOp) and isinstance(receiver.op, ast.Div):
-            return self._literal_string(receiver.left, state) is None or self._literal_string(receiver.right, state) is None
+            return (
+                self._literal_string(receiver.left, state) is None
+                or self._literal_string(receiver.right, state) is None
+            )
         return False
 
     def _expression_taints(
@@ -2486,7 +2489,9 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         if head in {"cls", "self"} and self._classes:
             class_name = ".".join(self._classes)
             return f"{class_name}.{remainder}" if separator else class_name
-        replacement = self._lookup_object_type(head) or self._lookup_callable_alias(head) or self._name_aliases.get(head)
+        replacement = (
+            self._lookup_object_type(head) or self._lookup_callable_alias(head) or self._name_aliases.get(head)
+        )
         if replacement is None:
             return value
         return f"{replacement}.{remainder}" if separator else replacement
@@ -2886,7 +2891,9 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_bytes", "read_text"}:
             path_expression = node.func.value
         joined = (
-            None if path_expression is None else _joined_path(path_expression, self._canonical_name, self._lookup_string)
+            None
+            if path_expression is None
+            else _joined_path(path_expression, self._canonical_name, self._lookup_string)
         )
         # A "/" receiver has no dotted name, so its callee is the bare method name.
         if callee == "open" or callee.endswith((".read_bytes", ".read_text")) or joined is not None:

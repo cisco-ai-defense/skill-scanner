@@ -1929,7 +1929,9 @@ class SecurityRule:
                     source_start = match.start() - line_start
                     end_line = normalized.count("\n", 0, match.end()) + 1
                     end_line_start = normalized.rfind("\n", 0, match.end()) + 1
-                    if is_safe_subprocess_match(match, start_line, source_start, end_line, match.end() - end_line_start):
+                    if is_safe_subprocess_match(
+                        match, start_line, source_start, end_line, match.end() - end_line_start
+                    ):
                         continue
                     relative_start = max(0, source_start - leading_space)
                     relative_end = min(len(snippet), max(relative_start, match.end() - line_start - leading_space))
@@ -1961,9 +1963,7 @@ class SecurityRule:
             matched_indices = {m["pattern_index"] for m in matches if m.get("pattern_index") is not None}
             if len(matched_indices) < len(self.compiled_patterns):
                 return []
-            matches.sort(
-                key=lambda m: (m["line_number"], m["pattern_index"] if m["pattern_index"] is not None else 0)
-            )
+            matches.sort(key=lambda m: (m["line_number"], m["pattern_index"] if m["pattern_index"] is not None else 0))
             return [matches[0]]
 
         return matches

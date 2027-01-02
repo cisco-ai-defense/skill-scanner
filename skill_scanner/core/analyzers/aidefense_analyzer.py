@@ -301,9 +301,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
         try:
             tasks = [
                 _bounded(
-                    self._analyze_prompt_content(
-                        skill.instruction_body, skill.name, "SKILL.md", "skill_instructions"
-                    )
+                    self._analyze_prompt_content(skill.instruction_body, skill.name, "SKILL.md", "skill_instructions")
                 ),
                 _bounded(
                     self._analyze_prompt_content(
@@ -329,9 +327,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 if content:
                     tasks.append(
                         _bounded(
-                            self._analyze_prompt_content(
-                                content, skill.name, md_file.relative_path, "markdown_content"
-                            )
+                            self._analyze_prompt_content(content, skill.name, md_file.relative_path, "markdown_content")
                         )
                     )
 
@@ -506,11 +502,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
 
         except _AIDefenseAuthError as e:
-            self.last_error = f"HTTP {e.status_code}: {e}"
             logger.error("AI Defense prompt analysis failed for %s: HTTP %d", file_path, e.status_code)
             findings.append(self._analysis_failed_finding(file_path, content_type, auth_status=e.status_code))
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}"
             logger.error("AI Defense prompt analysis failed for %s: %s", file_path, type(e).__name__)
             findings.append(self._analysis_failed_finding(file_path, content_type))
 
@@ -566,7 +560,6 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             response = await self._make_api_request(endpoint="/inspect/chat", payload=payload)
 
             if response is None:
-                self.last_error = self.last_error or f"AI Defense code inspection failed for {file_path}"
                 findings.append(self._analysis_failed_finding(file_path, "code"))
             else:
                 # Process AI Defense response (same format as prompt inspection)
@@ -653,11 +646,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                     )
 
         except _AIDefenseAuthError as e:
-            self.last_error = f"HTTP {e.status_code}: {e}"
             logger.error("AI Defense code analysis failed for %s: HTTP %d", file_path, e.status_code)
             findings.append(self._analysis_failed_finding(file_path, "code", auth_status=e.status_code))
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}"
             logger.error("AI Defense code analysis failed for %s: %s", file_path, type(e).__name__)
             findings.append(self._analysis_failed_finding(file_path, "code"))
 

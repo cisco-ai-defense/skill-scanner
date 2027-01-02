@@ -63,6 +63,7 @@ def _is_high_risk_package_file(rel_path: str) -> bool:
         return True
     return Path(lower).suffix in _HIGH_RISK_SCRIPT_SUFFIXES
 
+
 _IMPORT_LINE = re.compile(
     r"^\s*(?:from\s+[\w.]+\s+import\b|import\s+[\w.]+|"
     r"(?:const|let|var)\s+\w+\s*=\s*require\s*\(|require\s*\(|use\s+[\w:]+)",
@@ -299,11 +300,7 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 if not isinstance(rel_path, str):
                     continue
                 rel_norm = _normalize_rel_path(rel_path)
-                if (
-                    _is_excluded_eval_file(rel_norm)
-                    or rel_norm in seen_paths
-                    or rel_norm in referenced_norm
-                ):
+                if _is_excluded_eval_file(rel_norm) or rel_norm in seen_paths or rel_norm in referenced_norm:
                     continue
                 if _is_high_risk_package_file(rel_norm):
                     candidate_files.append(sf)
@@ -912,9 +909,7 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 unshown_paths.append(rel_norm)
 
             if unshown_paths:
-                lines.append(
-                    f"Additional unshown text files in package (paths only): {', '.join(unshown_paths[:50])}"
-                )
+                lines.append(f"Additional unshown text files in package (paths only): {', '.join(unshown_paths[:50])}")
 
         if not lines:
             return "No referenced files.", skipped

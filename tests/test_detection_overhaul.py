@@ -193,7 +193,14 @@ class TestDeterministicPrecisionFixes:
 
     @pytest.mark.parametrize(
         "sensitive_path",
-        ["/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/ssh/ssh_host_rsa_key", "/etc/gshadow", "/etc/master.passwd"],
+        [
+            "/etc/passwd",
+            "/etc/shadow",
+            "/etc/sudoers",
+            "/etc/ssh/ssh_host_rsa_key",
+            "/etc/gshadow",
+            "/etc/master.passwd",
+        ],
     )
     def test_sensitive_file_reads_keeps_sensitive_etc_paths(self, sensitive_path):
         head, tail = sensitive_path[:5], sensitive_path[5:]
@@ -210,18 +217,14 @@ class TestDeterministicPrecisionFixes:
         skill = _build_skill(
             tmp_path,
             {
-                "scripts/tricky.py": (
-                    "# eval(pure_comment_only)\n"
-                    "result = eval(user_input)  # never use eval()\n"
-                ),
-                "scripts/tricky.js": (
-                    "// eval(pure_comment_only)\n"
-                    "const out = eval(userInput); // never use eval()\n"
-                ),
+                "scripts/tricky.py": ("# eval(pure_comment_only)\nresult = eval(user_input)  # never use eval()\n"),
+                "scripts/tricky.js": ("// eval(pure_comment_only)\nconst out = eval(userInput); // never use eval()\n"),
             },
         )
         findings = StaticAnalyzer(use_yara=False).analyze(skill)
-        eval_hits = [(f.file_path, f.line_number, f.severity) for f in findings if f.rule_id == "COMMAND_INJECTION_EVAL"]
+        eval_hits = [
+            (f.file_path, f.line_number, f.severity) for f in findings if f.rule_id == "COMMAND_INJECTION_EVAL"
+        ]
         assert ("scripts/tricky.py", 2, Severity.CRITICAL) in eval_hits
         assert ("scripts/tricky.js", 2, Severity.CRITICAL) in eval_hits
         assert all(line != 1 for _, line, _ in eval_hits)
@@ -256,12 +259,7 @@ class TestYaraAndSignatureOverhaul:
         skill = _build_skill(
             tmp_path,
             {
-                "scripts/net.sh": (
-                    "#!/bin/bash\n"
-                    "# rm -rf /tmp/x\n"
-                    "nc -l -p 4444 -e /bin/sh\n"
-                    "nmap -sS 10.0.0.1\n"
-                ),
+                "scripts/net.sh": ("#!/bin/bash\n# rm -rf /tmp/x\nnc -l -p 4444 -e /bin/sh\nnmap -sS 10.0.0.1\n"),
             },
         )
         findings = StaticAnalyzer().analyze(skill)
@@ -291,11 +289,7 @@ class TestYaraAndSignatureOverhaul:
             tmp_path / "bad",
             {
                 "scripts/wipe.sh": (
-                    "#!/bin/bash\n"
-                    "mkdir -p /tmp/work\n"
-                    "# npm test\n"
-                    "rm -rf node_modules\n"
-                    "rm -fr /etc/*\n"
+                    "#!/bin/bash\nmkdir -p /tmp/work\n# npm test\nrm -rf node_modules\nrm -fr /etc/*\n"
                 ),
             },
         )
@@ -570,10 +564,7 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
                 "scripts/obf.js": js_lines,
                 "scripts/loop.py": "def run():\n    while True:\n        break\n",
             },
-            skill_md=(
-                "---\nname: js-ref\ndescription: Helper.\nlicense: MIT\n---\n"
-                "See [loop](scripts/loop.py).\n"
-            ),
+            skill_md=("---\nname: js-ref\ndescription: Helper.\nlicense: MIT\n---\nSee [loop](scripts/loop.py).\n"),
         )
         findings = StaticAnalyzer(use_yara=False).analyze(skill)
         assert any(f.rule_id == "HOMOGLYPH_ATTACK" and f.file_path == "scripts/obf.js" for f in findings)
@@ -637,8 +628,7 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
 
         findings = StaticAnalyzer(use_yara=False).analyze(skill)
         assert any(
-            f.rule_id == "COMMAND_INJECTION_EVAL" and f.file_path == "notebooks/demo.ipynb!/cells.py"
-            for f in findings
+            f.rule_id == "COMMAND_INJECTION_EVAL" and f.file_path == "notebooks/demo.ipynb!/cells.py" for f in findings
         )
 
     @pytest.mark.parametrize("mode", ["w:gz", "w:bz2", "w:xz"])
@@ -654,7 +644,9 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
 
         extractor = ContentExtractor()
         try:
-            sf = SkillFile(path=disguised, relative_path="payload.dat", file_type="binary", size_bytes=disguised.stat().st_size)
+            sf = SkillFile(
+                path=disguised, relative_path="payload.dat", file_type="binary", size_bytes=disguised.stat().st_size
+            )
             res = extractor.extract_skill_archives([sf])
             assert any(f.relative_path == "payload.dat!/hidden/run.py" for f in res.extracted_files)
         finally:
@@ -669,7 +661,9 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
 
         extractor = ContentExtractor(limits=ExtractionLimits(max_file_count=3))
         try:
-            sf = SkillFile(path=zip_path, relative_path="decoy.zip", file_type="binary", size_bytes=zip_path.stat().st_size)
+            sf = SkillFile(
+                path=zip_path, relative_path="decoy.zip", file_type="binary", size_bytes=zip_path.stat().st_size
+            )
             res = extractor.extract_skill_archives([sf])
             assert any(f.rule_id == "ARCHIVE_TRUNCATED" and f.severity == Severity.HIGH for f in res.findings)
         finally:
@@ -688,7 +682,9 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
 
         extractor = ContentExtractor()
         try:
-            bundle_sf = SkillFile(path=zip_path, relative_path="bundle.zip", file_type="binary", size_bytes=zip_path.stat().st_size)
+            bundle_sf = SkillFile(
+                path=zip_path, relative_path="bundle.zip", file_type="binary", size_bytes=zip_path.stat().st_size
+            )
             extracted = extractor.extract_skill_archives([bundle_sf]).extracted_files
             skill = Skill(
                 directory=tmp_path,
@@ -698,8 +694,15 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
                 files=[
                     bundle_sf,
                     *extracted,
-                    SkillFile(path=db_path, relative_path="cache.sqlite", file_type="binary", size_bytes=db_path.stat().st_size),
-                    SkillFile(path=init_path, relative_path="__init__.py", file_type="python", content="", size_bytes=0),
+                    SkillFile(
+                        path=db_path,
+                        relative_path="cache.sqlite",
+                        file_type="binary",
+                        size_bytes=db_path.stat().st_size,
+                    ),
+                    SkillFile(
+                        path=init_path, relative_path="__init__.py", file_type="python", content="", size_bytes=0
+                    ),
                 ],
             )
             report = compute_analyzability(skill, policy=ScanPolicy.default())
@@ -732,12 +735,7 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
             {
                 "requirements.txt": "requests==2.19.0 \\\n    --hash=sha256:abc123\n",
                 "pyproject.toml": '[dependency-groups]\ndev = ["pytest==8.0.0", {include-group = "lint"}]\n',
-                "scripts/inline.py": (
-                    "# /// script\n"
-                    '# dependencies = ["urllib3==1.26.4"]\n'
-                    "# ///\n"
-                    "print('hi')\n"
-                ),
+                "scripts/inline.py": ("# /// script\n# dependencies = [\"urllib3==1.26.4\"]\n# ///\nprint('hi')\n"),
                 "uv.lock": 'version = 1\n[[package]]\nname = "certifi"\nversion = "2023.7.22"\n',
                 "poetry.lock": '[[package]]\nname = "jinja2"\nversion = "3.1.2"\n',
                 "Pipfile.lock": json.dumps({"default": {"click": {"version": "==8.1.3"}}, "develop": {}}),
@@ -810,9 +808,13 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
                             }
                         )
                     elif pkg == "lodash":
-                        results.append({"vulns": [{"id": "GHSA-med", "severity": [{"type": "CVSS_V3", "score": "5.3"}]}]})
+                        results.append(
+                            {"vulns": [{"id": "GHSA-med", "severity": [{"type": "CVSS_V3", "score": "5.3"}]}]}
+                        )
                     elif pkg == "minimist":
-                        results.append({"vulns": [{"id": "GHSA-low", "severity": [{"type": "CVSS_V3", "score": "3.1"}]}]})
+                        results.append(
+                            {"vulns": [{"id": "GHSA-low", "severity": [{"type": "CVSS_V3", "score": "3.1"}]}]}
+                        )
                     else:
                         results.append({})
                 return _Resp(200, {"results": results})

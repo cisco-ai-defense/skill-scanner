@@ -389,9 +389,7 @@ _SUBSTITUTED_FETCH = re.compile(
     r"|(?P<inline>bash|sh|zsh|dash|ksh)\s+(?:-\w+\s+)*-\w*c\s+[\"']?(?:\$\(|`)"
     + _FETCH.replace("fetch", "fetch2")
     + r"[)`]"
-    r"|(?P<eval>eval)\s+[\"']?(?:\$\(|`)"
-    + _FETCH.replace("fetch", "fetch3")
-    + r"[)`])"
+    r"|(?P<eval>eval)\s+[\"']?(?:\$\(|`)" + _FETCH.replace("fetch", "fetch3") + r"[)`])"
 )
 _SCP_VALUE_OPTIONS = frozenset({"-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"})
 _RSYNC_VALUE_OPTIONS = frozenset(
@@ -1141,7 +1139,12 @@ class PipelineAnalyzer(BaseAnalyzer):
                 if token in value_options:
                     index += 2
                     continue
-                if executable == "rsync" and not token.startswith("--") and len(token) > 1 and token[-1] in {"e", "T", "f"}:
+                if (
+                    executable == "rsync"
+                    and not token.startswith("--")
+                    and len(token) > 1
+                    and token[-1] in {"e", "T", "f"}
+                ):
                     index += 2
                     continue
                 index += 1
@@ -2114,7 +2117,10 @@ class PipelineAnalyzer(BaseAnalyzer):
                         not first.startswith("--") and "x" in first.lstrip("-") and re.fullmatch(r"-?[A-Za-z]+", first)
                     ):
                         return True
-                    if any(arg == "--extract" or (arg.startswith("-") and not arg.startswith("--") and "x" in arg) for arg in args[:3]):
+                    if any(
+                        arg == "--extract" or (arg.startswith("-") and not arg.startswith("--") and "x" in arg)
+                        for arg in args[:3]
+                    ):
                         return True
         return False
 
@@ -2145,7 +2151,9 @@ class PipelineAnalyzer(BaseAnalyzer):
         tokens = self._tokenize_command(code)
         for idx, tok in enumerate(tokens):
             lower = tok.lower()
-            if lower in {"-o", "--output", "-outfile", "-output-document", "--output-document"} and idx + 1 < len(tokens):
+            if lower in {"-o", "--output", "-outfile", "-output-document", "--output-document"} and idx + 1 < len(
+                tokens
+            ):
                 out = tokens[idx + 1].strip("\"'")
                 if out and out != "-":
                     artifacts.add(out)
@@ -2978,13 +2986,20 @@ class PipelineAnalyzer(BaseAnalyzer):
                         line_idx = matched_lines[0]
                         line_detail = block_lines[line_idx] if 0 <= line_idx < len(block_lines) else ""
                         compound_trace = [
-                            {"stage": "source", "file": source_file, "line": base_line + line_idx, "detail": line_detail},
+                            {
+                                "stage": "source",
+                                "file": source_file,
+                                "line": base_line + line_idx,
+                                "detail": line_detail,
+                            },
                             {"stage": "sink", "file": source_file, "line": base_line + line_idx, "detail": line_detail},
                         ]
                     else:
                         compound_trace = [
                             {
-                                "stage": "source" if pos == 0 else ("sink" if pos == len(matched_lines) - 1 else "transform"),
+                                "stage": "source"
+                                if pos == 0
+                                else ("sink" if pos == len(matched_lines) - 1 else "transform"),
                                 "file": source_file,
                                 "line": base_line + line_idx,
                                 "detail": block_lines[line_idx] if 0 <= line_idx < len(block_lines) else "",

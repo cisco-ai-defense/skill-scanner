@@ -1179,7 +1179,13 @@ def _check_direct_exfiltration(
                         severity="CRITICAL",
                         dataflow_trace=[
                             {"stage": "source", "file": file_path, "line": line_num, "symbol": val, "detail": line},
-                            {"stage": "sink", "file": file_path, "line": line_num, "command": "/dev/tcp", "detail": line},
+                            {
+                                "stage": "sink",
+                                "file": file_path,
+                                "line": line_num,
+                                "command": "/dev/tcp",
+                                "detail": line,
+                            },
                         ],
                     )
                 )

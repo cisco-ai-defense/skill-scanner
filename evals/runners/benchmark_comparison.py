@@ -1054,10 +1054,7 @@ def _precompacted_normalized_loss_evidence(
         malicious_support_sample_ids=malicious_ids,
         malicious_block_loss_sample_ids=malicious_block_loss,
     )
-    if (
-        entry.get("generation_sha256") != expected_generation
-        or entry.get("population_sha256") != expected_population
-    ):
+    if entry.get("generation_sha256") != expected_generation or entry.get("population_sha256") != expected_population:
         return None
 
     relative_reduction = (

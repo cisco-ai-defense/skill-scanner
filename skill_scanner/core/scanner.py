@@ -82,13 +82,15 @@ _ISSUE_EQUIVALENCE_GROUPS: dict[str, str] = {
     "SCRIPT_INJECTION_GENERIC": "shell_exec",
     "SUSP_LNX_ENCODEDSHELL_DECODEEXEC_SEP26": "shell_exec",
     "SUSP_WIN_ENCODEDPOWERSHELL_EXEC_SEP26": "shell_exec",
-    "PIPELINE_TAINT_FLOW": "shell_exec",
-    "COMPOUND_FETCH_EXECUTE": "shell_exec",
-    "COMPOUND_EXTRACT_EXECUTE": "shell_exec",
-    "COMPOUND_FIND_EXEC": "shell_exec",
     "CORRELATED_NETWORK_EXECUTION_FLOW": "shell_exec",
     "CORRELATED_OBFUSCATION_EXECUTION_FLOW": "shell_exec",
     "LLM_COMMAND_INJECTION": "shell_exec",
+    # pipeline_taint (distinct from Python shell invocation rules like COMMAND_INJECTION_SHELL_TRUE)
+    "PIPELINE_TAINT_FLOW": "pipeline_taint",
+    "BEHAVIOR_BASH_TAINT_FLOW": "pipeline_taint",
+    "COMPOUND_FETCH_EXECUTE": "pipeline_taint",
+    "COMPOUND_EXTRACT_EXECUTE": "pipeline_taint",
+    "COMPOUND_FIND_EXEC": "pipeline_taint",
     # secret_leak
     "SECRET_AWS_KEY": "secret_leak",
     "SECRET_STRIPE_KEY": "secret_leak",
@@ -930,9 +932,7 @@ class SkillScanner:
                         exc,
                         exc_info=True,
                     )
-                    analyzers_failed.append(
-                        {"analyzer": analyzer.get_name(), "error": f"{type(exc).__name__}: {exc}"}
-                    )
+                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": f"{type(exc).__name__}: {exc}"})
                     continue
                 all_findings.extend(findings)
                 analyzer_names.append(analyzer.get_name())
@@ -1208,9 +1208,7 @@ class SkillScanner:
                 }
             # Surface real analyzer completeness without turning benign metadata
             # fallback issues (like missing name/description) into hard failures.
-            real_analyzer_failures = [
-                entry for entry in analyzers_failed if entry.get("analyzer") != "skill_loader"
-            ]
+            real_analyzer_failures = [entry for entry in analyzers_failed if entry.get("analyzer") != "skill_loader"]
             policy_meta["analysis_completeness"] = {
                 "complete": not real_analyzer_failures,
                 "failed_analyzers": [entry["analyzer"] for entry in real_analyzer_failures],
@@ -1784,6 +1782,18 @@ class SkillScanner:
             if len(group) == 1:
                 pass2_merged.append(group[0])
                 continue
+            analyzers_in_group = {(f.analyzer or "").lower() for f in group if (f.analyzer or "").strip()}
+            if len(analyzers_in_group) <= 1:
+                pass2_merged.extend(
+                    sorted(
+                        group,
+                        key=lambda f: (
+                            self._severity_rank(f.severity) * -1,
+                            f.rule_id,
+                        ),
+                    )
+                )
+                continue
             equiv_name = str(ekey[1])
             winner = self._merge_finding_group(group, equivalence_group=equiv_name)
             combined_det_ids = set()
@@ -2187,6 +2197,10 @@ class SkillScanner:
 
                     result = self._scan_single_skill(skill, skill_dir, load_telemetry=load_telemetry)
                     report.add_scan_result(result)
+                    if self.analyzers and not result.analyzers_used and result.analyzers_failed:
+                        report.skills_skipped.append(
+                            {"skill": str(skill_dir), "reason": result.analyzers_failed[0]["error"]}
+                        )
 
                     # A manifest skill whose analysis failed does not claim its files,
                     # so the Markdown inside it is still scanned on its own. VirusTotal
@@ -2286,8 +2300,7 @@ class SkillScanner:
         findings = []
         # Pre-tokenize each skill description once in O(N) instead of inside the O(N^2) pair loop.
         token_sets = [
-            set(re.findall(r"\b[a-zA-Z]+\b", str(skill.description).lower())) - _STOP_WORDS
-            for skill in skills
+            set(re.findall(r"\b[a-zA-Z]+\b", str(skill.description).lower())) - _STOP_WORDS for skill in skills
         ]
 
         for i, skill_a in enumerate(skills):

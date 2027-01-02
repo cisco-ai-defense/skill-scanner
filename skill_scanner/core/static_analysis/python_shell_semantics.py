@@ -3901,4 +3901,6 @@ _SUBPROCESS_SPELLINGS = frozenset(f"subprocess.{method}" for method in _SUBPROCE
 
 
 def _name_or_attribute(node: ast.expr) -> str:
-    return f"{node.value.id}.{node.attr}" if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else ""
+    return (
+        f"{node.value.id}.{node.attr}" if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else ""
+    )

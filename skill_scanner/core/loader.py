@@ -159,14 +159,14 @@ def _read_utf16_bom_text(
             if prefix.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
                 return None
             remaining = (
-                handle.read()
-                if max_size_bytes is None
-                else handle.read(max(0, max_size_bytes - len(prefix) + 1))
+                handle.read() if max_size_bytes is None else handle.read(max(0, max_size_bytes - len(prefix) + 1))
             )
             raw = prefix + remaining
     except FileValidationError:
         raise
     except OSError:
+        return None
+    if len(raw) < 6 or len(raw) % 2 != 0:
         return None
     if max_size_bytes is not None and len(raw) > max_size_bytes:
         raise FileValidationError(
@@ -179,7 +179,7 @@ def _read_utf16_bom_text(
         text.encode("utf-8")
     except UnicodeError:
         return None
-    if "\x00" in text:
+    if len(text.strip()) < 2 or "\x00" in text:
         return None
     return text
 
@@ -1232,9 +1232,7 @@ class SkillLoader:
 
         elif suffix in (".sh", ".bash", ".zsh", ".ksh", ".command"):
             # Extract source commands
-            source_patterns = re.findall(
-                r"(?:source|\.)\s+([A-Za-z0-9_\-./]+\.(?:sh|bash|zsh|ksh|command))", content
-            )
+            source_patterns = re.findall(r"(?:source|\.)\s+([A-Za-z0-9_\-./]+\.(?:sh|bash|zsh|ksh|command))", content)
             references.extend(source_patterns)
 
         # Filter out any references with path traversal sequences (deterministic order)

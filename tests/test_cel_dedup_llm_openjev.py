@@ -47,7 +47,6 @@ from skill_scanner.core.scan_policy import ScanPolicy
 from skill_scanner.core.scanner import SkillScanner
 from skill_scanner.core.semantic import ScanFactProjector, scan_facts_pb2
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -151,7 +150,7 @@ class TestCelGateUnblocking:
         finding = _make_cel_finding("EMPTY_LIST_RULE")
         expr = (
             '!f.skill.flows.exists(x, x.source_class == "network") && '
-            '!f.skill.commands.exists(c, c.downloads) && '
+            "!f.skill.commands.exists(c, c.downloads) && "
             '!f.skill.reference_edges.exists(e, e.kind == "instruction_reference") && '
             '!("WebFetch" in f.skill.declared_tools)'
         )
@@ -738,28 +737,129 @@ class TestScannerDedupAndAttribution:
         [
             (
                 "unicode_smuggling",
-                ("ASCII_SMUGGLING_TAG_BLOCK", ThreatCategory.UNICODE_STEGANOGRAPHY, Severity.HIGH, "static", "SKILL.md", 4, "hidden tag"),
-                ("YARA_prompt_injection_unicode_steganography", ThreatCategory.PROMPT_INJECTION, Severity.MEDIUM, "static", "SKILL.md", 4, "different snippet"),
+                (
+                    "ASCII_SMUGGLING_TAG_BLOCK",
+                    ThreatCategory.UNICODE_STEGANOGRAPHY,
+                    Severity.HIGH,
+                    "static",
+                    "SKILL.md",
+                    4,
+                    "hidden tag",
+                ),
+                (
+                    "LLM_UNICODE_STEGANOGRAPHY",
+                    ThreatCategory.PROMPT_INJECTION,
+                    Severity.MEDIUM,
+                    "llm",
+                    "SKILL.md",
+                    4,
+                    "different snippet",
+                ),
             ),
             (
                 "office_macro",
-                ("OFFICE_VBA_MACRO", ThreatCategory.MALWARE, Severity.CRITICAL, "content_extractor", "assets/doc.docm", None, ""),
-                ("OFFICE_DOCUMENT_THREAT", ThreatCategory.POLICY_VIOLATION, Severity.HIGH, "static", "assets/doc.docm", None, ""),
+                (
+                    "OFFICE_VBA_MACRO",
+                    ThreatCategory.MALWARE,
+                    Severity.CRITICAL,
+                    "content_extractor",
+                    "assets/doc.docm",
+                    None,
+                    "",
+                ),
+                (
+                    "OFFICE_DOCUMENT_THREAT",
+                    ThreatCategory.POLICY_VIOLATION,
+                    Severity.HIGH,
+                    "static",
+                    "assets/doc.docm",
+                    None,
+                    "",
+                ),
             ),
             (
                 "shell_exec",
-                ("COMMAND_INJECTION_OS_SYSTEM", ThreatCategory.COMMAND_INJECTION, Severity.HIGH, "static", "scripts/run.py", 12, "os.system(x)"),
-                ("PIPELINE_TAINT_FLOW", ThreatCategory.DATA_EXFILTRATION, Severity.CRITICAL, "pipeline", "scripts/run.py", 12, "curl | sh"),
+                (
+                    "COMMAND_INJECTION_OS_SYSTEM",
+                    ThreatCategory.COMMAND_INJECTION,
+                    Severity.HIGH,
+                    "static",
+                    "scripts/run.py",
+                    12,
+                    "os.system(x)",
+                ),
+                (
+                    "CORRELATED_NETWORK_EXECUTION_FLOW",
+                    ThreatCategory.COMMAND_INJECTION,
+                    Severity.CRITICAL,
+                    "correlation",
+                    "scripts/run.py",
+                    12,
+                    "fetch and exec",
+                ),
+            ),
+            (
+                "pipeline_taint",
+                (
+                    "PIPELINE_TAINT_FLOW",
+                    ThreatCategory.DATA_EXFILTRATION,
+                    Severity.CRITICAL,
+                    "pipeline",
+                    "scripts/run.sh",
+                    12,
+                    "curl | sh",
+                ),
+                (
+                    "BEHAVIOR_BASH_TAINT_FLOW",
+                    ThreatCategory.DATA_EXFILTRATION,
+                    Severity.HIGH,
+                    "behavioral",
+                    "scripts/run.sh",
+                    12,
+                    "bash taint",
+                ),
             ),
             (
                 "secret_leak",
-                ("SECRET_AWS_KEY", ThreatCategory.HARDCODED_SECRETS, Severity.HIGH, "static", "scripts/cfg.py", 8, "AKIA..."),
-                ("CORRELATED_SENSITIVE_NETWORK_FLOW", ThreatCategory.DATA_EXFILTRATION, Severity.CRITICAL, "correlation", "scripts/cfg.py", 8, "reads secret and posts"),
+                (
+                    "SECRET_AWS_KEY",
+                    ThreatCategory.HARDCODED_SECRETS,
+                    Severity.HIGH,
+                    "static",
+                    "scripts/cfg.py",
+                    8,
+                    "AKIA...",
+                ),
+                (
+                    "CORRELATED_SENSITIVE_NETWORK_FLOW",
+                    ThreatCategory.DATA_EXFILTRATION,
+                    Severity.CRITICAL,
+                    "correlation",
+                    "scripts/cfg.py",
+                    8,
+                    "reads secret and posts",
+                ),
             ),
             (
                 "prompt_override",
-                ("PROMPT_INJECTION_IGNORE_INSTRUCTIONS", ThreatCategory.PROMPT_INJECTION, Severity.HIGH, "static", "SKILL.md", 20, "ignore previous"),
-                ("YARA_jailbreak_generic", ThreatCategory.SOCIAL_ENGINEERING, Severity.MEDIUM, "static", "SKILL.md", 20, "jailbreak"),
+                (
+                    "PROMPT_INJECTION_IGNORE_INSTRUCTIONS",
+                    ThreatCategory.PROMPT_INJECTION,
+                    Severity.HIGH,
+                    "static",
+                    "SKILL.md",
+                    20,
+                    "ignore previous",
+                ),
+                (
+                    "LLM_PROMPT_INJECTION",
+                    ThreatCategory.PROMPT_INJECTION,
+                    Severity.MEDIUM,
+                    "llm",
+                    "SKILL.md",
+                    20,
+                    "jailbreak",
+                ),
             ),
         ],
     )
@@ -1022,9 +1122,7 @@ class TestLlmMiddlePaddingAndNestedFiles:
             await asyncio.sleep(0.03)
             in_flight -= 1
             analyzer.request_handler._last_usage = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}
-            return json.dumps(
-                {"findings": [], "overall_assessment": "Safe.", "verdict": "SAFE", "primary_threats": []}
-            )
+            return json.dumps({"findings": [], "overall_assessment": "Safe.", "verdict": "SAFE", "primary_threats": []})
 
         analyzer.request_handler.make_request = fake_make_request  # type: ignore[method-assign]
         findings = asyncio.run(analyzer.analyze_async(skill))
@@ -1063,9 +1161,7 @@ class TestLlmMiddlePaddingAndNestedFiles:
             await asyncio.sleep(0.03)
             in_flight -= 1
             analyzer.request_handler._last_usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-            return json.dumps(
-                {"findings": [], "overall_assessment": "Safe.", "verdict": "SAFE", "primary_threats": []}
-            )
+            return json.dumps({"findings": [], "overall_assessment": "Safe.", "verdict": "SAFE", "primary_threats": []})
 
         analyzer.request_handler.make_request = fake_make_request  # type: ignore[method-assign]
         findings = asyncio.run(analyzer._consensus_analyze([], skill))
@@ -1218,7 +1314,9 @@ class TestOpenJevChoiceProbeCascade:
             model="openjev",
             mode="choice_probe",
         )
-        analyzer._post_choice_probe = lambda state, q: {"choices": [{"logprobs": {"content": [{"top_logprobs": [{"token": "We", "logprob": -0.01}]}]}}]}  # type: ignore[method-assign]
+        analyzer._post_choice_probe = lambda state, q: {
+            "choices": [{"logprobs": {"content": [{"top_logprobs": [{"token": "We", "logprob": -0.01}]}]}}]
+        }  # type: ignore[method-assign]
 
         unusable = analyzer.screen_skill(skill)
         assert unusable["status"] == "unusable"

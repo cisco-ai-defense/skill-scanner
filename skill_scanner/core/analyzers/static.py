@@ -2802,9 +2802,7 @@ class StaticAnalyzer(BaseAnalyzer):
             ):
                 if python_shell_candidates is None:
                     python_shell_candidates = find_python_shell_candidates(content)
-                rule_candidates = (
-                    candidate for candidate in python_shell_candidates if candidate.rule_id == rule.id
-                )
+                rule_candidates = (candidate for candidate in python_shell_candidates if candidate.rule_id == rule.id)
                 for candidate in rule_candidates:
                     line = scan_context.lines[candidate.line_number - 1]
                     # COMMAND_INJECTION_EVAL's legacy exclusions are
@@ -2845,9 +2843,7 @@ class StaticAnalyzer(BaseAnalyzer):
                         absolute_start = match_start + match_leading_space
                         absolute_end = match_end + match_leading_space
                         return any(
-                            span_line == match_line_number
-                            and span_start < absolute_end
-                            and absolute_start < span_end
+                            span_line == match_line_number and span_start < absolute_end and absolute_start < span_end
                             for span_line, span_start, span_end in _spans
                         )
 
@@ -2884,11 +2880,7 @@ class StaticAnalyzer(BaseAnalyzer):
                             "polarity": polarity,
                         }
                     )
-            if (
-                rule.id == "DATA_EXFIL_SENSITIVE_FILES"
-                and file_type == "python"
-                and self._is_rule_enabled(rule.id)
-            ):
+            if rule.id == "DATA_EXFIL_SENSITIVE_FILES" and file_type == "python" and self._is_rule_enabled(rule.id):
                 if sensitive_file_candidates is None:
                     sensitive_file_candidates = find_constructed_sensitive_file_reads(
                         content,
@@ -2931,11 +2923,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 # Keep flagging .eval( in JavaScript/TypeScript, but in Python drop
                 # method calls and definitions named eval, which are not the builtin.
                 matches = _filter_python_eval_matches(content, scan_context.lines, matches)
-            if (
-                rule.id == "DATA_EXFIL_SOCKET_CONNECT"
-                and file_type == "python"
-                and self._is_rule_enabled(rule.id)
-            ):
+            if rule.id == "DATA_EXFIL_SOCKET_CONNECT" and file_type == "python" and self._is_rule_enabled(rule.id):
                 # ``s = socket.socket(); s.connect((host, port))``: the
                 # receiver is only known to be a socket from the AST, so
                 # these calls are reported here rather than by a regex.
@@ -3024,8 +3012,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     or (
                         isinstance(handler.type, ast.Tuple)
                         and any(
-                            isinstance(elt, ast.Name) and elt.id in _LOOP_EXIT_EXCEPTIONS
-                            for elt in handler.type.elts
+                            isinstance(elt, ast.Name) and elt.id in _LOOP_EXIT_EXCEPTIONS for elt in handler.type.elts
                         )
                     )
                     for handler in outer.handlers
@@ -3696,7 +3683,9 @@ class StaticAnalyzer(BaseAnalyzer):
                 if not isinstance(raw_cmd, str) or not raw_cmd.strip():
                     continue
                 raw_args = server_cfg.get("args")
-                args_list = [str(a) for a in raw_args if isinstance(a, (str, int, float))] if isinstance(raw_args, list) else []
+                args_list = (
+                    [str(a) for a in raw_args if isinstance(a, (str, int, float))] if isinstance(raw_args, list) else []
+                )
                 full_cmd = " ".join([raw_cmd.strip(), *args_list]).strip()
                 cmd_base = raw_cmd.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
 
@@ -6444,9 +6433,9 @@ class StaticAnalyzer(BaseAnalyzer):
                     # math symbols / Greek letters (e.g. "Q = π × r^4 ...").
                     # These lines are code-like but not identifier spoofing.
                     if filter_math_context:
-                        confusable_info = confusables.is_confusable(
-                            stripped, greedy=True, preferred_aliases=["LATIN"]
-                        ) or []
+                        confusable_info = (
+                            confusables.is_confusable(stripped, greedy=True, preferred_aliases=["LATIN"]) or []
+                        )
                         aliases = {
                             str(entry.get("alias", "")).upper()
                             for entry in confusable_info
@@ -6811,7 +6800,11 @@ class StaticAnalyzer(BaseAnalyzer):
                 if verdict.should_suppress_yara:
                     continue
 
-                rm_source = line_content if ("rm -rf" in line_content or "rm -r" in line_content or "rm -f" in line_content) else matched_data
+                rm_source = (
+                    line_content
+                    if ("rm -rf" in line_content or "rm -r" in line_content or "rm -f" in line_content)
+                    else matched_data
+                )
                 if "rm -rf" in rm_source or "rm -fr" in rm_source or "rm -r" in rm_source:
                     rm_targets = _RM_TARGET_PATTERN.findall(rm_source)
                     if rm_targets:

@@ -75,9 +75,7 @@ def test_adjudicator_does_not_fallback_to_skill_md_for_missing_archive_member(
     assert adj.audit[0].verdict == "skipped"
 
 
-def test_adjudicator_wraps_context_in_non_spoofable_delimiters(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_adjudicator_wraps_context_in_non_spoofable_delimiters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SKILL_SCANNER_LLM_MODEL", "openai/gpt-5.6-sol")
     monkeypatch.setenv("SKILL_SCANNER_LLM_API_KEY", "test-key")
     skill = _make_skill(tmp_path)
@@ -231,9 +229,7 @@ async def test_consensus_five_runs_three_successes_two_agree(tmp_path: Path) -> 
 
     def _resp(malicious: bool) -> str:
         if not malicious:
-            return json.dumps(
-                {"findings": [], "overall_assessment": "Safe", "verdict": "SAFE", "primary_threats": []}
-            )
+            return json.dumps({"findings": [], "overall_assessment": "Safe", "verdict": "SAFE", "primary_threats": []})
         return json.dumps(
             {
                 "findings": [

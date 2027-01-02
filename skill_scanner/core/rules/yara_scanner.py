@@ -145,9 +145,7 @@ class YaraScanner:
             rules, seen_identifiers, populated_namespaces_frozen = cached
             populated_namespaces = set(populated_namespaces_frozen)
             authoritative_identifiers = {
-                identifier
-                for identifier, ns in seen_identifiers.items()
-                if ns in authoritative_namespaces
+                identifier for identifier, ns in seen_identifiers.items() if ns in authoritative_namespaces
             }
         else:
             # Compile all rules using the yara-x Compiler with namespaces

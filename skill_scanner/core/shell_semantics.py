@@ -67,7 +67,10 @@ def _next_shell_operand(arguments: Sequence[str], start: int) -> str:
                 index += 1
                 continue
             if token in _INTERPRETER_VALUE_OPTIONS or (
-                token.startswith(("-", "+")) and not token.startswith("--") and len(token) > 1 and token[-1] in {"o", "O"}
+                token.startswith(("-", "+"))
+                and not token.startswith("--")
+                and len(token) > 1
+                and token[-1] in {"o", "O"}
             ):
                 index += 2
                 continue
@@ -137,9 +140,7 @@ def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -
                         if f"-{flag_char}" in inline:
                             attached = argument[2 + offset :]
                             program = (
-                                attached
-                                if attached
-                                else (arguments[index + 1] if index + 1 < len(arguments) else "")
+                                attached if attached else (arguments[index + 1] if index + 1 < len(arguments) else "")
                             )
                             return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
             if argument in _INTERPRETER_VALUE_OPTIONS:

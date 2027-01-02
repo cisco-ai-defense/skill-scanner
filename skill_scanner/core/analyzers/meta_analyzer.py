@@ -2669,7 +2669,9 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 or any(type(index) is not int or index not in expected_indices for index in affected)
             ):
                 raise ValueError("Ollama Meta recommendation contains invalid finding indices")
-            self._validate_meta_evidence_ids(recommendation.get("evidence_ids"), allowed_evidence_ids=allowed_evidence_ids)
+            self._validate_meta_evidence_ids(
+                recommendation.get("evidence_ids"), allowed_evidence_ids=allowed_evidence_ids
+            )
         for missed in value["missed_threats"]:
             if not isinstance(missed, dict):
                 raise ValueError("Ollama Meta missed threat must be an object")
@@ -2821,10 +2823,10 @@ def apply_meta_analysis_to_results(
     for i, finding in enumerate(original_findings):
         # Never allow meta-analysis to silently suppress a clear deterministic
         # HIGH/CRITICAL finding (e.g., curl | bash PIPELINE_TAINT_FLOW).
-        is_clear_high_critical = (
-            finding.severity in {Severity.HIGH, Severity.CRITICAL}
-            and not MetaAnalyzer._finding_is_ambiguous(finding)
-        )
+        is_clear_high_critical = finding.severity in {
+            Severity.HIGH,
+            Severity.CRITICAL,
+        } and not MetaAnalyzer._finding_is_ambiguous(finding)
         if i in fp_data and not is_clear_high_critical:
             finding.metadata["meta_false_positive"] = True
             finding.metadata["meta_reason"] = fp_data[i]["reason"]

@@ -143,12 +143,7 @@ def find_constructed_sensitive_file_reads(
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_PATH_SOURCE_BYTES:
         return ()
-    if (
-        "open" not in source
-        and "builtins" not in source
-        and "getattr" not in source
-        and "Path" not in source
-    ):
+    if "open" not in source and "builtins" not in source and "getattr" not in source and "Path" not in source:
         return ()
     try:
         if len(source.encode("utf-8")) > MAX_PYTHON_PATH_SOURCE_BYTES:

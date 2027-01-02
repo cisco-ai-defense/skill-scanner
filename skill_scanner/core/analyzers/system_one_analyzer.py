@@ -213,9 +213,7 @@ class SystemOneAnalyzer(BaseAnalyzer):
             float(probe_intercept) if probe_intercept is not None else DEFAULT_CHOICE_PROBE_INTERCEPT
         )
         threshold = (
-            float(escalation_threshold)
-            if escalation_threshold is not None
-            else DEFAULT_CHOICE_ESCALATION_THRESHOLD
+            float(escalation_threshold) if escalation_threshold is not None else DEFAULT_CHOICE_ESCALATION_THRESHOLD
         )
         if not 0.0 <= threshold <= 1.0:
             raise ValueError(f"escalation_threshold must be in [0.0, 1.0], got {threshold!r}")
@@ -243,7 +241,11 @@ class SystemOneAnalyzer(BaseAnalyzer):
             raise ValueError("calibration report is missing 'logistic' parameters")
         coef = logistic.get("coef")
         intercept = logistic.get("intercept")
-        if not isinstance(coef, list) or len(coef) != len(CHOICE_PROBE_ORDER) or not isinstance(intercept, (int, float)):
+        if (
+            not isinstance(coef, list)
+            or len(coef) != len(CHOICE_PROBE_ORDER)
+            or not isinstance(intercept, (int, float))
+        ):
             raise ValueError("calibration logistic parameters do not match the 8 OpenJev probes")
         weights = {name: float(weight) for name, weight in zip(CHOICE_PROBE_ORDER, coef, strict=True)}
 
@@ -487,7 +489,10 @@ class SystemOneAnalyzer(BaseAnalyzer):
             {
                 "model": self.model,
                 "messages": [
-                    {"role": "system", "content": CHOICE_INSTRUCTIONS + " Answer with exactly one word: true or false."},
+                    {
+                        "role": "system",
+                        "content": CHOICE_INSTRUCTIONS + " Answer with exactly one word: true or false.",
+                    },
                     # Skill first, question last so all eight probes share one KV prefix.
                     {"role": "user", "content": f"--- SKILL ---\n{state}\n--- END ---\n\n{question}\n\nAnswer:"},
                 ],

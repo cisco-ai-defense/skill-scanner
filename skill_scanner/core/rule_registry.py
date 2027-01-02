@@ -206,11 +206,8 @@ _BUILT_IN_PACK_BY_PATH: dict[Path, RulePack] = {}
 _BUILT_IN_PACK_SNAPSHOT_LOCK = threading.Lock()
 
 
-_BaseSafeYAMLLoader: type[Any] = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-
-
-class _DuplicateKeySafeLoader(_BaseSafeYAMLLoader):
-    """Safe YAML loader that rejects duplicate mapping keys."""
+class _DuplicateKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate mapping keys without libyaml quirks."""
 
 
 class _BuiltInPackLoader(FastSafeLoader):
@@ -221,9 +218,7 @@ class _BuiltInPackLoader(FastSafeLoader):
     """
 
 
-def _construct_unique_mapping(
-    loader: Any, node: yaml.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
+def _construct_unique_mapping(loader: Any, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
     loader.flatten_mapping(node)
     result: dict[Any, Any] = {}
     for key_node, value_node in node.value:

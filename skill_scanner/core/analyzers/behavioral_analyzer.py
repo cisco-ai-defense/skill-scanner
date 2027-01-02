@@ -498,7 +498,11 @@ class BehavioralAnalyzer(BaseAnalyzer):
             for flow in context.dangerous_flows
             if flow.get("source_type") == "env_var" and flow.get("sink_type") == "network"
         ]
-        if context.has_exfiltration_chain and context.has_env_var_access and (env_exfil_flows or not context.dangerous_flows):
+        if (
+            context.has_exfiltration_chain
+            and context.has_env_var_access
+            and (env_exfil_flows or not context.dangerous_flows)
+        ):
             trace_hops = [
                 {
                     "stage": "source",
@@ -909,10 +913,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
 
             # Build structured dataflow trace without raw command text so URL
             # credentials/queries/fragments never leak into serialized findings.
-            redacted_trace = [
-                {k: v for k, v in hop.items() if k != "detail"}
-                for hop in flow.dataflow_trace
-            ] or [
+            redacted_trace = [{k: v for k, v in hop.items() if k != "detail"} for hop in flow.dataflow_trace] or [
                 {
                     "stage": "source",
                     "file": file_path,

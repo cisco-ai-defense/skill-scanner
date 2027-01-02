@@ -143,12 +143,8 @@ def compact_with_normalized_loss(
             candidate_raw,
             promoted_rule_ids=promoted_rule_ids,
         )
-    baseline_compact = (
-        dict(baseline_raw) if _is_compact_v3(baseline_raw) else compact_release_report(baseline_raw)
-    )
-    candidate_compact = (
-        dict(candidate_raw) if _is_compact_v3(candidate_raw) else compact_release_report(candidate_raw)
-    )
+    baseline_compact = dict(baseline_raw) if _is_compact_v3(baseline_raw) else compact_release_report(baseline_raw)
+    candidate_compact = dict(candidate_raw) if _is_compact_v3(candidate_raw) else compact_release_report(candidate_raw)
     if counterfactuals:
         candidate_compact[NORMALIZED_LOSS_COUNTERFACTUALS_FIELD] = counterfactuals
     return baseline_compact, candidate_compact
@@ -191,12 +187,9 @@ def assemble_release_evidence(
     mode, enforced_rule_ids = active_release_mode()
     raw_baseline = _read_raw_report(Path(baseline_path), label="producer.baseline")
     raw_candidates = [
-        _read_raw_report(Path(path), label=f"producer.candidate[{index}]")
-        for index, path in enumerate(candidate_paths)
+        _read_raw_report(Path(path), label=f"producer.candidate[{index}]") for index, path in enumerate(candidate_paths)
     ]
-    baseline_compact = (
-        raw_baseline if _is_compact_v3(raw_baseline) else compact_release_report(raw_baseline)
-    )
+    baseline_compact = raw_baseline if _is_compact_v3(raw_baseline) else compact_release_report(raw_baseline)
     compacted_candidates: list[Mapping[str, Any]] = []
     for raw_candidate in raw_candidates:
         if _is_compact_v3(raw_candidate):

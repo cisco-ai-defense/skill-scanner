@@ -1271,7 +1271,9 @@ class _JavascriptDataflowExtractor:
             else:
                 joined = "/".join(seg for seg in segments if seg)
         strings = tuple(dict.fromkeys(([joined] if joined else []) + list(merged.strings)))[:MAX_VALUE_STRINGS]
-        return _Value(origins=merged.origins, identities=merged.identities, strings=strings, properties=merged.properties)
+        return _Value(
+            origins=merged.origins, identities=merged.identities, strings=strings, properties=merged.properties
+        )
 
     def _record_network(self, method_identity: str, line: int, args: list[_Value]) -> _Value:
         api_class, method = self._network_api_method(method_identity, args)

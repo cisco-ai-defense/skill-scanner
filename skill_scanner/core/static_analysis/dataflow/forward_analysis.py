@@ -766,7 +766,10 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
         )
         if call_lower.startswith(external_prefixes):
             return True
-        return any(call_lower.endswith(suffix) for suffix in (".write", ".write_text", ".write_bytes", ".urlopen", ".sendall", ".sendto"))
+        return any(
+            call_lower.endswith(suffix)
+            for suffix in (".write", ".write_text", ".write_bytes", ".urlopen", ".sendall", ".sendto")
+        )
 
     def _check_source_expr(self, expr: ast.AST) -> tuple[str, str] | None:
         """Check if an arbitrary expression is a sensitive source (call, subscript, or os.environ)."""
@@ -775,6 +778,13 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
             if direct is not None:
                 return direct
             if isinstance(expr.func, ast.Attribute):
+                # Do not treat targeted attribute method calls on os.environ
+                # (e.g. os.environ.get("XDG_DATA_HOME")) as bulk os.environ harvesting.
+                if (
+                    isinstance(expr.func.value, ast.Attribute)
+                    and self._get_attribute_name(expr.func.value) == "os.environ"
+                ):
+                    return None
                 return self._check_source_expr(expr.func.value)
             return None
         if isinstance(expr, ast.Attribute) and self._get_attribute_name(expr) == "os.environ":
