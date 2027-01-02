@@ -1273,10 +1273,16 @@ rules:
     analyzer: osv
     category: supply_chain_attack
     taxonomy: AITech-9.3
-    severity: HIGH
+    # Maximum severity, for a package that OSV reports as malware. A package
+    # with an ordinary or unrated vulnerability is HIGH.
+    severity: CRITICAL
+    allowed_severity_demotions:
+      - HIGH
+      - MEDIUM
+      - LOW
     knobs:
       enabled: true
-    description: "Dependency is affected by a known vulnerability reported by OSV"
+    description: "Dependency is affected by a known vulnerability, or is malware, as reported by OSV"
 
   # ===========================================================================
   # PYTHON RULES – Pipeline Analyzer
@@ -1559,6 +1565,33 @@ rules:
     knobs:
       enabled: true
     description: "Symlink inside the skill was not followed, so its content was not analyzed"
+
+  UNUSUAL_SOURCE_ENCODING:
+    source: python
+    analyzer: skill_loader
+    category: obfuscation
+    taxonomy: AISubtech-9.2.1
+    # HIGH when Python runs other code than the file shows, or when that code could
+    # not be analyzed; MEDIUM when the declared encoding changes nothing or is not usable.
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Python file declares a source encoding that can make it run other code than it shows"
+
+  NOTEBOOK_NOT_ANALYZED:
+    source: python
+    analyzer: skill_loader
+    category: policy_violation
+    taxonomy: AISubtech-9.2.1
+    # HIGH when cells may exist but could not be read; LOW when the file is not valid JSON.
+    severity: HIGH
+    allowed_severity_demotions:
+      - LOW
+    knobs:
+      enabled: true
+    description: "Jupyter notebook could not be read, so no code cells were analyzed"
 
   SKILL_LOAD_FAILED:
     source: python

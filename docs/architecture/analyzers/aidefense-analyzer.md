@@ -139,7 +139,7 @@ result = scanner.scan_skill("/path/to/skill")
 | Content Type | Source | Analysis Focus |
 |--------------|--------|----------------|
 | Instructions | SKILL.md body | Prompt injection, jailbreak attempts |
-| Manifest | Name, description | Social engineering, misleading descriptions |
+| Manifest | Name, description, and the full frontmatter of SKILL.md | Social engineering, misleading descriptions, instructions in other fields |
 | Markdown | *.md files | Hidden instructions, injection patterns |
 | Code | Python, shell scripts | Command injection, data exfiltration (Code Detection rule excluded) |
 

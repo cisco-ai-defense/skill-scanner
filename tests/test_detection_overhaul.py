@@ -581,7 +581,10 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
         skill = _build_skill(tmp_path, {"scripts/escape.py": payload})
         sf = next(f for f in skill.files if f.relative_path == "scripts/escape.py")
         assert sf.file_type == "python"
-        assert 'eval("1+1")' in (sf.content or "")
+        # The file keeps the text that a reader sees. What Python runs is a second file.
+        assert sf.content == payload.decode("ascii")
+        decoded = next(f for f in skill.files if f.derived_from == "scripts/escape.py")
+        assert 'eval("1+1")' in (decoded.content or "")
         findings = StaticAnalyzer(use_yara=False).analyze(skill)
         assert any(f.rule_id == "COMMAND_INJECTION_EVAL" for f in findings)
 

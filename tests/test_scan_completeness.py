@@ -157,6 +157,25 @@ def test_pre_commit_hook_blocks_an_incomplete_scan(tmp_path: Path, monkeypatch, 
     assert "No issues found" not in captured.out
 
 
+def test_batch_scan_does_not_pretend_that_meta_analysis_ran(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("fastapi")
+    from skill_scanner.api import router
+
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "SKILL.md").write_text(_SKILL)
+    monkeypatch.setattr(router, "_ALLOWED_ROOTS", [tmp_path.resolve()])
+    monkeypatch.setattr(router, "META_AVAILABLE", False)
+    monkeypatch.setattr(router, "MetaAnalyzer", None)
+    monkeypatch.setattr(router, "apply_meta_analysis_to_results", None)
+
+    request = router.BatchScanRequest(skills_directory=str(tmp_path), enable_meta=True)
+    router._run_batch_scan("meta-unavailable", request)
+
+    outcome = router.scan_results_cache.get("meta-unavailable")
+    assert outcome["status"] == "error"
+    assert "litellm" in outcome["error"]
+
+
 def test_api_response_reports_the_failed_analyzer(tmp_path, monkeypatch):
     testclient = pytest.importorskip("fastapi.testclient")
     from skill_scanner.api import router

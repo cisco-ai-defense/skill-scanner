@@ -121,7 +121,7 @@ def test_openai_provider_defaults_shared_by_llm_and_meta() -> None:
     assert "gpt-5.6-sol" in meta.model
 
 
-def test_trusted_enrichment_context_placed_outside_untrusted_delimiters() -> None:
+def test_enrichment_context_stays_inside_the_untrusted_delimiters() -> None:
     builder = PromptBuilder()
     prompt, detected = builder.build_threat_analysis_prompt(
         "demo",
@@ -133,9 +133,9 @@ def test_trusted_enrichment_context_placed_outside_untrusted_delimiters() -> Non
         enrichment_context='{"signals": []}',
     )
     assert detected is False
-    # The trusted pre-scan JSON must precede the actual untrusted content delimiter block.
-    assert prompt.index("TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:") < prompt.rindex("<!---UNTRUSTED_INPUT_START_")
-    assert prompt.index("TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:") < prompt.rindex("<!---UNTRUSTED_INPUT_END_")
+    # The context names files and quotes values that the package author chose.
+    context = prompt.index('{"signals": []}')
+    assert prompt.rindex("<!---UNTRUSTED_INPUT_START_") < context < prompt.rindex("<!---UNTRUSTED_INPUT_END_")
 
 
 def test_primary_contract_drops_only_malformed_sibling_finding() -> None:

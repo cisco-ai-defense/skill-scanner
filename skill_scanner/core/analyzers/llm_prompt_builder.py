@@ -30,7 +30,6 @@ from ...core.models import Skill
 
 logger = logging.getLogger(__name__)
 
-_EXCLUDED_EVAL_FILES = frozenset({"_expected.json", "_meta.json"})
 _HIGH_RISK_CONFIG_FILENAMES = frozenset({"package.json", ".mcp.json", "mcp.json", "hooks.json"})
 _HIGH_RISK_SCRIPT_SUFFIXES = frozenset({".ps1"})
 _MAX_NESTED_REFERENCE_DEPTH = 3
@@ -48,20 +47,36 @@ def _normalize_rel_path(path: str) -> str:
     return cleaned.lstrip("/")
 
 
-def _is_excluded_eval_file(path: str) -> bool:
-    return Path(path).name.lower() in _EXCLUDED_EVAL_FILES
-
-
 def _is_high_risk_package_file(rel_path: str) -> bool:
     lower = _normalize_rel_path(rel_path).lower()
     name = Path(lower).name
-    if name in _EXCLUDED_EVAL_FILES:
-        return False
     if name in _HIGH_RISK_CONFIG_FILENAMES:
         return True
     if lower == "hooks/hooks.json" or lower.endswith("/hooks/hooks.json"):
         return True
     return Path(lower).suffix in _HIGH_RISK_SCRIPT_SUFFIXES
+
+
+def _name_some(names: list[str], limit: int) -> str:
+    """Join *names*, saying how many of them are not listed."""
+    shown = ", ".join(names[:limit])
+    return f"{shown} and {len(names) - limit} more" if len(names) > limit else shown
+
+
+def _unreferenced_markdown_notice(files: list[tuple[str, int]], why: str, threshold_name: str) -> dict:
+    """Describe Markdown files that no instruction mentions and that did not fit, as one notice.
+
+    A package can hold hundreds of them, so they share a notice.
+    """
+    names = [path for path, _ in files]
+    single = len(files) == 1
+    return {
+        "path": names[0] if single else None,
+        "label": names[0] if single else f"{len(files)} unreferenced Markdown files",
+        "size": sum(size for _, size in files),
+        "reason": f"SKILL.md does not reference {_name_some(names, 10)}, and the content is {why}",
+        "threshold_name": threshold_name,
+    }
 
 
 _IMPORT_LINE = re.compile(
@@ -190,6 +205,15 @@ Referenced Files:
 {referenced_files}
 """
 
+        # The scanner builds this context, but it holds file names, tool names and
+        # other strings that the package author chose. It stays inside the delimiters,
+        # so none of them can reach the model as an instruction.
+        if enrichment_context:
+            analysis_content += f"""
+TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
+{enrichment_context}
+"""
+
         # Derive the delimiter tags from the wrapped untrusted content. A random tag
         # made every scan of the same skill send a different prompt, so the model's
         # findings, severities and titles moved between identical scans. Content cannot
@@ -214,15 +238,6 @@ Referenced Files:
             "<!---UNTRUSTED_INPUT_END--->", end_tag
         )
 
-        # Keep trusted pre-scan context OUTSIDE the untrusted delimiters so
-        # package content cannot blur or spoof the scanner's structured context.
-        trusted_context_block = ""
-        if enrichment_context:
-            trusted_context_block = f"""
-
-TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
-{enrichment_context}"""
-
         # Place optional decomposed focus AFTER {end_tag} so the static prefix
         # and untrusted skill content remain byte-identical across passes for
         # maximum prompt-cache reuse.
@@ -231,7 +246,7 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
         # Construct full prompt
         prompt = f"""{protected_rules}
 
-{self.threat_analysis_prompt}{trusted_context_block}
+{self.threat_analysis_prompt}
 
 {start_tag}
 {analysis_content}
@@ -300,15 +315,13 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 if not isinstance(rel_path, str):
                     continue
                 rel_norm = _normalize_rel_path(rel_path)
-                if _is_excluded_eval_file(rel_norm) or rel_norm in seen_paths or rel_norm in referenced_norm:
+                if rel_norm in seen_paths or rel_norm in referenced_norm:
                     continue
                 if _is_high_risk_package_file(rel_norm):
                     candidate_files.append(sf)
                     seen_paths.add(rel_norm)
 
         for skill_file in candidate_files:
-            if _is_excluded_eval_file(str(skill_file.relative_path)):
-                continue
             content = skill_file.read_content()
             if not content:
                 continue
@@ -640,7 +653,7 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
             ):
                 continue
             norm_target = _normalize_rel_path(target)
-            if not norm_target or _is_excluded_eval_file(norm_target):
+            if not norm_target:
                 continue
             if norm_target.lower() == "skill.md":
                 continue
@@ -652,8 +665,6 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 probe_rels.append((parent_rel / norm_target).as_posix())
             probe_rels.append(norm_target)
             for rel_candidate in probe_rels:
-                if _is_excluded_eval_file(rel_candidate):
-                    continue
                 disk_path = skill_directory / rel_candidate
                 if (
                     disk_path.exists()
@@ -666,7 +677,7 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                         resolved_rel = rel_candidate
                     break
 
-            if resolved_rel and not _is_excluded_eval_file(resolved_rel) and resolved_rel not in seen:
+            if resolved_rel and resolved_rel not in seen:
                 seen.add(resolved_rel)
                 candidates.append(resolved_rel)
         return candidates
@@ -689,15 +700,10 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
         skipped and reported so the caller can emit actionable findings.
 
         SECURITY: Only reads files within the skill directory to prevent
-        path traversal attacks (e.g., ../../../.env exfiltration), follows
-        nested Markdown references up to depth 3 without cycles, and strictly
-        excludes ``_expected.json`` and ``_meta.json``.
+        path traversal attacks (e.g., ../../../.env exfiltration), and follows
+        nested Markdown references up to depth 3 without cycles.
         """
-        direct_refs = [
-            ref
-            for ref in (getattr(skill, "referenced_files", None) or [])
-            if isinstance(ref, str) and not _is_excluded_eval_file(ref)
-        ]
+        direct_refs = [ref for ref in (getattr(skill, "referenced_files", None) or []) if isinstance(ref, str)]
 
         lines: list[str] = []
         skipped: list[dict] = []
@@ -712,8 +718,6 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
         queue: deque[tuple[str, int]] = deque((ref, 0) for ref in direct_refs)
         while queue:
             ref_file_path, depth = queue.popleft()
-            if _is_excluded_eval_file(ref_file_path):
-                continue
 
             # Skip paths that look like path traversal attempts
             if ".." in ref_file_path or ref_file_path.startswith("/"):
@@ -825,8 +829,10 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 lines.append(f"**Referenced File: {ref_file_path}** (error reading: {e})")
                 lines.append("")
 
-        # Include unreferenced Markdown files in the package when budget permits
-        # (strictly excluding SKILL.md and eval ground-truth files).
+        # Include unreferenced Markdown files in the package when budget permits,
+        # and name the ones that do not fit in one notice per limit.
+        too_large: list[tuple[str, int]] = []
+        over_budget: list[tuple[str, int]] = []
         raw_files = getattr(skill, "files", None)
         skill_md_path = getattr(skill, "skill_md_path", None)
         script_paths = {
@@ -842,7 +848,6 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 if (
                     not rel_norm
                     or rel_norm.lower() == "skill.md"
-                    or _is_excluded_eval_file(rel_norm)
                     or rel_norm in visited_refs
                     or rel_norm in script_paths
                 ):
@@ -866,8 +871,13 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 if not content:
                     continue
                 file_size = len(content)
-                if file_size > max_file_chars or total_chars + file_size > remaining_budget:
+                if file_size > max_file_chars:
                     visited_refs.add(rel_norm)
+                    too_large.append((rel_path, file_size))
+                    continue
+                if total_chars + file_size > remaining_budget:
+                    visited_refs.add(rel_norm)
+                    over_budget.append((rel_path, file_size))
                     continue
                 visited_refs.add(rel_norm)
                 evidence_id = source_evidence_id(rel_path)
@@ -892,7 +902,6 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 if (
                     not rel_norm
                     or rel_norm.lower() == "skill.md"
-                    or _is_excluded_eval_file(rel_norm)
                     or rel_norm in visited_refs
                     or rel_norm in script_paths
                     or _is_high_risk_package_file(rel_norm)
@@ -908,8 +917,27 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                     continue
                 unshown_paths.append(rel_norm)
 
+            left_out = [path for path, _ in (*too_large, *over_budget)]
+            if left_out:
+                lines.append(f"Markdown files left out because of the prompt budget: {_name_some(left_out, 50)}")
             if unshown_paths:
-                lines.append(f"Additional unshown text files in package (paths only): {', '.join(unshown_paths[:50])}")
+                lines.append(f"Additional unshown text files in package (paths only): {_name_some(unshown_paths, 50)}")
+            if too_large:
+                skipped.append(
+                    _unreferenced_markdown_notice(
+                        too_large,
+                        f"larger than the per-file limit ({max_file_chars:,} chars)",
+                        "llm_analysis.max_referenced_file_chars",
+                    )
+                )
+            if over_budget:
+                skipped.append(
+                    _unreferenced_markdown_notice(
+                        over_budget,
+                        f"more than the prompt budget had left ({max(0, remaining_budget - total_chars):,} chars)",
+                        "llm_analysis.max_total_prompt_chars",
+                    )
+                )
 
         if not lines:
             return "No referenced files.", skipped

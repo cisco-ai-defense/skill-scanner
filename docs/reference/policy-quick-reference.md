@@ -318,8 +318,8 @@ Controls LLM context budgets for the LLM and meta analyzers, and caps on the jud
 | Field | Type | Default | Affects |
 |-------|------|---------|---------|
 | dedupe_exact_findings | bool | true | Removes exact duplicates from overlapping analyzers |
-| dedupe_same_issue_per_location | bool | true | Collapses same issue at same file/line/snippet/category across analyzers |
-| same_issue_preferred_analyzers | list[str] | `["meta_analyzer", "llm_analyzer", ...]` | Chooses which analyzer's details survive same-issue collapse |
+| dedupe_same_issue_per_location | bool | true | Merges findings at the same file/line/snippet/category across analyzers; `metadata.merged_findings` lists each one |
+| same_issue_preferred_analyzers | list[str] | `["meta_analyzer", "llm_analyzer", ...]` | Chooses which analyzer's details survive a merge; an LLM or meta finding never replaces one from another analyzer |
 | same_issue_collapse_within_analyzer | bool | true | If true, also collapses same-issue findings from one analyzer |
 | annotate_same_path_rule_cooccurrence | bool | true | Adds `same_path_other_rule_ids` metadata for findings on the same path |
 | attach_policy_fingerprint | bool | true | Adds policy name/version/fingerprint metadata to each finding |

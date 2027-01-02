@@ -47,6 +47,7 @@ import math
 import re
 import time
 import tomllib
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -56,10 +57,10 @@ import yaml
 from ..models import Finding, Severity, ThreatCategory
 from .base import BaseAnalyzer
 from .dependencies import NPM_ECOSYSTEM, ResolvedDependency
-from .npm_manifest import entries_from_package_json, exact_version, is_npm_manifest
+from .npm_manifest import LineIndex, entries_from_package_json, exact_version, is_npm_manifest
 
 if TYPE_CHECKING:
-    from ..models import Skill
+    from ..models import Skill, SkillFile
     from ..scan_policy import ScanPolicy
 
 logger = logging.getLogger(__name__)
@@ -67,11 +68,6 @@ logger = logging.getLogger(__name__)
 # name[extras]==version  (exact pins only; markers/comments stripped beforehand)
 _PINNED_RE = re.compile(
     r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*===?\s*(?P<version>[A-Za-z0-9][A-Za-z0-9.\-+!]*)\s*$"
-)
-_PEP723_SCRIPT_BLOCK_RE = re.compile(
-    r"(?m)^# /// (?P<type>[a-zA-Z0-9-]+)[ \t]*\r?$\n"
-    r"(?P<content>(?:^#(?:[ \t].*)?\r?$\n)*)"
-    r"^# ///[ \t]*\r?$"
 )
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
@@ -182,34 +178,42 @@ def _cvss_score_from_advisory(vuln: dict[str, Any]) -> float | None:
     return max(scores) if scores else None
 
 
+def _is_malicious_package_report(vuln: dict[str, Any]) -> bool:
+    """Return True for an advisory that reports the package itself as malware."""
+    vuln_id = vuln.get("id")
+    return isinstance(vuln_id, str) and vuln_id.upper().startswith("MAL-")
+
+
 def _severity_from_vulns(vulns: list[dict[str, Any]]) -> tuple[Severity, float | None]:
     """Derive the aggregate severity and highest CVSS score across OSV advisories.
 
-    Defaults to ``Severity.HIGH`` when advisories carry neither CVSS scores nor
-    textual severity metadata (preserving existing fail-safe defaults).
+    An advisory that carries neither a CVSS score nor a textual severity counts as
+    HIGH, so a low-scored advisory next to it cannot lower the result. OSV's batch
+    answer holds only the IDs, so this is the usual case. A report of a malicious
+    package (``MAL-...``) is always CRITICAL: the package itself is the attack.
     """
     max_score: float | None = None
     best_severity: Severity | None = None
 
+    def raise_to(severity: Severity) -> None:
+        nonlocal best_severity
+        if best_severity is None or _SEVERITY_RANK[severity] > _SEVERITY_RANK[best_severity]:
+            best_severity = severity
+
     for vuln in vulns:
+        if _is_malicious_package_report(vuln):
+            raise_to(Severity.CRITICAL)
         score = _cvss_score_from_advisory(vuln)
         if score is not None:
             if max_score is None or score > max_score:
                 max_score = score
-            sev = _severity_from_cvss(score)
-            if best_severity is None or _SEVERITY_RANK[sev] > _SEVERITY_RANK[best_severity]:
-                best_severity = sev
+            raise_to(_severity_from_cvss(score))
             continue
 
         db_spec = vuln.get("database_specific")
-        if isinstance(db_spec, dict):
-            raw_sev = db_spec.get("severity")
-            if isinstance(raw_sev, str):
-                mapped = _TEXT_SEVERITY_MAP.get(raw_sev.strip().upper())
-                if mapped is not None and (
-                    best_severity is None or _SEVERITY_RANK[mapped] > _SEVERITY_RANK[best_severity]
-                ):
-                    best_severity = mapped
+        raw_sev = db_spec.get("severity") if isinstance(db_spec, dict) else None
+        mapped = _TEXT_SEVERITY_MAP.get(raw_sev.strip().upper()) if isinstance(raw_sev, str) else None
+        raise_to(mapped if mapped is not None else Severity.HIGH)
 
     return (best_severity if best_severity is not None else Severity.HIGH), max_score
 
@@ -309,39 +313,97 @@ def _is_vendored_node_modules(rel_path: str) -> bool:
     return "node_modules" in Path(rel_path).parts
 
 
+def _pep723_script_blocks(content: str) -> Iterator[str]:
+    """Yield the TOML text of every ``# /// script`` block.
+
+    A block runs from that line to the last ``# ///`` line of the same run of comments,
+    as PEP 723 defines it.
+    """
+    block: list[str] | None = None
+    end = 0
+    for line in [*content.splitlines(), ""]:
+        text = line.rstrip()
+        if block is None:
+            if text == "# /// script":
+                block, end = [], 0
+            continue
+        if line.startswith("#") and (len(line) == 1 or line[1] in " \t"):
+            if text == "# ///":
+                end = len(block)
+            block.append(line[2:])
+            continue
+        if end:
+            yield "\n".join(block[:end])
+        block = None
+
+
 def _entries_from_pep723_script(path: str, content: str) -> list[tuple[str, int | None, str]]:
     """Extract PEP 723 inline ``# /// script`` metadata dependencies from a Python file."""
     entries: list[tuple[str, int | None, str]] = []
-    for match in _PEP723_SCRIPT_BLOCK_RE.finditer(content):
-        if match.group("type") != "script":
-            continue
-        raw_block = match.group("content")
-        toml_lines = []
-        for line in raw_block.splitlines():
-            if line.startswith("# "):
-                toml_lines.append(line[2:])
-            elif line.startswith("#"):
-                toml_lines.append(line[1:])
-        data = _safe_toml("\n".join(toml_lines))
-        if not isinstance(data, dict):
-            continue
-        deps = data.get("dependencies")
+    lines = LineIndex(content)
+    for block in _pep723_script_blocks(content):
+        deps = _load_toml(block).get("dependencies")
         if isinstance(deps, list):
-            for dep in deps:
-                if isinstance(dep, str):
-                    entries.append((path, _first_line_containing(content, dep), dep))
+            entries.extend((path, lines.find(dep), dep) for dep in deps if isinstance(dep, str))
     return entries
 
 
-def _deps_from_uv_or_poetry_lock(path: str, content: str, ecosystem: str) -> list[ResolvedDependency]:
-    """Parse ``uv.lock`` and ``poetry.lock`` TOML ``[[package]]`` entries."""
-    data = _safe_toml(content)
+class _UnreadableManifest(ValueError):
+    """A dependency file that could not be parsed, so its dependencies are unknown."""
+
+
+class _PlainYamlLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):  # type: ignore[misc]
+    """YAML loader for lockfiles, which never use merge keys.
+
+    Nested merges make a small file expand to billions of entries, so they are not resolved.
+    """
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        return None
+
+
+def _as_mapping(data: object, kind: str) -> dict[str, Any]:
+    if data is None:
+        return {}
     if not isinstance(data, dict):
-        return []
+        raise _UnreadableManifest(f"it does not hold a {kind} mapping")
+    return data
+
+
+def _load_json(content: str) -> dict[str, Any]:
+    try:
+        return _as_mapping(json.loads(content), "JSON")
+    except RecursionError as exc:
+        raise _UnreadableManifest("it is nested too deeply") from exc
+    except json.JSONDecodeError as exc:
+        raise _UnreadableManifest(f"it is not valid JSON ({exc.msg}, line {exc.lineno})") from exc
+
+
+def _load_toml(content: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(content)
+    except RecursionError as exc:
+        raise _UnreadableManifest("it is nested too deeply") from exc
+    except ValueError as exc:
+        raise _UnreadableManifest("it is not valid TOML") from exc
+
+
+def _load_yaml(content: str) -> dict[Any, Any]:
+    try:
+        return _as_mapping(yaml.load(content, Loader=_PlainYamlLoader), "YAML")  # noqa: S506 - a safe loader
+    except RecursionError as exc:
+        raise _UnreadableManifest("it is nested too deeply") from exc
+    except (yaml.YAMLError, ValueError) as exc:
+        raise exc if isinstance(exc, _UnreadableManifest) else _UnreadableManifest("it is not valid YAML") from exc
+
+
+def _deps_from_uv_or_poetry_lock(path: str, content: str, ecosystem: str) -> Iterator[ResolvedDependency]:
+    """Parse ``uv.lock`` and ``poetry.lock`` TOML ``[[package]]`` entries."""
+    data = _load_toml(content)
+    lines = LineIndex(content)
     packages = data.get("package")
     if not isinstance(packages, list):
-        return []
-    deps: list[ResolvedDependency] = []
+        return
     for pkg in packages:
         if not isinstance(pkg, dict):
             continue
@@ -357,28 +419,20 @@ def _deps_from_uv_or_poetry_lock(path: str, content: str, ecosystem: str) -> lis
                 continue
         groups = pkg.get("groups")
         is_dev = pkg.get("category") == "dev" or (isinstance(groups, list) and "dev" in groups and "main" not in groups)
-        deps.append(
-            ResolvedDependency(
-                ecosystem=ecosystem,
-                name=name.strip(),
-                version=version.strip(),
-                source=path,
-                line_number=_first_line_containing(content, f'name = "{name}"'),
-                dev=is_dev,
-            )
+        yield ResolvedDependency(
+            ecosystem=ecosystem,
+            name=name.strip(),
+            version=version.strip(),
+            source=path,
+            line_number=lines.find(f'name = "{name}"'),
+            dev=is_dev,
         )
-    return deps
 
 
-def _deps_from_pipfile_lock(path: str, content: str, ecosystem: str) -> list[ResolvedDependency]:
+def _deps_from_pipfile_lock(path: str, content: str, ecosystem: str) -> Iterator[ResolvedDependency]:
     """Parse ``Pipfile.lock`` JSON ``default`` and ``develop`` sections."""
-    try:
-        data = json.loads(content)
-    except ValueError:
-        return []
-    if not isinstance(data, dict):
-        return []
-    deps: list[ResolvedDependency] = []
+    data = _load_json(content)
+    lines = LineIndex(content)
     for section, is_dev in (("default", False), ("develop", True)):
         packages = data.get(section)
         if not isinstance(packages, dict):
@@ -397,31 +451,21 @@ def _deps_from_pipfile_lock(path: str, content: str, ecosystem: str) -> list[Res
             else:
                 continue
             if version:
-                deps.append(
-                    ResolvedDependency(
-                        ecosystem=ecosystem,
-                        name=name.strip(),
-                        version=version,
-                        source=path,
-                        line_number=_first_line_containing(content, f'"{name}"'),
-                        dev=is_dev,
-                    )
+                yield ResolvedDependency(
+                    ecosystem=ecosystem,
+                    name=name.strip(),
+                    version=version,
+                    source=path,
+                    line_number=lines.find(name),
+                    dev=is_dev,
                 )
-    return deps
 
 
-def _deps_from_package_lock_json(path: str, content: str) -> list[ResolvedDependency]:
+def _deps_from_package_lock_json(path: str, content: str) -> Iterator[ResolvedDependency]:
     """Parse npm ``package-lock.json`` (lockfileVersion 1, 2, and 3)."""
-    if _is_vendored_node_modules(path):
-        return []
-    try:
-        data = json.loads(content)
-    except ValueError:
-        return []
-    if not isinstance(data, dict):
-        return []
+    data = _load_json(content)
+    lines = LineIndex(content)
 
-    deps: list[ResolvedDependency] = []
     packages = data.get("packages")
     if isinstance(packages, dict):
         for pkg_path, meta in packages.items():
@@ -442,44 +486,40 @@ def _deps_from_package_lock_json(path: str, content: str) -> list[ResolvedDepend
                 continue
             if not name:
                 continue
-            deps.append(
-                ResolvedDependency(
+            yield ResolvedDependency(
+                ecosystem=NPM_ECOSYSTEM,
+                name=name,
+                version=version,
+                source=path,
+                line_number=lines.find(pkg_path),
+                dev=bool(meta.get("dev")),
+            )
+        return
+
+    # Version 1 nests the packages that one package brings along. An explicit stack
+    # keeps deep nesting from reaching Python's recursion limit.
+    dependencies = data.get("dependencies")
+    stack = [iter(dependencies.items())] if isinstance(dependencies, dict) else []
+    while stack:
+        for name, meta in stack[-1]:
+            if not isinstance(name, str) or not isinstance(meta, dict):
+                continue
+            version = exact_version(meta.get("version"))
+            if version is not None:
+                yield ResolvedDependency(
                     ecosystem=NPM_ECOSYSTEM,
                     name=name,
                     version=version,
                     source=path,
-                    line_number=_first_line_containing(content, f'"{pkg_path}"'),
+                    line_number=lines.find(name),
                     dev=bool(meta.get("dev")),
                 )
-            )
-        return deps
-
-    def _walk_v1(node: Any) -> None:
-        if not isinstance(node, dict):
-            return
-        for name, meta in node.items():
-            if not isinstance(name, str) or not isinstance(meta, dict):
-                continue
-            raw_version = meta.get("version")
-            if isinstance(raw_version, str):
-                version = exact_version(raw_version)
-                if version is not None:
-                    deps.append(
-                        ResolvedDependency(
-                            ecosystem=NPM_ECOSYSTEM,
-                            name=name,
-                            version=version,
-                            source=path,
-                            line_number=_first_line_containing(content, f'"{name}"'),
-                            dev=bool(meta.get("dev")),
-                        )
-                    )
             nested = meta.get("dependencies")
             if isinstance(nested, dict):
-                _walk_v1(nested)
-
-    _walk_v1(data.get("dependencies"))
-    return deps
+                stack.append(iter(nested.items()))
+                break
+        else:
+            stack.pop()
 
 
 def _split_npm_name_version(spec: str) -> tuple[str, str] | None:
@@ -512,18 +552,11 @@ def _split_npm_name_version(spec: str) -> tuple[str, str] | None:
     return name, version
 
 
-def _deps_from_pnpm_lock_yaml(path: str, content: str) -> list[ResolvedDependency]:
+def _deps_from_pnpm_lock_yaml(path: str, content: str) -> Iterator[ResolvedDependency]:
     """Parse ``pnpm-lock.yaml`` (v5, v6, and v9 formats)."""
-    if _is_vendored_node_modules(path):
-        return []
-    try:
-        data = yaml.safe_load(content)
-    except yaml.YAMLError:
-        return []
-    if not isinstance(data, dict):
-        return []
+    data = _load_yaml(content)
+    lines = LineIndex(content)
 
-    deps: list[ResolvedDependency] = []
     for section_name in ("packages", "snapshots"):
         section = data.get(section_name)
         if not isinstance(section, dict):
@@ -536,17 +569,14 @@ def _deps_from_pnpm_lock_yaml(path: str, content: str) -> list[ResolvedDependenc
                 continue
             name, version = parsed
             is_dev = isinstance(meta, dict) and bool(meta.get("dev"))
-            deps.append(
-                ResolvedDependency(
-                    ecosystem=NPM_ECOSYSTEM,
-                    name=name,
-                    version=version,
-                    source=path,
-                    line_number=_first_line_containing(content, name),
-                    dev=is_dev,
-                )
+            yield ResolvedDependency(
+                ecosystem=NPM_ECOSYSTEM,
+                name=name,
+                version=version,
+                source=path,
+                line_number=lines.find(key),
+                dev=is_dev,
             )
-    return deps
 
 
 def _yarn_package_name_from_selector(selector: str) -> str | None:
@@ -564,81 +594,64 @@ def _yarn_package_name_from_selector(selector: str) -> str | None:
     return None
 
 
-def _deps_from_yarn_lock(path: str, content: str) -> list[ResolvedDependency]:
+def _deps_from_yarn_lock(path: str, content: str) -> Iterator[ResolvedDependency]:
     """Parse ``yarn.lock`` (both classic v1 and Berry v2+ YAML formats)."""
-    if _is_vendored_node_modules(path):
-        return []
-    deps: list[ResolvedDependency] = []
     if "__metadata:" in content:
-        try:
-            data = yaml.safe_load(content)
-        except yaml.YAMLError:
-            data = None
-        if isinstance(data, dict):
-            for key, meta in data.items():
-                if key == "__metadata" or not isinstance(key, str) or not isinstance(meta, dict):
-                    continue
-                name = _yarn_package_name_from_selector(key)
-                raw_ver = meta.get("version")
-                if not name or not isinstance(raw_ver, str):
-                    continue
-                version = exact_version(raw_ver)
-                if version is not None:
-                    deps.append(
-                        ResolvedDependency(
-                            ecosystem=NPM_ECOSYSTEM,
-                            name=name,
-                            version=version,
-                            source=path,
-                            line_number=_first_line_containing(content, name),
-                        )
-                    )
-            return deps
+        lines = LineIndex(content)
+        for key, meta in _load_yaml(content).items():
+            if key == "__metadata" or not isinstance(key, str) or not isinstance(meta, dict):
+                continue
+            berry_name = _yarn_package_name_from_selector(key)
+            berry_version = exact_version(meta.get("version"))
+            if berry_name and berry_version is not None:
+                yield ResolvedDependency(
+                    ecosystem=NPM_ECOSYSTEM,
+                    name=berry_name,
+                    version=berry_version,
+                    source=path,
+                    line_number=lines.find(key),
+                )
+        return
 
     # Classic yarn.lock v1 format
     current_name: str | None = None
     current_line: int | None = None
+    has_text = has_entry = False
     version_re = re.compile(r'^\s+version\s+"?([^"\s]+)"?\s*$')
     for line_number, line in enumerate(content.splitlines(), start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        has_text = True
         if not line[0].isspace() and stripped.endswith(":"):
             current_name = _yarn_package_name_from_selector(stripped)
             current_line = line_number
+            has_entry = True
             continue
         if current_name is not None:
             match = version_re.match(line)
             if match:
                 version = exact_version(match.group(1))
                 if version is not None:
-                    deps.append(
-                        ResolvedDependency(
-                            ecosystem=NPM_ECOSYSTEM,
-                            name=current_name,
-                            version=version,
-                            source=path,
-                            line_number=current_line,
-                        )
+                    yield ResolvedDependency(
+                        ecosystem=NPM_ECOSYSTEM,
+                        name=current_name,
+                        version=version,
+                        source=path,
+                        line_number=current_line,
                     )
                 current_name = None
-    return deps
+    if has_text and not has_entry:
+        raise _UnreadableManifest("it is not a yarn lockfile")
 
 
-def _deps_from_bun_lock(path: str, content: str) -> list[ResolvedDependency]:
+def _deps_from_bun_lock(path: str, content: str) -> Iterator[ResolvedDependency]:
     """Parse Bun text lockfile ``bun.lock`` (JSONC with trailing commas)."""
-    if _is_vendored_node_modules(path):
-        return []
-    try:
-        data = json.loads(_strip_jsonc(content))
-    except ValueError:
-        return []
-    if not isinstance(data, dict):
-        return []
+    data = _load_json(_strip_jsonc(content))
+    lines = LineIndex(content)
     packages = data.get("packages")
     if not isinstance(packages, dict):
-        return []
-    deps: list[ResolvedDependency] = []
+        return
     for entry in packages.values():
         if not isinstance(entry, list) or not entry or not isinstance(entry[0], str):
             continue
@@ -646,41 +659,19 @@ def _deps_from_bun_lock(path: str, content: str) -> list[ResolvedDependency]:
         if parsed is None:
             continue
         name, version = parsed
-        deps.append(
-            ResolvedDependency(
-                ecosystem=NPM_ECOSYSTEM,
-                name=name,
-                version=version,
-                source=path,
-                line_number=_first_line_containing(content, entry[0]),
-            )
+        yield ResolvedDependency(
+            ecosystem=NPM_ECOSYSTEM,
+            name=name,
+            version=version,
+            source=path,
+            line_number=lines.find(entry[0]),
         )
-    return deps
-
-
-def _first_line_containing(content: str, needle: str) -> int | None:
-    """Best-effort 1-based line number of the first line containing ``needle``."""
-    if not needle:
-        return None
-    for index, line in enumerate(content.splitlines(), start=1):
-        if needle in line:
-            return index
-    return None
-
-
-def _safe_toml(content: str) -> dict | None:
-    """Parse TOML, returning ``None`` when content is malformed."""
-    try:
-        return tomllib.loads(content)
-    except tomllib.TOMLDecodeError:
-        return None
 
 
 def _entries_from_pyproject(path: str, content: str) -> list[tuple[str, int | None, str]]:
     """PEP 621 ``[project]`` dependencies/optional-dependencies and PEP 735 ``[dependency-groups]``."""
-    data = _safe_toml(content)
-    if not isinstance(data, dict):
-        return []
+    data = _load_toml(content)
+    lines = LineIndex(content)
     specs: list[str] = []
     project = data.get("project")
     if isinstance(project, dict):
@@ -697,7 +688,7 @@ def _entries_from_pyproject(path: str, content: str) -> list[tuple[str, int | No
         for group in dep_groups.values():
             if isinstance(group, list):
                 specs.extend(dep for dep in group if isinstance(dep, str))
-    return [(path, _first_line_containing(content, spec), spec) for spec in specs]
+    return [(path, lines.find(spec), spec) for spec in specs]
 
 
 def _entries_from_setup_cfg(path: str, content: str) -> list[tuple[str, int | None, str]]:
@@ -705,8 +696,9 @@ def _entries_from_setup_cfg(path: str, content: str) -> list[tuple[str, int | No
     parser = configparser.ConfigParser()
     try:
         parser.read_string(content)
-    except configparser.Error:
-        return []
+    except configparser.Error as exc:
+        raise _UnreadableManifest("it is not a valid configuration file") from exc
+    lines = LineIndex(content)
     blocks: list[str] = []
     if parser.has_option("options", "install_requires"):
         blocks.append(parser.get("options", "install_requires"))
@@ -718,7 +710,7 @@ def _entries_from_setup_cfg(path: str, content: str) -> list[tuple[str, int | No
         for piece in block.replace(",", "\n").splitlines():
             spec = piece.strip()
             if spec:
-                entries.append((path, _first_line_containing(content, spec), spec))
+                entries.append((path, lines.find(spec), spec))
     return entries
 
 
@@ -726,8 +718,8 @@ def _entries_from_setup_py(path: str, content: str) -> list[tuple[str, int | Non
     """String literals inside ``install_requires=[...]`` in setup.py."""
     try:
         tree = ast.parse(content)
-    except (SyntaxError, ValueError, MemoryError, RecursionError):
-        return []
+    except (SyntaxError, ValueError, MemoryError, RecursionError) as exc:
+        raise _UnreadableManifest("it is not valid Python") from exc
     entries: list[tuple[str, int | None, str]] = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.keyword) and node.arg == "install_requires"):
@@ -800,9 +792,8 @@ def _coordinates(dependency: ResolvedDependency) -> str:
 
 def _entries_from_pipfile(path: str, content: str) -> list[tuple[str, int | None, str]]:
     """``[packages]`` and ``[dev-packages]`` sections of a Pipfile (TOML)."""
-    data = _safe_toml(content)
-    if not isinstance(data, dict):
-        return []
+    data = _load_toml(content)
+    lines = LineIndex(content)
     entries: list[tuple[str, int | None, str]] = []
     for section in ("packages", "dev-packages"):
         packages = data.get(section)
@@ -811,8 +802,22 @@ def _entries_from_pipfile(path: str, content: str) -> list[tuple[str, int | None
         for name, spec in packages.items():
             requirement = _pipfile_requirement(name, spec)
             if requirement is not None:
-                entries.append((path, _first_line_containing(content, name), requirement))
+                entries.append((path, lines.find(name), requirement))
     return entries
+
+
+_PYTHON_MANIFEST_PARSERS = {
+    "pyproject.toml": _entries_from_pyproject,
+    "setup.cfg": _entries_from_setup_cfg,
+    "setup.py": _entries_from_setup_py,
+    "pipfile": _entries_from_pipfile,
+}
+_NPM_LOCKFILE_PARSERS = {
+    "package-lock.json": _deps_from_package_lock_json,
+    "pnpm-lock.yaml": _deps_from_pnpm_lock_yaml,
+    "yarn.lock": _deps_from_yarn_lock,
+    "bun.lock": _deps_from_bun_lock,
+}
 
 
 class OSVAnalyzer(BaseAnalyzer):
@@ -825,6 +830,9 @@ class OSVAnalyzer(BaseAnalyzer):
 
     #: Lookups per skill; a scan should not become a full dependency audit.
     MAX_DEPENDENCIES = 1000
+
+    #: Answers kept for later skills before the cache starts over.
+    MAX_CACHED_RESULTS = 20_000
 
     def __init__(
         self,
@@ -857,16 +865,12 @@ class OSVAnalyzer(BaseAnalyzer):
             return []
 
         dependencies = self._collect_pinned_dependencies(skill)
-        if not dependencies:
-            return []
-
-        vuln_lists = self._query_osv(dependencies)
-
         findings: list[Finding] = []
-        for dependency, vulns in zip(dependencies, vuln_lists, strict=False):
-            if not vulns:
-                continue
-            findings.append(self._create_finding(dependency, vulns))
+        if dependencies:
+            vuln_lists = self._query_osv(dependencies)
+            for dependency, vulns in zip(dependencies, vuln_lists, strict=False):
+                if vulns:
+                    findings.append(self._create_finding(dependency, vulns))
         return findings
 
     def _collect_pinned_dependencies(self, skill: Skill) -> list[ResolvedDependency]:
@@ -880,112 +884,117 @@ class OSVAnalyzer(BaseAnalyzer):
         ``yarn.lock``, and ``bun.lock``.
 
         One release is often declared twice, so results are deduplicated on
-        ecosystem, name and version.
+        ecosystem, name and version. ``last_error`` names every file that could not
+        be parsed and counts the dependencies over the limit: neither was checked.
         """
-        collected: list[ResolvedDependency] = []
-        for source, line_number, raw in self._iter_requirement_strings(skill):
+        seen: set[tuple[str, str, str]] = set()
+        kept: list[ResolvedDependency] = []
+        unreadable: list[str] = []
+
+        def collect(dependencies: Iterable[ResolvedDependency]) -> None:
+            for dependency in dependencies:
+                key = (dependency.ecosystem, dependency.name, dependency.version)
+                if key not in seen:
+                    seen.add(key)
+                    if len(kept) < self.max_dependencies:
+                        kept.append(dependency)
+
+        def collect_files(read: Callable[[SkillFile], Iterator[ResolvedDependency]]) -> None:
+            for skill_file in skill.files:
+                if skill_file.derived_from is not None:
+                    continue
+                try:
+                    collect(read(skill_file))
+                except _UnreadableManifest as exc:
+                    unreadable.append(f"{skill_file.relative_path}: {exc}")
+
+        # Lockfiles last, so that the limit cuts off indirect dependencies first.
+        collect_files(self._manifest_dependencies)
+        collect(self._metadata_dependencies(skill))
+        collect_files(self._lockfile_dependencies)
+
+        if unreadable:
+            named = "; ".join(unreadable[:10]) + (f"; and {len(unreadable) - 10} more" if len(unreadable) > 10 else "")
+            self._add_error(f"{len(unreadable)} dependency file(s) could not be read ({named})")
+        if unchecked := len(seen) - len(kept):
+            self._add_error(
+                f"{unchecked} of {len(seen)} dependencies were not checked, because OSV lookups are limited to "
+                f"{self.max_dependencies} per skill"
+            )
+        return kept
+
+    def _add_error(self, message: str) -> None:
+        """Record one more reason why the vulnerability check is incomplete."""
+        logger.warning("OSV: %s", message)
+        self.last_error = f"{self.last_error}; {message}" if self.last_error else message
+
+    @staticmethod
+    def _dependency_text(skill_file: SkillFile) -> str:
+        content = skill_file.read_content()
+        if not content and skill_file.size_bytes > 0:
+            raise _UnreadableManifest("it is not readable as text")
+        return content
+
+    def _manifest_dependencies(self, skill_file: SkillFile) -> Iterator[ResolvedDependency]:
+        """Dependencies pinned to an exact version in a file written by the author."""
+        path = skill_file.relative_path
+        if is_npm_manifest(path):
+            content = self._dependency_text(skill_file)
+            _load_json(content)  # raises when the file is not valid, which the next call ignores
+            for entry in entries_from_package_json(path, content):
+                version = exact_version(entry.spec)
+                if version is not None:
+                    yield ResolvedDependency(
+                        ecosystem=NPM_ECOSYSTEM,
+                        name=entry.name,
+                        version=version,
+                        source=entry.source,
+                        line_number=entry.line_number,
+                        dev=entry.dev,
+                    )
+            return
+        for source, line_number, raw in self._requirement_strings(skill_file):
             parsed = self._parse_pinned(raw)
             if parsed is not None:
-                collected.append(ResolvedDependency(self.ecosystem, parsed[0], parsed[1], source, line_number))
-        collected.extend(self._iter_python_lockfile_dependencies(skill))
-        collected.extend(self._iter_npm_dependencies(skill))
+                yield ResolvedDependency(self.ecosystem, parsed[0], parsed[1], source, line_number)
 
-        seen: set[tuple[str, str, str]] = set()
-        deduplicated: list[ResolvedDependency] = []
-        for dependency in collected:
-            key = (dependency.ecosystem, dependency.name, dependency.version)
-            if key in seen:
-                continue
-            seen.add(key)
-            deduplicated.append(dependency)
+    def _lockfile_dependencies(self, skill_file: SkillFile) -> Iterator[ResolvedDependency]:
+        """Every dependency a lockfile resolves, direct or not."""
+        path = skill_file.relative_path
+        file_name = Path(path).name.lower()
+        if file_name in ("uv.lock", "poetry.lock"):
+            yield from _deps_from_uv_or_poetry_lock(path, self._dependency_text(skill_file), self.ecosystem)
+        elif file_name == "pipfile.lock":
+            yield from _deps_from_pipfile_lock(path, self._dependency_text(skill_file), self.ecosystem)
+        elif file_name in _NPM_LOCKFILE_PARSERS and not _is_vendored_node_modules(path):
+            yield from _NPM_LOCKFILE_PARSERS[file_name](path, self._dependency_text(skill_file))
 
-        if len(deduplicated) > self.max_dependencies:
-            logger.warning(
-                "Skill declares %d resolved dependencies; querying the first %d",
-                len(deduplicated),
-                self.max_dependencies,
-            )
-            del deduplicated[self.max_dependencies :]
-        return deduplicated
+    def _requirement_strings(self, skill_file: SkillFile) -> list[tuple[str, int | None, str]]:
+        """Return ``(source_path, line_number, requirement_string)`` for each requirement in a Python manifest."""
+        path = skill_file.relative_path
+        file_name = Path(path).name.lower()
+        if file_name.startswith("requirements") and file_name.endswith(".txt"):
+            text = self._dependency_text(skill_file)
+            return [(path, line_number, raw) for line_number, raw in _iter_requirements_logical_lines(text)]
+        parser = _PYTHON_MANIFEST_PARSERS.get(file_name)
+        if parser is not None:
+            return parser(path, self._dependency_text(skill_file))
+        if skill_file.file_type == "python" or file_name.endswith((".py", ".pyw")):
+            content = skill_file.read_content()
+            if "# /// script" in content:
+                return _entries_from_pep723_script(path, content)
+        return []
 
-    def _iter_python_lockfile_dependencies(self, skill: Skill) -> list[ResolvedDependency]:
-        """Resolved Python dependencies from ``uv.lock``, ``poetry.lock``, and ``Pipfile.lock``."""
-        collected: list[ResolvedDependency] = []
-        for skill_file in skill.files:
-            file_name = Path(skill_file.relative_path).name.lower()
-            path = skill_file.relative_path
-            if file_name in ("uv.lock", "poetry.lock"):
-                collected.extend(_deps_from_uv_or_poetry_lock(path, skill_file.read_content(), self.ecosystem))
-            elif file_name == "pipfile.lock":
-                collected.extend(_deps_from_pipfile_lock(path, skill_file.read_content(), self.ecosystem))
-        return collected
-
-    @staticmethod
-    def _iter_npm_dependencies(skill: Skill) -> list[ResolvedDependency]:
-        """Exactly pinned npm dependencies from manifests and lockfiles in the skill."""
-        collected: list[ResolvedDependency] = []
-        for skill_file in skill.files:
-            path = skill_file.relative_path
-            file_name = Path(path).name.lower()
-            if is_npm_manifest(path):
-                for entry in entries_from_package_json(path, skill_file.read_content()):
-                    version = exact_version(entry.spec)
-                    if version is None:
-                        continue
-                    collected.append(
-                        ResolvedDependency(
-                            ecosystem=NPM_ECOSYSTEM,
-                            name=entry.name,
-                            version=version,
-                            source=entry.source,
-                            line_number=entry.line_number,
-                            dev=entry.dev,
-                        )
-                    )
-            elif file_name == "package-lock.json":
-                collected.extend(_deps_from_package_lock_json(path, skill_file.read_content()))
-            elif file_name == "pnpm-lock.yaml":
-                collected.extend(_deps_from_pnpm_lock_yaml(path, skill_file.read_content()))
-            elif file_name == "yarn.lock":
-                collected.extend(_deps_from_yarn_lock(path, skill_file.read_content()))
-            elif file_name == "bun.lock":
-                collected.extend(_deps_from_bun_lock(path, skill_file.read_content()))
-        return collected
-
-    @staticmethod
-    def _iter_requirement_strings(skill: Skill) -> list[tuple[str, int | None, str]]:
-        """Gather ``(source_path, line_number, requirement_string)`` from every
-        dependency-declaring file in the skill plus manifest metadata."""
-        entries: list[tuple[str, int | None, str]] = []
-        for skill_file in skill.files:
-            file_name = Path(skill_file.relative_path).name.lower()
-            path = skill_file.relative_path
-            if file_name.startswith("requirements") and file_name.endswith(".txt"):
-                for line_number, raw in _iter_requirements_logical_lines(skill_file.read_content()):
-                    entries.append((path, line_number, raw))
-            elif file_name == "pyproject.toml":
-                entries.extend(_entries_from_pyproject(path, skill_file.read_content()))
-            elif file_name == "setup.cfg":
-                entries.extend(_entries_from_setup_cfg(path, skill_file.read_content()))
-            elif file_name == "setup.py":
-                entries.extend(_entries_from_setup_py(path, skill_file.read_content()))
-            elif file_name == "pipfile":
-                entries.extend(_entries_from_pipfile(path, skill_file.read_content()))
-            elif skill_file.file_type == "python" or file_name.endswith((".py", ".pyw")):
-                content = skill_file.read_content()
-                if "# /// script" in content:
-                    entries.extend(_entries_from_pep723_script(path, content))
-
+    def _metadata_dependencies(self, skill: Skill) -> Iterator[ResolvedDependency]:
         metadata = skill.manifest.metadata
-        if isinstance(metadata, dict):
-            declared = metadata.get("dependencies")
-            if isinstance(declared, list):
-                for declared_dep in declared:
-                    # Manifest metadata is sourced from the package's
-                    # instruction file.  Findings and CEL facts use stable,
-                    # package-relative paths rather than absolute host paths.
-                    entries.append(("SKILL.md", None, str(declared_dep)))
-        return entries
+        declared = metadata.get("dependencies") if isinstance(metadata, dict) else None
+        for declared_dep in declared if isinstance(declared, list) else []:
+            parsed = self._parse_pinned(str(declared_dep))
+            if parsed is not None:
+                # Manifest metadata is sourced from the package's
+                # instruction file.  Findings and CEL facts use stable,
+                # package-relative paths rather than absolute host paths.
+                yield ResolvedDependency(self.ecosystem, parsed[0], parsed[1], "SKILL.md", None)
 
     @staticmethod
     def _parse_pinned(raw: str) -> tuple[str, str] | None:
@@ -1008,6 +1017,8 @@ class OSVAnalyzer(BaseAnalyzer):
         coverage and keeps the other findings. ``last_error`` records it: the
         scan is incomplete, not clean. Unanswered dependencies are never cached.
         """
+        if len(self._cache) > self.MAX_CACHED_RESULTS:
+            self._cache.clear()
         uncached: list[ResolvedDependency] = []
         uncached_keys: set[tuple[str, str, str]] = set()
         for dep in dependencies:
@@ -1024,14 +1035,13 @@ class OSVAnalyzer(BaseAnalyzer):
                     if vulns is not None:
                         self._cache[(dep.ecosystem, dep.name, dep.version)] = vulns
             except (httpx.HTTPError, ValueError) as exc:
-                self.last_error = str(exc)
                 logger.warning("OSV query failed for %d dependencies, skipping them: %s", len(chunk), exc)
 
         vuln_lists: list[list[dict] | None] = [
             self._cache.get((dep.ecosystem, dep.name, dep.version)) for dep in dependencies
         ]
         if unchecked := vuln_lists.count(None):
-            self.last_error = f"OSV did not answer for {unchecked} of {len(dependencies)} dependencies"
+            self._add_error(f"OSV did not answer for {unchecked} of {len(dependencies)} dependencies")
         return vuln_lists
 
     def _query_osv_batch(self, dependencies: list[ResolvedDependency]) -> list[list[dict] | None]:
@@ -1079,6 +1089,7 @@ class OSVAnalyzer(BaseAnalyzer):
         ids_display = ", ".join(vuln_ids) if vuln_ids else "unknown"
         coordinates = _coordinates(dependency)
         severity, cvss_score = _severity_from_vulns(vulns)
+        malicious = any(_is_malicious_package_report(vuln) for vuln in vulns)
         metadata: dict[str, Any] = {
             "package": dependency.name,
             "version": dependency.version,
@@ -1103,15 +1114,24 @@ class OSVAnalyzer(BaseAnalyzer):
             rule_id="SUPPLY_CHAIN_KNOWN_VULNERABILITY",
             category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
             severity=severity,
-            title=f"Known vulnerability in dependency {coordinates}",
+            title=(
+                f"Known malicious dependency {coordinates}"
+                if malicious
+                else f"Known vulnerability in dependency {coordinates}"
+            ),
             description=(
                 f"Dependency '{coordinates}' has {len(vuln_ids)} known "
-                f"vulnerability advisory(ies) in the OSV database: {ids_display}."
+                f"{'advisory(ies), including a report that the package is malware,' if malicious else 'vulnerability advisory(ies)'} "
+                f"in the OSV database: {ids_display}."
             ),
             file_path=dependency.source,
             line_number=dependency.line_number,
             snippet=coordinates,
-            remediation="Upgrade to a patched version listed in the referenced OSV advisories.",
+            remediation=(
+                "Remove this package. If it was ever installed, treat the machine and its credentials as compromised."
+                if malicious
+                else "Upgrade to a patched version listed in the referenced OSV advisories."
+            ),
             analyzer="osv",
             metadata=metadata,
         )

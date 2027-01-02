@@ -99,14 +99,33 @@ def is_npm_manifest(relative_path: str) -> bool:
     return not is_vendored(relative_path)
 
 
-def _first_line_containing(content: str, needle: str) -> int | None:
-    """Best-effort 1-based line number of the first line containing ``needle``."""
-    if not needle:
-        return None
-    for index, line in enumerate(content.splitlines(), start=1):
-        if needle in line:
-            return index
-    return None
+class LineIndex:
+    """Finds the line that declares a dependency, in time linear in the file for any number of lookups."""
+
+    # Lookups of text that is neither quoted nor a whole line, which each read the file again.
+    _MAX_SCANS = 50
+    _QUOTED_RE = re.compile(r"\"([^\"]*)\"|'([^']*)'")
+
+    def __init__(self, content: str) -> None:
+        self._lines = content.splitlines()
+        self._index: dict[str, int] | None = None
+        self._scans_left = self._MAX_SCANS
+
+    def find(self, text: str) -> int | None:
+        """Best-effort 1-based number of the first line containing *text*."""
+        if not text:
+            return None
+        if self._index is None:
+            self._index = {}
+            for number, line in enumerate(self._lines, start=1):
+                for match in self._QUOTED_RE.finditer(line):
+                    self._index.setdefault(match.group(1) or match.group(2) or "", number)
+                self._index.setdefault(line.strip().rstrip(",:"), number)
+        found = self._index.get(text)
+        if found is not None or self._scans_left <= 0:
+            return found
+        self._scans_left -= 1
+        return next((number for number, line in enumerate(self._lines, start=1) if text in line), None)
 
 
 def _normalized_range(spec: object) -> str | None:
@@ -158,10 +177,11 @@ def entries_from_package_json(path: str, content: str) -> list[DeclaredDependenc
     """Dependencies declared in a ``package.json``, with aliases resolved."""
     try:
         data = json.loads(content)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return []
     if not isinstance(data, dict):
         return []
+    lines = LineIndex(content)
 
     # npm resolves a duplicate name to the optionalDependencies spec, so the
     # entry in dependencies is not the one that gets installed.
@@ -186,7 +206,7 @@ def entries_from_package_json(path: str, content: str) -> list[DeclaredDependenc
                 DeclaredDependency(
                     source=path,
                     # Locate by key: the alias, for aliased installs.
-                    line_number=_first_line_containing(content, f'"{key}"'),
+                    line_number=lines.find(key),
                     name=name,
                     spec=resolved_spec,
                     dev=is_dev,

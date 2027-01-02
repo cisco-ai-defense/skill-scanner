@@ -22,12 +22,14 @@ All OSV HTTP calls are mocked; no live network access occurs.
 from __future__ import annotations
 
 import json
+import time
 
 import httpx
 import pytest
 
 from skill_scanner.core.analyzers.osv_analyzer import OSVAnalyzer
 from skill_scanner.core.models import Severity, ThreatCategory
+from skill_scanner.core.scanner import SkillScanner
 from skill_scanner.core.semantic import ScanFactProjector
 
 
@@ -470,3 +472,138 @@ class TestDeduplication:
         findings = analyzer.analyze(skill)
         assert len(client.last_payload["queries"]) == 1
         assert len(findings) == 1
+
+
+def _package_lock(count: int) -> str:
+    packages = {
+        f"node_modules/p{index}": {"version": f"1.0.{index}", "resolved": f"https://registry.example/p{index}.tgz"}
+        for index in range(count)
+    }
+    return json.dumps({"lockfileVersion": 3, "packages": packages}, indent=2)
+
+
+class TestUncheckedDependencies:
+    """A dependency that was not checked is never reported as free of known vulnerabilities."""
+
+    def test_the_limit_makes_the_scan_incomplete_and_counts_the_rest(self, make_skill):
+        skill = make_skill({"SKILL.md": _SKILL_MD, "package-lock.json": _package_lock(1_500)})
+        analyzer = _make_analyzer(_FakeClient(response=_FakeResponse({"results": [{}] * 1_000})))
+
+        with SkillScanner(analyzers=[analyzer]) as scanner:
+            result = scanner.scan_skill(skill.directory)
+
+        assert not result.scan_complete
+        (failure,) = result.analyzers_failed
+        assert failure["analyzer"] == "osv_analyzer"
+        assert "500 of 1500 dependencies were not checked" in failure["error"]
+
+    def test_direct_dependencies_are_checked_before_the_limit_is_reached(self, make_skill):
+        skill = make_skill(
+            {
+                "SKILL.md": _SKILL_MD,
+                "package-lock.json": _package_lock(1_500),
+                "requirements.txt": "requests==2.19.0\n",
+            }
+        )
+
+        assert _pins(skill)["requests"] == "2.19.0"
+
+    @pytest.mark.parametrize(
+        ("name", "content"),
+        [
+            pytest.param("package-lock.json", '{"packages": {"node_modules/a": {"version": "1.0.0"}},}', id="npm"),
+            pytest.param("package-lock.json", "[" * 200_000 + "]" * 200_000, id="npm-nested"),
+            pytest.param("package.json", '{"dependencies": {"a": "1.0.0"},}', id="npm-manifest"),
+            pytest.param("pnpm-lock.yaml", "packages: [", id="pnpm"),
+            pytest.param("pnpm-lock.yaml", "packages: " + "[" * 20_000 + "]" * 20_000, id="pnpm-nested"),
+            pytest.param("yarn.lock", "this is not a lockfile", id="yarn"),
+            pytest.param("bun.lock", '{"packages": {', id="bun"),
+            pytest.param("uv.lock", "[[package]\nname = 1", id="uv"),
+            pytest.param("poetry.lock", "[[package]\nname = 1", id="poetry"),
+            pytest.param("Pipfile.lock", '{"default": {', id="pipfile"),
+            pytest.param("pyproject.toml", "[project\n", id="pyproject"),
+        ],
+    )
+    def test_a_file_that_cannot_be_parsed_is_reported(self, make_skill, name, content):
+        skill = make_skill({"SKILL.md": _SKILL_MD, name: content, "requirements.txt": "requests==2.19.0\n"})
+        analyzer = _make_analyzer(_FakeClient(response=_FakeResponse({"results": [{"vulns": [{"id": "GHSA-real"}]}]})))
+
+        findings = analyzer.analyze(skill)
+
+        assert [finding.metadata["package"] for finding in findings] == ["requests"]
+        assert analyzer.last_error is not None
+        assert name in analyzer.last_error and "could not be read" in analyzer.last_error
+
+    def test_an_error_is_not_carried_over_to_the_next_skill(self, make_skill):
+        analyzer = _make_analyzer(_FakeClient(response=_FakeResponse({"results": [{}]})))
+        analyzer.analyze(make_skill({"SKILL.md": _SKILL_MD, "package-lock.json": "{"}, name="broken"))
+        assert analyzer.last_error
+
+        analyzer.analyze(make_skill({"SKILL.md": _SKILL_MD, "requirements.txt": "requests==2.19.0\n"}, name="fine"))
+        assert analyzer.last_error is None
+
+    @pytest.mark.parametrize(
+        ("name", "content"),
+        [
+            pytest.param("package-lock.json", _package_lock(20_000), id="npm"),
+            pytest.param(
+                "yarn.lock",
+                "# yarn lockfile v1\n\n" + "".join(f'p{i}@^1.0.0:\n  version "1.0.{i}"\n\n' for i in range(20_000)),
+                id="yarn",
+            ),
+            pytest.param(
+                "uv.lock",
+                "".join(f'[[package]]\nname = "p{i}"\nversion = "1.0.{i}"\n\n' for i in range(20_000)),
+                id="uv",
+            ),
+            pytest.param(
+                "pnpm-lock.yaml",
+                "a0: &a0 {k: v}\n"
+                + "".join(f"a{i}: &a{i}\n  <<: [*a{i - 1}, *a{i - 1}]\n" for i in range(1, 36))
+                + "packages: {}\n",
+                id="yaml-merge-keys",
+            ),
+            pytest.param("tool.py", "# /// script\n" + "# x\n" * 200_000, id="inline-metadata"),
+        ],
+    )
+    def test_a_large_file_is_parsed_in_linear_time(self, make_skill, name, content):
+        skill = make_skill({"SKILL.md": _SKILL_MD, name: content})
+        started = time.perf_counter()
+
+        OSVAnalyzer(enabled=True)._collect_pinned_dependencies(skill)
+
+        # Searching the whole file for every entry took 45 seconds for 20,000 npm packages.
+        assert time.perf_counter() - started < 20
+
+
+@pytest.mark.parametrize(
+    ("advisories", "severity"),
+    [
+        ([{"id": "GHSA-1"}], Severity.HIGH),
+        ([{"id": "GHSA-1", "database_specific": {"severity": "LOW"}}], Severity.LOW),
+        # An advisory without a rating must not disappear behind a low one.
+        ([{"id": "GHSA-1", "database_specific": {"severity": "LOW"}}, {"id": "GHSA-2"}], Severity.HIGH),
+        ([{"id": "GHSA-1", "database_specific": {"severity": 7}}], Severity.HIGH),
+        ([{"id": "GHSA-1"}, {"id": "MAL-2025-20690"}], Severity.CRITICAL),
+        ([{"id": "MAL-2025-1", "database_specific": {"severity": "LOW"}}], Severity.CRITICAL),
+    ],
+)
+def test_severity_follows_the_worst_advisory(advisories, severity):
+    from skill_scanner.core.analyzers.osv_analyzer import _severity_from_vulns
+
+    assert _severity_from_vulns(advisories)[0] == severity
+    assert _severity_from_vulns(advisories[::-1])[0] == severity
+
+
+def test_known_malware_is_named_as_such():
+    from skill_scanner.core.analyzers.osv_analyzer import ResolvedDependency
+
+    dependency = ResolvedDependency(
+        name="flatmap-stream", version="0.1.1", ecosystem="npm", source="package.json", line_number=3
+    )
+    finding = OSVAnalyzer()._create_finding(dependency, [{"id": "GHSA-9x64-5r7x-2q53"}, {"id": "MAL-2025-20690"}])
+
+    assert finding.severity == Severity.CRITICAL
+    assert finding.title.startswith("Known malicious dependency")
+    assert "malware" in finding.description
+    assert "Remove this package" in finding.remediation

@@ -136,6 +136,17 @@ class SkillManifest:
         return None
 
 
+@dataclass(frozen=True)
+class FileIssue:
+    """Something about a file that kept the scanner from judging it in the normal way."""
+
+    kind: str  # 'source_encoding' or 'notebook'
+    reason: str
+    severity: Severity
+    # True when content that could run was not analyzed, so the scan is incomplete.
+    incomplete: bool = False
+
+
 @dataclass
 class SkillFile:
     """A file within a skill package."""
@@ -148,6 +159,11 @@ class SkillFile:
     # Extraction metadata (populated when file was extracted from an archive)
     extracted_from: str | None = None
     archive_depth: int = 0
+    # Set on a file that is not on disk: another text of the file with this relative path,
+    # such as the code cells of a notebook. ``path`` is then the path of that file, so
+    # only ``content`` holds the text to analyze.
+    derived_from: str | None = None
+    issues: list[FileIssue] = field(default_factory=list)
 
     def read_content(self) -> str:
         """Read file content if not already loaded."""
@@ -238,6 +254,10 @@ class Finding:
     remediation: str | None = None
     analyzer: str | None = None  # Which analyzer produced this finding (e.g., "static", "llm", "behavioral")
     metadata: dict[str, Any] = field(default_factory=dict)
+    # The findings this one stands for after duplicates were merged, as they were before
+    # the merge and including this one. Empty for a finding that was never merged.
+    # Reports carry the same list in ``metadata["merged_findings"]``.
+    merged_findings: "list[Finding]" = field(default_factory=list, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert finding to dictionary."""

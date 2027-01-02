@@ -313,6 +313,14 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 ),
             ]
 
+            # The instruction body above leaves out the frontmatter, where a field other than
+            # the name and description (metadata, compatibility, a comment) can carry a prompt.
+            frontmatter = self._frontmatter_text(skill)
+            if frontmatter:
+                tasks.append(
+                    _bounded(self._analyze_prompt_content(frontmatter, skill.name, "SKILL.md", "skill_manifest"))
+                )
+
             # 3. Analyze each additional markdown file (exclude SKILL.md already scanned above)
             skill_md_resolved = Path(skill.skill_md_path).resolve() if getattr(skill, "skill_md_path", None) else None
             for md_file in skill.get_markdown_files():
@@ -353,6 +361,16 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             # Return partial findings - don't fail completely
 
         return findings
+
+    @staticmethod
+    def _frontmatter_text(skill: Skill) -> str:
+        """Return the frontmatter of SKILL.md as written, or an empty string when there is none."""
+        if skill.instruction_body_line_offset <= 0:
+            return ""
+        source = next((f for f in skill.files if f.path == skill.skill_md_path and f.derived_from is None), None)
+        if source is None:
+            return ""
+        return "\n".join(source.read_content().splitlines()[: skill.instruction_body_line_offset])
 
     async def _analyze_prompt_content(
         self,

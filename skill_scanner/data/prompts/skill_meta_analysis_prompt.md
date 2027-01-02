@@ -33,6 +33,8 @@ meta-level conclusion was supported. Never invent a finding or evidence ID.
   runs code; provenance, integrity checks, destination, and surrounding intent
   matter.
 - Correlation groups related findings but does not make duplicates false.
+- An entry with `merged_findings` stands for every finding in that list. Classify
+  it as a false positive only when that holds for all of them.
 - Do not assume a declared capability proves benign intent or malicious use.
 - Do not lower severity when evidence clearly establishes a real chain.
 - When analysis is ambiguous, retain the original finding and use `LOW` or
