@@ -383,7 +383,7 @@ class BatchScanRequest(_RemoteScanConfig):
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=len(ScanPolicy.preset_names()))
 def _preset_template(name: str) -> ScanPolicy:
     """Cache only installed presets. Request overrides always apply to a copy."""
     return ScanPolicy.from_preset(name)

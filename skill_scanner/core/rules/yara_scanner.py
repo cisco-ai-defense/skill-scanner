@@ -92,6 +92,8 @@ class YaraScanner:
 
     def for_scan(self, *, max_scan_file_size: int) -> "YaraScanner":
         """Share compiled rules only. Each scan owns its limits, metadata and native scanners."""
+        # Compiled YARA-X rules can be shared. Copy any new mutable fields here
+        # so changes made by one scan cannot reach the template or another scan.
         scanner = copy.copy(self)
         scanner.max_scan_file_size = max_scan_file_size
         scanner._loaded_namespaces = self._loaded_namespaces.copy()

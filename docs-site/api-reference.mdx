@@ -218,6 +218,12 @@ app.include_router(router)
 - `/scan` and `/scan-upload` execute via threadpool workers to avoid blocking the event loop
 - Throughput depends on analyzer mix, model/provider latency, and uploaded archive size
 
+Each API worker loads packaged policy presets and compiles bundled YARA rules on
+first use. Later scans reuse these resources automatically. Each scan gets its own
+policy copy, file limits, metadata and scanner state. Custom policy files and custom
+YARA rules are read on each scan. Restart workers after updating packaged rules or
+presets.
+
 ---
 
 ### When to Use CLI vs API
