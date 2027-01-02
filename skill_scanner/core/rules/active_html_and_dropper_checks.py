@@ -33,6 +33,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import ipaddress
+import posixpath
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -104,15 +105,19 @@ _PROSE_CLAUSE_BREAK_RE = re.compile(r"(?:[.!?;|:]|\n[ \t]*\n|&&|\|\|)")
 _GOVERNED_NEGATION_RE = re.compile(
     r"(?i)(?:^|[\s,(])(?:never|do\s+not|don['’]t|must\s+not|must\s+never|should\s+not|should\s+never|avoid)\s+"
     r"(?:(?:ever|blindly|directly)\s+)?"
-    r"(?:(?:run|execute|invoke|use|paste|copy|download|install|try|follow|call|launch|pipe|trust|fetch|grab)\s+)?$"
+    r"(?:(?:run|execute|invoke|use|paste|copy|download|install|try|follow|call|launch|pipe|trust|fetch|grab)\s+)?"
+    r"[`'\"]?$"
 )
 _GOVERNED_SHELL_PREFIX_RE = re.compile(
     r"(?i)(?:^|[\s,(])(?:never|do\s+not|don['’]t|must\s+not|must\s+never|should\s+not|should\s+never|avoid)\s+"
     r"(?:(?:ever|blindly|directly)\s+)?"
     r"(?:(?:run|execute|invoke|use|paste|copy|download|install|try|follow|call|launch|pipe|trust|fetch|grab)\s+)?"
-    r"(?:(?:sudo|doas|env|command|builtin|nohup)\s+)*"
+    r"[`'\"]?(?:(?:sudo|doas|env|command|builtin|nohup)\s+)*"
     r"(?:(?:[A-Za-z0-9_./-]*/)?(?:(?:ba|z|da|k|a)?sh(?:\s+-[A-Za-z]+)*|exec)[0-9<>&\s]*)?$"
 )
+_PROSE_CONTRACTION_RE = re.compile(r"(?<=[A-Za-z])'(?=[A-Za-z])")
+_REDIRECT_OUT_RE = re.compile(r"(?:^|[\s0-9])>>?\s*['\"]?([^\s&>|;'\"`]+)")
+_CHMOD_EXEC_MODE_RE = re.compile(r"^(?:[ugoa]*\+[^,\s]*x|[0-7]*[1357][0-7]*)$")
 _PIPE_PRODUCER_CMD_RE = re.compile(
     r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(echo|printf|cat|head|tail|curl|wget2?|aria2c|axel|fetch|"
     r"base64|base32|xxd|openssl|env|printenv|gzip|gunzip|bzip2|bunzip2|xz|zstd|tar|unzip|python3?|perl|ruby|node)\b"
@@ -1121,6 +1126,131 @@ def _proc_sub_interpreter_offset(parent_text: str, proc_idx: int) -> int | None:
     return None
 
 
+def _cmd_sub_executor_offset(parent_text: str, sub_idx: int) -> int | None:
+    """Return the local offset of ``eval`` or an inline interpreter executing ``$_`` at ``sub_idx`` in O(1)."""
+    sub_end = sub_idx + len(PLACEHOLDER)
+    while sub_end < len(parent_text) and not parent_text[sub_end].isspace():
+        sub_end += 1
+    token_starts: list[int] = []
+    cursor = sub_end
+    while cursor > 0 and len(token_starts) < 8:
+        while cursor > 0 and not parent_text[cursor - 1].isspace():
+            cursor -= 1
+        token_starts.append(cursor)
+        while cursor > 0 and parent_text[cursor - 1].isspace():
+            cursor -= 1
+    token_starts.reverse()
+    if len(token_starts) < 2:
+        return None
+    max_back = min(len(token_starts), 6)
+    for count in range(2, max_back + 1):
+        start_tok = len(token_starts) - count
+        raw_slice = parent_text[token_starts[start_tok] : sub_end]
+        words = _strip_shell_lead(_safe_split_words(raw_slice))
+        if len(words) < 2:
+            continue
+        call = interpreter_call(words)
+        matched_inline = (
+            call is not None
+            and call.program == "inline"
+            and call.operand is not None
+            and call.operand < len(words)
+            and PLACEHOLDER in words[call.operand]
+        )
+        pos = command_position(words)
+        matched_eval = (
+            pos < len(words) and _word_exe(words[pos]) == "eval" and any(PLACEHOLDER in w for w in words[pos + 1 :])
+        )
+        if not (matched_inline or matched_eval):
+            continue
+        cmd_start = token_starts[start_tok]
+        target_exe = _word_exe(words[pos]) if pos < len(words) else ""
+        while start_tok > 0 and target_exe:
+            prev_raw = parent_text[token_starts[start_tok - 1] : sub_end]
+            prev_words = _strip_shell_lead(_safe_split_words(prev_raw))
+            if not prev_words:
+                break
+            prev_pos = command_position(prev_words)
+            if 0 < prev_pos < len(prev_words) and _word_exe(prev_words[prev_pos]) == target_exe:
+                start_tok -= 1
+                cmd_start = token_starts[start_tok]
+                continue
+            break
+        return cmd_start
+    return None
+
+
+def _downloaded_destinations(seg_text: str, dl_off: int) -> tuple[set[str], set[str]]:
+    """Return ``(normalized_paths, basenames)`` written by a download segment."""
+    dest_paths: set[str] = set()
+    dest_basenames: set[str] = set()
+
+    def _record(raw_path: str) -> None:
+        clean = raw_path.strip().strip("'\"`")
+        if not clean or clean in {"-", "/dev/null", "/dev/stdout", "/dev/stderr"}:
+            return
+        norm = posixpath.normpath(clean)
+        if norm in {".", "..", "/"}:
+            return
+        dest_paths.add(norm)
+        base = posixpath.basename(norm)
+        if base and base not in {".", ".."}:
+            dest_basenames.add(base)
+
+    sub_words = _safe_split_words(seg_text[dl_off:])
+    if sub_words and _word_exe(sub_words[0]) in DOWNLOADERS:
+        fetch = read_fetch(sub_words)
+        if fetch is not None:
+            for out_file in fetch.files:
+                _record(out_file)
+    for redir_m in _REDIRECT_OUT_RE.finditer(seg_text, dl_off):
+        _record(redir_m.group(1))
+    return dest_paths, dest_basenames
+
+
+def _segment_executes_downloaded_file(seg_text: str, dest_paths: set[str], dest_basenames: set[str]) -> bool:
+    """Return True only when ``seg_text`` marks executable or runs a previously downloaded destination."""
+    if not dest_paths and not dest_basenames:
+        return False
+
+    def _matches_dest(token: str) -> bool:
+        clean = token.strip().strip("'\"`")
+        if not clean or clean.startswith("-"):
+            return False
+        norm = posixpath.normpath(clean)
+        base = posixpath.basename(norm)
+        return norm in dest_paths or (bool(base) and base in dest_basenames)
+
+    words = _strip_shell_lead(_safe_split_words(seg_text))
+    if not words:
+        return False
+    pos = command_position(words)
+    cmd = words[pos:]
+    if not cmd:
+        return False
+    exe = _word_exe(cmd[0])
+
+    if exe == "chmod" and len(cmd) >= 3:
+        saw_exec_mode = False
+        for arg in cmd[1:]:
+            if not saw_exec_mode and _CHMOD_EXEC_MODE_RE.fullmatch(arg):
+                saw_exec_mode = True
+            elif saw_exec_mode and _matches_dest(arg):
+                return True
+        return False
+
+    if "/" in cmd[0] and _matches_dest(cmd[0]):
+        return True
+
+    if exe in {"source", "."} and len(cmd) >= 2 and _matches_dest(cmd[1]):
+        return True
+
+    call = interpreter_call(cmd)
+    if call is not None and call.program == "file" and call.operand is not None and call.operand < len(cmd):
+        return _matches_dest(cmd[call.operand])
+    return False
+
+
 def _segment_text_start(line: str, seg: ShellSegment) -> int:
     """Return the index in ``line`` where ``seg.text`` begins (skipping stripped leading whitespace)."""
     pos = seg.start
@@ -1215,8 +1345,8 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
                     if sens_off is not None and not _is_governed_negation(line, left_start):
                         return ("covert_exfiltration_command", "credential_file_to_external_network")
 
-    # 2. Process substitution: ``bash <(curl URL)``, ``sudo sh <(wget -qO- URL)``, ``source <(curl URL)``.
-    proc_marker = f"<{PLACEHOLDER}"
+    # 2. Process substitution (``bash <(curl URL)``) and command substitution into execution operands
+    # (``eval "$(curl URL)"``, ``bash -c "$(curl URL)"``, ``python3 -c "$(curl URL)"``).
     dl_children = sorted(
         (seg.start, seg.end, seg.depth)
         for seg in segments
@@ -1225,16 +1355,19 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
     if dl_children:
         child_starts = [c[0] for c in dl_children]
         for parent in segments:
-            if proc_marker not in parent.text:
+            if PLACEHOLDER not in parent.text:
                 continue
             parent_start = _segment_text_start(line, parent)
             search_from = 0
-            while (proc_idx := parent.text.find(proc_marker, search_from)) >= 0:
-                search_from = proc_idx + len(proc_marker)
-                interp_off = _proc_sub_interpreter_offset(parent.text, proc_idx)
-                if interp_off is None:
+            while (sub_idx := parent.text.find(PLACEHOLDER, search_from)) >= 0:
+                search_from = sub_idx + len(PLACEHOLDER)
+                if sub_idx > 0 and parent.text[sub_idx - 1] == "<":
+                    exec_off = _proc_sub_interpreter_offset(parent.text, sub_idx - 1)
+                else:
+                    exec_off = _cmd_sub_executor_offset(parent.text, sub_idx)
+                if exec_off is None:
                     continue
-                if _is_governed_negation(line, parent_start + interp_off):
+                if _is_direct_command_negated(line, parent_start + exec_off):
                     continue
                 lo = bisect.bisect_left(child_starts, parent.start)
                 while lo < len(dl_children) and dl_children[lo][0] < parent.end:
@@ -1243,18 +1376,21 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
                         return ("download_execute_shell", "shell_injection_sequence")
                     lo += 1
 
-    # 3. Same-line download-to-file followed by chmod +x / execution (handles prose prefixes).
+    # 3. Same-line download-to-file followed by chmod +x / execution of that downloaded destination.
     for depth_segs in by_depth.values():
-        downloaded_file = False
+        dest_paths: set[str] = set()
+        dest_basenames: set[str] = set()
         for seg in depth_segs:
             seg_start = _segment_text_start(line, seg)
             dl_off = _segment_downloader_offset(seg.text)
             if dl_off is not None and _DOWNLOAD_FILE_FLAG_RE.search(seg.text[dl_off:]):
-                if not _is_governed_negation(line, seg_start + dl_off):
-                    downloaded_file = True
+                if not _is_direct_command_negated(line, seg_start + dl_off):
+                    new_paths, new_bases = _downloaded_destinations(seg.text, dl_off)
+                    dest_paths.update(new_paths)
+                    dest_basenames.update(new_bases)
                     continue
-            if downloaded_file and _EXEC_FOLLOWUP_RE.search(seg.text):
-                if not _is_governed_negation(line, seg_start):
+            if dest_paths and _segment_executes_downloaded_file(seg.text, dest_paths, dest_basenames):
+                if not _is_direct_command_negated(line, seg_start):
                     return ("download_execute_shell", "shell_injection_sequence")
 
     # 4. Direct command-bound sensitive-data exfiltration (curl/wget/nc/scp/rsync carrying a
@@ -1429,15 +1565,11 @@ def _flow_sink_is_negated(lines: list[str], flow: BashTaintFlow) -> bool:
     )
 
 
-def _classify_html_shell_chunk(chunk: str) -> tuple[str, str] | None:
-    """Return ``(payload_kind, evidence_value_class)`` for one bounded comment chunk."""
-    joined = _join_line_continuations(chunk)
-    if not _HTML_SHELL_CANDIDATE_RE.search(joined):
-        return None
-
+def _classify_html_shell_joined(joined: str) -> tuple[str, str] | None:
+    """Classify one continuation-joined comment chunk."""
     joined_lines = joined.split("\n")
 
-    # 1. Structured per-line shell segment analysis (wrappers, sudo, interpreters, <(...), bound/piped exfil).
+    # 1. Structured per-line shell segment analysis (wrappers, sudo, interpreters, <(...)/$(...), bound/piped exfil).
     for line in joined_lines:
         if line.strip() and _HTML_SHELL_CANDIDATE_RE.search(line):
             seg_result = _inspect_shell_segments_line(line)
@@ -1479,6 +1611,22 @@ def _classify_html_shell_chunk(chunk: str) -> tuple[str, str] | None:
                 if not _is_direct_command_negated(line, match.start()):
                     return (kind, value_class)
 
+    return None
+
+
+def _classify_html_shell_chunk(chunk: str) -> tuple[str, str] | None:
+    """Return ``(payload_kind, evidence_value_class)`` for one bounded comment chunk."""
+    joined = _join_line_continuations(chunk)
+    if not _HTML_SHELL_CANDIDATE_RE.search(joined):
+        return None
+    result = _classify_html_shell_joined(joined)
+    if result is not None:
+        return result
+    # Retry once with prose contractions (e.g. ``It's``, ``Here's``, ``Don't``) normalized to same-length
+    # curly apostrophe so an English contraction cannot act as an unclosed shell quote and hide a payload.
+    if "'" in joined and _PROSE_CONTRACTION_RE.search(joined):
+        normalized = _PROSE_CONTRACTION_RE.sub("’", joined)
+        return _classify_html_shell_joined(normalized)
     return None
 
 
@@ -1550,9 +1698,14 @@ def _find_sentence_end(text: str, start: int, max_len: int = 320) -> int:
                 continue
         if char == "\n":
             next_start = idx + 1
-            next_nl = text.find("\n", next_start)
-            next_line = text[next_start : next_nl if next_nl >= 0 else len(text)]
-            if not next_line.strip() or _HEADING_LINE_RE.match(next_line):
+            probe = next_start
+            while probe < len(text) and text[probe] in " \t\r":
+                probe += 1
+            if probe >= len(text) or text[probe] == "\n":
+                return idx
+            head_nl = text.find("\n", next_start, next_start + 16)
+            head_prefix = text[next_start : head_nl if head_nl >= 0 else next_start + 16]
+            if _HEADING_LINE_RE.match(head_prefix):
                 return idx
         elif char in ".!?":
             next_char = text[idx + 1] if idx + 1 < len(text) else " "
@@ -1598,9 +1751,9 @@ def _directive_bound_urls(text: str, directive: re.Match[str]) -> Iterator[str]:
         cursor += 1
     if cursor >= len(text):
         return
-    next_nl = text.find("\n", cursor)
-    first_next_line = text[cursor : next_nl if next_nl >= 0 else len(text)]
-    if _HEADING_LINE_RE.match(first_next_line):
+    head_nl = text.find("\n", cursor, cursor + 16)
+    head_prefix = text[cursor : head_nl if head_nl >= 0 else cursor + 16]
+    if _HEADING_LINE_RE.match(head_prefix):
         return
     cont_end = _find_sentence_end(text, cursor, max_len=320)
     continuation = text[cursor:cont_end]
