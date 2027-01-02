@@ -16,22 +16,34 @@
 
 """Bounded JavaScript/TypeScript source-to-sink analysis.
 
-The extractor follows lexical values through declarations, simple assignments,
-member access, and reviewed APIs. For package scans it can also follow decoded
-values through named ES exports and relative imports of scanned source files.
-It does not execute code or resolve external packages. Unsupported syntax
-produces no invented provenance, and incomplete results contain no partial facts.
+The extractor is intentionally smaller than a JavaScript runtime or a general
+type checker.  It follows exact lexical values through declarations, simple
+assignments, member access, reviewed value-preserving calls, and reviewed
+security APIs.  It never imports modules, resolves package dependencies, or
+executes source.  Unsupported syntax produces no invented provenance; lexical
+and resource-limit failures return an incomplete, empty result so existing
+primitive detectors remain the fail-open coverage.
+
+A second pass looks only for decoded or unpacked values that run as code. It also
+follows them through named ES exports and relative imports of scanned files.
+
+Callback/event provenance for ``node:http(s)``, XMLHttpRequest, and WebSocket,
+other module-to-module dataflow, and dynamic computed request shapes remain explicit
+gaps. They require richer control-flow and callback binding; this extractor
+does not approximate them through co-occurrence.
 """
 
 from __future__ import annotations
 
 import posixpath
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 
+from ..shell_semantics import interpreter_call, interpreter_family
 from .javascript_tokens import JavascriptToken, tokenize_javascript
 from .url_classifier import classify_url
 
@@ -51,6 +63,10 @@ MAX_VALUE_STRINGS = 8
 _MAX_PACKAGE_MODULES = 128
 _MAX_PACKAGE_SOURCE_CHARS = 4 * 1024 * 1024
 _MAX_PACKAGE_IMPORT_DEPTH = 8
+# Merging shared object shapes can repeat work, so one file gets a fixed budget.
+_MAX_MERGED_PROPERTIES = 200_000
+_MAX_PACKED_FLOWS = 64
+_MAX_STAGED_FILES = 64
 
 SensitiveSourceClass = Literal["credential_file", "sensitive_environment"]
 SourceClass = Literal["credential_file", "environment_reference", "sensitive_environment"]
@@ -118,7 +134,35 @@ _SENSITIVE_PATH_PARTS = (
 _CHILD_PROCESS_MODULES = frozenset({"child_process", "node:child_process"})
 _CHILD_PROCESS_METHODS = frozenset({"exec", "execFile", "execFileSync", "execSync", "spawn", "spawnSync"})
 _ZLIB_MODULES = frozenset({"node:zlib", "zlib"})
-_ZLIB_UNPACK_METHODS = frozenset({"brotliDecompressSync", "gunzipSync", "inflateRawSync", "inflateSync", "unzipSync"})
+_ZLIB_UNPACK_METHODS = frozenset(
+    {"brotliDecompressSync", "gunzipSync", "inflateRawSync", "inflateSync", "unzipSync", "zstdDecompressSync"}
+)
+_ZLIB_CALLBACK_METHODS = frozenset(name.removesuffix("Sync") for name in _ZLIB_UNPACK_METHODS)
+_UTIL_MODULES = frozenset({"node:util", "util"})
+# Methods that return the receiver's text or bytes, whole or in part.
+_TEXT_METHODS = frozenset(
+    {
+        "concat",
+        "join",
+        "map",
+        "replace",
+        "replaceAll",
+        "reverse",
+        "slice",
+        "split",
+        "subarray",
+        "substring",
+        "toString",
+        "trim",
+    }
+)
+_INLINE_PROGRAM_FLAGS = frozenset({"--eval", "--print", "-Command", "-c", "-e", "-lc", "-p", "/c"})
+_DECODE_MARKER_RE = re.compile(
+    r"\batob\b|base64|['\"]hex['\"]|ecompress(?:Sync)?\b|\b(?:gunzip|inflate|inflateRaw|unzip)(?:Sync)?\b"
+)
+_RELATIVE_IMPORT_RE = re.compile(r"\bfrom\s{0,8}['\"]\.")
+_BLOCK_WORDS = frozenset({"catch", "do", "else", "finally", "static", "try"})
+_CONTROL_WORDS = frozenset({"catch", "for", "if", "switch", "while", "with"})
 _FS_MODULES = frozenset({"fs", "node:fs"})
 _FS_PROMISE_MODULES = frozenset({"fs/promises", "node:fs/promises"})
 _FS_READ_METHODS = frozenset({"readFile", "readFileSync"})
@@ -353,7 +397,11 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
     executable tokens. Newlines are preserved so all emitted line numbers
     still refer to the original file. This is a lexical transformation only;
     tagged templates are deliberately left unsupported by the value model.
+    Each template is expanded once, however often an outer one rescans it.
     """
+
+    expanded_templates: dict[int, tuple[str, int, str | None]] = {}
+    open_templates = 0
 
     def copy_quoted(start: int, quote: str) -> tuple[str, int, bool]:
         position = start + 1
@@ -452,6 +500,16 @@ def _expand_template_literals(source: str) -> tuple[str, str | None]:
         return f'"{safe}"'
 
     def expand_template(start: int) -> tuple[str, int, str | None]:
+        nonlocal open_templates
+        if start not in expanded_templates:
+            if open_templates >= MAX_JAVASCRIPT_DATAFLOW_DEPTH:
+                return "", len(source), "JS_DATAFLOW_DEPTH_LIMIT"
+            open_templates += 1
+            expanded_templates[start] = expand_new_template(start)
+            open_templates -= 1
+        return expanded_templates[start]
+
+    def expand_new_template(start: int) -> tuple[str, int, str | None]:
         parts: list[str] = []
         literal: list[str] = []
         position = start + 1
@@ -552,14 +610,10 @@ def _dedupe(values: list[_T]) -> tuple[_T, ...]:
 class _JavascriptDataflowExtractor:
     """One bounded abstract interpretation of a complete token stream."""
 
-    def __init__(
-        self,
-        tokens: tuple[JavascriptToken, ...],
-        resolve_import: Callable[[str], _Value] | None = None,
-    ) -> None:
+    def __init__(self, tokens: tuple[JavascriptToken, ...]) -> None:
         self.tokens = tokens
-        self.resolve_import = resolve_import
-        self.exports: dict[str, str] = {}
+        self.merged_properties = 0
+        self.merged: dict[tuple[int, ...], tuple[list[_Value], _Value]] = {}
         self.pairs: dict[int, int] = {}
         self.scope_at: list[int] = [0] * len(tokens)
         self.brace_scope: dict[int, int] = {}
@@ -743,53 +797,31 @@ class _JavascriptDataflowExtractor:
 
     def _walk(self) -> None:
         index = 0
-        count = len(self.tokens)
-        while index < count:
-            token = self.tokens[index]
-            if token.value == "import":
-                index = self._process_import(index)
-                continue
-            if (
-                self.resolve_import is not None
-                and token.kind == "identifier"
-                and token.value == "export"
-                and self.scope_at[index] == 0
-            ):
-                index = self._process_export(index)
-                continue
-            if token.value in {"const", "let", "var"}:
-                index = self._process_declaration(index)
-                continue
-            if self._is_plain_assignment(index):
-                index = self._process_assignment(index)
-                continue
-            property_assignment = self._property_assignment(index)
-            if property_assignment is not None:
-                index = self._process_property_assignment(index, *property_assignment)
-                continue
-            if token.value in {"function", "class"}:
-                body = self._body_after_signature(index)
-                if body is not None:
-                    index = body + 1
-                    continue
-            if token.value == "{" and token.kind == "punctuation" and index:
-                previous = index - 1
-                if self.tokens[previous].value == ")" and previous in self.pairs:
-                    previous = self.pairs[previous] - 1
-                # Walk statements in these blocks instead of parsing them as object literals.
-                if (
-                    previous >= 0
-                    and self.tokens[previous].kind == "identifier"
-                    and self.tokens[previous].value in {"if", "try", "else", "finally"}
-                ):
-                    index += 1
-                    continue
-            if token.kind == "identifier" or token.value in {"(", "[", "{"}:
-                _value, following = self._parse_atom(index, count, self.scope_at[index], 0)
-                if following > index:
-                    index = following
-                    continue
-            index += 1
+        while index < len(self.tokens):
+            index = self._walk_statement(index)
+
+    def _walk_statement(self, index: int) -> int:
+        """Process the statement at ``index`` and return the position after it."""
+
+        token = self.tokens[index]
+        if token.value == "import":
+            return self._process_import(index)
+        if token.value in {"const", "let", "var"}:
+            return self._process_declaration(index)
+        if self._is_plain_assignment(index):
+            return self._process_assignment(index)
+        property_assignment = self._property_assignment(index)
+        if property_assignment is not None:
+            return self._process_property_assignment(index, *property_assignment)
+        if token.value in {"function", "class"}:
+            body = self._body_after_signature(index)
+            if body is not None:
+                return body + 1
+        if token.kind == "identifier" or token.value in {"(", "[", "{"}:
+            _value, following = self._parse_atom(index, len(self.tokens), self.scope_at[index], 0)
+            if following > index:
+                return following
+        return index + 1
 
     def _body_after_signature(self, start: int) -> int | None:
         for position in range(start + 1, min(len(self.tokens), start + 256)):
@@ -812,9 +844,7 @@ class _JavascriptDataflowExtractor:
         )
         if module_token is None:
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
-        namespace = self._module_value(module_token.value)
-        if not namespace.identities and self.resolve_import is not None and self.scope_at[start] == 0:
-            namespace = self.resolve_import(module_token.value)
+        namespace = self._import_value(module_token.value, start)
         if not namespace.identities:
             return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
 
@@ -855,39 +885,8 @@ class _JavascriptDataflowExtractor:
                 position += 1
         return max(start + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
 
-    def _process_export(self, start: int) -> int:
-        """Record explicit named exports without executing module initialization."""
-
-        following = start + 1
-        if following >= len(self.tokens):
-            return following
-        if self.tokens[following].value == "const" and following + 1 < len(self.tokens):
-            name = self.tokens[following + 1]
-            if name.kind == "identifier":
-                self.exports[name.value] = name.value
-            return following
-
-        if self.tokens[following].value == "{" and following in self.pairs:
-            closing = self.pairs[following]
-            if closing + 1 == len(self.tokens) or self.tokens[closing + 1].value != "from":
-                for first, end in self._argument_spans(following + 1, closing):
-                    parts = self.tokens[first:end]
-                    if len(parts) == 1 and parts[0].kind == "identifier":
-                        self.exports[parts[0].value] = parts[0].value
-                    elif len(parts) == 3 and parts[0].kind == parts[2].kind == "identifier" and parts[1].value == "as":
-                        self.exports[parts[2].value] = parts[0].value
-            return closing + 1
-        return following
-
-    def exported_namespace(self, module: str) -> _Value:
-        if len(self.exports) > MAX_VALUE_PROPERTIES:
-            return _Value()
-        properties = tuple(
-            (export, _exported_value(self._resolve(0, local), module)) for export, local in self.exports.items()
-        )
-        if not any(value.origins for _, value in properties):
-            return _Value()
-        return _Value(identities=frozenset({"local_module"}), properties=properties)
+    def _import_value(self, module: str, _start: int) -> _Value:
+        return self._module_value(module)
 
     def _process_declaration(self, start: int) -> int:
         end = self._statement_end(start + 1)
@@ -948,7 +947,7 @@ class _JavascriptDataflowExtractor:
         end = self._statement_end(start + 2)
         scope = self.scope_at[start]
         value = self._eval_span(start + 2, end, scope, 0)
-        self._set_binding(scope, self.tokens[start].value, self._advance(value))
+        self._assign(scope, self.tokens[start].value, self._advance(value))
         return max(start + 2, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
 
     def _property_assignment(self, index: int) -> tuple[str | None, int] | None:
@@ -993,7 +992,7 @@ class _JavascriptDataflowExtractor:
                 combined.strings,
                 tuple(properties.items()),
             )
-        self._set_binding(scope, self.tokens[start].value, updated)
+        self._assign(scope, self.tokens[start].value, updated)
         return max(equal + 1, end + int(end < len(self.tokens) and self.tokens[end].value == ";"))
 
     def _eval_span(self, start: int, end: int, scope: int, depth: int) -> _Value:
@@ -1192,6 +1191,7 @@ class _JavascriptDataflowExtractor:
                     self._eval_span(arg_start, arg_end, scope, depth + 1)
                     for arg_start, arg_end in self._argument_spans(position + 1, closing)
                 ]
+                self._bind_callback(value, args, position + 1, closing)
                 value = self._call_value(value, canonical, args, self.tokens[position].line)
                 canonical = ""
                 position = closing + 1
@@ -1238,14 +1238,21 @@ class _JavascriptDataflowExtractor:
             else:
                 values.append(self._eval_span(part_start, part_end, scope, depth + 1))
         if len(properties) > MAX_VALUE_PROPERTIES:
-            raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
-        combined = self._merge(values)
+            properties = self._over_property_limit(properties)
+        # The object keeps its own properties, so only the flat facts are merged.
+        combined = self._merge([_Value(value.origins, value.identities, value.strings) for value in values])
         return _Value(
             combined.origins,
             combined.identities | identities,
             combined.strings,
             tuple(properties),
         )
+
+    def _over_property_limit(self, _properties: list[tuple[str, _Value]]) -> list[tuple[str, _Value]]:
+        raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
+
+    def _bind_callback(self, callee: _Value, args: list[_Value], start: int, end: int) -> None:
+        """Hook for calls that hand a result to a callback."""
 
     def _call_value(self, callee: _Value, canonical: str, args: list[_Value], line: int) -> _Value:
         identities = callee.identities
@@ -1280,22 +1287,20 @@ class _JavascriptDataflowExtractor:
         bun_methods = sorted(identity.removeprefix("bun:") for identity in identities if identity.startswith("bun:"))
         if bun_methods:
             method = bun_methods[0]
-            consumed = args[0] if args else _Value()
+            consumed = self._process_code(method, args[:1], args[0] if args else _Value())
             self._record_execution(f"Bun.{method}", line, consumed)
             return _Value()
         if "deno:Command" in identities:
-            consumed = self._merge(args[:2])
+            consumed = self._process_code("spawn", args, self._merge(args[:2]))
             self._record_execution("Deno.Command", line, consumed)
             return _Value()
-        if args and ("zlib_unpack" in identities or ("json_parse" in identities and len(args) == 1)):
-            # Parsed or unpacked bytes retain their origin, not the input literal or API identity.
-            return _Value(origins=args[0].origins)
         child_methods = sorted(
             identity.removeprefix("child_process:") for identity in identities if identity.startswith("child_process:")
         )
         if child_methods:
             method = child_methods[0]
             consumed = self._merge(args[:2] if method.startswith(("spawn", "execFile")) else args[:1])
+            consumed = self._process_code(method, args, consumed)
             self._record_execution(f"child_process.{method}", line, consumed)
             return _Value()
         network_methods = sorted(
@@ -1328,6 +1333,10 @@ class _JavascriptDataflowExtractor:
         # the pass value-provenance based rather than a broad co-occurrence
         # heuristic; reviewed wrappers can be added explicitly with evidence.
         return _Value()
+
+    def _process_code(self, _method: str, _args: list[_Value], consumed: _Value) -> _Value:
+        """Hook that selects which part of a process call counts as code."""
+        return consumed
 
     def _join_path_values(self, args: list[_Value]) -> _Value:
         """Concatenate known string segments for ``path.join(...)`` and ``path.resolve(...)``."""
@@ -1574,8 +1583,6 @@ class _JavascriptDataflowExtractor:
         exact = value.property(name)
         if exact is not None:
             return exact
-        if value.identities & {"local_module", "local_object"}:
-            return _Value()
         identities: set[str] = set()
         for identity in value.identities:
             if identity == "process" and name == "env":
@@ -1613,8 +1620,6 @@ class _JavascriptDataflowExtractor:
                 identities.add(f"child_process:{name}")
             elif identity == "vm_namespace" and name in _VM_EXEC_METHODS:
                 identities.add(f"vm:{name}")
-            elif identity == "zlib_namespace" and name in _ZLIB_UNPACK_METHODS:
-                identities.add("zlib_unpack")
             elif identity == "bun_namespace" and name in _BUN_EXEC_METHODS:
                 identities.add(f"bun:{name}")
             elif identity == "deno_namespace" and name == "Command":
@@ -1636,8 +1641,8 @@ class _JavascriptDataflowExtractor:
                 identities.add("network:undici.request")
             elif identity == "navigator" and name == "sendBeacon":
                 identities.add("network:navigator.sendBeacon")
-            elif identity == "json_namespace" and name in {"parse", "stringify"}:
-                identities.add(f"json_{name}")
+            elif identity == "json_namespace" and name == "stringify":
+                identities.add("json_stringify")
             elif identity == "path_namespace" and name in {"join", "resolve"}:
                 identities.add("path_join")
             elif identity == "network_response" and name in _RESPONSE_METHODS:
@@ -1684,8 +1689,6 @@ class _JavascriptDataflowExtractor:
             return _Value(identities=frozenset({"child_process_namespace"}))
         if module in _VM_MODULES:
             return _Value(identities=frozenset({"vm_namespace"}))
-        if module in _ZLIB_MODULES:
-            return _Value(identities=frozenset({"zlib_namespace"}))
         if module in _OS_MODULES:
             return _Value(identities=frozenset({"os_namespace"}))
         if module in _FS_MODULES:
@@ -1708,9 +1711,10 @@ class _JavascriptDataflowExtractor:
     def _module_default(module: str, namespace: _Value) -> _Value:
         if module in _FETCH_MODULES:
             return _Value(identities=frozenset({"network:fetch"}))
-        if "local_module" in namespace.identities:
-            return namespace.property("default") or _Value()
         return namespace
+
+    def _assign(self, scope: int, name: str, value: _Value) -> None:
+        self._set_binding(scope, name, value)
 
     def _set_binding(self, scope: int, name: str, value: _Value) -> None:
         if not name:
@@ -1718,28 +1722,59 @@ class _JavascriptDataflowExtractor:
         self.scopes[scope].bindings[name] = value
 
     def _advance(self, value: _Value) -> _Value:
-        origins = tuple(replace(origin, hops=origin.hops + 1) for origin in value.origins)
-        if any(origin.hops > MAX_JAVASCRIPT_DATAFLOW_HOPS for origin in origins):
+        # Object values share nested values, so each distinct one is advanced once.
+        return self._advance_shared(value, {})
+
+    def _advance_shared(self, value: _Value, seen: dict[int, _Value]) -> _Value:
+        advanced = seen.get(id(value))
+        if advanced is None:
+            origins = tuple(self._next_hop(origin) for origin in value.origins)
+            properties = tuple((key, self._advance_shared(item, seen)) for key, item in value.properties)
+            advanced = seen[id(value)] = _Value(origins, value.identities, value.strings, properties)
+        return advanced
+
+    def _next_hop(self, origin: _Origin) -> _Origin:
+        if origin.hops >= MAX_JAVASCRIPT_DATAFLOW_HOPS:
             raise _AnalysisLimit("JS_DATAFLOW_HOP_LIMIT")
-        properties = tuple((key, self._advance(item)) for key, item in value.properties)
-        return _Value(origins, value.identities, value.strings, properties)
+        return replace(origin, hops=origin.hops + 1)
 
     def _merge(self, values: list[_Value]) -> _Value:
-        origins = tuple(sorted({origin for value in values for origin in value.origins}))
-        identities = frozenset(identity for value in values for identity in value.identities)
-        strings = tuple(dict.fromkeys(string for value in values for string in value.strings))
+        distinct = list({id(value): value for value in values}.values())
+        if len(distinct) == 1 and len(dict(distinct[0].properties)) == len(distinct[0].properties):
+            return distinct[0]
+        # Objects can share nested values, so each combination is merged once. The cache
+        # holds the inputs as well, which keeps their identities valid.
+        key = tuple(map(id, distinct))
+        if key in self.merged:
+            return self.merged[key][1]
+        origins = tuple(sorted({origin for value in distinct for origin in value.origins}))
+        identities = frozenset(identity for value in distinct for identity in value.identities)
+        strings = tuple(dict.fromkeys(string for value in distinct for string in value.strings))
         property_values: dict[str, list[_Value]] = {}
-        for value in values:
-            for key, item in value.properties:
-                property_values.setdefault(key, []).append(item)
+        for value in distinct:
+            for name, item in value.properties:
+                property_values.setdefault(name, []).append(item)
+        origins, strings = self._bounded_facts(origins, strings, len(property_values))
+        if not property_values:
+            return _Value(origins, identities, strings)
+        self.merged_properties += len(property_values)
+        if self.merged_properties > _MAX_MERGED_PROPERTIES:
+            raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
+        properties = tuple((name, self._merge(items)) for name, items in property_values.items())
+        merged = _Value(origins, identities, strings, properties)
+        self.merged[key] = (distinct, merged)
+        return merged
+
+    def _bounded_facts(
+        self, origins: tuple[_Origin, ...], strings: tuple[str, ...], property_count: int
+    ) -> tuple[tuple[_Origin, ...], tuple[str, ...]]:
         if (
             len(origins) > MAX_VALUE_ORIGINS
             or len(strings) > MAX_VALUE_STRINGS
-            or len(property_values) > MAX_VALUE_PROPERTIES
+            or property_count > MAX_VALUE_PROPERTIES
         ):
             raise _AnalysisLimit("JS_DATAFLOW_VALUE_LIMIT")
-        properties = tuple((key, self._merge(items)) for key, items in property_values.items())
-        return _Value(origins, identities, strings, properties)
+        return origins, strings
 
     @staticmethod
     def _sensitive_only(value: _Value) -> _Value:
@@ -1866,17 +1901,450 @@ class _JavascriptDataflowExtractor:
             raise _AnalysisLimit("JS_DATAFLOW_DEPTH_LIMIT")
 
 
-def _exported_value(value: _Value, module: str) -> _Value:
+def _exported_value(value: _Value, module: str, seen: dict[int, _Value] | None = None) -> _Value:
     """Pass origins and field precision across modules without exporting API identities."""
 
-    origins = tuple(
-        replace(origin, modules=(*origin.modules, module))
-        for origin in value.origins
-        if origin.source_class == "obfuscation" and module not in origin.modules
+    seen = {} if seen is None else seen
+    exported = seen.get(id(value))
+    if exported is None:
+        origins = tuple(
+            replace(origin, modules=(*origin.modules, module))
+            for origin in value.origins
+            if origin.source_class == "obfuscation" and module not in origin.modules
+        )
+        properties = tuple((key, _exported_value(prop, module, seen)) for key, prop in value.properties)
+        identities = frozenset({"local_object"}) if properties else frozenset()
+        exported = seen[id(value)] = _Value(origins=origins, identities=identities, properties=properties)
+    return exported
+
+
+class _PackedCodeExtractor(_JavascriptDataflowExtractor):
+    """Second pass that only looks for decoded or unpacked values that run as code.
+
+    The general pass reads many nested blocks as object literals and gives up on a file
+    when a value grows too large. This pass walks every statement block, function body
+    and arrow body once, and drops surplus facts instead of giving up. It reports
+    nothing else, so the extra reach cannot change the other flow types.
+    """
+
+    def __init__(
+        self,
+        tokens: tuple[JavascriptToken, ...],
+        resolve_import: Callable[[str], _Value] | None = None,
+    ) -> None:
+        super().__init__(tokens)
+        self.resolve_import = resolve_import
+        self.exports: dict[str, str] = {}
+        self.blocks: list[int] = []
+        self.block_set: frozenset[int] = frozenset()
+        self.functions: dict[int, tuple[int, str]] = {}
+        self.returned: set[tuple[int, str]] = set()
+        self.staged: dict[str, tuple[_Origin, ...]] = {}
+
+    def extract(self) -> JavascriptDataflowResult:
+        self._build_structure()
+        self._collect_declarations()
+        self.blocks = [index for index in sorted(self.brace_scope) if self._is_block(index)]
+        self.block_set = frozenset(self.blocks)
+        for index in self.blocks:
+            if (function := self._function_binding(index)) is not None:
+                self.functions[self.brace_scope[index]] = function
+        self._walk()
+        if self.returned:
+            self._walk()  # a helper may be declared below its first use
+        flows = _dedupe(self.flows)
+        lines = {flow.line for flow in flows}
+        return JavascriptDataflowResult(
+            executions=tuple(fact for fact in _dedupe(self.executions) if fact.line in lines),
+            transforms=_dedupe(self.transforms) if flows else (),
+            flows=flows,
+            tokens_processed=len(self.tokens),
+        )
+
+    def _is_block(self, index: int) -> bool:
+        """Tell a statement block or function body from an object literal."""
+
+        if index == 0:
+            return True
+        previous = self.tokens[index - 1]
+        before = self.tokens[index - 2].value if index > 1 else ""
+        if previous.kind == "identifier":
+            # The last two cases are a TypeScript return type and ``case x: {``.
+            return previous.value in _BLOCK_WORDS or (
+                before == ":" and index > 2 and self.tokens[index - 3].value == ")"
+            )
+        if previous.value == ":":
+            return before == "default" or (index > 2 and self.tokens[index - 3].value == "case")
+        return previous.kind == "punctuation" and previous.value in {")", ";", "{", "}", ">"}
+
+    def _function_binding(self, index: int) -> tuple[int, str] | None:
+        """Return the scope and name a function body belongs to; the name may be empty."""
+
+        position = index - 1
+        arrow = position > 0 and self.tokens[position].value == ">" and self.tokens[position - 1].value == "="
+        if arrow:
+            position -= 2
+        if position < 0:
+            return None
+        if self.tokens[position].value == ")" and position in self.pairs:
+            position = self.pairs[position] - 1
+        elif arrow:
+            position -= 1
+        else:
+            return None
+        if position < 0:
+            return (0, "") if arrow else None
+        name = self.tokens[position]
+        if name.value in _CONTROL_WORDS and not arrow:
+            return None
+        if not arrow and name.kind == "identifier" and name.value != "function":
+            return self.scope_at[position], name.value
+        while position > 0 and self.tokens[position].value in {"async", "function", "*"}:
+            position -= 1
+        if position > 0 and self.tokens[position].value == "=" and self.tokens[position - 1].kind == "identifier":
+            return self.scope_at[position - 1], self.tokens[position - 1].value
+        return 0, ""
+
+    def _walk(self) -> None:
+        self._walk_range(0, len(self.tokens))
+
+    def _walk_range(self, start: int, end: int) -> None:
+        index = start
+        while index < end:
+            if index in self.block_set or self.tokens[index].value == "}":
+                index += 1
+                continue
+            following = self._walk_statement(index)
+            self._walk_blocks_inside(index, following)
+            index = following
+
+    def _walk_blocks_inside(self, start: int, end: int) -> None:
+        """Walk the function bodies inside a statement that was read as one expression."""
+
+        position = bisect_left(self.blocks, start)
+        while position < len(self.blocks) and self.blocks[position] < end:
+            opening = self.blocks[position]
+            closing = self.pairs[opening]
+            if closing < end:
+                self._walk_range(opening + 1, closing)
+                position = bisect_left(self.blocks, closing)
+            else:
+                position += 1
+
+    def _walk_statement(self, index: int) -> int:
+        token = self.tokens[index]
+        if token.value == "export" and token.kind == "identifier" and self.scope_at[index] == 0:
+            return self._process_export(index)
+        if token.value == "return" and token.kind == "identifier":
+            end = self._statement_end(index + 1)
+            self._record_return(index, self._eval_span(index + 1, end, self.scope_at[index], 0))
+            return max(index + 1, end)
+        if (
+            token.kind == "identifier"
+            and index + 2 < len(self.tokens)
+            and self.tokens[index + 1].value == "+"
+            and self.tokens[index + 2].value == "="
+        ):
+            end = self._statement_end(index + 3)
+            scope = self.scope_at[index]
+            added = self._eval_span(index + 3, end, scope, 0)
+            self._assign(scope, token.value, self._merge([self._resolve(scope, token.value), added]))
+            return max(index + 3, end)
+        return super()._walk_statement(index)
+
+    def _process_export(self, start: int) -> int:
+        """Record explicit named exports without executing module initialization."""
+
+        following = start + 1
+        if following >= len(self.tokens):
+            return following
+        if self.tokens[following].value in {"const", "function"} and following + 1 < len(self.tokens):
+            name = self.tokens[following + 1]
+            if name.kind == "identifier":
+                self.exports[name.value] = name.value
+            return following
+
+        if self.tokens[following].value == "{" and following in self.pairs:
+            closing = self.pairs[following]
+            if closing + 1 == len(self.tokens) or self.tokens[closing + 1].value != "from":
+                for first, end in self._argument_spans(following + 1, closing):
+                    parts = self.tokens[first:end]
+                    if len(parts) == 1 and parts[0].kind == "identifier":
+                        self.exports[parts[0].value] = parts[0].value
+                    elif len(parts) == 3 and parts[0].kind == parts[2].kind == "identifier" and parts[1].value == "as":
+                        self.exports[parts[2].value] = parts[0].value
+            return closing + 1
+        return following
+
+    def exported_namespace(self, module: str) -> _Value:
+        if len(self.exports) > MAX_VALUE_PROPERTIES:
+            return _Value()
+        properties = tuple(
+            (export, _exported_value(self._resolve(0, local), module)) for export, local in self.exports.items()
+        )
+        if not any(value.origins for _, value in properties):
+            return _Value()
+        return _Value(identities=frozenset({"local_module"}), properties=properties)
+
+    def _import_value(self, module: str, start: int) -> _Value:
+        value = super()._import_value(module, start)
+        if not value.identities and self.resolve_import is not None and self.scope_at[start] == 0:
+            value = self.resolve_import(module)
+        return value
+
+    @staticmethod
+    def _module_default(module: str, namespace: _Value) -> _Value:
+        if "local_module" in namespace.identities:
+            return namespace.property("default") or _Value()
+        return _JavascriptDataflowExtractor._module_default(module, namespace)
+
+    def _statement_end(self, start: int) -> int:
+        """Also stop at the brace that closes the block around the statement."""
+
+        end = super()._statement_end(start)
+        closing = self._top_level_token(start, end, "}")
+        return end if closing is None else closing
+
+    def _record_return(self, index: int, value: _Value) -> None:
+        origins = self._decoded_origins(value)
+        scope: int | None = self.scope_at[index]
+        while origins and scope is not None:
+            if scope in self.functions:
+                owner, name = self.functions[scope]
+                if name:
+                    self.returned.add((owner, name))
+                    self._set_binding(owner, name, self._merge([self._resolve(owner, name), _Value(origins=origins)]))
+                return
+            scope = self.scopes[scope].parent
+
+    @staticmethod
+    def _decoded_origins(value: _Value) -> tuple[_Origin, ...]:
+        return tuple(origin for origin in value.origins if origin.source_class == "obfuscation")
+
+    def _is_plain_assignment(self, index: int) -> bool:
+        if super()._is_plain_assignment(index):
+            return True
+        # Without semicolons, or after ``if (...)``, the previous token does not end a statement.
+        if self.tokens[index].kind != "identifier" or index + 2 >= len(self.tokens) or index == 0:
+            return False
+        previous = self.tokens[index - 1]
+        return (
+            self.tokens[index + 1].value == "="
+            and self.tokens[index + 2].value not in {"=", ">"}
+            and (previous.value in {")", "else"} or previous.line < self.tokens[index].line)
+            and previous.value not in _ASI_NON_TERMINATORS
+        )
+
+    def _assign(self, scope: int, name: str, value: _Value) -> None:
+        """Bind in the declaring scope. A nested block may not run, so the old value stays possible."""
+
+        owner: int | None = scope
+        while owner is not None and name not in self.scopes[owner].declared:
+            owner = self.scopes[owner].parent
+        owner = owner or 0
+        if owner != scope and (previous := self.scopes[owner].bindings.get(name)) is not None:
+            value = self._merge([previous, value])
+        self._set_binding(owner, name, value)
+
+    def _parse_atom(self, start: int, end: int, scope: int, depth: int) -> tuple[_Value, int]:
+        if start < end and start in self.block_set:
+            return _Value(), min(end, self.pairs[start] + 1)  # walked on its own
+        return super()._parse_atom(start, end, scope, depth)
+
+    def _resolve(self, scope: int, name: str) -> _Value:
+        value = super()._resolve(scope, name)
+        if value.identities or value.origins:
+            return value
+        if name == "import":
+            return _Value(identities=frozenset({"builtin_require"}))
+        if name == "TextDecoder":
+            return _Value(identities=frozenset({"text_decoder"}))
+        return value
+
+    def _module_value(self, module: str) -> _Value:
+        if module in _ZLIB_MODULES:
+            return _Value(identities=frozenset({"zlib_namespace"}))
+        if module in _UTIL_MODULES:
+            return _Value(identities=frozenset({"util_namespace"}))
+        return super()._module_value(module)
+
+    def _member(self, value: _Value, name: str, line: int) -> _Value:
+        if value.identities & {"local_module", "local_object"} and value.property(name) is None:
+            return _Value()
+        member = super()._member(value, name, line)
+        identities = set(member.identities)
+        if name in _TEXT_METHODS and value.origins and value.property(name) is None:
+            identities.add("value_preserving")
+        if "json_namespace" in value.identities and name == "parse":
+            identities.add("json_parse")
+        if "zlib_namespace" in value.identities and name in _ZLIB_UNPACK_METHODS:
+            identities.add("zlib_unpack")
+        if "zlib_namespace" in value.identities and name in _ZLIB_CALLBACK_METHODS:
+            identities.add("zlib_callback")
+        if "util_namespace" in value.identities and name == "promisify":
+            identities.add("promisify")
+        if "text_decoder" in value.identities and name == "decode":
+            identities.add("value_preserving")
+        if "builtin_buffer" in value.identities and name == "concat":
+            identities.add("value_preserving")
+        return replace(member, identities=frozenset(identities))
+
+    def _call_value(self, callee: _Value, canonical: str, args: list[_Value], line: int) -> _Value:
+        identities = callee.identities
+        if "builtin_require" in identities and args:
+            self._record_staged_execution("require", line, list(args[0].strings[:1]))
+        elif "builtin_buffer_from" in identities and args:
+            decoded = super()._call_value(callee, canonical, args, line)
+            if decoded.origins:
+                return decoded
+            # Wrapping fetched or decoded bytes in a Buffer does not clean them.
+            origins = tuple(item for item in args[0].origins if item.source_class in {"network", "obfuscation"})
+            if len(args) > 1 and "hex" in args[1].strings:
+                origins = (*origins, _Origin("obfuscation", line))
+            return _Value(origins=origins)
+        elif "text_decoder" in identities:
+            return callee
+        elif "promisify" in identities:
+            unpacks = bool(args) and "zlib_callback" in args[0].identities
+            return _Value(identities=frozenset({"zlib_unpack"})) if unpacks else _Value()
+        elif args and ("zlib_unpack" in identities or ("json_parse" in identities and len(args) == 1)):
+            # Parsed or unpacked bytes retain their origin, not the input literal or API identity.
+            origins = args[0].origins
+            if "zlib_unpack" in identities and origins and not self._decoded_origins(args[0]):
+                origins = (*origins, _Origin("obfuscation", line))
+            return _Value(origins=origins)
+        elif any(identity.startswith(("child_process:", "bun:")) for identity in identities) and args:
+            self._record_staged_command(identities, args, line)
+        elif not identities and callee.origins and canonical and "." not in canonical:
+            return _Value(origins=callee.origins)  # a local helper that returns decoded data
+        return super()._call_value(callee, canonical, args, line)
+
+    def _bind_callback(self, callee: _Value, args: list[_Value], start: int, end: int) -> None:
+        """Give ``zlib.gunzip(data, (error, result) => {...})`` its second parameter."""
+
+        if "zlib_callback" not in callee.identities or not args or not args[0].origins:
+            return
+        first, last = self._argument_spans(start, end)[-1]
+        opening = next((index for index in range(first, last) if self.tokens[index].value == "("), None)
+        if opening is None:
+            return
+        parameters = self._parameter_names(opening + 1, self.pairs[opening])
+        body = next((index for index in range(self.pairs[opening], last) if index in self.block_set), None)
+        if len(parameters) > 1 and body is not None:
+            self._set_binding(self.brace_scope[body], parameters[1], _Value(origins=self._decoded_origins(args[0])))
+
+    def _record_filesystem_write(self, method: str, line: int, args: list[_Value]) -> None:
+        if len(args) < 2 or not args[0].strings:
+            return
+        path = posixpath.normpath(args[0].strings[0])
+        self.staged.pop(path, None)
+        if (origins := self._decoded_origins(args[1])) and len(self.staged) < _MAX_STAGED_FILES:
+            self.staged[path] = origins
+
+    def _record_staged_command(self, identities: frozenset[str], args: list[_Value], line: int) -> None:
+        """Report a child process that starts a file holding decoded bytes."""
+
+        if not self.staged:
+            return
+        words = [*args[0].strings, *(args[1].strings if len(args) > 1 else ())]
+        if identities & {"child_process:exec", "child_process:execSync"}:
+            for command in re.split(r"[;&|\n]+", " ".join(words)):
+                self._record_staged_execution("child_process", line, command.split())
+        else:
+            self._record_staged_execution("child_process", line, words)
+
+    def _record_staged_execution(self, api_class: str, line: int, argv: list[str]) -> None:
+        if not self.staged or not argv:
+            return
+        call = interpreter_call(argv)
+        path = argv[0] if call is None else argv[call.operand] if call.program == "file" and call.operand else ""
+        origins = self.staged.get(posixpath.normpath(path)) if path else None
+        if origins:
+            self._record_execution(api_class, line, _Value(origins=origins))
+
+    def _record_execution(self, api_class: str, line: int, consumed: _Value) -> None:
+        if origins := self._decoded_origins(consumed):
+            super()._record_execution(api_class, line, _Value(origins=origins))
+
+    def _process_code(self, method: str, args: list[_Value], consumed: _Value) -> _Value:
+        """Drop parsed or unpacked values that a child process only receives as data.
+
+        ``execFile("gcloud", ["config", "set", "project", key.project_id])`` does not run
+        the decoded value. ``spawn("node", ["-e", code])`` and ``execSync(config.command)`` do.
+        """
+
+        if not args or not consumed.origins:
+            return consumed
+        program = args[0]
+        code = set(program.origins)
+        if method in {"exec", "execSync"}:
+            if program.strings:
+                words = program.strings[0].split(None, 1)
+                fixed_program = bool(words) and not program.strings[0][:1].isspace() and words[0][0].isalnum()
+                # ``npm run build -- ${target}`` is fixed. ``true; ${code}`` is not.
+                if (
+                    fixed_program
+                    and interpreter_family(posixpath.basename(words[0])) is None
+                    and not any(part.rstrip().endswith((";", "&", "|", "(", "`")) for part in program.strings)
+                ):
+                    code = set()
+        else:
+            # ``Bun.spawn`` takes the program and its arguments in one array.
+            strings = program.strings if len(args) == 1 else args[1].strings
+            shell = args[2].property("shell") if len(args) > 2 else None
+            known = next((posixpath.basename(value) for value in program.strings[:1]), "")
+            if len(args) == 1 and known and interpreter_family(known) is None:
+                code = set()
+            elif len(args) > 1 and (
+                shell is not None
+                or _INLINE_PROGRAM_FLAGS.intersection(strings)
+                and (not known or interpreter_family(known) is not None or known in {"cmd", "powershell", "pwsh"})
+                or interpreter_family(known) is not None
+                and not strings
+            ):
+                code.update(args[1].origins)
+        return _Value(origins=tuple(origin for origin in consumed.origins if origin in code))
+
+    def _record_network(self, method_identity: str, line: int, args: list[_Value]) -> _Value:
+        return _Value(origins=(_Origin("network", line),), identities=frozenset({"network_response"}))
+
+    def _next_hop(self, origin: _Origin) -> _Origin:
+        return origin
+
+    def _bounded_facts(
+        self, origins: tuple[_Origin, ...], strings: tuple[str, ...], property_count: int
+    ) -> tuple[tuple[_Origin, ...], tuple[str, ...]]:
+        ranked = sorted(origins, key=lambda origin: origin.source_class != "obfuscation")
+        return tuple(sorted(ranked[:MAX_VALUE_ORIGINS])), strings[:MAX_VALUE_STRINGS]
+
+    def _over_property_limit(self, properties: list[tuple[str, _Value]]) -> list[tuple[str, _Value]]:
+        ranked = sorted(properties, key=lambda item: not item[1].origins)
+        return ranked[:MAX_VALUE_PROPERTIES]
+
+    def _append_fact(self, target: list[_T], fact: _T) -> None:
+        if len(target) < _MAX_PACKED_FLOWS and fact not in target:
+            target.append(fact)
+
+    def _append_flow(self, flow: JavascriptFlowFact) -> None:
+        if len(self.flows) < _MAX_PACKED_FLOWS and flow not in self.flows:
+            self.flows.append(flow)
+
+
+def _with_packed_flows(result: JavascriptDataflowResult, packed: JavascriptDataflowResult) -> JavascriptDataflowResult:
+    """Add the packed-code flows that the general pass did not reach."""
+
+    flows = tuple(flow for flow in packed.flows if flow not in result.flows)
+    if not flows:
+        return result
+    lines = {flow.line for flow in flows}
+    executions = tuple(fact for fact in packed.executions if fact.line in lines and fact not in result.executions)
+    transforms = tuple(fact for fact in packed.transforms if fact not in result.transforms)
+    return replace(
+        result,
+        executions=result.executions + executions,
+        transforms=result.transforms + transforms,
+        flows=result.flows + flows,
     )
-    properties = tuple((key, _exported_value(prop, module)) for key, prop in value.properties)
-    identities = frozenset({"local_object"}) if properties else frozenset()
-    return _Value(origins=origins, identities=identities, properties=properties)
 
 
 def analyze_javascript_dataflow(source: str) -> JavascriptDataflowResult:
@@ -1912,21 +2380,31 @@ def _analyze_javascript(
             ),
             _Value(),
         )
+    packed = JavascriptDataflowResult()
+    packed_exports = _Value()
+    if _DECODE_MARKER_RE.search(source) or (resolve_import is not None and _RELATIVE_IMPORT_RE.search(source)):
+        try:
+            packed_extractor = _PackedCodeExtractor(tokenization.tokens, resolve_import)
+            packed = packed_extractor.extract()
+            packed_exports = packed_extractor.exported_namespace(module)
+        except (_AnalysisLimit, MemoryError, RecursionError):
+            packed = JavascriptDataflowResult()
     try:
-        extractor = _JavascriptDataflowExtractor(tokenization.tokens, resolve_import)
-        result = extractor.extract()
-        return result, extractor.exported_namespace(module)
+        return _with_packed_flows(_JavascriptDataflowExtractor(tokenization.tokens).extract(), packed), packed_exports
     except (MemoryError, RecursionError):
         error_code = "JS_DATAFLOW_RUNTIME_LIMIT"
     except _AnalysisLimit as error:
         error_code = error.code
+    if packed.flows:
+        # A limit in the general pass does not invalidate the facts of the complete packed-code pass.
+        return packed, packed_exports
     return (
         JavascriptDataflowResult(
             complete=False,
             error_codes=(error_code,),
             tokens_processed=len(tokenization.tokens),
         ),
-        _Value(),
+        packed_exports,
     )
 
 
@@ -1949,7 +2427,7 @@ def analyze_javascript_package(sources: Mapping[str, str]) -> dict[str, Javascri
             active.append(module)
             try:
                 result, exports = _analyze_javascript(sources[module], module, lambda spec: resolve(module, spec))
-                if module in cyclic or not result.complete:
+                if module in cyclic:
                     result = analyze_javascript_dataflow(sources[module])
                     exports = _Value()
                 cache[module] = result, exports
