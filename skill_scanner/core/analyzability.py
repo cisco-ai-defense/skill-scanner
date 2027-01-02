@@ -260,6 +260,9 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
     )
 
     for sf in skill.files:
+        # Another text of a file that is scored itself must not raise the score.
+        if sf.derived_from is not None:
+            continue
         # Compute weight based on size (min 1, log-scaled)
         # Empty files have no weight, so that they can't raise the score of the others
         is_empty = _is_empty_file(sf)

@@ -1947,10 +1947,14 @@ Respond with JSON containing your analysis following the required schema."""
                 continue
 
             try:
-                file_path = Path(skill.directory) / f.relative_path
-                if not (file_path.exists() and file_path.is_file()):
-                    continue
-                content = file_path.read_text(encoding="utf-8", errors="replace")
+                if f.derived_from is not None:
+                    # Notebook cells and decoded source exist only in memory.
+                    content = f.content or ""
+                else:
+                    file_path = Path(skill.directory) / f.relative_path
+                    if not (file_path.exists() and file_path.is_file()):
+                        continue
+                    content = file_path.read_text(encoding="utf-8", errors="replace")
                 file_size = len(content)
 
                 # Per-file budget check

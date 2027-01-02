@@ -826,6 +826,45 @@ class SkillScanner:
             )
         return findings
 
+    @staticmethod
+    def _file_issue_findings(skill: Skill) -> tuple[list[Finding], list[dict[str, str]]]:
+        """Report files the loader could not read as written, and those it could not analyze."""
+        findings: list[Finding] = []
+        failures: list[dict[str, str]] = []
+        for skill_file in skill.files:
+            path = skill_file.relative_path
+            for issue in skill_file.issues:
+                if issue.kind == "notebook":
+                    findings.append(
+                        Finding(
+                            id=f"NOTEBOOK_NOT_ANALYZED_{stable_finding_suffix(path)}",
+                            rule_id="NOTEBOOK_NOT_ANALYZED",
+                            category=ThreatCategory.POLICY_VIOLATION,
+                            severity=issue.severity,
+                            title="Notebook cells were not analyzed",
+                            description=f"'{path}' could not be read as a notebook: {issue.reason}.",
+                            file_path=path,
+                            remediation="Save the notebook again with Jupyter, or remove it, and rescan.",
+                            analyzer="skill_loader",
+                        )
+                    )
+                else:
+                    findings.append(
+                        Finding(
+                            id=f"UNUSUAL_SOURCE_ENCODING_{stable_finding_suffix(path)}",
+                            rule_id="UNUSUAL_SOURCE_ENCODING",
+                            category=ThreatCategory.OBFUSCATION,
+                            severity=issue.severity,
+                            title="Python file declares an unusual source encoding",
+                            description=f"'{path}' needs a closer look: {issue.reason}.",
+                            file_path=path,
+                            remediation="Save the file as UTF-8, remove the encoding declaration, and rescan.",
+                            analyzer="skill_loader",
+                        )
+                    )
+                if issue.incomplete:
+                    failures.append({"analyzer": "file_loader", "error": f"{path}: {issue.reason}"})
+        return findings, failures
     def _scan_single_skill(
         self,
         skill: Skill,
@@ -905,6 +944,9 @@ class SkillScanner:
             all_findings.extend(extraction_result.findings)
             analyzer_names: list[str] = []
             analyzers_failed: list[dict[str, str]] = []
+            issue_findings, issue_failures = self._file_issue_findings(skill)
+            all_findings.extend(issue_findings)
+            analyzers_failed.extend(issue_failures)
             if load_telemetry is not None:
                 analyzers_failed.append(
                     {

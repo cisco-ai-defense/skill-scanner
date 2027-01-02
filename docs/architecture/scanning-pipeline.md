@@ -73,6 +73,8 @@ flowchart TD
    - Parse frontmatter (name, description, metadata)
    - Discover files recursively (excluding `.git` internals)
    - Classify file types (python, bash, markdown, binary, other)
+   - Add the code cells of a Jupyter notebook as `<notebook>!/cells.py`
+   - Add the decoded text of a Python file that declares an encoding in which Python reads other code than the file shows (`# coding: utf-7`) as `<file>!/decoded-<encoding>.py`. Both texts are analyzed, and `UNUSUAL_SOURCE_ENCODING` reports the declaration
    - Extract referenced file hints from instruction content
 
 2. **Extract archives** via `ContentExtractor`:

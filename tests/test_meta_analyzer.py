@@ -853,6 +853,7 @@ class TestMetaAnalyzerBudgetGating:
 
         mock_file = MagicMock()
         mock_file.relative_path = "big.py"
+        mock_file.derived_from = None
         mock_file.file_type = "python"
         mock_file.size_bytes = 50
 
@@ -883,6 +884,7 @@ class TestMetaAnalyzerBudgetGating:
 
         mock_file = MagicMock()
         mock_file.relative_path = "small.py"
+        mock_file.derived_from = None
         mock_file.file_type = "python"
         mock_file.size_bytes = len(code_content)
 
