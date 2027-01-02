@@ -15,8 +15,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hostile shell, Python and hook files must cost about as much as their length.
 
-Every case below took from several seconds to minutes at the size used here. Now each
-needs well under two seconds on a laptop, so the limit leaves room for a slow machine.
+About half of these took from eight seconds to minutes before; the others guard the code
+that replaced it. Each now needs well under two seconds on a laptop, so the limit leaves
+room for a slow machine.
 """
 
 from __future__ import annotations
