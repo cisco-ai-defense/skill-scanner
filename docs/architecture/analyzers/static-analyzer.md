@@ -137,6 +137,19 @@ accepts these four added Python/static rule IDs:
 - `ACTIVE_OS_PERSISTENCE_DIRECTIVE`
 - `ACTIVE_SENSITIVE_EXFILTRATION`
 
+#### Example headings
+
+The active-intent checks skip text under headings such as `## Examples` and
+`## Reference`. They do not skip text that the skill tells the agent to carry
+out. `Run this snippet immediately:` makes the rest of its paragraph and the
+next block active, whatever the heading says. An order that points back, such as
+`Run the snippet above`, makes the block before it active.
+
+Quoted orders, prohibitions ("Do not run this") and orders reported as an attack
+stay sample text. So does an order that calls its target an example, unless it
+is urgent. The shared logic is in
+[`operative_directive.py`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/rules/operative_directive.py).
+
 ### Pack Manifest
 
 <small>Source: [`skill_scanner/data/packs/core/pack.yaml`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/data/packs/core/pack.yaml)</small>
