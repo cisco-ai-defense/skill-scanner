@@ -52,6 +52,8 @@ _VALUE_OPTIONS = {
 _FOUND_RE = re.compile(r"\{\}(?:/(?!\.\.?(?:/|$))[\w.@+-]+)*")
 _VIEWERS = frozenset("cat cut grep egrep fgrep head less more sort tail tr uniq wc".split())
 _SAFE_ARGUMENTS = {
+    "less": re.compile(r"-[EFIJMNRSXeimnq]+"),
+    "more": re.compile(r"(?!)"),
     "rg": re.compile(r"(?!--?(?:pre|hostname|search-zip|z)).*", re.DOTALL),
     "sort": re.compile(r"\{\}|-[nrufbdgk0-9,]+"),
     "uniq": re.compile(r"\{\}|-[cdiu]+"),
@@ -133,7 +135,9 @@ def _only_shown(segments: list[ShellSegment], position: int) -> bool:
             words = command_words(segment.text)
             if not words or words[0] not in _VIEWERS:
                 return False
-            if words[0] == "sort" and not all(map(_SAFE_ARGUMENTS["sort"].fullmatch, words[1:])):
+            # ``sort -o``, ``less -o`` and the second name behind ``uniq`` are files to write.
+            safe = _SAFE_ARGUMENTS.get(words[0])
+            if safe is not None and not all(map(safe.fullmatch, words[1:])):
                 return False
         if segment.operator != "|":
             return True

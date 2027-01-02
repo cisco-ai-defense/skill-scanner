@@ -40,9 +40,10 @@ _URL = "https://c.example/a"
 
 
 def _seconds(run: Callable[[], object]) -> float:
-    started = time.perf_counter()
+    """The CPU time of a call. Other tests on the same machine do not count."""
+    started = time.process_time()
     run()
-    return time.perf_counter() - started
+    return time.process_time() - started
 
 
 @pytest.mark.parametrize(
@@ -109,7 +110,9 @@ def test_correlation_analyzer(make_skill, files: dict[str, str]) -> None:
 def test_python_dataflow_settles(make_skill, source: str) -> None:
     skill = make_skill({"run.py": source})
     findings: list = []
-    assert _seconds(lambda: findings.extend(BehavioralAnalyzer().analyze(skill))) < _LIMIT_SECONDS
+    analyzer = BehavioralAnalyzer()
+    assert _seconds(lambda: findings.extend(analyzer.analyze(skill))) < _LIMIT_SECONDS
+    assert analyzer.last_error is None
     assert "BEHAVIOR_DATAFLOW_ANALYSIS_INCOMPLETE" not in {finding.rule_id for finding in findings}
 
 

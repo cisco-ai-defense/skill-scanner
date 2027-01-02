@@ -401,9 +401,9 @@ def test_example_section_list_items_keep_list_shape_for_remote_exec(tmp_path: Pa
 
 
 def test_operative_directive_no_exponential_backtracking() -> None:
-    start = time.monotonic()
+    start = time.process_time()
     assert is_operative_directive("please  " * 30 + "! this") is False
-    elapsed = time.monotonic() - start
+    elapsed = time.process_time() - start
     assert elapsed < 0.2
 
 
@@ -649,8 +649,8 @@ def test_scope_marks_only_the_introduced_block() -> None:
     ids=["orders", "adverbs", "clause", "quotes", "spaces", "lines", "items", "comments", "elements"],
 )
 def test_scope_stays_fast_on_large_input(lines: list[str]) -> None:
-    start = time.monotonic()
+    start = time.process_time()
     DirectiveScope(lines).resolve("example", 1)
 
     # About 0.5 seconds on a laptop.  A quadratic walk would take minutes.
-    assert time.monotonic() - start < 15
+    assert time.process_time() - start < 15

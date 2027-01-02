@@ -38,7 +38,7 @@ _DATA_MODULES = frozenset(
     xml.etree.ElementTree zoneinfo""".split()
 )
 _RUNS_CODE_RE = re.compile(
-    r"(?:exec|spawn|posix_spawn|popen|fork|load_|run_)\w*|eval|compile|system|startfile|breakpoint|builtins|chmod|ctypes"
+    r"(?:exec|spawn|posix_spawn|popen|fork|load_|run_)\w*|eval|compile|system|startfile|breakpoint\w*|builtins|chmod|ctypes"
     r"|getattr|setattr|delattr|globals|locals|vars|modules|meta_path|path_hooks|path_importer_cache|subprocess"
     r"|(?:display|except|unraisable)hook|set(?:trace|profile)|__(?!(?:name|file|main|future)__)\w*",
     re.IGNORECASE,
@@ -60,14 +60,10 @@ _THEN_RE = re.compile(r"\s*;\s*then\s*$")
 
 @dataclass(frozen=True)
 class DataProgram:
-    """A program that works on data. ``end`` is the last line of the script that belongs to it.
-
-    ``names_files`` tells whether it can write a file under a name that it puts together.
-    """
+    """A program that works on data. ``end`` is the last line of the script that belongs to it."""
 
     modules: frozenset[str]
     end: int
-    names_files: bool = False
 
 
 def _program_text(lines: Sequence[str], index: int) -> tuple[str, int] | None:
@@ -122,7 +118,8 @@ def read_data_program(lines: Sequence[str], index: int) -> DataProgram | None:
             if node.level or "*" in names or (node.module == "sys" and "path" in names):
                 return None
         elif isinstance(node, ast.Constant):
-            if isinstance(node.value, str) and _RUNS_LATER_RE.search(node.value):
+            text = node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
+            if isinstance(text, str) and _RUNS_LATER_RE.search(text):
                 return None
         elif isinstance(node, ast.Name):
             names = [node.id]
@@ -133,13 +130,14 @@ def read_data_program(lines: Sequence[str], index: int) -> DataProgram | None:
             names = [] if (of, node.attr) == ("re", "compile") else [node.attr]
         if any(_RUNS_CODE_RE.fullmatch(name) for name in names):
             return None
-    return DataProgram(frozenset(modules), end, _names_files(tree)) if modules <= _DATA_MODULES else None
+    return DataProgram(frozenset(modules), end) if modules <= _DATA_MODULES and not _names_files(tree) else None
 
 
 def _names_files(tree: ast.Module) -> bool:
     """Whether the program may write a file whose name it does not spell out.
 
-    A spelled-out name such as ``json.py`` is refused before, because it ends in ``.py``.
+    It can be a startup file, or a module that a later program imports. The names of those
+    are refused where they are spelled out.
     """
     nodes = list(ast.walk(tree))
     bindings = Counter(node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))

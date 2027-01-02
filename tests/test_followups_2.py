@@ -227,12 +227,12 @@ def test_many_matches_in_a_large_file_stay_fast() -> None:
 
     call = "requests.post(url, headers={'X-Api-Key': api_key})\n"
     content = "# \u00e9\n" + call * 20_000
-    start = time.monotonic()
+    start = time.process_time()
     for index in range(20_000):
         offset = 5 + index * len(call)
         assert _extract_complete_call_span(content, offset, "", "") == call.rstrip()
     # Well under a second.  Decoding the file for each match took minutes.
-    assert time.monotonic() - start < 20
+    assert time.process_time() - start < 20
 
 
 def _rules_for(tmp_path: Path, body: str) -> set[str]:

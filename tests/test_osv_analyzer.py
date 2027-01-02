@@ -568,12 +568,12 @@ class TestUncheckedDependencies:
     )
     def test_a_large_file_is_parsed_in_linear_time(self, make_skill, name, content):
         skill = make_skill({"SKILL.md": _SKILL_MD, name: content})
-        started = time.perf_counter()
+        started = time.process_time()
 
         OSVAnalyzer(enabled=True)._collect_pinned_dependencies(skill)
 
         # Searching the whole file for every entry took 45 seconds for 20,000 npm packages.
-        assert time.perf_counter() - started < 20
+        assert time.process_time() - started < 20
 
 
 @pytest.mark.parametrize(

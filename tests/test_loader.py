@@ -507,10 +507,10 @@ class TestUnrecognizedExtensionScriptClassification:
         assert _classify_shebang_line("#!/usr/bin/env -S uv run -- --script") is None
 
         overlong = "#!" + ("a" * (1024 * 1024))
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         assert _classify_shebang_line(overlong) is None
         assert _classify_extensionless_script(tmp_path / "huge.txt", "other", content=overlong) == "other"
-        elapsed = time.perf_counter() - t0
+        elapsed = time.process_time() - t0
         assert elapsed < 0.05
 
     def test_shebang_reclassified_txt_retains_asset_checks_and_python_analysis(self, tmp_path):
@@ -668,7 +668,7 @@ class TestGitDirectoryDiscovery:
 
         from skill_scanner.data.packs.core.python.git_config_checks import iter_git_settings
 
-        start = time.monotonic()
+        start = time.process_time()
         for text in (
             "[core]\n" + "fsmonitor = x\\\n" * 50_000,
             "[a]" * 200_000,
@@ -678,4 +678,4 @@ class TestGitDirectoryDiscovery:
             " " * 1_000_000 + "x",
         ):
             list(iter_git_settings(text))
-        assert time.monotonic() - start < 15
+        assert time.process_time() - start < 15

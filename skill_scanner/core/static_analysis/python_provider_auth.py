@@ -113,11 +113,14 @@ class _Proof:
         }
         self._assigned: defaultdict[str, list[ast.expr | None]] = defaultdict(list)
         self._loads: defaultdict[str, list[ast.Name]] = defaultdict(list)
+        self._opens: list[ast.expr] = []  # the names of the files that are read
 
     def holds(self) -> bool:
         if not all(map(self._is_plain, self._nodes)):
             return False
         if any(name in self._assigned for name in (*_CLIENTS, "os", "environ", "getenv")):
+            return False
+        if not all(map(self._is_ordinary_file, self._opens)):
             return False
         secrets = [(node, name) for node in self._nodes if (name := self._environment_name(node)) is not None]
         requests = [node for node in self._nodes if isinstance(node, ast.Call) and self._is_request(node)]
@@ -161,6 +164,8 @@ class _Proof:
             if isinstance(node.ctx, ast.Load):
                 self._loads[node.id].append(node)
                 parent = self._parents.get(node)
+                if node.id == "open":
+                    return self._note_open(parent, node)
                 if node.id == "os":
                     return isinstance(parent, ast.Attribute) and parent.attr in _OS_ATTRIBUTES
                 if node.id in self._modules:
@@ -196,9 +201,26 @@ class _Proof:
             self._bind(node.rest, None)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             return False
+        elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+            return b"/proc/" not in node.value
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             return "/proc/" not in node.value and ("__" not in node.value or node.value == "__main__")
         return True
+
+    def _note_open(self, call: ast.AST | None, function: ast.Name) -> bool:
+        """Note the file that ``open`` reads. Return False when the call does not show it."""
+        if not isinstance(call, ast.Call) or call.func is not function or not call.args:
+            return False
+        modes = [keyword.value for keyword in call.keywords if keyword.arg == "mode"] or call.args[1:2]
+        mode = modes[0].value if modes and isinstance(modes[0], ast.Constant) else None
+        if not (isinstance(mode, str) and set("wax") & set(mode) and "+" not in mode):
+            self._opens.append(call.args[0])
+        return True
+
+    def _is_ordinary_file(self, name: ast.expr) -> bool:
+        """Whether a file name is spelled out. Any other could be ``/proc/self/environ``, which holds every secret."""
+        text, whole = self._literal_start(name)
+        return whole and "/proc/" not in text
 
     def _bind(self, name: str, value: ast.expr | None) -> None:
         self._assigned[name].append(value)

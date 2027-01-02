@@ -371,7 +371,7 @@ def _shared_objects(levels: int) -> str:
     ],
 )
 def test_hostile_input_stays_cheap(analyze, source: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     analyze(source)
     # Each case takes well under two seconds on a laptop. Repeated work would take minutes.
-    assert time.perf_counter() - started < 15
+    assert time.process_time() - started < 15

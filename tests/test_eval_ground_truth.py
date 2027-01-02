@@ -28,11 +28,13 @@ class _Recorder:
 def test_labels_are_removed_from_a_copy(make_skill) -> None:
     skill = make_skill({"SKILL.md": "See [labels](_expected.json).", "_expected.json": "{}", "data/_meta.json": "{}"})
 
+    skill.referenced_files = ["_expected.json", "guide.md", "data/_meta.json"]
+
     clean = without_ground_truth(skill)
 
     assert [item.relative_path for item in clean.files] == ["SKILL.md"]
-    assert not any("_expected.json" in path for path in clean.referenced_files)
-    assert len(skill.files) == 3
+    assert clean.referenced_files == ["guide.md"]
+    assert len(skill.files) == len(skill.referenced_files) == 3
 
 
 def test_only_the_llm_analyzer_reads_the_copy(make_skill) -> None:

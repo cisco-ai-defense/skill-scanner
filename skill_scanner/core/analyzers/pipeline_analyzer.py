@@ -2257,7 +2257,7 @@ class PipelineAnalyzer(BaseAnalyzer):
                     None if any("python" in name for name in shadowed) else read_data_program(raw_lines, index)
                 )
                 if written_out is not None and not trail.may_replace_a_module(written_out.modules):
-                    trail.reads_data(code, names_copies=written_out.names_files)
+                    trail.reads_data(code)
                     program_end = written_out.end
                     continue  # So does a program that is written out here
                 source = trail.executed_by(

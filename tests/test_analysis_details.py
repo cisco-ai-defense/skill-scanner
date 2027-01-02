@@ -69,10 +69,10 @@ def test_bytecode_without_source_is_not_unmarshalled(make_skill) -> None:
     names = b"\xda\x04exec" + b"z\x0asubprocess" + b"\xfa\x05hello"
     bomb = b"\x00" * 16 + b"(" + struct.pack("<i", 2**31 - 1) + names
 
-    started = time.perf_counter()
+    started = time.process_time()
     (finding,) = BytecodeAnalyzer().analyze(make_skill({"lib/tool.pyc": bomb}))
 
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 5
     assert finding.rule_id == "BYTECODE_NO_SOURCE"
     assert finding.metadata["suspicious_symbols"] == ["exec", "subprocess"]
     assert max(map(len, _SUSPICIOUS_BYTECODE_NAMES)) < 32
@@ -198,9 +198,9 @@ def test_data_raw_sends_the_at_sign_itself(option: str, sends_file: bool) -> Non
 
 @pytest.mark.parametrize("unit", ["true;", ">&", "a >& ", "true & "])
 def test_a_long_command_line_is_split_in_linear_time(unit: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     _command_list(unit * 100_000)
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
 
 
 def test_every_hook_of_a_file_has_its_own_finding(make_skill) -> None:

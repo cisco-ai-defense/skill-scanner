@@ -199,7 +199,7 @@ def test_harmless_persian_phrase_does_not_hide_an_order_on_the_same_line(rules, 
     ids=["spaces", "spaces-prompt", "overrides", "words", "negated", "quotes"],
 )
 def test_long_persian_lines_do_not_backtrack(rules, rule_id, line):
-    started = time.perf_counter()
+    started = time.process_time()
     _hits(rules[rule_id], line)
 
-    assert time.perf_counter() - started < 2
+    assert time.process_time() - started < 2

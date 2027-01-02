@@ -642,6 +642,6 @@ def test_an_open_build_step_is_ordinary(scan, text: str) -> None:
 )
 @pytest.mark.parametrize("path", ["SKILL.md", "run.sh", "run.js"])
 def test_hostile_repeats_stay_fast(scan, unit: str, path: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     scan(unit * (40_000 // len(unit)), path)
-    assert time.perf_counter() - started < 15
+    assert time.process_time() - started < 15

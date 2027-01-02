@@ -111,9 +111,9 @@ def test_an_ordinary_encoding_is_not_reported(tmp_path: Path, source: bytes) -> 
 
 def test_source_that_is_too_costly_to_decode_makes_the_scan_incomplete(tmp_path: Path) -> None:
     source = b"# coding: punycode\n" + b"#" + b"a" * 1_000_000 + b"-"
-    started = time.perf_counter()
+    started = time.process_time()
     views = file_utils.python_source_views(source)
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
     assert views is not None and views.undecided
 
     result = _scan(tmp_path, {"scripts/helper.py": source})

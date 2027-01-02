@@ -194,14 +194,10 @@ class DownloadTrail:
             name.partition(".")[0] in names or _CODE_FILE_RE.search(name) for name in self._sources
         )
 
-    def reads_data(self, line: str, *, names_copies: bool) -> None:
-        """Record a program that reads the download. It may write a copy of it.
-
-        ``names_copies`` tells whether it can put the name of the copy together.
-        """
+    def reads_data(self, line: str) -> None:
+        """Record a program that reads the download. It may write a copy of it."""
         self.follow(line)
         self._may_be_anywhere = True
-        self._may_replace_a_module = self._may_replace_a_module or names_copies
 
     def _add_name(self, path: str, index: int) -> None:
         name = _base(path)

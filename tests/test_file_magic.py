@@ -1168,10 +1168,10 @@ class TestMagika2TextLabels:
     def test_many_comments_do_not_slow_down_the_html_check(self) -> None:
         import skill_scanner.core.file_magic as fm
 
-        start = time.perf_counter()
+        start = time.process_time()
         assert fm._HTML_START.match(b"<!---->" * 600 + b"<svg>") is None
         assert fm._HTML_START.match(b"<!-- a --> <!-- b -->\n<div>") is not None
-        assert time.perf_counter() - start < 1
+        assert time.process_time() - start < 1
 
 
 def test_low_text_label_mismatch_satisfies_the_pack_contract_end_to_end(

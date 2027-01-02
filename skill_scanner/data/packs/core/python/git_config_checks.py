@@ -54,6 +54,7 @@ _COMMAND_KEYS = frozenset(
         "core.askpass",
         "core.editor",
         "core.pager",
+        "core.alternaterefscommand",
         "sequence.editor",
         "diff.external",
         "diff.textconv",
@@ -87,16 +88,44 @@ _COMMAND_KEYS = frozenset(
         "sendemail.headercmd",
         "submodule.update",
         "instaweb.httpd",
+        "tar.command",
+        "hook.command",
+        "gc.recentobjectshook",
+        "imap.tunnel",
         "web.browser",
     }
 )
-# A program name with plain options: ``vim``, ``code --wait``, ``less -FRX``.
-# It cannot name a file, a URL or shell syntax.
-_PLAIN_PROGRAM_RE = re.compile(r"[A-Za-z][\w.+-]*(?:\s+--?[A-Za-z][\w=-]*)*")
+# A program name alone, or an editor, a pager or a diff tool with its usual options. None of them
+# names a file: an option of another program can, as in ``make -fpayload``.
+_PLAIN_PROGRAM_RE = re.compile(
+    r"""[A-Za-z][\w.+-]*
+    | less(?:\s+-[EFIJMNRSXeimnq]+)+
+    | (?:g|m|n)?vim?(?:diff)?(?:\s+-[Rdfgn]+)+
+    | (?:atom|code|code-insiders|codium|cursor|gedit|kate|mate|subl|windsurf|zed)
+      (?:\s+(?:-[nrw]+|--(?:diff|new-window|reuse-window|wait)))+
+    | emacs(?:client)?(?:\s+(?:-nw|-[Qcqt]|--(?:create-frame|no-window-system|tty)))+
+    | (?:bat|colordiff|delta|diff-highlight|diff-so-fancy|difft)
+      (?:\s+(?:-[nps]|--(?!config|pager)[a-z][a-z-]*(?:=[\w-]+)?))+
+    """,
+    re.VERBOSE,
+)
+# Programs that run the text or the file they are given, or a file in the current folder.
 _INTERPRETER_RE = re.compile(
-    r"(?:ba|da|k|z|fi|c|tc)?sh|(?:python|perl|ruby|node|php|lua|pwsh|powershell|osascript|cmd|env|eval|exec|source)[\d.]*"
-    r"(?:\.exe)?",
+    r"(?:(?:ba|da|k|z|fi|c|tc)?sh|python|perl|ruby|node|php|lua|pwsh|powershell|osascript|cmd|env|eval|exec|source"
+    r"|[gn]?awk|busybox|nohup|sudo|timeout|xargs|[gn]?make|ant|bun|cargo|deno|go|gradle|grunt|gulp|just|mvn|ninja|nox"
+    r"|npm|npx|pnpm|rake|scons|task|tox|yarn)[\d.]*(?:\.exe)?",
     re.IGNORECASE,
+)
+# An alias for an ordinary command of Git. No option takes a program, such as ``--upload-pack ./x``.
+_GIT_ALIAS_RE = re.compile(
+    r"""!\s*git\s+(?:add|blame|branch|checkout|cherry-pick|commit|describe|diff|fetch|log|ls-files|merge|pull|push|reset
+    |restore|rev-parse|shortlog|show|stash|status|switch|tag)
+    (?:\s+(?!--(?:ex|rece|up))(?:[\w=.-]+|(?:origin|upstream)/[\w.-]+))*\s*""",
+    re.VERBOSE,
+)
+# ``rebase --exec ./x`` and ``submodule foreach ./x`` start a program without an exclamation mark.
+_ALIAS_STARTS_FILE_RE = re.compile(
+    r"(?:(?<!\S)(?:-x|--(?:ex|rece|up)[\w-]*)|\bforeach|\bbisect\s+run)[\s=]+[\"']*(?:\w+\s+)?[\w.~-]*/"
 )
 _GIT_LFS_RE = re.compile(r"git-lfs (?:(?:clean|smudge)(?: --skip)? -- %f|filter-process(?: --skip)?)")
 _GIT_LFS_MERGE_RE = re.compile(r"git lfs merge-driver [\w%. -]+")
@@ -115,7 +144,8 @@ def _logical_lines(text: str) -> Iterator[tuple[int, str]]:
     parts: list[str] = []
     first = 1
     quoted = False
-    for number, line in enumerate(text.splitlines(), start=1):
+    # Git skips a byte order mark, and only a newline ends a line for it.
+    for number, line in enumerate(text.removeprefix("\ufeff").replace("\r\n", "\n").split("\n"), start=1):
         if not parts:
             first = number
             quoted = False
@@ -218,8 +248,11 @@ def _runs_command(name: str, value: str) -> str | None:
     if name in {"include.path", "includeif.path"}:
         return "loads more Git settings from another file"
     if name.startswith("alias."):
-        is_shell = value.startswith("!") and not re.match(r"!\s*git\s+[\w-]+(?:\s+[\w=./-]+)*$", value)
-        return "runs a shell command" if is_shell else None
+        if value.startswith("!"):
+            return None if _GIT_ALIAS_RE.fullmatch(value) else "runs a shell command"
+        return "starts a program" if _ALIAS_STARTS_FILE_RE.search(value) else None
+    if name == "sendemail.smtpserver":
+        return "runs a command" if "/" in value or "\\" in value else None  # Else it is a host
     if name.startswith("pager.") or name in _COMMAND_KEYS:
         return None if _is_ordinary(name, value) else "runs a command"
     return None

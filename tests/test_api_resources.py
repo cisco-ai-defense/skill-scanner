@@ -24,6 +24,10 @@ from skill_scanner.core.rules import yara_scanner
 def cold_rule_cache(monkeypatch):
     monkeypatch.setattr(yara_scanner, "_YARA_RULES_CACHE", {})
     monkeypatch.setattr(yara_scanner, "_THREAD_YARA_SCANNER_LOCAL", threading.local())
+    # A scanner must be released by the thread that made it, so the workers end before the storage goes.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        monkeypatch.setattr(router, "_SCAN_EXECUTOR", executor)
+        yield
 
 
 @pytest.fixture

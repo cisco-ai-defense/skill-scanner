@@ -140,9 +140,9 @@ def test_every_separator_starts_a_command(separator: str) -> None:
 
 @pytest.mark.parametrize("unit", ["python ", "git clone ", "find ", "xargs ", "ls & ", "perl -w "])
 def test_long_commands_stay_cheap(unit: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     evaluate_command(unit * 40_000)
-    assert time.perf_counter() - started < 10  # Each takes well under a second
+    assert time.process_time() - started < 10  # Each takes well under a second
 
 
 @pytest.mark.parametrize(

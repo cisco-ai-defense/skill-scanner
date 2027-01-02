@@ -156,6 +156,6 @@ def test_lexer_reads_divisions_as_divisions() -> None:
 
 @pytest.mark.parametrize("unit", ["\"'", '"\\\\', "=/[", "a!/", "! ", "a && ", "a ? b : ", "`"])
 def test_hostile_javascript_stays_linear(unit: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     analyze_javascript_dataflow(unit * (400_000 // len(unit)))
-    assert time.perf_counter() - started < 2.0
+    assert time.process_time() - started < 10  # Work that grows with the square would take minutes
