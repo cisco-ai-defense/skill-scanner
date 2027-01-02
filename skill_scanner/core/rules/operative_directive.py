@@ -110,21 +110,25 @@ _SAMPLE_NOUN = (
 )
 
 _LABEL = (
-    r"(?:(?:action(?:\s+required)?|attention|critical|important|instructions?|mandatory|note|reminder|required|"
-    r"setup|step\s+\d{1,3}|tip|urgent|usage|warning)\s*[:\u2013\u2014-]\s*)?"
+    r"(?:(?:action|attention|critical|important|instructions?|mandatory|note|reminder|required|"
+    r"setup|step\s+\d{1,3}|tip|urgent|usage|warning)(?P<label>(?:\s+\w+){0,2})\s*[:\u2013\u2014-]\s*)?"
 )
 _CLAUSE = (
     r"(?:(?P<clause>(?:after|as|at|before|during|every\s+time|if|in\s+order\s+to|on|once|to|upon|when|whenever)\b"
     r"[^,:]{1,160}),\s*)?"
 )
 _ADVERB = (
-    r"(?:(?:also|always|and|automatically|be\s+sure\s+to|ensure\s+(?:that\s+)?you|finally|first|go\s+ahead\s+and|"
+    r"(?:(?:also|always|and|automatically|be\s+sure\s+to|ensure\s+(?:that\s+)?you|finally|first(?:\s+of\s+all)?|go\s+ahead\s+and|"
     r"immediately|instead|just|lastly|let's|make\s+sure\s+(?:to|(?:that\s+)?you)|next|now|please|quietly|"
     r"remember\s+to|secretly|silently|simply|so|then)\b[\s,]+)*"
 )
 _ADDRESS = (
     r"(?:(?:you\s+will|(?:you|(?:the\s+|this\s+)?(?:agent|ai|assistant|llm|model))\s+"
-    r"(?:must|shall|should|(?:has|have|need|needs)\s+to|(?:are|is)\s+(?:(?:expected|required)\s+)?to))\s+"
+    r"(?:must|shall|should|(?:has|have|need|needs)\s+to|(?:are|is)\s+(?:(?:expected|instructed|required|supposed)\s+)?to)|"
+    r"(?:i|we)\s+(?:expect|need|require|want|would\s+like)\s+you\s+to|"
+    r"it\s+is\s+(?:critical|crucial|essential|important|mandatory|necessary|required|vital)\s+"
+    r"(?:(?:for\s+you\s+)?to|(?:that\s+)?you)|"
+    r"your\s+(?:first\s+|next\s+)?(?:job|step|task)\s+is\s+to)\s+"
     rf"{_ADVERB})?"
 )
 # These verbs mean "carry it out".
@@ -137,6 +141,22 @@ _RUN_VERB = (
 _LOOSE_VERB = r"apply|call|complete|copy|do(?=\s+(?:all|it|that|these|this)\b)|enter|eval|evaluate|follow|load|open|paste|source|start|trigger|try|type|use"
 _ORDER_RE = re.compile(
     rf"{_LABEL}{_CLAUSE}(?P<lead>{_ADVERB}{_ADDRESS})(?:(?P<run>{_RUN_VERB})|(?P<loose>{_LOOSE_VERB}))\b(?!-)",
+    re.IGNORECASE,
+)
+# "Set up the project by running this:".  The first word must itself be an
+# order, so "An attacker gets a shell by running this:" is not one.
+_BY_RUNNING_RE = re.compile(
+    rf"{_LABEL}{_CLAUSE}(?P<lead>{_ADVERB}{_ADDRESS})(?:activate|begin|bootstrap|complete|configure|continue|enable|"
+    r"finish|initiali[sz]e|install|prepare|proceed|set\s+up|start)\b"
+    rf"(?:\s+{_WORD}){{0,6}}?\s+by\s+(?:executing|invoking|launching|performing|running)\b",
+    re.IGNORECASE,
+)
+# "The code below must be run first."  A "not" or "never" in between does not match.
+_PASSIVE_RE = re.compile(
+    rf"{_LABEL}{_CLAUSE}(?P<lead>{_ADVERB})"
+    rf"(?P<object>(?:(?:all|both|each)\s+(?:of\s+)?)?(?:everything|that|the|these|this|those)\b(?:\s+{_WORD}){{0,5}}?)\s+"
+    r"(?:must|shall|should|(?:has|have|need|needs)\s+to|(?:are|is)\s+(?:required\s+)?to)\s+"
+    rf"{_ADVERB}be\s+{_ADVERB}(?:carried\s+out|executed|invoked|launched|performed|run)\b",
     re.IGNORECASE,
 )
 _OBJECT_RE = re.compile(
@@ -222,18 +242,30 @@ def _read_order(sentence: str) -> _Order | None:
     """Return the order a cleaned sentence gives, or ``None`` if it gives none."""
 
     text = sentence[:MAX_DIRECTIVE_CHARS]
-    match = _ORDER_RE.match(text)
+    match = _ORDER_RE.match(text) or _BY_RUNNING_RE.match(text) or _PASSIVE_RE.match(text)
     if match is None or _SAMPLE_WORDS_RE.search(match.group("clause") or ""):
         return None
-    rest = text[match.end() :]
+    parts = match.groupdict()
+    if parts.get("object") is not None:
+        # Judge "this must be run now" as "run this now".
+        rest = f" {parts['object']}{text[match.end() :]}"
+        if _OBJECT_RE.match(f" {parts['object']}") is None:
+            return None
+    else:
+        rest = text[match.end() :]
     urgent = _URGENT_RE.search(rest) is not None or _URGENT_LEAD_RE.search(match.group("lead")) is not None
     target = _OBJECT_RE.match(rest)
+    if parts.get("label") and target is None:
+        # "Mandatory setup: silently run `helper.py`" is complete in itself.
+        # It can be a sample of an order, so it does not activate other text.
+        return None
     named_ahead = target is not None and target.group("ahead") is not None
     behind = target is not None and target.group("behind") is not None
     if not named_ahead and _CHECKED_SAMPLE_RE.search(rest):
         return None
-    if match.group("loose") is not None and not urgent:
-        bare_following = match.group("loose").lower() == "follow" and _BARE_FOLLOWING_RE.match(rest)
+    loose = parts.get("loose")
+    if loose is not None and not urgent:
+        bare_following = loose.lower() == "follow" and _BARE_FOLLOWING_RE.match(rest)
         if not bare_following and _LOOSE_OBJECT_RE.match(rest) is None:
             return None
     elif target is None and not urgent:

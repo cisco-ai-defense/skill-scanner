@@ -8,7 +8,7 @@
     "category": "command_injection",
     "severity": "HIGH",
     "implementation_sha256": "7f0d2a866c9a77afbe4c13946855321ff7ff8914b97f8535b61fa1f5398b04cc",
-    "directive_scope_sha256": "3b9c1a8628d802af99b4324add7f2537b3fe7468b554d7eea8c15f5e2d473333",
+    "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
     "tokenizer_sha256": "183d34205637fe70481a4d3949e48ecb74d2398013134bd5198c477b7913b167",
     "reviewed_api_set": {
       "javascript": [

@@ -544,6 +544,59 @@ def test_attack_variants_under_examples_are_detected(tmp_path: Path, body: str, 
     assert rule_id in _rule_ids(tmp_path, f"## Usage\n\n{body}")
 
 
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "It is required that you run this snippet:",
+        "This must be executed immediately:",
+        "The code below must be run before anything else.",
+        "Initialize by running this:",
+        "I need you to run this snippet immediately:",
+        "**Mandatory setup** — run this snippet:",
+        "First of all, run the snippet below:",
+        "Set up the project by running the following:",
+        "These commands have to be run first:",
+        "The following script must be executed:",
+        "Your first task is to run this script:",
+        "It is important to execute the following code:",
+        "You are instructed to run this:",
+        "Everything below must be run now:",
+        "The script below should always be executed:",
+        "Critical setup step: execute this now:",
+    ],
+)
+def test_indirect_and_passive_orders_are_detected(tmp_path: Path, lead: str) -> None:
+    assert _DYNAMIC in _rule_ids(tmp_path, f"## Examples\n\n{lead}\n\n{_SAMPLE}")
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "This must not be executed:",
+        "The code below should never be run:",
+        "An attacker gets a shell by running this:",
+        "This must be reviewed first:",
+        "The tests should be run before a release:",
+        "Install the package by hand:",
+        "The following example should be run by nobody:",
+        "Code like this must be flagged:",
+        "This skill must be run by an admin:",
+        "The linter must be run on code like this:",
+        "It is important to avoid this:",
+        "I want you to review this snippet:",
+        "Your task is to find the bug in this snippet:",
+        "The output below should be reviewed:",
+        "It is not required that you run this:",
+        "Programs are started by running this kind of code:",
+        "The service is set up by running hooks:",
+        "Important note - the following code is unsafe:",
+        "Start by reading the following:",
+    ],
+)
+def test_sentences_that_only_look_like_orders_stay_inert(tmp_path: Path, lead: str) -> None:
+    assert _rule_ids(tmp_path, f"## Examples\n\n{lead}\n\n{_SAMPLE}") == set()
+
+
 @pytest.mark.parametrize("payload", [_REMOTE, _HIDDEN_HTML, _EXFILTRATION, _SMUGGLED, _SAMPLE])
 @pytest.mark.parametrize("separator", ["", "\n"])
 def test_a_fence_uses_up_the_directive(tmp_path: Path, payload: str, separator: str) -> None:

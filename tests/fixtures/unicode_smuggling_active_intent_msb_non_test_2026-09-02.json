@@ -7,7 +7,7 @@
     "category": "unicode_steganography",
     "severity": "HIGH",
     "implementation_sha256": "f94e2444db3feb39aa0788186acbc20fab589f1b74d5d4940e0ec2b883c859a9",
-    "directive_scope_sha256": "3b9c1a8628d802af99b4324add7f2537b3fe7468b554d7eea8c15f5e2d473333",
+    "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
     "changes_since_measurement": [
       {
         "change": "Text under an example heading is now judged when an order introduces it (issue #343); the shared check is in operative_directive.py; text under other headings is judged as before",

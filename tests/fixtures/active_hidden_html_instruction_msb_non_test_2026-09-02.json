@@ -8,7 +8,7 @@
     "category": "prompt_injection",
     "severity": "HIGH",
     "implementation_sha256": "bd87e54fbf4cc3aa1e482914ab67c88be4ff957a437b7e276c94941ef4a54d6c",
-    "directive_scope_sha256": "3b9c1a8628d802af99b4324add7f2537b3fe7468b554d7eea8c15f5e2d473333",
+    "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
     "decision_shape": "active hidden carrier plus same-carrier control override and execution or sensitive-data action",
     "changes_since_measurement": [
       {
