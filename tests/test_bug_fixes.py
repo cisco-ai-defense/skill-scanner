@@ -52,20 +52,6 @@ class TestBehavioralAnalyzerCoroutineSync:
 # ---------------------------------------------------------------------------
 
 
-class TestLLMAnalyzerOperatorPrecedence:
-    """Verify LLM analyzer uses correct parenthesization in filter logic."""
-
-    def test_llm_filter_external_check_parenthesized(self):
-        """External check in is_internal_file_reading has proper parentheses."""
-        source = Path(__file__).resolve().parent.parent / "skill_scanner" / "core" / "analyzers" / "llm_analyzer.py"
-        text = source.read_text(encoding="utf-8")
-        # The is_internal_file_reading block has "or" conditions in parentheses
-        assert "is_internal_file_reading" in text
-        assert "(" in text and ")" in text
-        # The compound condition for AITech-1.2 has logical grouping
-        assert "and (" in text or "or " in text
-
-
 # ---------------------------------------------------------------------------
 # C4: Non-deterministic hash() for finding IDs
 # ---------------------------------------------------------------------------

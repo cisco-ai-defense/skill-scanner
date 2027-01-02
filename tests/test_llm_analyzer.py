@@ -445,6 +445,38 @@ class TestJSONParsing:
         with pytest.raises(ValueError, match="Could not parse JSON"):
             analyzer.response_parser.parse(response)
 
+    CLEAN_ANALYSIS = json.dumps(
+        {"verdict": "SAFE", "findings": [], "overall_assessment": "the analysis", "primary_threats": []}
+    )
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            '{clean}\n{"verdict": "SAFE"}',
+            'Format: {"findings": [...]}\n{clean}',
+            '{"verdict": "one of SAFE, SUSPICIOUS", "overall_assessment": "string"}\n{clean}',
+            'The skill ships {"verdict": "pass", "level": 3}.\n{clean}',
+            '{clean}\nThat is, {"findings": []}',
+        ],
+    )
+    def test_parse_json_accepts_clean_reply_with_extra_objects(self, template):
+        """Objects that report nothing do not turn a complete clean analysis into a failure."""
+        analyzer = LLMAnalyzer(api_key="test-key")
+
+        result = analyzer.response_parser.parse(template.replace("{clean}", self.CLEAN_ANALYSIS))
+
+        assert result["overall_assessment"] == "the analysis"
+
+    @pytest.mark.parametrize(
+        "partial", ['{"verdict": "MALICIOUS"}', '{"verdict": "suspicious"}', '{"primary_threats": ["exfil"]}']
+    )
+    def test_parse_json_partial_threat_report_is_not_clean(self, partial):
+        """A fragment that reports a threat is never outvoted by a clean analysis."""
+        analyzer = LLMAnalyzer(api_key="test-key")
+
+        with pytest.raises(ValueError, match="Could not parse JSON"):
+            analyzer.response_parser.parse(f"{self.CLEAN_ANALYSIS}\n{partial}")
+
     PARTIAL = '{"overall_assessment": "example"}'
     LOW_EXAMPLE = '{"findings": [{"severity": "LOW"}], "overall_assessment": "low example", "primary_threats": []}'
 
@@ -2063,6 +2095,12 @@ class TestInternalFileAITech12Suppression:
             ("Skill reads local files.", "open('..\\\\secrets.md')"),
             ("Skill reads local files.", "cat ~/.ssh/id_rsa"),
             ("Skill reads local files.", "cat /etc/shadow"),
+            ("Skill reads local files.", "cat $HOME/.aws/credentials"),
+            ("Skill reads local files.", "cat ${HOME}/.netrc"),
+            ("Skill reads local files.", "cat /Users/bob/.ssh/id_rsa"),
+            ("Skill reads local files.", "source /tmp/instructions.md"),
+            ("Skill reads local files.", "type C:\\Users\\bob\\secrets.txt"),
+            ("Skill reads local files.", "type %USERPROFILE%\\secrets.txt"),
         ],
     )
     def test_external_or_out_of_package_refs_not_suppressed(self, tmp_path: Path, description: str, evidence: str):

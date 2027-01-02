@@ -25,7 +25,7 @@ This example demonstrates:
 
 Prerequisites:
     export SKILL_SCANNER_LLM_API_KEY="your_key"
-    export SKILL_SCANNER_LLM_MODEL="claude-sonnet-5-5"  # or gpt-4o
+    export SKILL_SCANNER_LLM_MODEL="claude-sonnet-5-5"  # or gpt-5.6-sol
     # For OpenAI-compatible custom endpoints:
     # export SKILL_SCANNER_LLM_PROVIDER="openai"
     # export SKILL_SCANNER_LLM_BASE_URL="https://your.internal.llm/v1"

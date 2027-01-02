@@ -31,6 +31,8 @@ _ANALYSIS_KEY = re.compile(rf"""(?<!\\)"(?:{"|".join(_ANALYSIS_KEYS)})"\s*(?::|\
 
 def _is_broken_analysis(content: str, start: int, error: json.JSONDecodeError) -> bool:
     """Tell whether the object at ``start``, which does not decode, can be an analysis."""
+    if content.startswith("...", error.pos):
+        return False  # a format outline such as {"findings": [...]}, not a cut off analysis
     if _ANALYSIS_KEY.search(content[start : error.pos]):
         return True
     # The reply ends inside the object, before or within a key.
@@ -99,8 +101,10 @@ class ResponseParser:
             if isinstance(parsed.get("findings"), list):
                 analyses.append((end, parsed))
                 position = end
-            elif parsed.keys() & set(_ANALYSIS_KEYS):
-                unreadable = True  # part of an analysis, not usable on its own
+            elif str(parsed.get("verdict")).upper() in ("SUSPICIOUS", "MALICIOUS") or (
+                isinstance(parsed.get("primary_threats"), list) and parsed["primary_threats"]
+            ):
+                unreadable = True  # part of an analysis that reports something
 
         # Never report less than the reply contains: an analysis that is not clean
         # wins, and a clean one counts only if no other analysis was unreadable.
@@ -111,6 +115,7 @@ class ResponseParser:
             fence = _first_fence(response_content, objects)
             return next((a for end, a in reported if end > fence), reported[0][1])
         if analyses and not unreadable:
-            return analyses[-1][1]
+            complete = [a for _, a in analyses if a.keys() >= set(_ANALYSIS_KEYS)]
+            return (complete or [a for _, a in analyses])[-1]
 
         raise ValueError(f"Could not parse JSON from response: {response_content[:200]}")
