@@ -1468,6 +1468,16 @@ rules:
       enabled: true
     description: "Nested archive contains an undeclared script (MEDIUM–HIGH based on behavior)"
 
+  CORRELATED_ANALYSIS_INCOMPLETE:
+    source: python
+    analyzer: correlation
+    category: policy_violation
+    taxonomy: not_applicable
+    severity: INFO
+    knobs:
+      enabled: true
+    description: "Correlation analysis stopped walking a Python expression nested beyond its depth limit"
+
   CORRELATED_MANIFEST_CAPABILITY_MISMATCH:
     source: python
     analyzer: correlation
@@ -1867,10 +1877,12 @@ rules:
     analyzer: behavioral
     category: supply_chain_attack
     taxonomy: AISubtech-9.1.1
-    severity: MEDIUM
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
     knobs:
       enabled: true
-    description: "Bash launcher makes a runtime-downloaded file executable or invokes it; payload not scanned"
+    description: "Bash launcher makes a runtime-downloaded file executable or invokes it (MEDIUM standalone; HIGH when triggered by a bundled plugin command hook)"
 
   BEHAVIOR_BASH_TAINT_FLOW:
     source: python

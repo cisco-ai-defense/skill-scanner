@@ -2115,7 +2115,7 @@ def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] |
     """
     try:
         tree = ast.parse(content)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
 
     builtin_eval_lines: set[int] = set()
@@ -3007,7 +3007,7 @@ class StaticAnalyzer(BaseAnalyzer):
         """
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError, RecursionError):
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             return False
 
         for node in ast.walk(tree):
@@ -3127,7 +3127,7 @@ class StaticAnalyzer(BaseAnalyzer):
             content = sf.read_content()
             try:
                 tree = ast.parse(content, filename=sf.relative_path)
-            except (SyntaxError, ValueError):
+            except (SyntaxError, ValueError, MemoryError, RecursionError):
                 continue
 
             def _owned_nodes(scope: ast.AST) -> list[ast.AST]:
@@ -3312,7 +3312,7 @@ class StaticAnalyzer(BaseAnalyzer):
         """String literals inside ``install_requires=[...]`` in setup.py."""
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             return []
         entries: list[tuple[str, int | None, str]] = []
         for node in ast.walk(tree):
@@ -4590,7 +4590,7 @@ class StaticAnalyzer(BaseAnalyzer):
         """Return whether any individual socket call can contact a remote host."""
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             # Preserve conservative detection for malformed or partial Python.
             return bool(
                 re.search(
@@ -4615,9 +4615,9 @@ class StaticAnalyzer(BaseAnalyzer):
         """
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+            calls = named_socket_calls(tree, cls._is_network_socket)
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             return []
-        calls = named_socket_calls(tree, cls._is_network_socket)
         return [call for call in calls if cls._socket_call_can_contact_remote(call, (call,))]
 
     @staticmethod

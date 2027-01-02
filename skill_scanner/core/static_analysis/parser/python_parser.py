@@ -159,6 +159,9 @@ class PythonParser:
             self._extract_functions()
             self._extract_global_code()
             return True
+        except (MemoryError, RecursionError, ValueError) as e:
+            logger.warning("AST parse depth/memory limit exceeded in %s: %s", self.file_path or "<unknown>", e)
+            return False
         except SyntaxError as e:
             location = self.file_path or e.filename or "<unknown>"
             line_no = e.lineno or "?"

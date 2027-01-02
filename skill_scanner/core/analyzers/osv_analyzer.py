@@ -726,7 +726,7 @@ def _entries_from_setup_py(path: str, content: str) -> list[tuple[str, int | Non
     """String literals inside ``install_requires=[...]`` in setup.py."""
     try:
         tree = ast.parse(content)
-    except SyntaxError:
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return []
     entries: list[tuple[str, int | None, str]] = []
     for node in ast.walk(tree):

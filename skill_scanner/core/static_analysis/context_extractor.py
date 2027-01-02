@@ -311,7 +311,7 @@ class ContextExtractor:
 
         try:
             tree = ast.parse(source_code)
-        except SyntaxError:
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             return contexts
 
         # Parse with AST parser
