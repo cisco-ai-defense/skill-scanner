@@ -51,6 +51,14 @@ _STREAM_RE: Final = re.compile(r"&\s*(?:\d+|-)(?![^\s;&|()<>])")
 _READ_ONLY_MOUNT_RE: Final = re.compile(r"(?:--volume=)?/etc/passwd:/etc/passwd:ro")
 
 
+# Arguments with which a program of these lists writes a file or starts another program.
+_WRITING_ARGUMENTS: Final = {
+    "less": re.compile(r"^(?:\+|-[a-zA-Z]*[oOkK]|--(?:log|LOG|lesskey))"),
+    "sed": re.compile(r"(?:^|[;{}\d$/!])\s*[wW]\s*\S"),
+    "sort": re.compile(r"^(?:-[^-]*o|--(?:o|co))"),
+}
+
+
 class _Unclear(Exception):
     """The line cannot be read with certainty."""
 
@@ -183,6 +191,14 @@ def _name_and_arguments(command: _Command) -> tuple[str, list[str]]:
     return posixpath.basename(command.words[index]), command.words[index + 1 :]
 
 
+def _writes_elsewhere(name: str, arguments: list[str]) -> bool:
+    """Whether a program that only filters by default gets a file to write to."""
+    if name == "uniq":  # ``uniq INPUT OUTPUT``
+        return sum(not re.match(r"-.|\d+$", value) for value in arguments) > 1
+    writing = _WRITING_ARGUMENTS.get(name)
+    return writing is not None and any(writing.search(value) for value in arguments)
+
+
 def _reads_account_list(name: str, arguments: list[str]) -> bool:
     if name not in _READERS:
         return False
@@ -219,7 +235,7 @@ def only_reads_account_list(line: str) -> bool:
                 mentioned = True
                 continue
             return False
-        if name and name not in _HARMLESS:
+        if name and (name not in _HARMLESS or _writes_elsewhere(name, arguments)):
             return False
         if name in {"echo", "printf"}:
             mentioned = mentioned or any(_ACCOUNT_LIST in value for value in arguments)
@@ -266,8 +282,9 @@ def _is_disposable(target: str) -> bool:
     home = _HOME_RE.match(path)
     if home is None and not path.startswith("/"):
         # Relative to the working directory, or to a folder above it that nobody knows here.
-        parts = path.split("/")
-        return bool(_CACHE_COMPONENTS.intersection(parts)) if ".." in parts else not _PRIVATE_DIRECTORIES & {*parts}
+        climbs = ".." in path.split("/")
+        parts = {*posixpath.normpath(path).split("/")}  # ``build/../../.ssh`` does not end in ``build``
+        return not _PRIVATE_DIRECTORIES & parts and (not climbs or bool(_CACHE_COMPONENTS & parts))
     if home is not None:
         path = "/home/user" + path[home.end() :]
     path = posixpath.normpath(re.sub(r"/{2,}", "/", path))
@@ -284,8 +301,10 @@ def _is_disposable(target: str) -> bool:
     if in_home is None:
         return False
     inside = directory[in_home.end() :].strip("/")
-    return bool(_CACHE_COMPONENTS.intersection(inside.split("/"))) or any(
-        inside == cache or inside.startswith(cache + "/") for cache in _CACHE_PATHS
+    parts = {*inside.split("/")}
+    return not _PRIVATE_DIRECTORIES & parts and (
+        bool(_CACHE_COMPONENTS & parts)
+        or any(inside == cache or inside.startswith(cache + "/") for cache in _CACHE_PATHS)
     )
 
 

@@ -20,6 +20,7 @@ Python AST parser for agent skills scripts.
 
 import ast
 import logging
+from collections import ChainMap
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -36,6 +37,9 @@ _CLIENT_SENDS = frozenset(
     """delete get head options patch post put request send send_message sendall sendmail sendto stream urlopen
     ws_connect""".split()
 )
+
+# Imported names, from the innermost function outwards, and what each can stand for.
+_Imports = ChainMap[str, set[str]]
 
 
 def _dotted_name(node: ast.AST | None) -> str | None:
@@ -166,6 +170,7 @@ class PythonParser:
         self.tree: ast.Module | None = None
         self.functions: list[FunctionInfo] = []
         self.imports: list[str] = []
+        self.outer_imports: _Imports = ChainMap()  # Of the file, when the source is one function of it
         self.global_calls: list[str] = []
         self.module_strings: list[str] = []  # All strings at module/class level
         self.class_attributes: list[dict[str, str]] = []  # Class-level attributes
@@ -350,35 +355,63 @@ class PythonParser:
             elif isinstance(node, ast.arg) and _dotted_name(node.annotation) in _NETWORK_CLIENTS:
                 names.add(node.arg)
             call = value.value if isinstance(value, ast.Await) else value
-            if isinstance(call, ast.Call) and not _NETWORK_CLIENTS.isdisjoint(self.meanings(_dotted_name(call.func))):
+            if isinstance(call, ast.Call) and not _NETWORK_CLIENTS.isdisjoint(
+                self.meanings(_dotted_name(call.func), call)
+            ):
                 names.update(filter(None, map(_dotted_name, targets)))
         return frozenset(names)
 
     @cached_property
-    def import_targets(self) -> dict[str, set[str]]:
-        """What the imports of the file, also those inside functions, can make a name stand for."""
-        targets: dict[str, set[str]] = {}
-        for node in ast.walk(self.tree) if self.tree is not None else ():
-            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+    def _scopes(self) -> dict[ast.AST | None, _Imports]:
+        """What an imported name can stand for: in each function, at each call, and (``None``) in the module.
+
+        A function sees its own imports and those around it, never those of another function.
+        """
+        module: _Imports = ChainMap({}, *self.outer_imports.maps)
+        scopes: dict[ast.AST | None, _Imports] = {None: module}
+        declared: list[tuple[_Imports, list[str]]] = []
+        pending: list[tuple[ast.AST, _Imports]] = [] if self.tree is None else [(self.tree, module)]
+        while pending:
+            node, names = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names = scopes[node] = names.new_child()
+            elif isinstance(node, ast.Call):
+                scopes[node] = names
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                declared.append((names, node.names))
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 for item in node.names:
-                    targets.setdefault(item.asname or item.name, set()).add(f"{node.module}.{item.name}")
+                    names.maps[0].setdefault(item.asname or item.name, set()).add(f"{node.module}.{item.name}")
             elif isinstance(node, ast.Import):
                 for item in node.names:
                     if item.asname:
-                        targets.setdefault(item.asname, set()).add(item.name)
-        return targets
+                        names.maps[0].setdefault(item.asname, set()).add(item.name)
+            pending.extend((child, names) for child in ast.iter_child_nodes(node))
+        for names, outer in declared:
+            for name in outer:
+                if name in names.maps[0]:
+                    module.maps[0].setdefault(name, set()).update(names.maps[0].pop(name))
+        return scopes
 
-    def meanings(self, name: str | None) -> set[str]:
-        """A dotted name as it stands and with its import written out: ``post`` can be ``requests.post``."""
+    def imports_in(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> _Imports:
+        """What an imported name can stand for inside a function of this file."""
+        return self._scopes.get(function, self._scopes[None])
+
+    def meanings(self, name: str | None, call: ast.Call | None = None) -> set[str]:
+        """A dotted name as it stands and with its import written out: ``post`` can be ``requests.post``.
+
+        ``call`` is the place where the name is used. Without it only the imports of the module count.
+        """
         if not name:
             return set()
         first, dot, rest = name.partition(".")
-        return {name, *(target + dot + rest for target in self.import_targets.get(first, ()))}
+        imports = self._scopes.get(call, self._scopes[None])
+        return {name, *(target + dot + rest for target in imports.get(first, ()))}
 
-    def is_network_call(self, call_name: str) -> bool:
+    def is_network_call(self, call_name: str, call: ast.Call | None = None) -> bool:
         """Like :meth:`_is_network_call`, with imported names and the client objects of this file."""
         receiver, _, method = call_name.rpartition(".")
-        return any(map(self._is_network_call, self.meanings(call_name))) or (
+        return any(map(self._is_network_call, self.meanings(call_name, call))) or (
             method in _CLIENT_SENDS and bool(receiver) and receiver in self.network_clients
         )
 

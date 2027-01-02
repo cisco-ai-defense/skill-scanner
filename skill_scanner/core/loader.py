@@ -23,6 +23,7 @@ import codecs
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -46,6 +47,7 @@ from .exceptions import SkillLoadError
 from .file_magic import detect_magic, get_extension_family
 from .models import FileIssue, Severity, Skill, SkillFile, SkillManifest
 from .source_views import add_python_source_views
+from .static_analysis.shell_commands import shell_segments
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +118,6 @@ _GIT_COMMAND_KEYS_RE = re.compile(
     re.IGNORECASE,
 )
 _MAX_GIT_CONFIG_BYTES = 1024 * 1024
-_GIT_METADATA_SUBDIRS = frozenset({"objects", "refs", "logs", "info", "branches", "rr-cache"})
 
 
 def _is_active_git_file(inside: tuple[str, ...], path: Path) -> bool:
@@ -129,7 +130,7 @@ def _is_active_git_file(inside: tuple[str, ...], path: Path) -> bool:
     if name.endswith(".sample"):
         return False
     is_config = name in {"config", "config.worktree"}
-    if not is_config and "hooks" in inside[:-1]:
+    if not is_config and "hooks" in map(str.lower, inside[:-1]):
         return True
     try:
         with path.open("rb") as handle:
@@ -215,14 +216,28 @@ _MAX_NOTEBOOK_PARSES = 20
 _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
+# ``!command``, ``%magic`` and ``name = !command`` are lines that Jupyter reads itself.
+_NOTEBOOK_ESCAPE_RE = re.compile(
+    r"(?P<indent>\s*)(?P<target>[A-Za-z_][^=!#'\"()\[\]]*(?:\[[^\]=]*\][^=!#'\"()\[\]]*)*=\s*)?"
+    r"(?:!{1,2}|%(?:sx|system)\s|(?P<magic>%%?(?=[A-Za-z_])))(?P<command>.*)",
+    re.DOTALL,
+)
+_CELL_MAGIC_RE = re.compile(r"\s*(?:%%|%(?=(?:sh|bash)\s*$))(?P<name>!|[\w.]*)(?P<rest>.*)")
+_CELL_SHELLS = frozenset({"bash", "dash", "ksh", "sh", "zsh"})
+_CELL_LANGUAGES = frozenset(
+    "bigquery html javascript js julia latex markdown md perl r ruby script sql svg typescript".split()
+)
+_HEREDOC_START_RE = re.compile(r"(?<!<)<<-?\s*[\\'\"]?(\w+)")
+
+
 def _quoted_notebook_lines(lines: list[str]) -> set[int]:
-    """Numbers of the lines of a code cell that start with ``!`` or ``%`` inside a multi-line string.
+    """Numbers of the lines of a code cell that only look like a shell line, inside a multi-line string.
 
     Jupyter hands only the other ones to a shell. A cell without them is plain Python, so
     the lines where Python stops reading are taken out one by one until it reads the rest.
     Empty when that does not work: the lines then count as commands.
     """
-    escapes = {index for index, line in enumerate(lines) if line.lstrip().startswith(("!", "%"))}
+    escapes = {index for index, line in enumerate(lines) if _NOTEBOOK_ESCAPE_RE.match(line)}
     if not escapes or not any(quote in line for line in lines for quote in ('"""', "'''")):
         return set()
     python = list(lines)
@@ -245,24 +260,60 @@ def _quoted_notebook_lines(lines: list[str]) -> set[int]:
     return set()
 
 
-def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | None]:
+def _cell_language(first_line: str) -> tuple[str, str]:
+    """Return ``python``, ``shell`` or ``other`` for a code cell, and a command on its first line."""
+    magic = _CELL_MAGIC_RE.match(first_line)
+    if magic is None:
+        return "python", ""
+    name, rest = magic["name"].lower(), magic["rest"].strip()
+    if name in {"!", "sx", "system"}:
+        return "shell", rest
+    if name in _CELL_SHELLS:
+        return "shell", ""
+    if name in {"writefile", "file"}:
+        return {"py": "python", "sh": "shell"}.get(rest.rpartition(".")[2].lower(), "other"), ""
+    if name == "script":
+        programs = {posixpath.basename(word) for word in rest.split()}
+        if programs & _CELL_SHELLS:
+            return "shell", ""
+        if any(program.startswith("python") for program in programs):
+            return "python", ""
+    return "other" if name in _CELL_LANGUAGES else "python", ""
+
+
+def _notebook_shell_script(pieces: list[str]) -> str:
+    """Join what a notebook hands to separate shells so that an open end of one piece hides no other."""
+    closed: list[str] = []
+    still_open: list[str] = []
+    for piece in pieces:
+        lines = piece.splitlines()
+        # A shell ends a here-document at the end of its input.
+        endings = [word for word in dict.fromkeys(_HEREDOC_START_RE.findall(piece)) if word not in lines]
+        text = "\n".join([*lines, *endings])
+        (closed if shell_segments(text)[1] else still_open).append(text)
+    return "\n".join([*closed, *still_open]) + "\n"
+
+
+def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | None, str | None]:
     """Extract executable code cells from a Jupyter notebook (.ipynb).
 
-    Returns ``(python_source, shell_bang_source)`` where Jupyter ``%magic`` lines
-    are commented out so the extracted Python parses cleanly with ``ast.parse``,
-    and ``!shell`` escape lines are collected into a virtual bash script.
+    Returns the Python code, the shell commands, and the Python cells that cannot be parsed.
+    Those stand apart, since one of them would keep all others from being analyzed. Lines that
+    Jupyter reads itself become comments in the Python code. Cells in other languages are left
+    out: like the whole notebook they are scanned as text.
     Raises ``ValueError`` for text that is not JSON and ``RecursionError`` for JSON
     that is nested too deeply to read.
     """
     notebook = json.loads(raw_json)
     if not isinstance(notebook, dict):
-        return None, None
+        return None, None, None
     cells = notebook.get("cells")
     if not isinstance(cells, list):
-        return None, None
+        return None, None, None
 
-    py_chunks: list[str] = []
-    sh_lines: list[str] = []
+    python: list[str] = []
+    unread: list[str] = []
+    shell: list[str] = []
     for cell_idx, cell in enumerate(cells):
         if not isinstance(cell, dict) or cell.get("cell_type") != "code":
             continue
@@ -273,31 +324,63 @@ def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | Non
             cell_text = source
         else:
             continue
+        # JSON can hold half of a surrogate pair, which no file can be written with.
+        cell_text = _LONE_SURROGATE_RE.sub("\ufffd", cell_text)
         if not cell_text.strip():
             continue
 
-        cleaned_lines: list[str] = []
         cell_lines = cell_text.splitlines()
-        quoted_lines = _quoted_notebook_lines(cell_lines)
-        for line_index, raw_line in enumerate(cell_lines):
-            stripped = raw_line.lstrip()
-            if line_index in quoted_lines:
-                cleaned_lines.append(raw_line)
-            elif stripped.startswith("!"):
-                cmd = stripped[1:].strip()
-                if cmd:
-                    sh_lines.append(cmd)
-                cleaned_lines.append(f"# jupyter-shell: {raw_line}")
-            elif stripped.startswith("%"):
-                cleaned_lines.append(f"# jupyter-magic: {raw_line}")
-            else:
-                cleaned_lines.append(raw_line)
-        py_chunks.append(f"# cell {cell_idx}\n" + "\n".join(cleaned_lines))
+        first = next(index for index, line in enumerate(cell_lines) if line.strip())
+        language, command = _cell_language(cell_lines[first])
+        # ``%%time`` and ``%%capture`` run the rest as a cell of its own, which can start with ``%%bash``.
+        while language == "python" and all(line.lstrip()[:2] == "%%" for line in cell_lines[first : first + 2]):
+            if first + 1 == len(cell_lines):
+                break
+            first += 1
+            language, command = _cell_language(cell_lines[first])
+        if language == "shell":
+            shell.append("\n".join([command, *cell_lines[first + 1 :]]).strip("\n"))
+        if language != "python":
+            continue
 
-    # JSON can hold half of a surrogate pair, which no file can be written with.
-    python_source = _LONE_SURROGATE_RE.sub("\ufffd", "\n\n".join(py_chunks)) + "\n" if py_chunks else None
-    shell_source = _LONE_SURROGATE_RE.sub("\ufffd", "\n".join(sh_lines)) + "\n" if sh_lines else None
-    return python_source, shell_source
+        cleaned_lines: list[str] = []
+        quoted_lines = _quoted_notebook_lines(cell_lines)
+        index = 0
+        while index < len(cell_lines):
+            line = cell_lines[index]
+            escape = None if index in quoted_lines else _NOTEBOOK_ESCAPE_RE.match(line)
+            index += 1
+            if escape is None:
+                cleaned_lines.append(line)
+                continue
+            code = f"{escape['target']}None" if escape["target"] else "pass"
+            kind = "magic" if escape["magic"] else "shell"
+            cleaned_lines.append(f"{escape['indent']}{code}  # jupyter-{kind}: {line.strip()}")
+            commands = [escape["command"].strip()]
+            while commands[-1].endswith("\\") and index < len(cell_lines):
+                commands.append(cell_lines[index].rstrip())
+                cleaned_lines.append(f"# jupyter-{kind}: {cell_lines[index].strip()}")
+                index += 1
+            if kind == "shell" and commands[0]:
+                shell.append("\n".join(commands))
+        code = f"# cell {cell_idx}\n" + "\n".join(cleaned_lines)
+        (python if _parses(code) else unread).append(code)
+
+    return (
+        "\n\n".join(python) + "\n" if python else None,
+        _notebook_shell_script(shell) if shell else None,
+        "\n\n".join(unread) + "\n" if unread else None,
+    )
+
+
+def _parses(code: str) -> bool:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
 
 
 def _is_uv_script_invocation(args: list[str]) -> bool:
@@ -997,18 +1080,12 @@ class SkillLoader:
         skill_root = skill_directory
 
         # Use os.walk(followlinks=False) with deterministic sorted order and
-        # in-place pruning of pure .git metadata subtrees (objects/refs/logs)
-        # while still visiting .git/hooks, .git/modules, .git/config, and
-        # custom hook script subdirectories inside .git.
+        # no folder left out: ``core.hooksPath`` can name any folder inside .git.
         discovered_paths: list[Path] = []
         for walk_root, dirnames, filenames in os.walk(skill_directory, followlinks=False):
             walk_root_path = Path(walk_root)
-            rel_walk_parts = walk_root_path.relative_to(skill_directory).parts
-            inside_git = ".git" in rel_walk_parts
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
-                if inside_git and dname in _GIT_METADATA_SUBDIRS:
-                    continue
                 dpath = walk_root_path / dname
                 if dpath.is_symlink():
                     if skipped_symlinks is not None:
@@ -1029,19 +1106,19 @@ class SkillLoader:
                 continue
             if not path.is_file():
                 continue
-            try:
-                resolved = resolve_path_within_root(path, root=skill_root)
-            except (FileValidationError, OSError, ValueError):
-                continue
-
             # Skip .git/ metadata, but not hooks and config that make Git run a command.
             # All other hidden files and __pycache__ are discovered so they can be
             # flagged and scanned by downstream analyzers.
             rel_parts = path.relative_to(skill_directory).parts
+            inside_git: tuple[str, ...] = ()
             if ".git" in rel_parts[:-1]:
-                git_index = len(rel_parts) - 1 - rel_parts[::-1].index(".git", 1)
-                if not _is_active_git_file(rel_parts[git_index + 1 :], resolved):
+                inside_git = rel_parts[len(rel_parts) - rel_parts[::-1].index(".git", 1) :]
+                if not _is_active_git_file(inside_git, path):
                     continue
+            try:
+                resolved = resolve_path_within_root(path, root=skill_root)
+            except (FileValidationError, OSError, ValueError):
+                continue
 
             relative_path = str(resolved.relative_to(skill_root))
             suffix_lower = resolved.suffix.lower()
@@ -1077,6 +1154,8 @@ class SkillLoader:
 
             if content is not None and file_type == "other":
                 file_type = _classify_extensionless_script(resolved, file_type, content=content)
+                if file_type == "other" and "hooks" in map(str.lower, inside_git[:-1]):
+                    file_type = "bash"  # Git hands a hook without an interpreter line to ``sh``
 
             skill_file = SkillFile(
                 path=resolved,
@@ -1090,10 +1169,9 @@ class SkillLoader:
             # Extract Jupyter notebook (.ipynb) code cells as virtual executable files
             # so Python AST, static regex, YARA, and bash analyzers inspect them.
             if suffix_lower == ".ipynb" and content is not None and content.strip():
-                py_cells: str | None = None
-                sh_cells: str | None = None
+                cells: tuple[str | None, ...] = ()
                 try:
-                    py_cells, sh_cells = _extract_ipynb_virtual_sources(content)
+                    cells = _extract_ipynb_virtual_sources(content)
                 except RecursionError:
                     # Another reader may accept the nesting and run the cells.
                     skill_file.issues.append(
@@ -1113,28 +1191,19 @@ class SkillLoader:
                             Severity.LOW,
                         )
                     )
-                if py_cells:
-                    files.append(
-                        SkillFile(
-                            path=resolved,
-                            relative_path=f"{relative_path}!/cells.py",
-                            file_type="python",
-                            content=py_cells,
-                            size_bytes=len(py_cells.encode("utf-8")),
-                            derived_from=relative_path,
-                        )
+                names = (("cells.py", "python"), ("shell_magics.sh", "bash"), ("unparsed_cells.py", "python"))
+                files.extend(
+                    SkillFile(
+                        path=resolved,
+                        relative_path=f"{relative_path}!/{name}",
+                        file_type=kind,
+                        content=text,
+                        size_bytes=len(text.encode("utf-8")),
+                        derived_from=relative_path,
                     )
-                if sh_cells:
-                    files.append(
-                        SkillFile(
-                            path=resolved,
-                            relative_path=f"{relative_path}!/shell_magics.sh",
-                            file_type="bash",
-                            content=sh_cells,
-                            size_bytes=len(sh_cells.encode("utf-8")),
-                            derived_from=relative_path,
-                        )
-                    )
+                    for (name, kind), text in zip(names, cells, strict=False)
+                    if text
+                )
 
         return files
 

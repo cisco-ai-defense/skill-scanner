@@ -225,7 +225,7 @@ class ContextExtractor:
                 # Determine sink type from calls using exact API matching
                 # (avoid substring "get"/"post" matching dict.get() or os.environ.get()).
                 sink_type = "external"
-                if any(parser.is_network_call(call) for call in flow.reaches_calls):
+                if flow.reaches_network:
                     sink_type = "network"
                 elif any(PythonParser._is_dangerous_builtin_call(call) for call in flow.reaches_calls):
                     sink_type = "eval"
@@ -348,7 +348,7 @@ class ContextExtractor:
             imports: Module-level imports
             source_code: Full source code
             file_path: Path to the file
-            imported_names: What each imported name of the file stands for
+            file_parser: Parser of the whole file, for its imports and network clients
 
         Returns:
             SkillFunctionContext with extracted information
@@ -551,7 +551,7 @@ class ContextExtractor:
         if not parser.parse():
             return flows, False
         # The function can use a session and the imports of its module.
-        parser.network_clients, parser.import_targets = file_parser.network_clients, file_parser.import_targets
+        parser.network_clients, parser.outer_imports = file_parser.network_clients, file_parser.imports_in(node)
 
         try:
             forward_analyzer = ForwardDataflowAnalysis(parser, param_names)
@@ -615,7 +615,7 @@ class ContextExtractor:
         """Check for network operations using exact network client/module APIs."""
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
-                if file_parser.is_network_call(self._get_call_name(child)):
+                if file_parser.is_network_call(self._get_call_name(child), child):
                     return True
         return False
 

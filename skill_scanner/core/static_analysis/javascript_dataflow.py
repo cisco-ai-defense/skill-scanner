@@ -2204,6 +2204,15 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
             return _Value(origins=callee.origins)  # a local helper that returns decoded data
         return super()._call_value(callee, canonical, args, line)
 
+    def _merge(self, values: list[_Value]) -> _Value:
+        merged = super()._merge(values)
+        # Joined with data from elsewhere, the bytes are no longer just a file of the package.
+        if "unpacked_file" in merged.identities and any(
+            value.origins and "unpacked_file" not in value.identities for value in values
+        ):
+            return replace(merged, identities=merged.identities - {"unpacked_file"})
+        return merged
+
     def _unpacked(self, packed: _Value, line: int) -> _Value:
         """What ``zlib`` returns for *packed*: the same data, and decoded.
 

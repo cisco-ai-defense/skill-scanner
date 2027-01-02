@@ -71,9 +71,9 @@ flowchart TD
    - Validate skill directory and locate metadata file (`SKILL.md` by default, or `--skill-file`)
    - When `--lenient` is set and no `SKILL.md` exists, fall back to scanning `.md` files in the directory as instruction bodies (supports non-Codex/Cursor formats such as Claude Code commands)
    - Parse frontmatter (name, description, metadata)
-   - Discover files recursively (excluding `.git` internals)
+   - Discover files recursively (from `.git` folders only hooks, scripts and config files with commands)
    - Classify file types (python, bash, markdown, binary, other)
-   - Add the code cells of a Jupyter notebook as `<notebook>!/cells.py`
+   - Add the code cells of a Jupyter notebook as `<notebook>!/cells.py`, its `%%bash` cells and `!` lines as `<notebook>!/shell_magics.sh`, and Python cells that cannot be parsed as `<notebook>!/unparsed_cells.py`
    - Add the decoded text of a Python file that declares an encoding in which Python reads other code than the file shows (`# coding: utf-7`) as `<file>!/decoded-<encoding>.py`. Both texts are analyzed, and `UNUSUAL_SOURCE_ENCODING` reports the declaration
    - Extract referenced file hints from instruction content
 

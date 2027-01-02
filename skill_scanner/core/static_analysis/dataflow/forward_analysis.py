@@ -42,6 +42,7 @@ class FlowPath:
     reaches_assignments: list[str] = field(default_factory=list)
     reaches_returns: bool = False
     reaches_external: bool = False  # Network, file, subprocess
+    reaches_network: bool = False
 
     def copy(self) -> "FlowPath":
         """Create a deep copy of the flow path."""
@@ -52,6 +53,7 @@ class FlowPath:
             reaches_assignments=self.reaches_assignments.copy(),
             reaches_returns=self.reaches_returns,
             reaches_external=self.reaches_external,
+            reaches_network=self.reaches_network,
         )
 
 
@@ -90,6 +92,7 @@ class ForwardFlowFact:
                 or set(self_flow.reaches_calls) != set(other_flow.reaches_calls)
                 or self_flow.reaches_returns != other_flow.reaches_returns
                 or self_flow.reaches_external != other_flow.reaches_external
+                or self_flow.reaches_network != other_flow.reaches_network
             ):
                 return False
 
@@ -447,8 +450,7 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                                         call_name = self._get_call_name(rhs_call)
                                         if call_name not in flow.reaches_calls:
                                             flow.reaches_calls.append(call_name)
-                                        if self._is_external_operation(call_name):
-                                            flow.reaches_external = True
+                                        self._record_operation(flow, call_name, rhs_call)
                     else:
                         # Clear taint if RHS is not tainted
                         fact.shape_env.set_taint(target.id, Taint(status=TaintStatus.UNTAINTED))
@@ -504,8 +506,7 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                                         }
                                     )
 
-                                if self._is_external_operation(call_name):
-                                    flow.reaches_external = True
+                                self._record_operation(flow, call_name, node)
 
         # Track returns (deduplicated so fixpoint converges cleanly)
         elif isinstance(node, ast.Return):
@@ -731,11 +732,18 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
         except (AttributeError, TypeError, ValueError):
             return "<unparseable>"
 
-    def _is_external_operation(self, call_name: str) -> bool:
+    def _record_operation(self, flow: FlowPath, call_name: str, call: ast.Call) -> None:
+        """Note that a flow reaches a call that is an external operation."""
+        if self._is_external_operation(call_name, call):
+            flow.reaches_external = True
+            flow.reaches_network = flow.reaches_network or self.parser.is_network_call(call_name, call)
+
+    def _is_external_operation(self, call_name: str, call: ast.Call | None = None) -> bool:
         """Check if call is an external operation (network, file, subprocess).
 
         Args:
             call_name: Function call name
+            call: The call itself, for the imports that count there
 
         Returns:
             True if external operation
@@ -766,8 +774,8 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
             "os.popen",
             "shutil.",
         )
-        meanings = [name.lower() for name in self.parser.meanings(call_name)]
-        if any(name.startswith(external_prefixes) for name in meanings) or self.parser.is_network_call(call_name):
+        meanings = [name.lower() for name in self.parser.meanings(call_name, call)]
+        if any(name.startswith(external_prefixes) for name in meanings) or self.parser.is_network_call(call_name, call):
             return True
         return any(
             call_lower.endswith(suffix)
@@ -918,6 +926,9 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                     )
                     result.parameter_flows[param_name].reaches_external = (
                         result.parameter_flows[param_name].reaches_external or flow.reaches_external
+                    )
+                    result.parameter_flows[param_name].reaches_network = (
+                        result.parameter_flows[param_name].reaches_network or flow.reaches_network
                     )
                 else:
                     result.parameter_flows[param_name] = flow

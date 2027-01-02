@@ -46,7 +46,7 @@ The `SkillScanner` class in `core/scanner.py` runs the full pipeline. It manages
 
 - Validating skill directory structure and `SKILL.md` presence
 - Parsing YAML frontmatter (name, description, metadata)
-- Recursive file discovery (excluding `.git` internals)
+- Recursive file discovery (excluding the data that Git keeps in `.git`)
 - File-type classification (python, bash, markdown, binary, other)
 - Lenient mode fallback to `.md` files when `SKILL.md` is absent
 

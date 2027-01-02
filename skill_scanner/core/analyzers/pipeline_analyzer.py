@@ -674,6 +674,7 @@ def _command_list(line: str) -> list[str]:
     return commands
 
 
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 _FRONTMATTER = re.compile(r"\A\s*-{3,}[ \t]*\r?\n(.*?)^-{3,}[ \t]*\r?$", re.DOTALL | re.MULTILINE)
 
 
@@ -733,7 +734,8 @@ def _hook_commands(skill: Skill) -> tuple[list[tuple[str, str]], list[str]]:
             if isinstance(node, dict):
                 command = node.get("command")
                 if isinstance(command, str) and command.strip():
-                    commands[(source_file, command)] = None
+                    # JSON can hold half of a surrogate pair, which no report can be written with.
+                    commands[(source_file, _LONE_SURROGATE_RE.sub("\ufffd", command))] = None
                 pending.extend(node.values())
             else:
                 pending.extend(node)
@@ -1132,7 +1134,7 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _generate_finding_id(self, rule_id: str, context: str) -> str:
         """Generate a unique finding ID."""
         combined = f"{rule_id}:{context}"
-        hash_obj = hashlib.sha256(combined.encode())
+        hash_obj = hashlib.sha256(combined.encode("utf-8", "surrogatepass"))
         return f"{rule_id}_{hash_obj.hexdigest()[:10]}"
 
     def analyze(self, skill: Skill) -> list[Finding]:

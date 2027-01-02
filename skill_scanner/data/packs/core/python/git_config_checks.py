@@ -242,7 +242,12 @@ def _runs_command(name: str, value: str) -> str | None:
         # Hooks in the package are scanned like any other script.
         path = PurePosixPath(value.replace("\\", "/"))
         outside = path.is_absolute() or ".." in path.parts or value.startswith("~") or re.match(r"[A-Za-z]:", value)
-        return "runs the hooks in a folder outside the skill" if outside else None
+        if outside:
+            return "runs the hooks in a folder outside the skill"
+        # Inside .git only folders named ``hooks`` are read in full.
+        parts = [part.lower() for part in path.parts]
+        hidden = ".git" in parts and "hooks" not in parts[parts.index(".git") :]
+        return "runs the hooks in a folder that Git keeps for its own data" if hidden else None
     if name == "remote.url" or name == "remote.pushurl" or name == "submodule.url":
         return "runs a command to reach the remote" if value.lower().startswith("ext::") else None
     if name in {"include.path", "includeif.path"}:

@@ -52,7 +52,7 @@ _RUNS_LATER_RE = re.compile(
     r"|\.(?:ba|z)?sh$|\.(?:py[cwz]?|pth|p[lm]|rb|[cm]?js|command|desktop|service|plist|so|dylib)$",
     re.IGNORECASE,
 )
-_OUTPUT_RE = re.compile(r">{1,2}\|?\s*(?P<to>&?\s*[^\s;&|<>]+)?")
+_OUTPUT_RE = re.compile(r""">{1,2}\|?\s*(?P<to>&?\s*(?:"[^"]*"|'[^']*'|\\.|[^\s;&|<>"'\\])+)?""")
 _PYTHON_RE = re.compile(r"(?:(?:if|then|do|else)\s+)?(?:!\s+)?python3?(?:\.\d+)?\s+(?:-[uBEIsS]+\s+)*+(?P<rest>\S.*)")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?P<tabs>-?)\s*(?P<quote>['\"])(?P<end>[\w.-]+)(?P=quote)")
 _MORE_COMMANDS_RE = re.compile(r"[;&|`]|[$<>]\(")
@@ -107,6 +107,8 @@ def _prints_to_data(words: str) -> bool:
         if re.fullmatch(r"&\s*(?:\d+|-)|/dev/(?:null|stdout|stderr)", target):
             continue
         name = re.sub(r"^&\s*|[\"']", "", target)
+        if words.startswith(("'", '"', "\\"), match.end()):
+            return False  # A quote that does not end on this line
         if not name or re.search(r"[$`*?{\\]", name) or _RUNS_LATER_RE.search(name):
             return False
     return True

@@ -1859,6 +1859,9 @@ def _first_argument(node: ast.Call) -> ast.expr | None:
     return next((keyword.value for keyword in node.keywords if keyword.arg == "args"), None)
 
 
+_MAX_HIDING_NODES = 200
+
+
 def _own_names(node: ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> set[str]:
     """Return the names that a lambda or a comprehension binds for itself."""
     bound: list[ast.AST] = [node.args] if isinstance(node, ast.Lambda) else [part.target for part in node.generators]
@@ -1868,6 +1871,32 @@ def _own_names(node: ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | as
         for item in ast.walk(part)
         if isinstance(item, ast.arg) or (isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store))
     }
+
+
+def _hidden_names(names: Iterable[str], values: Iterable[ast.AST | None]) -> list[str]:
+    """Return the names whose outer value is gone in a scope that binds them to *values*.
+
+    In ``def f(path=path)`` and ``for path in [path]`` the name still stands for the outer value.
+    """
+    seen: set[str] = set()
+    for count, item in enumerate(item for value in values if value is not None for item in ast.walk(value)):
+        if count >= _MAX_HIDING_NODES:
+            return []
+        if isinstance(item, ast.Name):
+            seen.add(item.id)
+    return [name for name in names if name not in seen]
+
+
+def _expression_scopes(
+    node: ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
+) -> tuple[list[ast.expr], list[ast.AST]]:
+    """Split a lambda or a comprehension into what Python evaluates around it and what it evaluates inside."""
+    if isinstance(node, ast.Lambda):
+        defaults = [*node.args.defaults, *node.args.kw_defaults]
+        return [default for default in defaults if default is not None], [node.body]
+    first, *others = node.generators
+    result = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+    return [first.iter], [first.target, *first.ifs, *others, *result]
 
 
 def _names_bound_once(tree: ast.AST) -> set[str]:
@@ -2053,33 +2082,15 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._classes.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        scope = ".".join((*self._classes, node.name))
-        parameter_names = self._function_parameter_names(node.args)
-        self.signals.function_parameters[scope] = parameter_names
-        self._environments.append(_NameTable({name: {f"parameter:{scope}#{name}"} for name in parameter_names}))
-        self._object_types.append(_NameTable())
-        self._file_handles.append(_NameTable())
-        # A parameter hides the constant of the same name, and its own value is not known.
-        self._string_values.append(_NameTable(dict.fromkeys(parameter_names)))
-        self._other_urls.append(_NameTable())
-        self._callable_aliases.append(_NameTable())
-        self._partial_bindings.append(_NameTable())
-        self._scopes.append(scope)
-        for default in (*node.args.defaults, *node.args.kw_defaults):
-            if default is not None:
-                self._expr_taints(default)
-        for statement in node.body:
-            self.visit(statement)
-        self._scopes.pop()
-        self._partial_bindings.pop()
-        self._callable_aliases.pop()
-        self._file_handles.pop()
-        self._string_values.pop()
-        self._other_urls.pop()
-        self._object_types.pop()
-        self._environments.pop()
+        self._visit_function(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        # Python evaluates defaults outside the function, where no parameter hides a name.
+        for default in (*node.args.defaults, *node.args.kw_defaults):
+            self._expr_taints(default)
         scope = ".".join((*self._classes, node.name))
         parameter_names = self._function_parameter_names(node.args)
         self.signals.function_parameters[scope] = parameter_names
@@ -2087,14 +2098,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._object_types.append(_NameTable())
         self._file_handles.append(_NameTable())
         # A parameter hides the constant of the same name, and its own value is not known.
-        self._string_values.append(_NameTable(dict.fromkeys(parameter_names)))
+        hidden = _hidden_names(parameter_names, [*node.args.defaults, *node.args.kw_defaults])
+        self._string_values.append(_NameTable(dict.fromkeys(hidden)))
         self._other_urls.append(_NameTable())
         self._callable_aliases.append(_NameTable())
         self._partial_bindings.append(_NameTable())
         self._scopes.append(scope)
-        for default in (*node.args.defaults, *node.args.kw_defaults):
-            if default is not None:
-                self._expr_taints(default)
         for statement in node.body:
             self.visit(statement)
         self._scopes.pop()
@@ -2394,11 +2403,14 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if isinstance(node, ast.Name):
                 return self._lookup_taints(node.id) | self._value_reference_taints(node.id)
             if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                outside, inside = _expression_scopes(node)
+                taints = set().union(*map(self._expr_taints, outside))
                 # Their own names hide the constants of the same name.
-                self._string_values.append(_NameTable(dict.fromkeys(_own_names(node))))
+                values = outside if isinstance(node, ast.Lambda) else [part.iter for part in node.generators]
+                self._string_values.append(_NameTable(dict.fromkeys(_hidden_names(_own_names(node), values))))
                 self._other_urls.append(_NameTable())
                 try:
-                    return set().union(*(self._expr_taints(child) for child in ast.iter_child_nodes(node)))
+                    return taints.union(*map(self._expr_taints, inside))
                 finally:
                     self._other_urls.pop()
                     self._string_values.pop()

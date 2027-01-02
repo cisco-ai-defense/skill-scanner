@@ -47,7 +47,8 @@ _REDIRECTION_RE = re.compile(r"^(?:\d*[<>]{1,2}&?|&>{1,2})(?P<target>.*)$")
 # An inline program that itself executes what it reads runs stdin just the same:
 # ``python -c 'exec(sys.stdin.read())'``, ``node -e 'eval(...)'``, ``bash -c "$(cat)"``.
 _INLINE_EXECUTES_RE = re.compile(
-    r"\b(?:exec|eval)\s*\(|\bFunction\s*\(|\bvm\.run|\$\(\s*cat\b|\bsource\s+/dev/stdin|^\s*eval\b|[;&|]\s*eval\b"
+    r"\b(?:exec|eval)\s*\(|\bFunction\s*\(|\bvm\.run|\$\(\s*cat\b|\bsource\s+/dev/stdin|^\s*eval\b|[;&|({]\s*eval\b",
+    re.MULTILINE,
 )
 
 
@@ -57,7 +58,8 @@ def _next_shell_operand(arguments: Sequence[str], start: int) -> str:
     options_done = False
     while index < len(arguments):
         token = arguments[index]
-        if _ends_command(token):
+        # The program itself can start with ``(`` or ``#``. It was quoted, so no command ends there.
+        if token in _SHELL_CONTROL:
             return ""
         redirection = _REDIRECTION_RE.match(token)
         if redirection is not None:

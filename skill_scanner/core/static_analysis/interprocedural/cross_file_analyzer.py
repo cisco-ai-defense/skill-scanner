@@ -100,7 +100,9 @@ class CrossFileAnalyzer:
                 has_network.append(file_name)
 
         # If we have all three stages across different files
-        if has_collection and has_network and len(self.file_contexts) > 1:
+        # The code of one notebook is one file here, also when some of its cells stand apart.
+        files = {name.partition(".ipynb!/")[0] for name in self.file_contexts}
+        if has_collection and has_network and len(files) > 1:
             correlation = CrossFileCorrelation(
                 threat_type="exfiltration_chain",
                 severity="CRITICAL",
