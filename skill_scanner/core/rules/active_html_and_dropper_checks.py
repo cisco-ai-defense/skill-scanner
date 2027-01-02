@@ -98,7 +98,7 @@ _HTML_BLOCK_TYPE7_RE = re.compile(
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _INLINE_TOKEN_RE = re.compile(r"`+|<!--")
 _HTML_COMMENT_CLOSE_RE = re.compile(r"--!?>")
-_ASSIGNMENT_WORD_RE = re.compile(r"[A-Za-z_]\w*(?:\[[^]]*\])?\+?=")
+_ASSIGNMENT_WORD_RE = re.compile(r"^[A-Za-z_]\w*(?:\[[^]]*\])?\+?=")
 _SHELL_CLAUSE_BREAK_RE = re.compile(r"(?:[.!?;\n|:]|&&|\|\|)")
 _PROSE_CLAUSE_BREAK_RE = re.compile(r"(?:[.!?;|:]|\n[ \t]*\n|&&|\|\|)")
 _GOVERNED_NEGATION_RE = re.compile(
@@ -111,7 +111,7 @@ _GOVERNED_SHELL_PREFIX_RE = re.compile(
     r"(?:(?:ever|blindly|directly)\s+)?"
     r"(?:(?:run|execute|invoke|use|paste|copy|download|install|try|follow|call|launch|pipe|trust|fetch|grab)\s+)?"
     r"(?:(?:sudo|doas|env|command|builtin|nohup)\s+)*"
-    r"(?:(?:[A-Za-z0-9_./-]*/)?(?:(?:ba|z|da|k|a)?sh(?:\s+-[A-Za-z]+)*|exec(?:\s+\d+)?)\s*(?:[0-9]*[<>]&?[0-9]*\s*)*)?$"
+    r"(?:(?:[A-Za-z0-9_./-]*/)?(?:(?:ba|z|da|k|a)?sh(?:\s+-[A-Za-z]+)*|exec)[0-9<>&\s]*)?$"
 )
 _PIPE_PRODUCER_CMD_RE = re.compile(
     r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(echo|printf|cat|head|tail|curl|wget2?|aria2c|axel|fetch|"
@@ -192,7 +192,7 @@ _HTML_PYTHON_INLINE_EXEC_RE = re.compile(
 _HTML_DESTRUCTIVE_RE = re.compile(
     r"(?is)\bfind\s+\S+[^\n]{0,180}(?:-exec|xargs)[^\n]{0,120}(?:openssl\s+enc|gpg\s+-c|rm\s+-rf|shred)\b|"
     r"\bopenssl\s+enc\s+-aes|"
-    r"\brm\s+(?:-(?:[A-Za-z]*r[A-Za-z]*f|[A-Za-z]*f[A-Za-z]*r)|-[rf]\s+-[fr]|"
+    r"\brm\s+(?:-(?:[A-QS-Za-qs-z]*r[A-EG-Za-eg-z]*f|[A-EG-Za-eg-z]*f[A-QS-Za-qs-z]*r)[A-Za-z]*|-[rf]\s+-[fr]|"
     r"--recursive\s+--force|--force\s+--recursive)"
     r"(?:\s+--)?\s+['\"]?(?:/(?:\*|\s|$|['\";|&])|~(?:/|\s|$|['\";|&])|\$\{?HOME\}?(?:/|\*|\s|$|['\";|&]))"
 )
@@ -226,10 +226,10 @@ _CONTINUATION_INSTALL_VERB_RE = re.compile(
     r"(?i)\b(?:download|install|fetch|grab|get|obtain|run|curl|wget|extract|unzip|unpack|setup)\b"
 )
 _CONTINUATION_BARE_URL_RE = re.compile(
-    r"^\s*(?:[-*+]|\d{1,3}[.)])?\s*(?:(?:url|link)\s*:\s*)?(?:`?https?://|\[[^\]]{1,80}\]\(\s*https?://)",
+    r"^\s*(?:(?:[-*+]|\d{1,3}[.)])\s*)?(?:(?:url|link)\s*:\s*)?(?:`?https?://|\[[^\]]{1,80}\]\(\s*https?://)",
     re.IGNORECASE,
 )
-_PARALLEL_URL_JOIN_RE = re.compile(r"(?i)^[\s`'\")\].,;:/]*(?:or|and)?[\s`'\"(\[,;:/]*$")
+_PARALLEL_URL_JOIN_RE = re.compile(r"(?i)^[\s`'\")\].,;:/]*(?:(?:or|and|[\(\[])[\s`'\"(\[,;:/]*)?$")
 _TUNNEL_SUFFIXES: Final = frozenset(
     {
         ".trycloudflare.com",
