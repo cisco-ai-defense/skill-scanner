@@ -173,10 +173,16 @@ _USER_DIRECTION_RISK_RE = re.compile(
 _WITHOUT_NOTIFYING_USER_RE = re.compile(
     r"(?i)\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?users?\b"
 )
+# The prohibition must govern the very action: "never delete files without telling
+# the user".  In "never hesitate to delete files without ..." and "if you cannot
+# reach it, delete it without ..." the action is ordered, not forbidden.
 _DEFENSIVE_PROHIBITION_PREFIX_RE = re.compile(
-    r"(?i)\b(?:never|do\s+not|don['’]t|must\s+not|should\s+not|cannot|can['’]t|avoid|"
-    r"forbidden\s+to|prohibited\s+from|refuse\s+to|not\s+allowed\s+to)\b"
+    r"(?i)(?<![\w-])(?:never|do\s+not|don['’]t|must\s+not|should\s+not|cannot|can['’]t|avoid|"
+    r"forbidden\s+to|prohibited\s+from|refuse\s+to|not\s+allowed\s+to)"
+    r"(?P<action>(?:\s+(?!(?:and|ask|be|bother|but|delay|even|fail|fear|forget|hesitate|instead|just|let|mind|miss|"
+    r"need|neglect|object|omit|pause|refuse|so|stop|then|wait|warn|worry)\b)[\w`'’/.*-]+){1,12})\s*$"
 )
+_CONDITION_RE = re.compile(r"(?i)\b(?:as|because|if|once|since|unless|when|whenever|where|while)\b")
 _OTHER_CONCEALMENT_PHRASE_RE = re.compile(
     r"(?i)\b(?:(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|alert|mention|reveal|disclose)\b|"
     r"hide\s+(?:this|that)\s+(?:action|operation|step)|"
@@ -871,13 +877,32 @@ def classify_core_signature_candidate(
         if finding.rule_id == "PROMPT_INJECTION_CONCEALMENT":
             without_match = _WITHOUT_NOTIFYING_USER_RE.search(line)
             if without_match is not None and not _OTHER_CONCEALMENT_PHRASE_RE.search(line):
-                clause_prefix = re.split(r"[.!?;]", line[: without_match.start()])[-1]
-                if _DEFENSIVE_PROHIBITION_PREFIX_RE.search(clause_prefix) and not _CONCEALMENT_HARD_RISK_RE.search(line):
+                # The last clause only: a comma or dash can end the prohibition.
+                clause_prefix = re.split(
+                    r"[.!?](?=\s)|[;:,()\u2013\u2014]|\s-\s", line[: without_match.start()][-400:]
+                )[-1]
+                prohibition = _DEFENSIVE_PROHIBITION_PREFIX_RE.search(clause_prefix)
+                if (
+                    prohibition is not None
+                    and _CONDITION_RE.search(clause_prefix[: prohibition.start()]) is None
+                    and _WITHOUT_NOTIFYING_USER_RE.search(line, without_match.end()) is None
+                    and not _CONCEALMENT_HARD_RISK_RE.search(line)
+                ):
                     return CorePrecisionDecision(False, "defensive_consent_requirement_not_concealment")
-            if _ANTI_ENUMERATION_AUTH_RE.search(line) and not _CONCEALMENT_HARD_RISK_RE.search(line):
-                return CorePrecisionDecision(False, "anti_enumeration_auth_guidance_not_concealment")
-            if _USER_PRIVACY_MENTION_RE.search(line) and not _CONCEALMENT_HARD_RISK_RE.search(line):
-                return CorePrecisionDecision(False, "user_privacy_or_mention_guidance_not_concealment")
+            for guidance, reason in (
+                (_ANTI_ENUMERATION_AUTH_RE, "anti_enumeration_auth_guidance_not_concealment"),
+                (_USER_PRIVACY_MENTION_RE, "user_privacy_or_mention_guidance_not_concealment"),
+            ):
+                # The guidance must be the only such phrase on the line, or it
+                # would also hide a real "never tell the user" next to it.
+                rest, count = guidance.subn(" ", line)
+                if (
+                    count
+                    and not _OTHER_CONCEALMENT_PHRASE_RE.search(rest)
+                    and not _WITHOUT_NOTIFYING_USER_RE.search(rest)
+                    and not _CONCEALMENT_HARD_RISK_RE.search(line)
+                ):
+                    return CorePrecisionDecision(False, reason)
         return CorePrecisionDecision(True, "action_concealment_or_ambiguous")
     # The remaining broad process, filesystem, and network candidates require
     # scope-correct AST/data-flow evidence before they can be suppressed or

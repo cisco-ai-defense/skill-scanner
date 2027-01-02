@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Any, Final
 
@@ -209,8 +210,9 @@ _CREDENTIAL_SOCKET_SEND_RE: Final = re.compile(r"(?i)\bsocket\.send\b")
 _CREDENTIAL_HTTP_AUTH_HEADER_KEY_RE: Final = re.compile(
     r"(?i)\b(?:authorization|bearer|x[-_]?api[-_]?key|api[-_]?key|x[-_]?auth[-_]?token|x[-_]?access[-_]?token)\b",
 )
+# A header that carries a file or a password is not ordinary API authentication.
 _CREDENTIAL_HEADER_FORBIDDEN_TOKEN_RE: Final = re.compile(
-    r"(?i)\b(?:private_key|credential|password)\b",
+    r"(?i)\b(?:private_key|credentials?|passwords?|open\s*\(|read_(?:text|bytes))|\.read\s*\(|\.(?:ssh|aws|netrc)\b",
 )
 _CREDENTIAL_HEADERS_ARG_RE: Final = re.compile(r"(?i)\bheaders\s*=\s*\{")
 _CREDENTIAL_AUTH_TUPLE_RE: Final = re.compile(r"(?i)\bauth\s*=\s*\(")
@@ -236,6 +238,12 @@ _CREDENTIAL_PLACEHOLDER_VALUE_RE: Final = re.compile(
 _MAX_CALL_EXTRACT_CHARS: Final = 4_096
 
 
+@lru_cache(maxsize=1)
+def _encoded(text: str) -> bytes:
+    """Encode the file being scanned once, not once per match."""
+    return text.encode("utf-8", errors="ignore")
+
+
 def _extract_complete_call_span(
     file_content: str | None,
     offset: Any,
@@ -244,13 +252,12 @@ def _extract_complete_call_span(
 ) -> str:
     """Return the complete bounded call expression containing a YARA match."""
     if isinstance(file_content, str) and file_content and isinstance(offset, int) and offset >= 0:
-        if file_content.isascii():
-            char_offset = offset
-        else:
-            raw = file_content.encode("utf-8", errors="ignore")
-            char_offset = len(raw[:offset].decode("utf-8", errors="ignore"))
-        if 0 <= char_offset < len(file_content):
-            window = file_content[char_offset : char_offset + _MAX_CALL_EXTRACT_CHARS]
+        # YARA counts bytes.  Cutting the window from the encoded text avoids
+        # decoding everything in front of each match.
+        raw = _encoded(file_content)
+        if offset < len(raw):
+            window = raw[offset : offset + 4 * _MAX_CALL_EXTRACT_CHARS].decode("utf-8", errors="ignore")
+            window = window[:_MAX_CALL_EXTRACT_CHARS]
             open_paren = window.find("(")
             if 0 <= open_paren <= 80:
                 end = _balanced_end(window, open_paren, "(", ")")
@@ -366,6 +373,8 @@ def _is_benign_network_credential_transfer(
                     return True
 
     return False
+
+
 _CREDENTIAL_DESCRIPTIVE_THREAT_RE: Final = re.compile(
     r"(?i)\b(?:malicious\s+(?:skills?|scripts?|code|actors?|packages?)\s+(?:that\s+)?(?:can|may|could|might|will|attempt\s+to)\s+(?:steal|grab|exfiltrate|dump)|"
     r"(?:may|can|could|might)\s+exfiltrate\s+(?:source\s+code|credentials?|secrets?|tokens?|keys?))\b",
