@@ -11,14 +11,18 @@ evaluation separate from detection and avoids placing secrets in CEL inputs.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from google.protobuf.descriptor import FieldDescriptor
 
 from ..models import Finding, Skill, SkillFile
+
+if TYPE_CHECKING:
+    from ..scan_policy import ScanPolicy
 from . import scan_facts_pb2
 from .vocabulary import (
     ARGUMENT_CLASSES,
@@ -84,8 +88,9 @@ class PreparedScanFacts:
 class ScanFactProjector:
     """Create one bounded :class:`ScanFacts` activation per finding."""
 
-    def __init__(self, limits: FactLimits | None = None) -> None:
+    def __init__(self, limits: FactLimits | None = None, *, policy: ScanPolicy | None = None) -> None:
         self.limits = limits or FactLimits()
+        self.policy = policy
 
     def project(self, skill: Skill, candidate: Finding, findings: Iterable[Finding]) -> scan_facts_pb2.ScanFacts:
         prepared = self.prepare(skill, findings)
@@ -809,7 +814,7 @@ class ScanFactProjector:
             path=self._text(path, errors),
             extension=self._text(suffix, errors),
             kind=self._text(skill_file.file_type or "unknown", errors),
-            role=self._text(self._file_role(path), errors),
+            role=self._text(self._file_role(path, policy=self.policy), errors),
             size_bytes=max(0, min(skill_file.size_bytes, 2**64 - 1)),
             hidden=skill_file.is_hidden,
             executable=executable,
@@ -1033,7 +1038,7 @@ class ScanFactProjector:
         return path.as_posix()
 
     @staticmethod
-    def _file_role(path: str) -> str:
+    def _file_role(path: str, policy: ScanPolicy | None = None) -> str:
         lowered = PurePosixPath(path.lower())
         parts = set(lowered.parts)
         if lowered.name == "skill.md":
@@ -1042,10 +1047,30 @@ class ScanFactProjector:
             return "test_or_example"
         if "scripts" in parts:
             return "code"
-        if parts & {"references", "docs", "documentation"}:
+        doc_dirs = {"references", "docs", "documentation"}
+        rule_scoping = getattr(policy, "rule_scoping", None) if policy is not None else None
+        if rule_scoping is not None:
+            raw_indicators = getattr(rule_scoping, "doc_path_indicators", None)
+            if raw_indicators:
+                doc_dirs = doc_dirs | {str(ind).lower() for ind in raw_indicators if ind}
+        if parts & doc_dirs:
             return "documentation"
         if "assets" in parts:
             return "asset"
+        if rule_scoping is not None:
+            compiled_patterns = getattr(rule_scoping, "compiled_doc_filename_patterns", None)
+            if compiled_patterns:
+                if any(pat.search(lowered.name) for pat in compiled_patterns):
+                    return "documentation"
+            else:
+                raw_patterns = getattr(rule_scoping, "doc_filename_patterns", None)
+                if raw_patterns:
+                    for raw_pat in raw_patterns:
+                        try:
+                            if re.search(str(raw_pat), lowered.name, re.IGNORECASE):
+                                return "documentation"
+                        except re.error:
+                            continue
         return "package"
 
     @staticmethod
