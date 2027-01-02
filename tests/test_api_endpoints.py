@@ -1008,7 +1008,8 @@ class TestScanEndpointLLMUsage:
         assert "meta boom" not in message and private_token not in caplog.text
         # The manifest-controlled name cannot forge or flood log lines.
         assert "\n" not in message
-        assert len(message) < 300
+        # The folder is where the tests run, so its length says nothing about the message.
+        assert len(message.replace(str(safe_skill_dir), "")) < 300
 
     def test_batch_meta_outer_failure_omits_private_error_text(self, client, safe_skill_dir, caplog):
         """A failure outside the per-skill handler must not expose exception text."""

@@ -1,7 +1,8 @@
 name: CodeQL
 
 # Default CodeQL setup does not scan pull requests from forks, but this
-# repository requires CodeQL results before a PR can merge.
+# repository requires CodeQL results before a PR can merge. For the same reason
+# there is no paths-ignore: a skipped required check blocks the PR forever.
 on:
   push:
     branches: [main]
@@ -9,6 +10,12 @@ on:
     branches: [main]
   schedule:
     - cron: "17 3 * * 1"
+
+# A new push replaces the run of a pull request. Runs on main always finish, so
+# every merged commit keeps its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:

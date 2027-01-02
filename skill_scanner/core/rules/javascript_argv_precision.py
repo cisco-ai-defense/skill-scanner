@@ -11,7 +11,9 @@ it does not recognize returns ``False`` so the severity is left unchanged.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from collections.abc import Callable
 
 from ..static_analysis.javascript_tokens import (
     MAX_JAVASCRIPT_STRING_CHARS,
@@ -25,7 +27,23 @@ _DECLARATORS = frozenset({"const", "let", "var"})
 # A binary not on this list may be a script or another command interpreter.
 _DIRECT_EXECUTABLES = frozenset({"curl", "git", "ls", "unzip"})
 _GIT_READ_ONLY_COMMANDS = frozenset({"status", "version"})
-_SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding"})
+# curl has over 250 options. Many send, read or write a file, and any unique prefix of a long
+# option works (``--upload``), so only options known to be harmless are accepted.
+_CURL_PLAIN_FLAGS = frozenset(
+    """--compressed --disable --fail --fail-with-body --globoff --head --http1.1 --http2 --include --ipv4 --ipv6
+    --location --no-buffer --no-progress-meter --progress-bar --show-error --silent --tlsv1.2 --tlsv1.3 --verbose
+    --version""".split()
+)
+_CURL_PLAIN_SHORT_FLAGS = frozenset("#46ILNSVfgiqsv")
+_CURL_VALUE_FLAGS = frozenset(
+    """-A -e -m -r --connect-timeout --max-filesize --max-redirs --max-time --range --referer --retry --retry-delay
+    --retry-max-time --user-agent""".split()
+)
+# These values can name a file to read (``@file``) or write (``%output{file}``).
+_CURL_TEXT_FLAGS = frozenset({"-H", "--header", "-w", "--write-out"})
+_CURL_OUTPUT_FLAGS = frozenset({"-o", "--output"})
+_CURL_DISCARDED_OUTPUTS = frozenset({"-", "/dev/null"})
+_SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding", "shell"})
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -60,6 +78,7 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
     entries = _arguments(argument, 0)
     if entries is None:
         return False
+    seen_keys: set[str] = set()
     for entry in entries:
         if (
             len(entry) < 3
@@ -69,8 +88,12 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
         ):
             return False
         key, value = entry[0].value, entry[2:]
-        if key == "windowsHide":
-            if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in {"true", "false"}:
+        if key in seen_keys:
+            return False
+        seen_keys.add(key)
+        if key in {"windowsHide", "shell"}:
+            allowed = {"false"} if key == "shell" else {"true", "false"}
+            if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in allowed:
                 return False
         elif key == "encoding":
             if len(value) != 1 or value[0].kind != "string":
@@ -113,6 +136,7 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, li
         seen.add(name.value)
         first = index + 2
         literal = tokens[first]
+        end: int | None
         if literal.kind == "string":
             end = first
         elif literal.kind == "punctuation" and literal.value == "[":
@@ -135,8 +159,33 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, li
     return constants
 
 
-def _is_safe_argv(executable: str, argument: list[JavascriptToken]) -> bool:
-    """Accept visible argv elements and a bounded set of Git operations."""
+def _names_used_elsewhere(tokens: list[JavascriptToken]) -> set[str]:
+    """Names that stand in another place than their ``const`` and behind an output option of curl."""
+    return {
+        token.value
+        for index, token in enumerate(tokens)
+        if token.kind == "identifier"
+        and (index == 0 or tokens[index - 1].value != "const")
+        and not (index > 1 and tokens[index - 1].value == "," and tokens[index - 2].value in _CURL_OUTPUT_FLAGS)
+    }
+
+
+def _option_names(tokens: list[JavascriptToken]) -> set[str]:
+    """Names that are given a text with a leading dash anywhere in the file, such as ``let flag = "-T"``."""
+    return {
+        name.value
+        for name, equals, value in zip(tokens, tokens[1:], tokens[2:], strict=False)
+        if name.kind == "identifier" and equals.value == "=" and value.kind == "string" and value.value.startswith("-")
+    }
+
+
+def _is_safe_argv(
+    executable: str,
+    argument: list[JavascriptToken],
+    named_outputs: Callable[[str], bool],
+    option_names: set[str],
+) -> bool:
+    """Accept visible argv elements, a bounded set of Git operations and plain curl requests."""
 
     if not argument or argument[0].value != "[" or _closing_bracket(argument, 0) != len(argument) - 1:
         return False
@@ -146,7 +195,48 @@ def _is_safe_argv(executable: str, argument: list[JavascriptToken]) -> bool:
     ):
         return False
     if executable == "git":
+        if len(elements) == 2 and all(len(element) == 1 and element[0].kind == "string" for element in elements):
+            if [element[0].value for element in elements] == ["rev-parse", "HEAD"]:
+                return True
         return bool(elements and elements[0][0].kind == "string" and elements[0][0].value in _GIT_READ_ONLY_COMMANDS)
+    if executable == "curl":
+        if any(element[0].kind == "identifier" and element[0].value in option_names for element in elements):
+            return False  # An option, which the names below are not expected to hold
+        return _is_plain_curl_request([element[0] for element in elements], named_outputs)
+    return True
+
+
+def _is_plain_curl_request(arguments: list[JavascriptToken], named_outputs: Callable[[str], bool]) -> bool:
+    """Accept a request that sends nothing and writes to no visible path.
+
+    Names may stand for the URL, and for the output file where ``named_outputs`` allows it.
+    """
+
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        value = argument.value if argument.kind == "string" else None
+        index += 1
+        if value is None or re.match(r"(?i)https?://", value):
+            continue
+        if value in _CURL_PLAIN_FLAGS or (
+            re.fullmatch(r"-[^-]+", value) and _CURL_PLAIN_SHORT_FLAGS.issuperset(value[1:])
+        ):
+            continue
+        operand = arguments[index] if index < len(arguments) else None
+        index += 1
+        if operand is None:
+            return False
+        text = operand.value if operand.kind == "string" else None
+        if value in _CURL_VALUE_FLAGS:
+            continue
+        if value in _CURL_TEXT_FLAGS and text is not None and "@" not in text and "%output" not in text:
+            continue
+        if value in _CURL_OUTPUT_FLAGS and (
+            named_outputs(operand.value) if text is None else text in _CURL_DISCARDED_OUTPUTS
+        ):
+            continue
+        return False
     return True
 
 
@@ -183,11 +273,21 @@ def _is_argv_call(
     constants: dict[str, tuple[int, list[JavascriptToken]]],
     token_positions: dict[int, int],
     constant_uses: dict[str, set[int]],
+    option_names: set[str],
 ) -> bool:
     arguments = _arguments(tokens, opening)
     if not arguments:
         return False
     executable, rest = arguments[0], arguments[1:]
+
+    def named_outputs(name: str) -> bool:
+        # A path that the file spells out elsewhere is not unknown. spawnSync calls are also
+        # reported one by one, so there an unknown path stays unproven.
+        if method == "spawnSync":
+            return False
+        _, value = constants.get(name, (0, None))
+        return value is None or (len(value) == 1 and value[0].value in _CURL_DISCARDED_OUTPUTS)
+
     if len(executable) != 1:
         return False
     literal = executable[0]
@@ -215,10 +315,10 @@ def _is_argv_call(
         if len(argv) != 1 or argv[0].kind != "identifier" or name not in constants:
             return False
         declaration, value = constants[name]
-        if not _is_safe_argv(executable_name, value):
+        if not _is_safe_argv(executable_name, value, named_outputs, option_names):
             return False
         constant_uses[name].update((declaration, token_positions[id(argv[0])]))
-    elif not _is_safe_argv(executable_name, argv):
+    elif not _is_safe_argv(executable_name, argv, named_outputs, option_names):
         return False
     for argument in options:
         if not _is_callback(argument) and not _is_plain_object(argument):
@@ -306,12 +406,23 @@ def child_process_use_is_shell_free(source: str) -> bool:
         return False
     tokens = list(tokenization.tokens)
     if any(
-        token.value in {"shell", "eval"}
+        token.value == "eval"
+        or (
+            token.value == "shell"
+            and not (
+                token.kind == "identifier"
+                and index + 2 < len(tokens)
+                and tokens[index + 1].kind == "punctuation"
+                and tokens[index + 1].value == ":"
+                and tokens[index + 2].kind == "identifier"
+                and tokens[index + 2].value == "false"
+            )
+        )
         or token.value in {"/template/", "/regex/"}
         or (token.kind == "string" and len(token.value) >= MAX_JAVASCRIPT_STRING_CHARS)
-        or (token.kind == "identifier" and token.value == "process")
+        or (token.kind == "identifier" and token.value in {"process", "with"})
         or (token.kind == "string" and token.value in {"process", "node:process"})
-        for token in tokens
+        for index, token in enumerate(tokens)
     ) or not _uses_unshadowed_require(tokens):
         return False
 
@@ -366,16 +477,16 @@ def child_process_use_is_shell_free(source: str) -> bool:
                 bindings[local] = imported
             declarations.update(range(start, end + 1))
         elif rename == "as" and end >= 3 and [t.value for t in tokens[end - 3 : end]] == ["import", "*", "as"]:
-            local = tokens[end]
-            if local.kind != "identifier" or local.value in bindings or local.value in namespaces:
+            ns_token = tokens[end]
+            if ns_token.kind != "identifier" or ns_token.value in bindings or ns_token.value in namespaces:
                 return False
-            namespaces.add(local.value)
+            namespaces.add(ns_token.value)
             declarations.add(end)
         elif rename == ":" and end >= 1 and tokens[end - 1].value in _DECLARATORS:
-            local = tokens[end]
-            if local.kind != "identifier" or local.value in bindings or local.value in namespaces:
+            ns_token = tokens[end]
+            if ns_token.kind != "identifier" or ns_token.value in bindings or ns_token.value in namespaces:
                 return False
-            namespaces.add(local.value)
+            namespaces.add(ns_token.value)
             declarations.add(end)
         else:
             return False
@@ -384,7 +495,19 @@ def child_process_use_is_shell_free(source: str) -> bool:
     if not _bind_promisified_exec_file(tokens, bindings, namespaces, declarations):
         return False
 
+    # Require an explicit child_process / node:child_process declaration; never
+    # trust an unimported bare ``spawnSync(...)`` whose binding is unknown.
+    if not declarations:
+        return False
+
+    checked_spawn_sync: set[int] = set()
+    checked_receivers: set[int] = set()
     constants = _constant_literals(tokens)
+    for name in _names_used_elsewhere(tokens).intersection(constants):
+        declaration, value = constants[name]
+        if len(value) == 1 and value[0].value in _CURL_DISCARDED_OUTPUTS:
+            constants[name] = declaration, []  # Some use of the name may hold another path
+    option_names = _option_names(tokens)
     token_positions = {id(token): index for index, token in enumerate(tokens)}
     constant_uses: dict[str, set[int]] = defaultdict(set)
     for index, token in enumerate(tokens):
@@ -412,12 +535,26 @@ def child_process_use_is_shell_free(source: str) -> bool:
         if (
             opening >= len(tokens)
             or tokens[opening].value != "("
-            or not _is_argv_call(tokens, opening, method, constants, token_positions, constant_uses)
+            or not _is_argv_call(tokens, opening, method, constants, token_positions, constant_uses, option_names)
         ):
             return False
+        if token.value in namespaces:
+            checked_receivers.add(index)
+        if method == "spawnSync":
+            checked_spawn_sync.add(opening - 1)
     # Any other mention, such as a parameter, reassignment, or shadow, voids the proof.
     for index, token in enumerate(tokens):
-        if token.kind == "identifier" and token.value in constant_uses and index not in constant_uses[token.value]:
+        if token.kind != "identifier":
+            continue
+        # A property on an unknown receiver is not a verified namespace call.
+        if (
+            token.value == "spawnSync"
+            and index not in declarations
+            and index not in checked_spawn_sync
+            and index not in checked_receivers
+        ):
+            return False
+        if token.value in constant_uses and index not in constant_uses[token.value]:
             return False
     return True
 

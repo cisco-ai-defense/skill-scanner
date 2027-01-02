@@ -244,6 +244,12 @@ def test_aggregate_development_evidence_is_hash_bound_and_contains_no_samples() 
 
     assert actual_fixture_hash == expected_fixture_hash
     assert hashlib.sha256(implementation.read_bytes()).hexdigest() == payload["rule"]["implementation_sha256"]
+    directive_scope = implementation.with_name("operative_directive.py")
+    assert hashlib.sha256(directive_scope.read_bytes()).hexdigest() == payload["rule"]["directive_scope_sha256"]
+    # The package counts were measured again after issue #343 was fixed, the other numbers were not.
+    last_change = payload["rule"]["changes_since_measurement"][-1]
+    assert last_change["malicious_skill_bench_non_test"] == "rule_hits_rerun"
+    assert last_change["determinism_report_recomputed"] is False
     assert payload["rule"]["id"] == RULE_ID
     assert payload["dataset"]["sealed_test_rows"] == 0
     assert payload["dataset"]["raw_content_embedded"] is False

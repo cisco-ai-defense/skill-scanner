@@ -6,7 +6,22 @@
     "analyzer": "static",
     "category": "unicode_steganography",
     "severity": "HIGH",
-    "implementation_sha256": "ea73f7ba82a23a2202b244e0c042f463917c3bc2dfce9f2553597689288d90a6"
+    "implementation_sha256": "f94e2444db3feb39aa0788186acbc20fab589f1b74d5d4940e0ec2b883c859a9",
+    "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
+    "changes_since_measurement": [
+      {
+        "change": "Text under an example heading is now judged when an order introduces it (issue #343); the shared check is in operative_directive.py; text under other headings is judged as before",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "Counted again on the same development split with commit d77e7935: 16 malicious and 0 benign packages. The counts are unchanged",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "rule_hits_rerun",
+        "determinism_report_recomputed": false
+      }
+    ]
   },
   "dataset": {
     "id": "ProtectSkills/MaliciousSkillBench",

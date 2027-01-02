@@ -4,7 +4,7 @@ This guide covers setting up your development environment, running tests, and co
 
 ## Prerequisites
 
-- **CPython 3.11–3.14** - Required for running the project
+- **CPython 3.11–3.15** - Required for running the project
 - **Go 1.27.1+** - Required to build the bundled CEL helper from a source checkout
 - **Git** - For version control
 - **uv** - Fast Python package manager (installation instructions below)

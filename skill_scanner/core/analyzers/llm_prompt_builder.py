@@ -23,11 +23,73 @@ Handles prompt construction with injection protection using content-derived deli
 import hashlib
 import logging
 import re
-from pathlib import Path
+from collections import deque
+from pathlib import Path, PurePosixPath
 
 from ...core.models import Skill
 
 logger = logging.getLogger(__name__)
+
+_HIGH_RISK_CONFIG_FILENAMES = frozenset({"package.json", ".mcp.json", "mcp.json", "hooks.json"})
+_HIGH_RISK_SCRIPT_SUFFIXES = frozenset({".ps1"})
+_MAX_NESTED_REFERENCE_DEPTH = 3
+_MD_LINK_RE = re.compile(r"\[[^\]]{0,1024}\]\(([^)\s]{1,1024})\)")
+_REL_FILE_REF_RE = re.compile(
+    r"(?:`|\b)([A-Za-z0-9_./-]{1,255}\.(?:md|markdown|txt|sh|bash|py|js|ts|ps1|json|ya?ml|toml|cfg|ini|conf))\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_rel_path(path: str) -> str:
+    cleaned = path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _is_high_risk_package_file(rel_path: str) -> bool:
+    lower = _normalize_rel_path(rel_path).lower()
+    name = Path(lower).name
+    if name in _HIGH_RISK_CONFIG_FILENAMES:
+        return True
+    if lower == "hooks/hooks.json" or lower.endswith("/hooks/hooks.json"):
+        return True
+    return Path(lower).suffix in _HIGH_RISK_SCRIPT_SUFFIXES
+
+
+def _name_some(names: list[str], limit: int, max_chars: int = 2_000) -> str:
+    """Join at most *limit* names and about *max_chars* characters, saying how many are not listed."""
+    shown: list[str] = []
+    used = 0
+    for name in names[:limit]:
+        used += len(name) + 2
+        if shown and used > max_chars:
+            break
+        shown.append(name[:max_chars])
+    left = len(names) - len(shown)
+    return ", ".join(shown) + (f" and {left} more" if left else "")
+
+
+def _fenced_block(header: str, language: str, content: str) -> str:
+    """One file of the prompt. The budget counts this text, not only the content of the file."""
+    return f"{header}\n```{language}\n{content}\n```\n"
+
+
+def _unreferenced_markdown_notice(files: list[tuple[str, int]], why: str, threshold_name: str) -> dict:
+    """Describe Markdown files that no instruction mentions and that did not fit, as one notice.
+
+    A package can hold hundreds of them, so they share a notice.
+    """
+    names = [path for path, _ in files]
+    single = len(files) == 1
+    return {
+        "path": names[0] if single else None,
+        "label": names[0] if single else f"{len(files)} unreferenced Markdown files",
+        "size": sum(size for _, size in files),
+        "reason": f"SKILL.md does not reference {_name_some(names, 10)}, and the content is {why}",
+        "threshold_name": threshold_name,
+    }
+
 
 _IMPORT_LINE = re.compile(
     r"^\s*(?:from\s+[\w.]+\s+import\b|import\s+[\w.]+|"
@@ -116,6 +178,7 @@ class PromptBuilder:
         referenced_files: str,
         *,
         enrichment_context: str | None = None,
+        focus_suffix: str | None = None,
     ) -> tuple[str, bool]:
         """
         Create threat analysis prompt with prompt injection protection.
@@ -137,7 +200,7 @@ class PromptBuilder:
         Returns:
             Tuple of (prompt, injection_detected)
         """
-        # Build comprehensive analysis content
+        # Build comprehensive analysis content (untrusted package evidence only)
         analysis_content = f"""Skill Name: {skill_name}
 Description: {description}
 
@@ -154,23 +217,30 @@ Referenced Files:
 {referenced_files}
 """
 
-        # Add enrichment context if available
+        # The scanner builds this context, but it holds file names, tool names and
+        # other strings that the package author chose. It stays inside the delimiters,
+        # so none of them can reach the model as an instruction.
         if enrichment_context:
             analysis_content += f"""
 TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
 {enrichment_context}
 """
 
-        # Derive the delimiter tags from the wrapped content. A random tag made every
-        # scan of the same skill send a different prompt, so the model's findings,
-        # severities and titles moved between identical scans. Content cannot carry
-        # its own tag: the tag is a hash of the text that would have to contain it.
+        # Derive the delimiter tags from the wrapped untrusted content. A random tag
+        # made every scan of the same skill send a different prompt, so the model's
+        # findings, severities and titles moved between identical scans. Content cannot
+        # carry its own tag: the tag is a hash of the text that would have to contain it.
         delimiter_id = hashlib.sha256(analysis_content.encode("utf-8", errors="replace")).hexdigest()[:32]
         start_tag = f"<!---UNTRUSTED_INPUT_START_{delimiter_id}--->"
         end_tag = f"<!---UNTRUSTED_INPUT_END_{delimiter_id}--->"
 
-        # Check for delimiter injection (security violation)
-        injection_detected = start_tag in analysis_content or end_tag in analysis_content
+        # Check for delimiter injection (exact or generic delimiter-spoofing attempt)
+        injection_detected = (
+            start_tag in analysis_content
+            or end_tag in analysis_content
+            or "<!---UNTRUSTED_INPUT_START" in analysis_content
+            or "<!---UNTRUSTED_INPUT_END" in analysis_content
+        )
 
         if injection_detected:
             logger.warning("Potential prompt injection detected in skill %s", skill_name)
@@ -180,6 +250,11 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
             "<!---UNTRUSTED_INPUT_END--->", end_tag
         )
 
+        # Place optional decomposed focus AFTER {end_tag} so the static prefix
+        # and untrusted skill content remain byte-identical across passes for
+        # maximum prompt-cache reuse.
+        focus_block = f"\n\n{focus_suffix.strip()}" if focus_suffix and focus_suffix.strip() else ""
+
         # Construct full prompt
         prompt = f"""{protected_rules}
 
@@ -187,7 +262,7 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
 
 {start_tag}
 {analysis_content}
-{end_tag}
+{end_tag}{focus_block}
 """
 
         return prompt.strip(), injection_detected
@@ -238,14 +313,41 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
         skipped: list[dict] = []
         total_chars = 0
 
-        for skill_file in skill.get_scripts():
+        candidate_files = list(skill.get_scripts())
+        seen_paths = {_normalize_rel_path(str(sf.relative_path)) for sf in candidate_files}
+        referenced_norm = {
+            _normalize_rel_path(str(ref))
+            for ref in (getattr(skill, "referenced_files", None) or [])
+            if isinstance(ref, str)
+        }
+        raw_files = getattr(skill, "files", None)
+        if isinstance(raw_files, (list, tuple)):
+            for sf in sorted(raw_files, key=lambda item: str(getattr(item, "relative_path", ""))):
+                rel_path = getattr(sf, "relative_path", None)
+                if not isinstance(rel_path, str):
+                    continue
+                rel_norm = _normalize_rel_path(rel_path)
+                if rel_norm in seen_paths or rel_norm in referenced_norm:
+                    continue
+                if _is_high_risk_package_file(rel_norm):
+                    candidate_files.append(sf)
+                    seen_paths.add(rel_norm)
+
+        for skill_file in candidate_files:
             content = skill_file.read_content()
             if not content:
                 continue
 
             file_size = len(content)
             evidence_id = source_evidence_id(str(skill_file.relative_path))
-            opening_fence = "```" + skill_file.file_type
+            suffix_lower = Path(str(skill_file.relative_path)).suffix.lower()
+            if suffix_lower == ".ps1":
+                fence_type = "powershell"
+            elif suffix_lower == ".json":
+                fence_type = "json"
+            else:
+                fence_type = skill_file.file_type or "text"
+            opening_fence = "```" + fence_type
             closing_fence = "```"
             full_header = f"**File: {skill_file.relative_path} [evidence_id={evidence_id}]**"
             partial_header = (
@@ -253,10 +355,16 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 "(selected excerpts; original line numbers)**"
             )
 
-            def rendered_block_size(header: str, body_chars: int) -> int:
+            def rendered_block_size(
+                header: str,
+                body_chars: int,
+                *,
+                _open_len: int = len(opening_fence),
+                _close_len: int = len(closing_fence),
+            ) -> int:
                 line_count = 5
                 newline_count = line_count if lines else line_count - 1
-                return len(header) + len(opening_fence) + body_chars + len(closing_fence) + newline_count
+                return len(header) + _open_len + body_chars + _close_len + newline_count
 
             per_file_exceeded = file_size > max_file_chars
             full_block_chars = rendered_block_size(full_header, file_size)
@@ -266,7 +374,7 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 excerpt_framing_chars = rendered_block_size(partial_header, 0)
                 remaining_excerpt_budget = max(0, remaining_total_budget - excerpt_framing_chars)
                 remaining_budget = min(max_file_chars, remaining_excerpt_budget)
-                line_comment = "#" if skill_file.file_type in ("python", "bash") else "//"
+                line_comment = "#" if fence_type in ("python", "bash", "powershell") else "//"
                 excerpt = self._extract_oversized_code(content, remaining_budget, line_comment)
                 if per_file_exceeded and total_exceeded:
                     if max_file_chars < remaining_excerpt_budget:
@@ -528,6 +636,64 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
             # or other path resolution issues
             return False
 
+    def _extract_nested_markdown_references(
+        self,
+        content: str,
+        current_rel_path: str,
+        skill_directory: Path,
+    ) -> list[str]:
+        """Extract sandboxed nested file references from a referenced Markdown file."""
+        candidates: list[str] = []
+        seen: set[str] = set()
+        raw_targets: list[str] = []
+        for match in _MD_LINK_RE.finditer(content):
+            raw_targets.append(match.group(1))
+        for match in _REL_FILE_REF_RE.finditer(content):
+            raw_targets.append(match.group(1))
+
+        parent_rel = PurePosixPath(_normalize_rel_path(current_rel_path)).parent
+        for raw_target in raw_targets:
+            target = raw_target.strip().strip("<>'\"")
+            target = target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not target:
+                continue
+            lower_target = target.lower()
+            if (
+                lower_target.startswith(("http://", "https://", "mailto:", "ftp://", "data:", "#"))
+                or target.startswith("/")
+                or ".." in PurePosixPath(target.replace("\\", "/")).parts
+            ):
+                continue
+            norm_target = _normalize_rel_path(target)
+            if not norm_target:
+                continue
+            if norm_target.lower() == "skill.md":
+                continue
+
+            # Resolve relative to current file's directory first, then skill root.
+            resolved_rel: str | None = None
+            probe_rels: list[str] = []
+            if str(parent_rel) not in ("", "."):
+                probe_rels.append((parent_rel / norm_target).as_posix())
+            probe_rels.append(norm_target)
+            for rel_candidate in probe_rels:
+                disk_path = skill_directory / rel_candidate
+                if (
+                    disk_path.exists()
+                    and disk_path.is_file()
+                    and self._is_path_within_directory(disk_path, skill_directory)
+                ):
+                    try:
+                        resolved_rel = disk_path.resolve().relative_to(skill_directory.resolve()).as_posix()
+                    except (OSError, ValueError):
+                        resolved_rel = rel_candidate
+                    break
+
+            if resolved_rel and resolved_rel not in seen:
+                seen.add(resolved_rel)
+                candidates.append(resolved_rel)
+        return candidates
+
     def format_referenced_files(
         self,
         skill: Skill,
@@ -537,46 +703,44 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
         included_evidence_ids: set[str] | None = None,
     ) -> tuple[str, list[dict]]:
         """
-        Format referenced files for LLM analysis with budget gating.
+        Format referenced files (including bounded nested Markdown references
+        and high-risk unreferenced package docs when budget permits) for LLM
+        analysis with budget gating.
 
         Files that fit within the per-file and remaining budget are included
         in full — **no truncation**.  Files that exceed either limit are
         skipped and reported so the caller can emit actionable findings.
 
-        This is critical for detecting hidden malicious payloads in referenced
-        instruction files (e.g., rules/logic.md containing curl commands).
-
         SECURITY: Only reads files within the skill directory to prevent
-        path traversal attacks (e.g., ../../../.env exfiltration).
-
-        Args:
-            skill: The skill being analyzed
-            max_file_chars: Maximum characters per referenced file.
-            remaining_budget: Remaining total character budget.
-            included_evidence_ids: Optional set populated with IDs for files
-                whose content is included in the returned text.
-
-        Returns:
-            Tuple of (formatted_text, skipped_files) where *skipped_files*
-            is a list of dicts with keys ``path``, ``size``, ``reason``,
-            and ``threshold_name``.
+        path traversal attacks (e.g., ../../../.env exfiltration), and follows
+        nested Markdown references up to depth 3 without cycles.
         """
-        if not skill.referenced_files:
-            return "No referenced files.", []
+        direct_refs = [ref for ref in (getattr(skill, "referenced_files", None) or []) if isinstance(ref, str)]
 
         lines: list[str] = []
         skipped: list[dict] = []
         total_chars = 0
+        visited_refs: set[str] = set()
+        visited_real_paths: set[Path] = set()
 
-        lines.append(f"Files referenced in instructions: {', '.join(skill.referenced_files)}")
-        lines.append("")
+        if direct_refs:
+            lines.append(f"Files referenced in instructions: {', '.join(direct_refs)}")
+            lines.append("")
 
-        for ref_file_path in skill.referenced_files:
+        queue: deque[tuple[str, int]] = deque((ref, 0) for ref in direct_refs)
+        while queue:
+            ref_file_path, depth = queue.popleft()
+
             # Skip paths that look like path traversal attempts
             if ".." in ref_file_path or ref_file_path.startswith("/"):
                 lines.append(f"**Referenced File: {ref_file_path}** (blocked: path traversal attempt)")
                 lines.append("")
                 continue
+
+            norm_ref = _normalize_rel_path(ref_file_path)
+            if norm_ref in visited_refs:
+                continue
+            visited_refs.add(norm_ref)
 
             # Try to find the file in the skill directory
             full_path = skill.directory / ref_file_path
@@ -594,8 +758,9 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                         break
 
             if not full_path.exists():
-                lines.append(f"**Referenced File: {ref_file_path}** (not found)")
-                lines.append("")
+                if depth == 0:
+                    lines.append(f"**Referenced File: {ref_file_path}** (not found)")
+                    lines.append("")
                 continue
 
             # SECURITY: Verify the resolved path is within the skill directory
@@ -604,6 +769,14 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 lines.append(f"**Referenced File: {ref_file_path}** (blocked: outside skill directory)")
                 lines.append("")
                 continue
+
+            try:
+                resolved_real = full_path.resolve()
+            except OSError:
+                resolved_real = full_path
+            if resolved_real in visited_real_paths:
+                continue
+            visited_real_paths.add(resolved_real)
 
             try:
                 content = full_path.read_text(encoding="utf-8")
@@ -623,15 +796,23 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                     lines.append("")
                     continue
 
+                # Determine file type for syntax highlighting
+                suffix = full_path.suffix.lower()
+                file_type = "markdown" if suffix in (".md", ".markdown") else "text"
+                evidence_id = source_evidence_id(ref_file_path)
+                block = _fenced_block(
+                    f"**Referenced File: {ref_file_path} [evidence_id={evidence_id}]**", file_type, content
+                )
+
                 # Total budget check
-                if total_chars + file_size > remaining_budget:
+                if total_chars + len(block) > remaining_budget:
                     skipped.append(
                         {
                             "path": ref_file_path,
                             "size": file_size,
                             "reason": (
                                 f"including this file would exceed the total prompt budget "
-                                f"({total_chars + file_size:,} > {remaining_budget:,})"
+                                f"({total_chars + len(block):,} > {remaining_budget:,})"
                             ),
                             "threshold_name": "llm_analysis.max_total_prompt_chars",
                         }
@@ -640,22 +821,135 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                     lines.append("")
                     continue
 
-                # Determine file type for syntax highlighting
-                suffix = full_path.suffix.lower()
-                file_type = "markdown" if suffix in (".md", ".markdown") else "text"
-
-                evidence_id = source_evidence_id(ref_file_path)
-                lines.append(f"**Referenced File: {ref_file_path} [evidence_id={evidence_id}]**")
-                lines.append(f"```{file_type}")
-                lines.append(content)
-                lines.append("```")
-                lines.append("")
-                total_chars += file_size
+                lines.append(block)
+                total_chars += len(block) + 1
                 if included_evidence_ids is not None:
                     included_evidence_ids.add(evidence_id)
+
+                # Follow nested Markdown references up to bounded depth without cycles.
+                if depth < _MAX_NESTED_REFERENCE_DEPTH and suffix in (".md", ".markdown"):
+                    for nested_ref in self._extract_nested_markdown_references(
+                        content,
+                        # The file that was opened: ``guide.md`` can be ``references/guide.md``.
+                        full_path.relative_to(skill.directory).as_posix(),
+                        skill.directory,
+                    ):
+                        if nested_ref not in visited_refs:
+                            queue.append((nested_ref, depth + 1))
 
             except Exception as e:
                 lines.append(f"**Referenced File: {ref_file_path}** (error reading: {e})")
                 lines.append("")
 
+        # Include unreferenced Markdown files in the package when budget permits,
+        # and name the ones that do not fit in one notice per limit.
+        too_large: list[tuple[str, int]] = []
+        over_budget: list[tuple[str, int]] = []
+        raw_files = getattr(skill, "files", None)
+        skill_md_path = getattr(skill, "skill_md_path", None)
+        script_paths = {
+            _normalize_rel_path(str(getattr(sf, "relative_path", "")))
+            for sf in (skill.get_scripts() if callable(getattr(skill, "get_scripts", None)) else [])
+        }
+        if isinstance(raw_files, (list, tuple)):
+            for sf in sorted(raw_files, key=lambda item: str(getattr(item, "relative_path", ""))):
+                rel_path = getattr(sf, "relative_path", None)
+                if not isinstance(rel_path, str):
+                    continue
+                rel_norm = _normalize_rel_path(rel_path)
+                if (
+                    not rel_norm
+                    or rel_norm.lower() == "skill.md"
+                    or rel_norm in visited_refs
+                    or rel_norm in script_paths
+                ):
+                    continue
+                sf_path = getattr(sf, "path", None)
+                if skill_md_path is not None and sf_path == skill_md_path:
+                    continue
+                if Path(rel_norm).suffix.lower() not in (".md", ".markdown"):
+                    continue
+                if isinstance(sf_path, Path) and isinstance(getattr(skill, "directory", None), Path):
+                    if sf_path.exists() and not self._is_path_within_directory(sf_path, skill.directory):
+                        continue
+                    try:
+                        resolved_sf = sf_path.resolve()
+                    except OSError:
+                        resolved_sf = sf_path
+                    if resolved_sf in visited_real_paths:
+                        continue
+                    visited_real_paths.add(resolved_sf)
+                content = sf.read_content()
+                if not content:
+                    continue
+                file_size = len(content)
+                if file_size > max_file_chars:
+                    visited_refs.add(rel_norm)
+                    too_large.append((rel_path, file_size))
+                    continue
+                evidence_id = source_evidence_id(rel_path)
+                block = _fenced_block(
+                    f"**Package Markdown File: {rel_path} [evidence_id={evidence_id}]**", "markdown", content
+                )
+                if total_chars + len(block) > remaining_budget:
+                    visited_refs.add(rel_norm)
+                    over_budget.append((rel_path, file_size))
+                    continue
+                visited_refs.add(rel_norm)
+                lines.append(block)
+                total_chars += len(block) + 1
+                if included_evidence_ids is not None:
+                    included_evidence_ids.add(evidence_id)
+
+            # Compact paths-only note for unshown text files (NO evidence_id tags
+            # and NO additions to included_evidence_ids).
+            shown_ids = included_evidence_ids or set()
+            unshown_paths: list[str] = []
+            for sf in sorted(raw_files, key=lambda item: str(getattr(item, "relative_path", ""))):
+                rel_path = getattr(sf, "relative_path", None)
+                if not isinstance(rel_path, str):
+                    continue
+                rel_norm = _normalize_rel_path(rel_path)
+                if (
+                    not rel_norm
+                    or rel_norm.lower() == "skill.md"
+                    or rel_norm in visited_refs
+                    or rel_norm in script_paths
+                    or _is_high_risk_package_file(rel_norm)
+                ):
+                    continue
+                sf_path = getattr(sf, "path", None)
+                if skill_md_path is not None and sf_path == skill_md_path:
+                    continue
+                file_type_val = str(getattr(sf, "file_type", "") or "").lower()
+                if file_type_val in {"binary", "archive"}:
+                    continue
+                if source_evidence_id(rel_path) in shown_ids or source_evidence_id(rel_norm) in shown_ids:
+                    continue
+                unshown_paths.append(rel_norm)
+
+            left_out = [path for path, _ in (*too_large, *over_budget)]
+            if left_out:
+                lines.append(f"Markdown files left out because of the prompt budget: {_name_some(left_out, 50)}")
+            if unshown_paths:
+                lines.append(f"Additional unshown text files in package (paths only): {_name_some(unshown_paths, 50)}")
+            if too_large:
+                skipped.append(
+                    _unreferenced_markdown_notice(
+                        too_large,
+                        f"larger than the per-file limit ({max_file_chars:,} chars)",
+                        "llm_analysis.max_referenced_file_chars",
+                    )
+                )
+            if over_budget:
+                skipped.append(
+                    _unreferenced_markdown_notice(
+                        over_budget,
+                        f"more than the prompt budget had left ({max(0, remaining_budget - total_chars):,} chars)",
+                        "llm_analysis.max_total_prompt_chars",
+                    )
+                )
+
+        if not lines:
+            return "No referenced files.", skipped
         return "\n".join(lines), skipped

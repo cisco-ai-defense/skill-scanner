@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .operative_directive import DirectiveScope
 
 RULE_ID = "ACTIVE_HIDDEN_HTML_INSTRUCTION"
 
@@ -177,6 +178,7 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
     fence_character: str | None = None
     fence_length = 0
     fence_count = 0
+    scope = DirectiveScope(lines)
 
     def flush() -> None:
         nonlocal active_lines
@@ -215,7 +217,7 @@ def _active_regions(content: str) -> list[_ActiveRegion]:
                 fence_length = len(marker)
                 continue
 
-        if current_section == "active":
+        if scope.resolve(current_section, line_number) == "active":
             if not active_lines:
                 active_start = line_number
             active_lines.append(line)

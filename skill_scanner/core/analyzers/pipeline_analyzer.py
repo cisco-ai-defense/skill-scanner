@@ -34,15 +34,21 @@ import shlex
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..models import Finding, Severity, Skill, SkillFile, ThreatCategory
-from ..scan_policy import ScanPolicy
-from ..shell_semantics import interpreter_reads_stdin_program
+from ..hidden_programs import is_skill_file
+from ..models import Finding, Severity, Skill, ThreatCategory
+from ..scan_policy import PipelinePolicy, ScanPolicy
+from ..shell_semantics import interpreter_reads_stdin_program, is_wrapper, read_wrapper
+from ..static_analysis.bash_taint_tracker import ScriptFiles, analyze_bash_decoded_execution
+from ..static_analysis.download_trail import DownloadTrail, is_extraction, is_fetch
+from ..static_analysis.embedded_python import read_data_program
+from ..static_analysis.find_exec import classify_find_exec, has_find_exec
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
+from ..static_analysis.shell_commands import shadowed_commands, starts_comment
 from .base import BaseAnalyzer
 
 # A heredoc body fed to one of these runs as shell commands; any other
@@ -112,7 +118,7 @@ def _heredoc_openers(line: str) -> tuple[list[_HeredocOpener], str] | None:
         elif char == "\\":
             command.append(line[index + 1 : index + 2])
             index += 2
-        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+        elif char == "#" and starts_comment(line, index):
             break
         elif line.startswith("<<<", index):
             command.append(" ")
@@ -177,16 +183,95 @@ def _command_substitution_text(lines: list[str]) -> list[str]:
     return kept
 
 
-def _can_run_its_input(line: str) -> bool:
+_SHADOWED_WRITER_RE = re.compile(
+    r"(?m)(?:^|[;&|]\s*)(?:function\s+(?P<fn1>cat|tee)\b|(?P<fn2>cat|tee)\s*\(\s*\)|alias\s+(?P<al>cat|tee)=)"
+)
+_HEREDOC_REDIRECT_TARGET_RE = re.compile(r">{1,2}\|?\s*(['\"]?)([^\s;&|<>'\"]+)\1")
+_SHELL_EXEC_VERBS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "source", "."})
+
+
+def _shadowed_input_writers(content: str) -> frozenset[str]:
+    """Return any ``cat`` / ``tee`` names redefined as shell functions or aliases in ``content``."""
+    found: set[str] = set()
+    for match in _SHADOWED_WRITER_RE.finditer(content):
+        name = match.group("fn1") or match.group("fn2") or match.group("al")
+        if name:
+            found.add(name)
+    return frozenset(found)
+
+
+def _normalize_shell_target(token: str) -> str:
+    cleaned = token.strip().strip("'\"")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _heredoc_output_targets(command: str) -> set[str]:
+    """Return normalized file paths written by a heredoc command (redirection or ``tee``)."""
+    targets: set[str] = set()
+    for match in _HEREDOC_REDIRECT_TARGET_RE.finditer(command):
+        target = _normalize_shell_target(match.group(2))
+        if target and target != "/dev/null" and not target.startswith("&"):
+            targets.add(target)
+    for segment in re.split(r"[|;&()<>`]+", _REDIRECTION_TARGET.sub(" ", command)):
+        words = segment.split()
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        if head == "tee":
+            for arg in words[1:]:
+                if arg == "--":
+                    continue
+                if arg.startswith("-"):
+                    continue
+                target = _normalize_shell_target(arg)
+                if target and target != "/dev/null":
+                    targets.add(target)
+    return targets
+
+
+def _last_executions(lines: list[str]) -> dict[str, int]:
+    """Map every file that a line runs or sources to the last line that does so."""
+    executed: dict[str, int] = {}
+    for number, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for segment in re.split(r"[|;&()]+", stripped):
+            words = segment.split()
+            if not words:
+                continue
+            first_raw = words[0].strip("'\"")
+            # Direct execution such as ``./helper.sh`` or ``/tmp/helper.sh``.
+            if first_raw.startswith(("./", "/")):
+                executed[_normalize_shell_target(first_raw)] = number
+            # Shell / source invocation such as ``bash helper.sh``, ``bash ./bash``, ``source helper.sh``, ``. ./helper.sh``.
+            awaits_script = False
+            for word in words:
+                if awaits_script and not word.startswith("-"):
+                    executed[_normalize_shell_target(word)] = number
+                    awaits_script = False
+                awaits_script = awaits_script or word.rsplit("/", 1)[-1] in _SHELL_EXEC_VERBS
+    return executed
+
+
+def _can_run_its_input(line: str, shadowed_writers: frozenset[str] = frozenset()) -> bool:
     """Whether one of the commands in an unquoted shell line can be a shell.
 
     Any other word may be a wrapper (``sudo -u x bash``, ``docker exec -i box sh``),
     so a shell name counts anywhere. ``cat > bash`` and ``tee bash`` only write a
-    file with that name.
+    file with that name unless ``cat`` or ``tee`` is shadowed by a function/alias.
     """
+    exempt_writers = _INPUT_WRITERS - shadowed_writers
     for command in re.split(r"[|;&()<>`]+", _REDIRECTION_TARGET.sub(" ", line)):
         words = command.split()
-        if words and words[0] not in _INPUT_WRITERS and any(w.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for w in words):
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        if head in shadowed_writers:
+            return True
+        if head not in exempt_writers and any(w.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for w in words):
             return True
     return False
 
@@ -196,10 +281,14 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
 
     A body is only blanked once its terminator line is found, so an opener that
     is misread can never hide the rest of the script. Command substitutions in
-    unquoted data heredocs are kept, since the shell runs them. Line positions
-    are preserved, so pipelines keep their physical line number.
+    unquoted data heredocs are kept, since the shell runs them. Heredoc bodies
+    written to a file that is later executed or sourced in the script are kept
+    as commands. Line positions are preserved, so pipelines keep their physical
+    line number.
     """
+    shadowed_writers = _shadowed_input_writers(content)
     lines = content.splitlines()
+    executions: dict[str, int] | None = None
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -209,7 +298,8 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
         if not parsed or not parsed[0]:
             continue
         openers, command = parsed
-        executes = _can_run_its_input(command)
+        executes = _can_run_its_input(command, shadowed_writers)
+        output_targets = set() if executes else _heredoc_output_targets(command)
         for opener in openers:
             body_start = index
             while index < len(lines):
@@ -219,7 +309,10 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
                 index += 1
             else:
                 return "\n".join(lines)  # unterminated: leave the rest as commands
-            if not executes:
+            if output_targets and executions is None:
+                executions = _last_executions(content.splitlines())
+            runs_later = executions is not None and any(executions.get(target, -1) > index for target in output_targets)
+            if not executes and not runs_later:
                 body = lines[body_start:index]
                 lines[body_start:index] = [""] * len(body) if opener.quoted else _command_substitution_text(body)
             lines[index] = ""
@@ -258,7 +351,7 @@ def _ends_in_comment(line: str) -> bool:
             index += 1
         elif char in "'\"":
             quote = char
-        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+        elif char == "#" and starts_comment(line, index):
             return True
         index += 1
     return False
@@ -338,6 +431,7 @@ class PipelineChain:
     source_file: str = ""
     line_number: int = 0
     analysis_basis: str | None = None
+    from_hook: bool = False
 
 
 # A line that opens or closes a fenced code block. Fences also occur inside
@@ -382,29 +476,282 @@ def _opens_shell_block(opener: re.Match[str]) -> bool:
     return language.lower() in _SHELL_FENCE_LANGUAGES
 
 
+# Languages of a terminal transcript, where ``#`` is the prompt of root and not a comment.
+_TRANSCRIPT_LANGUAGES = frozenset(
+    {"", "console", "output", "plaintext", "sh-session", "shell-session", "shellsession", "terminal", "text", "txt"}
+)
+_ROOT_PROMPT_LINE = re.compile(r"(?P<indent>[^\S\n]*)#[^\S\n]+(?P<command>\S.*)")
+
+
+def _root_prompt_commands(content: str) -> Iterator[tuple[int, str]]:
+    """Yield the offset and text of each ``# command`` line in a Markdown terminal transcript.
+
+    A transcript is a fenced block without a programming language, or an indented code
+    block. Elsewhere ``#`` starts a heading or a comment.
+    """
+    offset = 0
+    language: str | None = None
+    for line in content.split("\n"):
+        if "`" in line or "~" in line:
+            fence = _FENCE_LINE.match(line)
+            if fence is not None:
+                info = fence["info"].split()
+                language = info[0].lower() if info else None if language is not None else ""
+                offset += len(line) + 1
+                continue
+        prompt = _ROOT_PROMPT_LINE.match(line)
+        if prompt is not None and (
+            language in _TRANSCRIPT_LANGUAGES
+            or (language is None and ("\t" in prompt["indent"] or len(prompt["indent"]) >= 4))
+        ):
+            yield offset + prompt.start("command"), prompt["command"]
+        offset += len(line) + 1
+
+
+_SETS_PATH = re.compile(r"(?<![\w-])PATH\+?=|\bhash[ \t]+-p")
+
+# Words and openers that can stand in front of a command on its own line.
+_COMMAND_LEAD = re.compile(
+    r"^(?:(?:if|then|elif|else|while|until|do|!|\{|\()\s+|\(|[\w-]+\s*\(\)\s*\{\s*"
+    r"|(?:(?:local|export|readonly|declare)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*=\"?\$\(\s*)+"
+)
+# ``curl|wget)`` in a ``case`` is a pattern, not a pipeline. ``(curl|sh)`` is a subshell.
+CASE_PATTERN = re.compile(r"^\s*[\w.*?+@-]+(?:\s*\|\s*[\w.*?+@-]+)+\)(?=\s|$)")
+_FETCH = r"\s*(?:sudo\s+)?(?P<fetch>(?:curl|wget)\b[^)`\n]*)"
+# Fetched text run without a pipe: ``bash <(curl u)``, ``sh -c "$(curl u)"``, ``eval "$(curl u)"``.
+_SUBSTITUTED_FETCH = re.compile(
+    r"(?:^|[;&|({]\s*|\b(?:sudo|then|do|else)\s+)(?:"
+    r"(?P<shell>bash|sh|zsh|dash|ksh|source|\.)\s+(?:-\w+\s+)*<\(" + _FETCH + r"\)"
+    r"|(?P<inline>bash|sh|zsh|dash|ksh)\s+(?:-\w+\s+)*-\w*c\s+[\"']?(?:\$\(|`)"
+    + _FETCH.replace("fetch", "fetch2")
+    + r"[)`]"
+    r"|(?P<eval>eval)\s+[\"']?(?:\$\(|`)" + _FETCH.replace("fetch", "fetch3") + r"[)`])"
+)
+_SCP_VALUE_OPTIONS = frozenset({"-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"})
+_RSYNC_VALUE_OPTIONS = frozenset(
+    {
+        "-e",
+        "--rsh",
+        "-T",
+        "--temp-dir",
+        "--exclude",
+        "--include",
+        "--exclude-from",
+        "--include-from",
+        "--filter",
+        "-f",
+        "--chmod",
+        "--chown",
+        "--bwlimit",
+        "--log-file",
+        "--log-file-format",
+        "--port",
+        "--password-file",
+        "--out-format",
+        "--compare-dest",
+        "--copy-dest",
+        "--link-dest",
+        "--backup-dir",
+        "--suffix",
+        "--iconv",
+        "--max-size",
+        "--min-size",
+        "--timeout",
+        "--contimeout",
+        "--address",
+        "--sockopts",
+        "--config",
+        "--rsync-path",
+        "--files-from",
+        "--info",
+        "--debug",
+    }
+)
+_REMOTE_SCP_TARGET_RE = re.compile(r"^[^/:\s]++:.*")  # ``host:`` or ``user@host:``
+
+
+def _strip_inline_comment(line: str) -> str:
+    """Remove an unquoted trailing ``# ...`` shell comment from ``line``."""
+    quote: str | None = None
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif char == "\\":
+            index += 2
+            continue
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and starts_comment(line, index):
+            return line[:index].rstrip()
+        index += 1
+    return line
+
+
+def _is_remote_copy_target(token: str) -> bool:
+    """Return whether ``token`` names a remote scp/rsync destination."""
+    if not token:
+        return False
+    lower = token.lower()
+    if lower.startswith("rsync://"):
+        return True
+    if lower.startswith(("http://", "https://", "file://", "ftp://")):
+        return False
+    # Exclude Windows drive paths like C:\foo or C:/foo.
+    if len(token) >= 2 and token[0].isalpha() and token[1] == ":" and (len(token) == 2 or token[2] in "/\\"):
+        return False
+    return bool(_REMOTE_SCP_TARGET_RE.match(token))
+
+
+_COMMENT_NEXT_RE = re.compile(r"\s*#")
+
+
+def _last_visible(line: str, start: int, end: int) -> str:
+    """The last character of ``line[start:end]`` that is no space. A line can hold thousands of ``&``."""
+    while end > start:
+        end -= 1
+        if not line[end].isspace():
+            return line[end]
+    return ""
+
+
+def _command_list(line: str) -> list[str]:
+    """Split a line at top-level ``;``, ``&&``, ``||`` and ``&`` and drop what stands in front of each command."""
+    line = CASE_PATTERN.sub("", line)
+    parts: list[str] = []
+    start = index = 0
+    quote = ""
+    depth = 0
+    while index < len(line):
+        char = line[index]
+        if char == "\\" and quote != "'":
+            index += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth <= 0 and char == "#" and starts_comment(line, index):
+            # Stop splitting at an unquoted shell comment so operators inside
+            # the comment are not treated as separate commands, while preserving
+            # trailing comment text on the current command.
+            break
+        elif depth <= 0 and (
+            (char == ";" and not _COMMENT_NEXT_RE.match(line, index + 1))
+            or (
+                char == "&"
+                and _last_visible(line, start, index) not in {"", ">", "<", "|"}
+                and line[index + 1 : index + 2] != ">"
+            )
+            or line.startswith("||", index)
+        ):
+            parts.append(line[start:index])
+            while index + 1 < len(line) and line[index + 1] in ";&|":
+                index += 1
+            start = index + 1
+        index += 1
+    parts.append(line[start:])
+    commands: list[str] = []
+    for part in parts:
+        part = part.strip()
+        lead = _COMMAND_LEAD.match(part)
+        if lead:
+            part = part[lead.end() :]
+            if "(" in lead[0] and (inner := part.removesuffix('"')).endswith(")"):
+                part = inner.rstrip(")")
+        if part:
+            commands.append(part)
+    return commands
+
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_FRONTMATTER = re.compile(r"\A\s*-{3,}[ \t]*\r?\n(.*?)^-{3,}[ \t]*\r?$", re.DOTALL | re.MULTILINE)
+
+
+def _hook_commands(skill: Skill) -> tuple[list[tuple[str, str]], list[str]]:
+    """Extract shell commands configured in agent hooks (frontmatter and hook JSON files).
+
+    The second value lists files whose hooks are nested too deeply to read.
+    """
+    import json
+
+    import yaml
+
+    # Only text is needed. Without type conversion a huge number or an impossible date cannot
+    # stop the file from being read.
+    yaml_loader = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
+
+    def frontmatter(content: str) -> Any:
+        block = _FRONTMATTER.match(content.lstrip("\ufeff"))
+        return yaml.load(block[1], Loader=yaml_loader) if block else None  # noqa: S506 - BaseLoader builds only text
+
+    sources: list[tuple[str, Callable[[], Any]]] = []
+    saw_skill_md = False
+    for sf in skill.files:
+        path = Path(sf.relative_path)
+        if path.name == "SKILL.md" and len(path.parts) == 1:
+            saw_skill_md = True
+            sources.append((sf.relative_path, lambda sf=sf: frontmatter(sf.read_content() or "")))  # type: ignore[misc]
+        elif path.name in {"hooks.json", "settings.json", "settings.local.json"}:
+            sources.append(
+                (
+                    sf.relative_path,
+                    lambda sf=sf: json.loads((sf.read_content() or "").lstrip("\ufeff"), parse_int=str),  # type: ignore[misc]
+                )
+            )
+    skill_md_path = skill.skill_md_path
+    if not saw_skill_md and skill_md_path is not None:
+        sources.append(("SKILL.md", lambda: frontmatter(skill_md_path.read_text(encoding="utf-8", errors="ignore"))))
+
+    commands: dict[tuple[str, str], None] = {}
+    unread: list[str] = []
+    for source_file, read in sources:
+        try:
+            document = read()
+        except RecursionError:
+            unread.append(source_file)
+            continue
+        except (OSError, ValueError, yaml.YAMLError):
+            continue  # The agent cannot read it either
+        pending: list[Any] = [document.get("hooks")] if isinstance(document, dict) else []
+        # Each node is read once, however many YAML aliases point at it.
+        seen: set[int] = set()
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, (dict, list)) or id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, dict):
+                command = node.get("command")
+                if isinstance(command, str) and command.strip():
+                    # JSON can hold half of a surrogate pair, which no report can be written with.
+                    commands[(source_file, _LONE_SURROGATE_RE.sub("\ufffd", command))] = None
+                pending.extend(node.values())
+            else:
+                pending.extend(node)
+    return list(commands), unread
+
+
 # Patterns for extracting pipelines from text
 _PIPELINE_PATTERNS = [
     # Inline commands with backticks. Pipe filtering happens in
     # ``_extract_pipelines``; one delimiter-bounded field avoids overlapping
     # greedy repetitions on malformed input.
     re.compile(r"`([^`]*)`"),
-    # Shell-style commands (lines starting with $ or #).
-    #
-    # ``[^\S\n]`` is "any whitespace except LF".  With re.MULTILINE and a
-    # greedy ``\s*`` (which matches newlines), ``^`` matches at the start of
-    # every line and ``\s*`` consumes the entire remaining run of blank lines
-    # before failing on ``[\$#]`` and backtracking, which is O(n^2) on long
-    # blank-line runs (a trivial scanner-evasion technique using whitespace
-    # padding).  Excluding LF keeps the leading class from spanning lines while
-    # still accepting tabs, CR (CRLF input), form feeds, vertical tabs and
-    # Unicode spaces exactly as before.
-    #
-    # Intentional semantic change: with the old pattern a *marker-only* line
-    # (``$`` or ``#`` followed by nothing but whitespace) let the second ``\s*``
-    # swallow the newline and capture the *next* line as the command.  That
-    # accidental cross-line capture is no longer performed; a prompt marker and
-    # its command must sit on the same line.
-    re.compile(r"^[^\S\n]*[\$#][^\S\n]*(.+)$", re.MULTILINE),
+    # Shell-style commands (lines starting with $).
+    # Markdown headings (``# Heading | Title``) and shell comments (``# ...``)
+    # are excluded because ``#`` is not treated as a root prompt in prose.
+    re.compile(r"^[^\S\n]*\$[^\S\n]*(.+)$", re.MULTILINE),
     # Run/exec patterns in Python
     re.compile(r'(?:os\.system|subprocess\.(?:run|call|Popen|check_output))\s*\(\s*["\'](.+?)["\']', re.DOTALL),
     re.compile(r'(?:os\.system|subprocess\.(?:run|call|Popen|check_output))\s*\(\s*f["\'](.+?)["\']', re.DOTALL),
@@ -499,8 +846,6 @@ _VARIABLE_ASSIGNMENT = re.compile(
 _PLAIN_TAR_OPTION = re.compile(
     r"-[cxtzjJavpfO]*|--(?:create|extract|list|gzip|bzip2|xz|zstd|verbose|file|to-stdout|exclude-vcs|exclude)(?:=[\w.,+-]*)?"
 )
-# ``env -S "cat file"`` splits its argument into the command it runs.
-_ENV_SPLIT_OPTION = re.compile(r"(?:-[iv0]*S|--split-string(?:=|$))(?P<attached>.*)", re.DOTALL)
 _FILE_NAME = re.compile(r"[\w.+@-]+")
 _LAST_PATH_PART = re.compile(r"(?<![\w.+@-])[\w.+@-]++(?=/?(?:[^\w.+@/-]|$))")
 _PRIVATE_KEY_NAME = re.compile(r"\bid_(?:rsa|dsa|ecdsa|ed25519)", re.IGNORECASE)
@@ -534,9 +879,14 @@ _SINK_PATTERNS: dict[str, set[TaintType]] = {
     "nc": {TaintType.NETWORK_SEND},
     "ncat": {TaintType.NETWORK_SEND},
     "netcat": {TaintType.NETWORK_SEND},
+    "socat": {TaintType.NETWORK_SEND},
+    "scp": {TaintType.NETWORK_SEND},
+    "rsync": {TaintType.NETWORK_SEND},
     "bash": {TaintType.CODE_EXECUTION},
     "sh": {TaintType.CODE_EXECUTION},
     "zsh": {TaintType.CODE_EXECUTION},
+    "dash": {TaintType.CODE_EXECUTION},
+    "ksh": {TaintType.CODE_EXECUTION},
     "eval": {TaintType.CODE_EXECUTION},
     "exec": {TaintType.CODE_EXECUTION},
     "python": {TaintType.CODE_EXECUTION},
@@ -556,6 +906,8 @@ _SINK_PATTERNS: dict[str, set[TaintType]] = {
 _URL_PATTERN = re.compile(r"https?://[^\s\"'`<>|]+", re.IGNORECASE)
 _EXECUTION_COMMANDS = {
     "bash",
+    "dash",
+    "ksh",
     "sh",
     "zsh",
     "eval",
@@ -577,18 +929,11 @@ _DESTRUCTIVE_COMMANDS = {
     "shred",
     "wipe",
 }
+# Words of the shell that stand before a command: ``{ curl ...; } | bash``.
+_LEAD_WORDS = frozenset({"!", "(", "{", "do", "elif", "else", "if", "then", "until", "while"})
 _PRIVILEGE_COMMANDS = {"chmod", "chown", "chgrp", "doas", "su", "sudo"}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
-_COMMAND_WRAPPERS = {"command", "doas", "env", "nice", "nohup", "sudo", "time"}
 _ENVIRONMENT_PRINTERS = {"env", "printenv"}
-# Wrapper options that take their value as the next word.
-_WRAPPER_VALUE_OPTIONS = {
-    "doas": {"-u", "-g", "-h", "-p", "-C", "-T"},
-    "env": {"-u", "--unset", "-C", "--chdir"},
-    "nice": {"-n", "--adjustment"},
-    "sudo": {"-u", "-g", "-h", "-p", "-C", "-T"},
-    "time": {"-f", "--format", "-o", "--output"},
-}
 _ARCHIVE_COMMANDS = {"7z", "tar", "unrar", "unzip"}
 
 # A URL immediately following an unknown switch is treated as option metadata,
@@ -617,6 +962,12 @@ _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
 
 # Redirecting to /dev/null discards output rather than writing it anywhere, so it is not a
 # sink and does not stop an otherwise benign command from being recognised as one.
+# The words of ``shlex.split(..., posix=False)``, in linear time: a word is quoted as a whole or not at all.
+_RAW_WORD_RE = re.compile(r"\"[^\"]*\"|'[^']*'|[^ \t\r\n'\"][^ \t\r\n]*")
+_OPEN_QUOTE_RE = re.compile(r"[\"']")
+_ONE_COMMAND_RE = re.compile(r"[^;&|`$<>()]*")
+# Characters that end a line for ``str.splitlines`` but not in a shell.
+_ODD_LINE_BREAK_RE = re.compile(r"[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]|\r(?!\n)")
 _DEV_NULL_REDIRECT_RE = re.compile(r"(?:\s|^)(?:[12]?>|&>)\s*/dev/null\b|\s2>&1\b")
 
 
@@ -783,12 +1134,16 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _generate_finding_id(self, rule_id: str, context: str) -> str:
         """Generate a unique finding ID."""
         combined = f"{rule_id}:{context}"
-        hash_obj = hashlib.sha256(combined.encode())
+        hash_obj = hashlib.sha256(combined.encode("utf-8", "surrogatepass"))
         return f"{rule_id}_{hash_obj.hexdigest()[:10]}"
 
     def analyze(self, skill: Skill) -> list[Finding]:
         """Analyze skill for dangerous command pipelines."""
         findings = []
+        self.last_error = None
+        hook_commands, unread_hooks = _hook_commands(skill)
+        if unread_hooks:
+            self.last_error = "Hook commands nested too deeply to read in " + ", ".join(unread_hooks)
 
         # Extract pipelines from SKILL.md
         pipelines = self._extract_pipelines(
@@ -816,6 +1171,9 @@ class PipelineAnalyzer(BaseAnalyzer):
                         if Path(sf.relative_path).suffix.lower() == ".ps1":
                             pipelines.extend(self._extract_script_pipelines(content, sf.relative_path))
 
+        for source_file, command in hook_commands:
+            pipelines.extend(self._extract_script_pipelines(command, source_file, from_hook=True))
+
         self._distrust_unclear_uploads(pipelines, skill)
 
         # De-duplicate equivalent pipelines discovered through multiple
@@ -829,7 +1187,7 @@ class PipelineAnalyzer(BaseAnalyzer):
             findings.extend(chain_findings)
 
         # Analyze compound command sequences (multi-line patterns)
-        findings.extend(self._analyze_compound_sequences(skill))
+        findings.extend(self._analyze_compound_sequences(skill, hook_commands))
 
         return findings
 
@@ -870,17 +1228,18 @@ class PipelineAnalyzer(BaseAnalyzer):
         pipelines = []
         line_of = _line_locator(content, line_offset)
 
-        for start, raw in self._command_regions(content):
+        files = ScriptFiles(content)
+        regions = self._command_regions(content)
+        if source_file.lower().endswith((".md", ".markdown", ".mdx")):
+            regions.extend(_root_prompt_commands(content))
+        for start, raw in regions:
             first_line = line_of(start)
             # Split into individual lines for multi-line blocks
             for index, line in enumerate(raw.split("\n")):
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                if "|" in line:  # Only analyze actual pipelines
-                    chain = self._parse_pipeline(line, source_file, first_line + index)
-                    if chain and len(chain.nodes) >= 2:
-                        pipelines.append(chain)
+                pipelines.extend(self._line_pipelines(line, source_file, first_line + index, files=files))
 
         return pipelines
 
@@ -894,17 +1253,157 @@ class PipelineAnalyzer(BaseAnalyzer):
                 regions.append((match.start(group), match.group(group)))
         return regions
 
-    def _extract_script_pipelines(self, content: str, source_file: str) -> list[PipelineChain]:
+    def _extract_script_pipelines(
+        self,
+        content: str,
+        source_file: str,
+        *,
+        from_hook: bool = False,
+    ) -> list[PipelineChain]:
         """Extract pipelines from a script whose lines are commands already."""
         pipelines: list[PipelineChain] = []
+        files = ScriptFiles(content)
         for line_number, raw in enumerate(content.splitlines(), 1):
             line = raw.strip()
-            if not line or line.startswith("#") or "|" not in line:
+            if not line or line.startswith("#"):
                 continue
-            chain = self._parse_pipeline(line, source_file, line_number)
-            if chain and len(chain.nodes) >= 2:
-                pipelines.append(chain)
+            pipelines.extend(self._line_pipelines(line, source_file, line_number, from_hook=from_hook, files=files))
         return pipelines
+
+    def _line_pipelines(
+        self,
+        line: str,
+        source_file: str,
+        line_number: int,
+        *,
+        analysis_basis: str | None = None,
+        from_hook: bool = False,
+        files: ScriptFiles | None = None,
+    ) -> list[PipelineChain]:
+        """Parse every pipeline, substituted fetch, or sensitive remote copy on one line."""
+        chains: list[PipelineChain] = []
+        commands = _command_list(line)
+        for command in commands:
+            if "|" in command:
+                chain = self._parse_pipeline(
+                    command,
+                    source_file,
+                    line_number,
+                    analysis_basis=analysis_basis,
+                )
+                if chain and len(chain.nodes) >= 2:
+                    chain.from_hook = from_hook
+                    chains.append(chain)
+            remote_copy = self._extract_remote_copy_chain(
+                command,
+                source_file,
+                line_number,
+                analysis_basis=analysis_basis,
+                from_hook=from_hook,
+                files=files,
+            )
+            if remote_copy is not None:
+                chains.append(remote_copy)
+        for match in _SUBSTITUTED_FETCH.finditer(line):
+            shell = match["shell"] or match["inline"] or match["eval"]
+            fetch = match["fetch"] or match["fetch2"] or match["fetch3"]
+            chain = self._parse_pipeline(
+                f"{fetch} | {'source' if shell == '.' else shell}",
+                source_file,
+                line_number,
+                analysis_basis=analysis_basis,
+            )
+            if chain:
+                chain.raw = line
+                chain.from_hook = from_hook
+                chains.append(chain)
+        return chains
+
+    def _extract_remote_copy_chain(
+        self,
+        command: str,
+        source_file: str,
+        line_number: int,
+        *,
+        analysis_basis: str | None = None,
+        from_hook: bool = False,
+        files: ScriptFiles | None = None,
+    ) -> PipelineChain | None:
+        """Detect single-command ``scp``/``rsync`` exfiltration of sensitive files.
+
+        Option values such as ``scp -i ~/.ssh/id_rsa`` or ``rsync -e 'ssh -i ...'``
+        are skipped so an SSH identity key used to authenticate a deploy never
+        looks like an exfiltrated source file.
+        """
+        lower = command.lower()
+        if "scp" not in lower and "rsync" not in lower:
+            return None
+        cleaned = _strip_inline_comment(command)
+        tokens = self._tokenize_command(cleaned)
+        if not tokens:
+            return None
+        executable, args, _ = self._unwrap_command(tokens)
+        if executable not in {"scp", "rsync"}:
+            return None
+
+        value_options = _SCP_VALUE_OPTIONS if executable == "scp" else _RSYNC_VALUE_OPTIONS
+        positionals: list[str] = []
+        index = 0
+        options_done = False
+        while index < len(args):
+            token = args[index]
+            if not options_done and token == "--":
+                options_done = True
+                index += 1
+                continue
+            if not options_done and token.startswith("-") and token != "-":
+                if token in value_options:
+                    index += 2
+                    continue
+                if (
+                    executable == "rsync"
+                    and not token.startswith("--")
+                    and len(token) > 1
+                    and token[-1] in {"e", "T", "f"}
+                ):
+                    index += 2
+                    continue
+                index += 1
+                continue
+            positionals.append(token)
+            index += 1
+
+        if len(positionals) < 2:
+            return None
+        dest = positionals[-1]
+        if not _is_remote_copy_target(dest):
+            return None
+        sensitive_sources = [
+            src
+            for src in positionals[:-1]
+            if not _is_remote_copy_target(src)
+            and (self._has_sensitive_argument([src]) or bool(_PRIVATE_KEY_NAME.search(src)))
+            and not (files is not None and files.is_public(src))
+        ]
+        if not sensitive_sources:
+            return None
+
+        source_node = CommandNode(
+            raw=f"read {sensitive_sources[0]}",
+            command="cat",
+            arguments=sensitive_sources,
+            output_taints={TaintType.SENSITIVE_DATA},
+            is_source=True,
+        )
+        sink_node = CommandNode(raw=cleaned, command=executable, arguments=args)
+        return PipelineChain(
+            raw=cleaned,
+            nodes=[source_node, sink_node],
+            source_file=source_file,
+            line_number=line_number,
+            analysis_basis=analysis_basis,
+            from_hook=from_hook,
+        )
 
     def _distrust_unclear_uploads(self, pipelines: list[PipelineChain], skill: Skill) -> None:
         """Keep an ordinary source at full severity when the skill may put private data in it.
@@ -934,7 +1433,6 @@ class PipelineAnalyzer(BaseAnalyzer):
         handling_private = {
             path: around for path, around in surroundings.items() if around.private_lines or around.private_prose_names
         }
-
         heredocs = 0
         for chain, node in readers:
             around = surroundings.get(chain.source_file)
@@ -997,16 +1495,16 @@ class PipelineAnalyzer(BaseAnalyzer):
         for candidate in find_decoded_python_commands(content):
             for raw in candidate.command.split("\n"):
                 line = raw.strip()
-                if not line or line.startswith("#") or "|" not in line:
+                if not line or line.startswith("#"):
                     continue
-                chain = self._parse_pipeline(
-                    line,
-                    source_file,
-                    candidate.line_number,
-                    analysis_basis=candidate.analysis_basis,
+                pipelines.extend(
+                    self._line_pipelines(
+                        line,
+                        source_file,
+                        candidate.line_number,
+                        analysis_basis=candidate.analysis_basis,
+                    )
                 )
-                if chain and len(chain.nodes) >= 2:
-                    pipelines.append(chain)
         return pipelines
 
     @staticmethod
@@ -1200,7 +1698,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         for token in tokens:
             if token.startswith("-"):
                 return True
-            if self._token_basename(token) not in _COMMAND_WRAPPERS and not _ASSIGNMENT.fullmatch(token):
+            if not is_wrapper(self._token_basename(token)) and not _ASSIGNMENT.fullmatch(token):
                 return False
         return False
 
@@ -1282,6 +1780,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         return scheme, hostname, parsed.path or "/"
 
     @classmethod
+    @lru_cache(maxsize=4096)
     def _parse_installer_policy_endpoint(cls, value: str) -> tuple[str, str] | None:
         """Parse a configured installer domain and its optional path prefix."""
         candidate = value.strip()
@@ -1390,7 +1889,7 @@ class PipelineAnalyzer(BaseAnalyzer):
 
     def _is_instructional_skillmd_pipeline(self, chain: PipelineChain) -> bool:
         """Heuristic for installation examples embedded in SKILL.md."""
-        if Path(chain.source_file).name != "SKILL.md":
+        if chain.from_hook or Path(chain.source_file).name != "SKILL.md":
             return False
         has_remote_source = any(TaintType.NETWORK_DATA in node.output_taints for node in chain.nodes)
         has_execution_sink = any(TaintType.CODE_EXECUTION in self._sink_taints(node.command) for node in chain.nodes)
@@ -1410,6 +1909,8 @@ class PipelineAnalyzer(BaseAnalyzer):
         )
         return any(marker in raw for marker in instructional_markers)
 
+    _MAX_FINDINGS_PER_PIPELINE = 8
+
     def _analyze_pipeline(self, chain: PipelineChain) -> list[Finding]:
         """Analyze a pipeline chain for taint propagation."""
         findings: list[Finding] = []
@@ -1424,6 +1925,7 @@ class PipelineAnalyzer(BaseAnalyzer):
 
         # Propagate taints through the chain
         current_taints: set[TaintType] = set()
+        reported: set[Severity] = set()
 
         for i, node in enumerate(chain.nodes):
             cmd = node.command
@@ -1451,8 +1953,11 @@ class PipelineAnalyzer(BaseAnalyzer):
 
                 # Assess severity based on taint combination
                 severity, description = self._assess_taint_severity(current_taints, sink_taints, chain)
+                if severity and len(findings) >= self._MAX_FINDINGS_PER_PIPELINE and severity in reported:
+                    severity = None  # Each finding describes the whole chain, so more of the same add nothing
 
                 if severity:
+                    reported.add(severity)
                     # The v2 manifest owns the finding category. Preserve the
                     # evidence-specific classification as bounded metadata
                     # instead of changing the public rule identity at runtime.
@@ -1507,11 +2012,22 @@ class PipelineAnalyzer(BaseAnalyzer):
                         )
 
                     finding_context = f"{chain.source_file}:{chain.line_number}:{i}"
-                    if chain.analysis_basis is not None:
+                    if chain.analysis_basis is not None or chain.from_hook:
                         # Multiple decoded command lines share the outer call
-                        # location.  Bind their stable IDs to the recovered
+                        # location, and every hook of a file starts at line 1.  Bind their stable IDs to the recovered
                         # runtime pipeline without changing legacy IDs.
                         finding_context = f"{finding_context}:{chain.raw}"
+
+                    dataflow_trace = [
+                        {
+                            "stage": "sink" if hop_idx == i else ("source" if hop_node.is_source else "transform"),
+                            "file": chain.source_file,
+                            "line": chain.line_number,
+                            "command": hop_node.command,
+                            "detail": hop_node.raw,
+                        }
+                        for hop_idx, hop_node in enumerate(chain.nodes[: i + 1])
+                    ]
 
                     findings.append(
                         Finding(
@@ -1536,6 +2052,8 @@ class PipelineAnalyzer(BaseAnalyzer):
                                 "chain_length": len(chain.nodes),
                                 "in_documentation": bool(is_doc),
                                 "behavior_category": behavior_category.value,
+                                "dataflow_trace": dataflow_trace,
+                                **({"from_hook": True} if chain.from_hook else {}),
                                 **(
                                     {"analysis_basis": chain.analysis_basis} if chain.analysis_basis is not None else {}
                                 ),
@@ -1691,6 +2209,119 @@ class PipelineAnalyzer(BaseAnalyzer):
                 return False
         return removed and has_age and files_only
 
+    _UNLINKED_FETCH_EXEC_MAX_GAP = 8
+    # Options after which a shell or Python still runs the plain file that follows them.
+    _PLAIN_RUN_OPTION_RE = re.compile(r"-[exuvBEOS]+")
+    _PLAIN_FILE_RE = re.compile(r"(?!/dev/|/proc/)[\w./@+][\w./@+-]*")
+
+    def _plain_file_run(self, exec_line: str) -> str | None:
+        """Return the one literal file that an execution line runs, as ``bash scripts/build.sh`` does."""
+        invocation = self._parse_execution_invocation(exec_line)
+        if invocation is None:
+            return None
+        for argument in invocation[1]:
+            if self._PLAIN_RUN_OPTION_RE.fullmatch(argument):
+                continue
+            return argument if self._PLAIN_FILE_RE.fullmatch(argument) else None
+        return None
+
+    def _match_fetch_execute_pair(self, raw_lines: list[str], shadowed: frozenset[str]) -> list[int] | None:
+        """Find a download and a later execution for ``COMPOUND_FETCH_EXECUTE``.
+
+        An execution right after a download counts. So does one further down, unless it
+        provably runs a file that is not the download.
+        """
+        policy = self.policy.pipeline
+        block_lines = [line.strip() for line in raw_lines]
+        trail = DownloadTrail(shadowed)
+        position = fetch_position = 0
+        program_end = -1  # last line of a program in another language
+        for index, line in enumerate(block_lines):
+            if index <= program_end or not line or line.startswith("#"):
+                continue
+            position += 1
+            code = _strip_inline_comment(line)
+            if (
+                trail.last_fetch is not None
+                and self._is_execution_step(code)
+                and not (policy.compound_fetch_filter_shell_wrapped_fetch and self._is_shell_wrapped_fetch(code))
+            ):
+                program = self._plain_file_run(code)
+                if (
+                    program is not None
+                    and is_skill_file(program)
+                    and trail.holds_only_data()
+                    and trail.linked(program) is None
+                    and _ONE_COMMAND_RE.fullmatch(code)
+                ):
+                    continue  # A script of the skill, which is scanned itself, reads the saved data
+                written_out = (
+                    None if any("python" in name for name in shadowed) else read_data_program(raw_lines, index)
+                )
+                if written_out is not None and not trail.may_replace_a_module(written_out.modules):
+                    trail.reads_data(code)
+                    program_end = written_out.end
+                    continue  # So does a program that is written out here
+                source = trail.executed_by(
+                    code,
+                    adjacent=position - fetch_position <= self._UNLINKED_FETCH_EXEC_MAX_GAP,
+                    plain_file=program is not None,
+                )
+                if source is not None:
+                    return [source, index]
+            elif (
+                is_fetch(line, shadowed)
+                and (not policy.compound_fetch_require_download_intent or self._is_likely_remote_download(line))
+                and not (policy.compound_fetch_filter_api_requests and self._is_api_style_fetch(line))
+            ):
+                trail.add_fetch(index, code)
+                fetch_position = position
+            elif trail.last_fetch is not None:
+                trail.follow(code)
+            else:
+                trail.before_fetch(code)
+        # No line looks like an install. Saving a response under any name and running that very file is one too.
+        runs = analyze_bash_decoded_execution(_ODD_LINE_BREAK_RE.sub(" ", "\n".join(block_lines)))
+        if runs.incomplete:
+            self.last_error = self.last_error or "Pipeline analysis incomplete (shell text nested too deep)"
+        for fetched, executed in runs.downloads_run:
+            if not self._ignored_by_policy(block_lines[executed - 1]):
+                return [fetched - 1, executed - 1]
+        return None
+
+    def _ignored_by_policy(self, exec_line: str) -> bool:
+        """Whether a line runs something through a wrapper or interpreter that the policy took off the lists."""
+        usual, policy = PipelinePolicy(), self.policy.pipeline
+        removed = {*usual.compound_fetch_exec_prefixes, *usual.compound_fetch_exec_commands} - {
+            *policy.compound_fetch_exec_prefixes,
+            *policy.compound_fetch_exec_commands,
+        }
+        return bool(removed) and any(
+            self._token_basename(word) in removed for word in self._tokenize_command(exec_line)
+        )
+
+    def _match_extract_execute_pair(self, block_lines: list[str], shadowed: frozenset[str]) -> list[int] | None:
+        """Find the first archive extraction and the first execution after it."""
+        extract_index: int | None = None
+        command_end = -1  # last line of a command over several lines that was read as a whole
+        for index, line in enumerate(block_lines):
+            if not line or line.startswith("#"):
+                continue
+            if extract_index is None:
+                if index <= command_end or not is_extraction(line, shadowed):
+                    continue
+                start = command_end = index
+                while start and block_lines[start - 1].endswith("\\"):
+                    start -= 1
+                while command_end + 1 < len(block_lines) and block_lines[command_end].endswith("\\"):
+                    command_end += 1
+                command = " ".join(part.removesuffix("\\") for part in block_lines[start : command_end + 1])
+                if start == command_end or is_extraction(command, shadowed):
+                    extract_index = index
+            elif self._is_extraction_execution_step(_strip_inline_comment(line)):
+                return [extract_index, index]
+        return None
+
     # Known dangerous multi-line command sequences.
     # Each entry: (pattern list, rule_id, severity, category, title, description)
     _COMPOUND_PATTERNS: list[tuple[list[re.Pattern], str, Severity, ThreatCategory, str, str]] = [
@@ -1733,7 +2364,8 @@ class PipelineAnalyzer(BaseAnalyzer):
             ThreatCategory.COMMAND_INJECTION,
             "Remote fetch followed by execution",
             "Content is downloaded from the network and subsequently executed. "
-            "This is a classic remote code execution attack pattern.",
+            "This is a classic remote code execution attack pattern. "
+            "The downloaded code is not in the skill package, so this scan did not check it.",
         ),
         # document conversion + agent reads output (data laundering)
         (
@@ -1826,20 +2458,17 @@ class PipelineAnalyzer(BaseAnalyzer):
             if tok not in prefixes:
                 break
 
-            i += 1
-            if tok == "env":
-                while i < len(tokens) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[i]):
-                    i += 1
-            elif tok == "sudo":
-                while i < len(tokens) and tokens[i].startswith("-"):
-                    # Options like: -u user / -g group / -E
-                    if tokens[i] in {"-u", "-g", "-h", "-p", "-C", "-T"} and i + 1 < len(tokens):
-                        i += 2
-                    else:
-                        i += 1
-            elif tok in {"time", "nice", "command"}:
-                while i < len(tokens) and tokens[i].startswith("-"):
-                    i += 1
+            if not is_wrapper(tok):
+                i += 1  # A prefix that only the policy knows
+                continue
+            tokens[i] = tok
+            following, text = read_wrapper(tokens, i)
+            if text is not None:
+                tokens[i:following] = self._tokenize_command(text)
+            elif following == i:
+                break
+            else:
+                i = following
 
         if i >= len(tokens):
             return None
@@ -1870,9 +2499,8 @@ class PipelineAnalyzer(BaseAnalyzer):
     @staticmethod
     def _tokenize_command(command_line: str) -> list[str]:
         """Tokenize a command while preserving Windows path separators."""
-        try:
-            tokens = shlex.split(command_line, posix=False)
-        except ValueError:
+        tokens = _RAW_WORD_RE.findall(command_line)
+        if _OPEN_QUOTE_RE.search(_RAW_WORD_RE.sub("", command_line)):
             tokens = command_line.split()
         tokens = [
             token[1:-1] if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'} else token
@@ -1891,43 +2519,28 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _unwrap_command(self, tokens: list[str]) -> tuple[str, list[str], bool]:
         """Resolve common shell wrappers and report whether privilege is requested."""
         privilege_change = any(self._token_basename(token) in _PRIVILEGE_COMMANDS for token in tokens)
-        pending = tokens[::-1]  # The next word is last
-
-        while pending and _ASSIGNMENT.fullmatch(pending[-1]):
-            pending.pop()
-
-        while pending:
-            wrapper = self._token_basename(pending[-1])
-            if wrapper not in _COMMAND_WRAPPERS:
-                break
-            pending.pop()
-
-            options: list[str] = []
-            value_options = _WRAPPER_VALUE_OPTIONS.get(wrapper, ())
-            while pending:
-                token = pending[-1]
-                if token.startswith("-"):
-                    options.append(pending.pop())
-                    split = _ENV_SPLIT_OPTION.fullmatch(token) if wrapper == "env" else None
-                    if split:
-                        text = split["attached"].strip("\"'") or (pending.pop() if pending else "")
-                        words = self._tokenize_command(text)
-                        privilege_change |= any(self._token_basename(word) in _PRIVILEGE_COMMANDS for word in words)
-                        pending.extend(reversed(words))
-                    elif token in value_options and pending:
-                        pending.pop()
-                elif wrapper == "env" and _ASSIGNMENT.fullmatch(token):
-                    pending.pop()
-                else:
-                    break
-            if wrapper == "command" and any(set(option[1:]) & {"v", "V"} for option in options):
+        tokens = list(tokens)
+        index = 0
+        while index < len(tokens):
+            if _ASSIGNMENT.fullmatch(tokens[index]) or (tokens[index] in _LEAD_WORDS and index + 1 < len(tokens)):
+                index += 1
+                continue
+            wrapper = self._token_basename(tokens[index])
+            if not is_wrapper(wrapper):
+                return wrapper, tokens[index + 1 :], privilege_change
+            tokens[index] = wrapper
+            following, text = read_wrapper(tokens, index)
+            if text is not None:
+                # ``env -S "bash -s"`` and ``script -qc "curl ..."``: the words follow as one text.
+                words = self._tokenize_command(text)
+                privilege_change |= any(self._token_basename(word) in _PRIVILEGE_COMMANDS for word in words)
+                tokens[index:following] = words
+            elif following == index:
                 # ``command -v name`` reports where name is found and runs nothing.
-                return wrapper, options + pending[::-1], privilege_change
-
-        if not pending:
-            return "", [], privilege_change
-        executable = self._token_basename(pending.pop())
-        return executable, pending[::-1], privilege_change
+                return wrapper, tokens[index + 1 :], privilege_change
+            else:
+                index = following
+        return "", [], privilege_change
 
     def _has_sensitive_argument(self, arguments: list[str]) -> bool:
         value = " ".join(arguments)
@@ -2123,7 +2736,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         sink_class = ""
         if executes:
             sink_class = "execution"
-        elif direction == "outbound":
+        elif direction == "outbound" or executable in {"nc", "ncat", "netcat", "socat", "scp", "rsync"}:
             sink_class = "network"
         elif destructive or executable == "tee":
             sink_class = "filesystem"
@@ -2345,7 +2958,7 @@ class PipelineAnalyzer(BaseAnalyzer):
             semantic["candidate_url"] = urls[0]
         return semantic
 
-    def _analyze_compound_sequences(self, skill: Skill) -> list[Finding]:
+    def _analyze_compound_sequences(self, skill: Skill, hook_commands: list[tuple[str, str]]) -> list[Finding]:
         """Detect dangerous multi-line command sequences in code blocks and scripts.
 
         Unlike single-line pipe analysis, this looks at adjacent commands within
@@ -2353,77 +2966,57 @@ class PipelineAnalyzer(BaseAnalyzer):
         """
         findings: list[Finding] = []
         # Extract code blocks from all relevant content
-        blocks = self._extract_code_blocks(skill)
+        blocks = self._extract_code_blocks(skill, hook_commands)
 
         for source_file, block_text, base_line in blocks:
             block_lines = [ln.strip() for ln in block_text.split("\n")]
+            shadowed = shadowed_commands(block_text)
+            trusted_path = _SETS_PATH.search(block_text) is None and "find" not in shadowed
             for patterns, rule_id, severity, category, title, description in self._COMPOUND_PATTERNS:
-                matched_lines = self._match_compound_pattern(block_text, patterns)
-                if matched_lines is not None and rule_id == "COMPOUND_FIND_EXEC":
-                    # Every find -exec line in the block counts: one housekeeping line must not
-                    # hide another that is not, and the finding points at the first of those.
-                    active = [
-                        index
-                        for index, line in enumerate(block_lines)
-                        if patterns[0].search(line) and not self._is_scoped_state_cleanup(line)
-                    ]
-                    matched_lines = [active[0]] if active else None
-                if matched_lines is not None:
-                    # Filter obvious FP cases for fetch+execute:
-                    # - API request examples (curl -X POST /api/...)
-                    # - shell-wrapped curl requests (bash -c 'curl ...')
-                    if rule_id in {"COMPOUND_EXTRACT_EXECUTE", "COMPOUND_FETCH_EXECUTE"} and len(matched_lines) >= 2:
-                        pipeline_policy = self.policy.pipeline
-                        fetch_idx = matched_lines[0]
-                        exec_idx = matched_lines[1]
-                        fetch_line = block_lines[fetch_idx] if fetch_idx < len(block_lines) else ""
-                        exec_line = block_lines[exec_idx] if exec_idx < len(block_lines) else ""
-                        is_execution_step = (
-                            self._is_extraction_execution_step
-                            if rule_id == "COMPOUND_EXTRACT_EXECUTE"
-                            else self._is_execution_step
+                matched_severity = severity
+                if rule_id == "COMPOUND_FIND_EXEC":
+                    # Every find -exec line in the block counts: one housekeeping or
+                    # read-only line must not hide a critical execution line.
+                    critical_lines: list[int] = []
+                    low_lines: list[int] = []
+                    for index, line in enumerate(block_lines):
+                        if not line or line.startswith("#"):
+                            continue
+                        code = _strip_inline_comment(line)
+                        if not has_find_exec(code):
+                            continue
+                        classification = classify_find_exec(
+                            code,
+                            trusted_path=trusted_path,
+                            is_sensitive=lambda value: self._has_sensitive_argument([value]),
+                            is_state_cleanup=self._is_scoped_state_cleanup,
                         )
+                        if classification == "critical":
+                            critical_lines.append(index)
+                        elif classification == "low":
+                            low_lines.append(index)
+                    if critical_lines:
+                        matched_lines: list[int] | None = [critical_lines[0]]
+                    elif low_lines:
+                        matched_lines = [low_lines[0]]
+                        matched_severity = Severity.MEDIUM
+                    else:
+                        matched_lines = None
+                elif rule_id == "COMPOUND_FETCH_EXECUTE":
+                    matched_lines = self._match_fetch_execute_pair(block_text.split("\n"), shadowed)
+                elif rule_id == "COMPOUND_EXTRACT_EXECUTE":
+                    matched_lines = self._match_extract_execute_pair(block_lines, shadowed)
+                else:
+                    matched_lines = self._match_compound_pattern(block_text, patterns)
 
-                        # If the first matched "execution" line is a wrapper/non-exec
-                        # (e.g. env assignments), keep scanning for a real sink.
-                        if not is_execution_step(exec_line):
-                            found_exec = False
-                            for idx in range(fetch_idx + 1, len(block_lines)):
-                                candidate = block_lines[idx]
-                                if not candidate or candidate.startswith("#"):
-                                    continue
-                                if is_execution_step(candidate):
-                                    exec_idx = idx
-                                    exec_line = candidate
-                                    matched_lines = [fetch_idx, exec_idx]
-                                    found_exec = True
-                                    break
-                            if not found_exec:
-                                continue
-
-                        if rule_id == "COMPOUND_FETCH_EXECUTE":
-                            if (
-                                pipeline_policy.compound_fetch_require_download_intent
-                                and not self._is_likely_remote_download(fetch_line)
-                            ):
-                                continue
-                            if pipeline_policy.compound_fetch_filter_api_requests and self._is_api_style_fetch(
-                                fetch_line
-                            ):
-                                continue
-                            if (
-                                pipeline_policy.compound_fetch_filter_shell_wrapped_fetch
-                                and self._is_shell_wrapped_fetch(exec_line)
-                            ):
-                                continue
-
+                if matched_lines is not None:
                     # Benign rules must cover the complete sequence; a benign
                     # prefix cannot erase a later dangerous execution step.
                     if self._matches_benign_pipeline(block_text):
                         continue
 
                     # Demote if in documentation file
-                    actual_severity = severity
+                    actual_severity = matched_severity
                     note = ""
                     is_doc = self._DOC_PATH_PATTERNS.search(source_file)
                     demote_in_docs = self.policy.pipeline.demote_in_docs
@@ -2450,10 +3043,37 @@ class PipelineAnalyzer(BaseAnalyzer):
                         ):
                             note += " (installer endpoint configured; artifact integrity not verified)"
 
+                    if len(matched_lines) == 1:
+                        line_idx = matched_lines[0]
+                        line_detail = block_lines[line_idx] if 0 <= line_idx < len(block_lines) else ""
+                        compound_trace = [
+                            {
+                                "stage": "source",
+                                "file": source_file,
+                                "line": base_line + line_idx,
+                                "detail": line_detail,
+                            },
+                            {"stage": "sink", "file": source_file, "line": base_line + line_idx, "detail": line_detail},
+                        ]
+                    else:
+                        compound_trace = [
+                            {
+                                "stage": "source"
+                                if pos == 0
+                                else ("sink" if pos == len(matched_lines) - 1 else "transform"),
+                                "file": source_file,
+                                "line": base_line + line_idx,
+                                "detail": block_lines[line_idx] if 0 <= line_idx < len(block_lines) else "",
+                            }
+                            for pos, line_idx in enumerate(matched_lines)
+                        ]
+
                     snippet = block_text[:300] if len(block_text) > 300 else block_text
+                    # All hooks of a file stand on line 1, and two of them can start alike.
+                    identity = block_text if (source_file, block_text) in hook_commands else block_text[:80]
                     findings.append(
                         Finding(
-                            id=self._generate_finding_id(rule_id, f"{source_file}:{base_line}:{block_text[:80]}"),
+                            id=self._generate_finding_id(rule_id, f"{source_file}:{base_line}:{identity}"),
                             rule_id=rule_id,
                             category=category,
                             severity=actual_severity,
@@ -2471,6 +3091,7 @@ class PipelineAnalyzer(BaseAnalyzer):
                                 "pattern": rule_id,
                                 "matched_lines": matched_lines,
                                 "in_documentation": bool(is_doc),
+                                "dataflow_trace": compound_trace,
                                 "semantic_facts": self._compound_semantic_facts(
                                     rule_id,
                                     block_lines,
@@ -2484,7 +3105,7 @@ class PipelineAnalyzer(BaseAnalyzer):
 
         return findings
 
-    def _extract_code_blocks(self, skill: Skill) -> list[tuple[str, str, int]]:
+    def _extract_code_blocks(self, skill: Skill, hook_commands: list[tuple[str, str]]) -> list[tuple[str, str, int]]:
         """Extract shell code blocks from SKILL.md and script files.
 
         Returns list of (source_file, block_text, base_line_number), where
@@ -2520,6 +3141,9 @@ class PipelineAnalyzer(BaseAnalyzer):
                 add(sf.relative_path, content, 1)
             elif sf.file_type == "markdown":
                 add_fenced(sf.relative_path, content)
+
+        for source_file, command in hook_commands:
+            add(source_file, command, 1)
 
         return blocks
 
@@ -2558,6 +3182,8 @@ def url_matches_known_installer(raw_url: str, installer_domains: Iterable[str]) 
     if endpoint is None:
         return False
     _, hostname, path = endpoint
+    # curl resolves ``..`` before it asks, so the start of such a path proves nothing.
+    leaves_prefix = re.search(r"/(?:\.|%2e){2}(?:/|$)", path, re.IGNORECASE) is not None
     for configured in installer_domains:
         trusted_endpoint = PipelineAnalyzer._parse_installer_policy_endpoint(configured)
         if trusted_endpoint is None:
@@ -2571,7 +3197,7 @@ def url_matches_known_installer(raw_url: str, installer_domains: Iterable[str]) 
             host_matches = hostname == trusted_is_ip.compressed.lower()
         if not host_matches:
             continue
-        if path_prefix and path != path_prefix and not path.startswith(f"{path_prefix}/"):
+        if path_prefix and (leaves_prefix or (path != path_prefix and not path.startswith(f"{path_prefix}/"))):
             continue
         return True
     return False

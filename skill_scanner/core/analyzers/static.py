@@ -29,15 +29,16 @@ import os
 import pickletools
 import posixpath
 import re
+import threading
 import tomllib
 import unicodedata
 from collections import deque
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, islice
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
 import frontmatter
@@ -69,7 +70,17 @@ from ...core.rules.patterns import (
     SignatureScanContext,
 )
 from ...core.rules.unicode_smuggling import check_unicode_smuggling
-from ...core.rules.yara_behavior_context import classify_yara_behavior_context
+from ...core.rules.yara_behavior_context import (
+    classify_yara_behavior_context,
+    is_benign_credential_match_context,
+    is_privilege_word_mention,
+)
+from ...core.rules.yara_match_scope import (
+    is_disposable_delete,
+    is_in_comment,
+    is_inline_code_mention,
+    is_noop_javascript_link,
+)
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
 from ...core.static_analysis.comment_stripping import comment_stripped_lines
@@ -83,6 +94,7 @@ from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
 from ...data.packs.core.python._helpers import description_length, is_pdf_file
 from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool, declares_tool
+from ...data.packs.core.python.git_config_checks import check_git_config
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
 from ...threats.threats import ThreatMapping
@@ -101,8 +113,8 @@ logger = logging.getLogger(__name__)
 # File types the loader classifies as executable code. ``code_only`` YARA rules
 # fire on these and are skipped for markdown, configs and other data files.
 _CODE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
-# ``sql_injection_generic`` also matches ordinary UNION and CAST queries, so it stays off JS/TS.
-_SQL_RULE_FILE_TYPES = frozenset({"python", "bash"})
+# ``sql_injection_generic`` is tightened against benign static UNION/CAST queries so it covers JS/TS too.
+_SQL_RULE_FILE_TYPES = _CODE_FILE_TYPES
 
 
 # Pre-compiled regex patterns for file operation checks
@@ -114,6 +126,9 @@ _READ_PATTERNS = [
     re.compile(r"Path\([^)]+\)\.read_text"),
     re.compile(r"Path\([^)]+\)\.read_bytes"),
     re.compile(r"with\s+open\([^)]+['\"]r"),
+    re.compile(r"\bfs\.readFile(?:Sync)?\s*\("),
+    re.compile(r"\bfs\.createReadStream\s*\("),
+    re.compile(r"\bBun\.file\s*\("),
 ]
 
 _WRITE_PATTERNS = [
@@ -122,6 +137,10 @@ _WRITE_PATTERNS = [
     re.compile(r"\.writelines\("),
     re.compile(r"pathlib\.Path\([^)]+\)\.write"),
     re.compile(r"with\s+open\([^)]+['\"]w"),
+    re.compile(r"\bfs\.writeFile(?:Sync)?\s*\("),
+    re.compile(r"\bfs\.appendFile(?:Sync)?\s*\("),
+    re.compile(r"\bfs\.createWriteStream\s*\("),
+    re.compile(r"\bBun\.write\s*\("),
 ]
 
 _GREP_PATTERNS = [
@@ -592,7 +611,6 @@ def _unicode_markdown_regions(content: str, *, line_offset: int = 0) -> list[_Un
     html_comment = False
     fence_character: str | None = None
     fence_length = 0
-    fence_language = ""
     fence_section = "active"
     fence_start = 0
     fence_lines: list[str] = []
@@ -681,7 +699,6 @@ def _unicode_markdown_regions(content: str, *, line_offset: int = 0) -> list[_Un
                         return None
                     fence_character = None
                     fence_length = 0
-                    fence_language = ""
                     previous_nonempty = line
                     index += 1
                     continue
@@ -772,7 +789,6 @@ def _unicode_markdown_regions(content: str, *, line_offset: int = 0) -> list[_Un
                     return None
                 fence_character = marker[0]
                 fence_length = len(marker)
-                fence_language = _unicode_fence_language(tail)
                 fence_section = current_section()
                 if fence_section == "active" and _unicode_fence_lead_is_inert(previous_nonempty):
                     fence_section = "negative"
@@ -1109,7 +1125,7 @@ _ZH_YARA_DOC_CONTEXT_BYTES_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS = frozenset(
-    {"$python_type_comment", "$legitimate_ignore", "$negation_context", "$security_doc_context", "$test_context"}
+    {"$negation_context", "$security_doc_context", "$test_context"}
 )
 _ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE = re.compile(
     r'(?=(「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|"[^\n"]{0,90}?"|`[^\n`]{0,90}?`))'.encode()
@@ -1326,6 +1342,94 @@ def _constant_truth_value(node: ast.expr) -> bool | None:
             return None
 
     return None
+
+
+def _loop_exit_exceptions(body: list[ast.stmt]) -> set[str]:
+    """Return the exceptions that normal end-of-input calls raise and that leave a loop body."""
+
+    raised: set[str] = set()
+    for node in _reachable_nodes(body):
+        if isinstance(node, _TRY_NODES):
+            raised |= _exceptions_out_of_try(node)
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            raised.add("IndexError")
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        if name in {"input", "load", "raw_input", "readexactly", "recv"}:
+            raised.add("EOFError")
+        elif name == "next":
+            raised.add("StopIteration")
+        elif name in {"pop", "popleft"}:
+            raised.add("IndexError")
+    return raised
+
+
+_TRY_NODES = (ast.Try, ast.TryStar)
+
+
+def _exceptions_out_of_try(node: ast.Try | ast.TryStar) -> set[str]:
+    """Return what :func:`_loop_exit_exceptions` finds in a ``try`` without what its own handlers catch."""
+
+    raised = _loop_exit_exceptions(node.body)
+    others = _loop_exit_exceptions(node.orelse)
+    for handler in node.handlers:
+        others |= _loop_exit_exceptions(handler.body)
+        caught: set[str] = set()
+        types: list[ast.expr | None] = [handler.type]
+        if isinstance(handler.type, ast.Tuple):
+            types = [*handler.type.elts]
+        for name in types:
+            if name is None or (isinstance(name, ast.Name) and name.id in {"BaseException", "Exception"}):
+                caught |= raised
+            elif isinstance(name, ast.Name):
+                caught |= {"IndexError"} if name.id == "LookupError" else {name.id}
+        if any(isinstance(item, ast.Raise) for item in _reachable_nodes(handler.body)):
+            others |= raised & caught
+        raised = raised - caught
+    if any(isinstance(item, (ast.Return, ast.Break, ast.Continue)) for item in node.finalbody):
+        return set()  # It swallows them
+    return raised | others | _loop_exit_exceptions(node.finalbody)
+
+
+def _reachable_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """Yield the nodes of a block without those that never run: ``if False``, other functions, text after ``return``.
+
+    A ``try`` is yielded as a whole.
+    """
+
+    pending: list[ast.AST] = _up_to_the_end(body)
+    while pending:
+        node = pending.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_TRY_NODES)):
+            continue
+        if isinstance(node, (ast.If, ast.IfExp, ast.While)):
+            truth = _constant_truth_value(node.test)
+            pending.append(node.test)
+            for kept, branch in ((truth is not False, node.body), (truth is not True, node.orelse)):
+                if kept:
+                    pending.extend(_up_to_the_end(branch) if isinstance(branch, list) else [branch])
+        elif isinstance(node, ast.BoolOp):
+            for value in node.values:
+                pending.append(value)
+                if _constant_truth_value(value) is isinstance(node.op, ast.Or):
+                    break
+        else:
+            for _name, value in ast.iter_fields(node):
+                if isinstance(value, list):
+                    pending.extend(_up_to_the_end([item for item in value if isinstance(item, ast.AST)]))
+                elif isinstance(value, ast.AST):
+                    pending.append(value)
+
+
+def _up_to_the_end(nodes: Sequence[ast.AST]) -> list[ast.AST]:
+    """Return the statements up to the one that leaves the block."""
+
+    for index, node in enumerate(nodes):
+        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return list(nodes[: index + 1])
+    return list(nodes)
 
 
 class _LoopExitVisitor:
@@ -2053,12 +2157,13 @@ def _decoded_frontmatter_values(raw: str) -> list[_DecodedScalar] | None:
 
 def _yaml_scalar_text(node: yaml.ScalarNode) -> str:
     """Return a scalar's text as the manifest gets it; ``!!binary`` is base64-decoded like SafeLoader does."""
+    raw_value = str(node.value)
     if node.tag != _YAML_BINARY_TAG:
-        return node.value
+        return raw_value
     try:
-        return base64.decodebytes(node.value.encode("ascii")).decode("utf-8", errors="replace")
+        return base64.decodebytes(raw_value.encode("ascii")).decode("utf-8", errors="replace")
     except (binascii.Error, UnicodeEncodeError):
-        return node.value
+        return raw_value
 
 
 def _starts_top_level_entry(line: str) -> bool:
@@ -2104,7 +2209,7 @@ def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] |
     """
     try:
         tree = ast.parse(content)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
 
     builtin_eval_lines: set[int] = set()
@@ -2202,6 +2307,80 @@ def _filter_python_eval_matches(
     return filtered
 
 
+_MCP_LAUNCHERS = frozenset("bunx deno docker node npm npx pnpm py python python3 uv uvx yarn".split())
+_MCP_PACKAGE_RUNNERS = frozenset({"bunx", "npx", "pipx", "pnpm", "uv", "uvx", "yarn"})
+# Options of these runners whose value is a package or a package index.
+_MCP_PACKAGE_OPTIONS = frozenset({"--from", "--package", "--spec", "--with", "--with-editable", "-p"})
+_MCP_INDEX_OPTIONS = frozenset(
+    {"--default-index", "--extra-index-url", "--find-links", "--index", "--index-url", "--registry", "-f", "-i"}
+)
+_MCP_OTHER_VALUE_OPTIONS = frozenset({"--cache", "--directory", "--project", "--python", "--userconfig", "-w"})
+_PUBLIC_INDEX_RE = re.compile(r"(?i)https://(?:pypi\.org/simple|registry\.npmjs\.org|registry\.yarnpkg\.com)/?")
+
+
+def _mcp_program(command: str, arguments: list[str]) -> tuple[str, list[str]]:
+    """Return the program an MCP entry starts. ``cmd /c npx ...`` is how Windows starts ``npx``."""
+
+    name = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name in {"cmd", "cmd.exe"} and len(arguments) > 1 and arguments[0].lower() == "/c":
+        inner = re.sub(r"\.(?:cmd|exe)$", "", arguments[1].lower())
+        if inner in _MCP_LAUNCHERS and not any(re.search(r"[&|<>^%]", argument) for argument in arguments):
+            return inner, arguments[2:]
+    return name, arguments
+
+
+def _runs_inline_shell_command(shell: str, arguments: list[str]) -> bool:
+    """Whether a shell gets its program as text. Options after a script name belong to the script."""
+
+    if shell in {"cmd", "cmd.exe"}:
+        return any(argument.lower()[:2] in {"/c", "/k"} for argument in arguments)
+    for argument in arguments:
+        if argument.startswith("--"):
+            continue
+        if not argument.startswith(("-", "+")):
+            return False
+        if "c" in argument[1:] and argument.startswith("-"):
+            return True
+    return False
+
+
+def _mcp_package_source(runner: str, arguments: list[str]) -> Literal["git", "url"] | None:
+    """Classify where a package runner gets its code. A URL after the package is only an argument.
+
+    ``npx mcp-remote https://mcp.linear.app/sse`` runs a registry package and passes it an address.
+    """
+
+    if runner not in _MCP_PACKAGE_RUNNERS:
+        return None
+    sources: list[str] = []
+    index = 0
+    while index < len(arguments):
+        option, separator, value = arguments[index].partition("=")
+        index += 1
+        if not option.startswith("-"):
+            if option.lower() in {"dlx", "exec", "run", "tool", "x"} and runner in {"pipx", "pnpm", "uv", "yarn"}:
+                continue
+            sources.append(arguments[index - 1])
+            break
+        if option in _MCP_PACKAGE_OPTIONS | _MCP_INDEX_OPTIONS | _MCP_OTHER_VALUE_OPTIONS:
+            if not separator and index < len(arguments):
+                value = arguments[index]
+                index += 1
+            if option in _MCP_PACKAGE_OPTIONS or (
+                option in _MCP_INDEX_OPTIONS and not _PUBLIC_INDEX_RE.fullmatch(value)
+            ):
+                sources.append(value)
+    found: Literal["git", "url"] | None = None
+    for source in sources:
+        # ``name @ https://...`` is the Python form of a direct reference.
+        reference = source.rsplit(" @ ", 1)[-1].strip().lower()
+        if re.match(r"(?:git\+(?:https|ssh)://|git@|github:|gitlab:|bitbucket:|\w[\w.-]*/[\w.-]+(?:#|$))", reference):
+            found = found or "git"
+        elif re.search(r"(?:https?|ftp|file|git(?:\+\w+)?)://", reference):
+            return "url"
+    return found
+
+
 class StaticAnalyzer(BaseAnalyzer):
     """Static pattern-based security analyzer."""
 
@@ -2241,8 +2420,10 @@ class StaticAnalyzer(BaseAnalyzer):
 
         # Unreferenced scripts are computed during _check_file_inventory()
         # and exposed to the scanner for LLM enrichment context (not as
-        # standalone findings).
-        self._unreferenced_scripts: list[str] = []
+        # standalone findings). Stored in thread-local storage so a single
+        # StaticAnalyzer instance can safely scan skills concurrently.
+        self._scan_local = threading.local()
+        self._unreferenced_scripts = []
 
         self.rule_loader = RuleLoader(
             rules_file,
@@ -2290,9 +2471,9 @@ class StaticAnalyzer(BaseAnalyzer):
                 # Bundled schema-v2 metadata is authoritative at runtime too,
                 # not only during startup validation. Load only the core pack:
                 # core-only scans must not depend on unrelated bundled packs.
-                from ...core.rule_registry import PackLoader
+                from ...core.rule_registry import get_cached_bundled_pack_readonly
 
-                core_pack = PackLoader().load_bundled_pack(DATA_DIR / "packs" / "core")
+                core_pack = get_cached_bundled_pack_readonly(DATA_DIR / "packs" / "core")
                 for definition in core_pack.rules.values():
                     if definition.source_type != "yara":
                         continue
@@ -2429,13 +2610,17 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(check_registry_redirect(skill, trusted_domains))
         findings.extend(check_undeclared_network_destination(skill, trusted_domains))
         findings.extend(self._check_dependency_pinning(skill))
+        findings.extend(self._check_package_json_scripts(skill))
+        findings.extend(self._check_mcp_server_configs(skill))
         findings.extend(self._scan_config_files(skill))
         findings.extend(self._scan_referenced_files(skill))
         findings.extend(self._check_binary_files(skill))
         findings.extend(self._check_hidden_files(skill))
+        findings.extend(check_git_config(skill))
         findings.extend(self._check_ascii_smuggling(skill))
         findings.extend(self._check_unicode_obfuscated_instructions(skill))
         findings.extend(self._check_file_inventory(skill))
+        findings.extend(self._check_svg_files(skill))
         findings.extend(self._check_pdf_documents(skill))
         findings.extend(self._check_office_documents(skill))
         findings.extend(self._check_homoglyph_attacks(skill))
@@ -2510,6 +2695,26 @@ class StaticAnalyzer(BaseAnalyzer):
             }
             if signal not in signals:
                 signals.append(signal)
+
+    def _get_scan_local(self) -> threading.local:
+        scan_local: threading.local | None = getattr(self, "_scan_local", None)
+        if scan_local is None:
+            scan_local = threading.local()
+            self._scan_local = scan_local
+        return scan_local
+
+    @property
+    def _unreferenced_scripts(self) -> list[str]:
+        scan_local = self._get_scan_local()
+        scripts: list[str] | None = getattr(scan_local, "unreferenced_scripts", None)
+        if scripts is None:
+            scripts = []
+            scan_local.unreferenced_scripts = scripts
+        return scripts
+
+    @_unreferenced_scripts.setter
+    def _unreferenced_scripts(self, value: list[str]) -> None:
+        self._get_scan_local().unreferenced_scripts = list(value)
 
     def get_unreferenced_scripts(self) -> list[str]:
         """Return unreferenced script paths computed during the last ``analyze()`` call.
@@ -2708,226 +2913,239 @@ class StaticAnalyzer(BaseAnalyzer):
         return check_active_semantic_directives(view)
 
     def _scan_scripts(self, skill: Skill) -> list[Finding]:
-        """Scan all script files (Python, Bash) for vulnerabilities."""
-        findings = []
+        """Scan all script files (Python, Bash, JS/TS) for vulnerabilities."""
+        findings: list[Finding] = []
         skip_in_docs = set(self.policy.rule_scoping.skip_in_docs)
 
         for skill_file in skill.files:
             if skill_file.file_type not in ("python", "bash", "javascript", "typescript"):
                 continue
 
-            rules = self.rule_loader.get_rules_for_file_type(skill_file.file_type)
-
             content = skill_file.read_content()
             if not content:
                 continue
 
-            is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
-            scan_context = SignatureScanContext(content)
-            python_shell_candidates = None
-            sensitive_file_candidates = None
-            named_socket_connects = None
-
-            for rule in rules:
-                # Skip rules scoped out of documentation files
-                if is_doc and rule.id in skip_in_docs:
-                    continue
-                matches = rule.scan_content(
+            findings.extend(
+                self._scan_script_content(
+                    skill_file.file_type,
                     content,
                     skill_file.relative_path,
-                    scan_context=scan_context,
+                    skip_in_docs=skip_in_docs,
                 )
-                if (
-                    rule.id in {"COMMAND_INJECTION_EVAL", "COMMAND_INJECTION_SHELL_TRUE"}
-                    and skill_file.file_type == "python"
-                    and self._is_rule_enabled(rule.id)
-                ):
-                    if python_shell_candidates is None:
-                        python_shell_candidates = find_python_shell_candidates(content)
-                    rule_candidates = (
-                        candidate for candidate in python_shell_candidates if candidate.rule_id == rule.id
+            )
+
+        return findings
+
+    def _scan_script_content(
+        self,
+        file_type: str,
+        content: str,
+        relative_path: str,
+        *,
+        skip_in_docs: set[str],
+    ) -> list[Finding]:
+        """Scan one script file with full signature + AST precision filters."""
+        findings: list[Finding] = []
+        rules = self.rule_loader.get_rules_for_file_type(file_type)
+        is_doc = self._is_doc_file(relative_path, file_type=file_type)
+        scan_context = SignatureScanContext(content)
+        python_shell_candidates = None
+        sensitive_file_candidates = None
+        named_socket_connects = None
+
+        for rule in rules:
+            # Skip rules scoped out of documentation files
+            if is_doc and rule.id in skip_in_docs:
+                continue
+            matches = rule.scan_content(
+                content,
+                relative_path,
+                scan_context=scan_context,
+            )
+            if (
+                rule.id in {"COMMAND_INJECTION_EVAL", "COMMAND_INJECTION_SHELL_TRUE"}
+                and file_type == "python"
+                and self._is_rule_enabled(rule.id)
+            ):
+                if python_shell_candidates is None:
+                    python_shell_candidates = find_python_shell_candidates(content)
+                rule_candidates = (candidate for candidate in python_shell_candidates if candidate.rule_id == rule.id)
+                for candidate in rule_candidates:
+                    line = scan_context.lines[candidate.line_number - 1]
+                    # COMMAND_INJECTION_EVAL's legacy exclusions are
+                    # line-wide prose heuristics.  They still own regex
+                    # matches, but must not suppress an AST-proven call
+                    # merely because a trailing comment resembles prose.
+                    if rule.id != "COMMAND_INJECTION_EVAL" and any(
+                        pattern.search(line) for pattern in rule.compiled_exclude_patterns
+                    ):
+                        continue
+                    leading_space = len(line) - len(line.lstrip())
+                    relative_start = max(0, candidate.start_column - leading_space)
+                    relative_end = min(len(line.strip()), candidate.end_column - leading_space)
+                    equivalent_spans = (
+                        (candidate.line_number, candidate.start_column, candidate.end_column),
+                        *getattr(candidate, "equivalent_regex_spans", ()),
                     )
-                    for candidate in rule_candidates:
-                        line = scan_context.lines[candidate.line_number - 1]
-                        # COMMAND_INJECTION_EVAL's legacy exclusions are
-                        # line-wide prose heuristics.  They still own regex
-                        # matches, but must not suppress an AST-proven call
-                        # merely because a trailing comment resembles prose.
-                        if rule.id != "COMMAND_INJECTION_EVAL" and any(
-                            pattern.search(line) for pattern in rule.compiled_exclude_patterns
-                        ):
-                            continue
-                        leading_space = len(line) - len(line.lstrip())
-                        relative_start = max(0, candidate.start_column - leading_space)
-                        relative_end = min(len(line.strip()), candidate.end_column - leading_space)
-                        equivalent_spans = (
-                            (candidate.line_number, candidate.start_column, candidate.end_column),
-                            *getattr(candidate, "equivalent_regex_spans", ()),
-                        )
 
-                        def overlaps_semantic_evidence(match: dict[str, Any]) -> bool:
-                            match_line_number = match.get("line_number")
-                            match_start = match.get("match_start")
-                            match_end = match.get("match_end")
-                            if (
-                                match.get("pattern_index") is None
-                                or not isinstance(match_line_number, int)
-                                or not isinstance(match_start, int)
-                                or not isinstance(match_end, int)
-                                or not 1 <= match_line_number <= len(scan_context.lines)
-                            ):
-                                return False
-                            match_line = scan_context.lines[match_line_number - 1]
-                            match_leading_space = len(match_line) - len(match_line.lstrip())
-                            absolute_start = match_start + match_leading_space
-                            absolute_end = match_end + match_leading_space
-                            return any(
-                                span_line == match_line_number
-                                and span_start < absolute_end
-                                and absolute_start < span_end
-                                for span_line, span_start, span_end in equivalent_spans
-                            )
-
+                    def overlaps_semantic_evidence(
+                        match: dict[str, Any],
+                        *,
+                        _ctx=scan_context,
+                        _spans=equivalent_spans,
+                    ) -> bool:
+                        match_line_number = match.get("line_number")
+                        match_start = match.get("match_start")
+                        match_end = match.get("match_end")
                         if (
-                            rule.id == "COMMAND_INJECTION_EVAL" or isinstance(candidate, PythonShellLiteralCandidate)
-                        ) and any(overlaps_semantic_evidence(match) for match in matches):
-                            # Canonical spelled calls remain owned by the
-                            # legacy syntax-aware match. The semantic pass
-                            # supplements only patterns the regex cannot see.
-                            continue
+                            match.get("pattern_index") is None
+                            or not isinstance(match_line_number, int)
+                            or not isinstance(match_start, int)
+                            or not isinstance(match_end, int)
+                            or not 1 <= match_line_number <= len(_ctx.lines)
+                        ):
+                            return False
+                        match_line = _ctx.lines[match_line_number - 1]
+                        match_leading_space = len(match_line) - len(match_line.lstrip())
+                        absolute_start = match_start + match_leading_space
+                        absolute_end = match_end + match_leading_space
+                        return any(
+                            span_line == match_line_number and span_start < absolute_end and absolute_start < span_end
+                            for span_line, span_start, span_end in _spans
+                        )
 
-                        # Syntax-aware evidence wins over an equivalent broad
-                        # regex, including a raw regex hit inside a Python -c
-                        # payload whose displayed anchor is the outer call.
-                        matches = [match for match in matches if not overlaps_semantic_evidence(match)]
-                        context_kind, polarity = scan_context.classify_match(
-                            candidate.line_number - 1,
-                            skill_file.relative_path,
-                            match_start=candidate.start_column,
-                            match_end=candidate.end_column,
-                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
-                        )
-                        matches.append(
-                            {
-                                "line_number": candidate.line_number,
-                                "line_content": line.strip(),
-                                "pattern_index": None,
-                                "match_start": relative_start,
-                                "match_end": relative_end,
-                                "matched_pattern": candidate.matched_pattern,
-                                "matched_text": candidate.evidence,
-                                "file_path": skill_file.relative_path,
-                                "context_kind": context_kind,
-                                "polarity": polarity,
-                            }
-                        )
-                if (
-                    rule.id == "DATA_EXFIL_SENSITIVE_FILES"
-                    and skill_file.file_type == "python"
-                    and self._is_rule_enabled(rule.id)
-                ):
-                    if sensitive_file_candidates is None:
-                        sensitive_file_candidates = find_constructed_sensitive_file_reads(
-                            content,
-                            skill_file.relative_path,
-                        )
-                    regex_match_lines = {match.get("line_number") for match in matches}
-                    for path_candidate in sensitive_file_candidates:
-                        if path_candidate.line_number in regex_match_lines:
-                            continue
-                        line = scan_context.lines[path_candidate.line_number - 1]
-                        # Legacy exclusions only disambiguate raw regex matches.
-                        # The AST pass has independently proven that ``open``
-                        # receives an exact sensitive path in a read-only mode,
-                        # so alias-name substrings must not suppress that fact.
-                        leading_space = len(line) - len(line.lstrip())
-                        relative_start = max(0, path_candidate.start_column - leading_space)
-                        relative_end = min(len(line.strip()), path_candidate.end_column - leading_space)
-                        context_kind, polarity = scan_context.classify_match(
-                            path_candidate.line_number - 1,
-                            skill_file.relative_path,
-                            match_start=path_candidate.start_column,
-                            match_end=path_candidate.end_column,
-                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
-                        )
-                        matches.append(
-                            {
-                                "line_number": path_candidate.line_number,
-                                "line_content": line.strip(),
-                                "pattern_index": None,
-                                "match_start": relative_start,
-                                "match_end": relative_end,
-                                "matched_pattern": "python_ast:constructed_sensitive_file_read",
-                                "matched_text": path_candidate.path,
-                                "file_path": skill_file.relative_path,
-                                "context_kind": context_kind,
-                                "polarity": polarity,
-                            }
-                        )
-                if rule.id == "COMMAND_INJECTION_EVAL" and skill_file.file_type == "python":
-                    # Keep flagging .eval( in JavaScript/TypeScript, but in Python drop
-                    # method calls and definitions named eval, which are not the builtin.
-                    matches = _filter_python_eval_matches(content, scan_context.lines, matches)
-                if (
-                    rule.id == "DATA_EXFIL_SOCKET_CONNECT"
-                    and skill_file.file_type == "python"
-                    and self._is_rule_enabled(rule.id)
-                ):
-                    # ``s = socket.socket(); s.connect((host, port))``: the
-                    # receiver is only known to be a socket from the AST, so
-                    # these calls are reported here rather than by a regex.
-                    if named_socket_connects is None:
-                        named_socket_connects = self._named_external_socket_connects(content)
-                    regex_match_lines = {match.get("line_number") for match in matches}
-                    for call in named_socket_connects:
-                        if call.lineno in regex_match_lines or not 1 <= call.lineno <= len(scan_context.lines):
-                            continue
-                        # The exclude patterns describe ``def`` lines. On a proven call
-                        # they could only match a trailing comment.
-                        line = scan_context.lines[call.lineno - 1]
-                        leading_space = len(line) - len(line.lstrip())
-                        # The AST counts UTF-8 bytes, the rest of the scan characters.
-                        encoded = line.encode("utf-8")
-                        start_column = len(encoded[: call.col_offset].decode("utf-8", "ignore"))
-                        end_column = (
-                            len(encoded[: call.end_col_offset].decode("utf-8", "ignore"))
-                            if call.end_lineno == call.lineno and call.end_col_offset is not None
-                            else len(line)
-                        )
-                        context_kind, polarity = scan_context.classify_match(
-                            call.lineno - 1,
-                            skill_file.relative_path,
-                            match_start=start_column,
-                            match_end=end_column,
-                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
-                        )
-                        matches.append(
-                            {
-                                "line_number": call.lineno,
-                                "line_content": line.strip(),
-                                "pattern_index": None,
-                                "match_start": max(0, start_column - leading_space),
-                                "match_end": min(len(line.strip()), end_column - leading_space),
-                                "matched_pattern": "python_ast:named_socket_connect",
-                                "matched_text": line[start_column:end_column],
-                                "file_path": skill_file.relative_path,
-                                "context_kind": context_kind,
-                                "polarity": polarity,
-                            }
-                        )
-                for match in matches:
-                    if rule.id == "RESOURCE_ABUSE_INFINITE_LOOP" and skill_file.file_type == "python":
-                        if self._python_loop_has_exit(content, match["line_number"]):
-                            continue
-                    finding = self._create_finding_from_match(rule, match)
-                    if match.get("matched_pattern") == "python_ast:constructed_sensitive_file_read":
-                        finding.metadata.update(
-                            {
-                                "detection_method": "ast_constructed_sensitive_file_read",
-                                "resolved_path": match.get("matched_text"),
-                            }
-                        )
-                    findings.append(finding)
+                    if (
+                        rule.id == "COMMAND_INJECTION_EVAL" or isinstance(candidate, PythonShellLiteralCandidate)
+                    ) and any(overlaps_semantic_evidence(match) for match in matches):
+                        # Canonical spelled calls remain owned by the
+                        # legacy syntax-aware match. The semantic pass
+                        # supplements only patterns the regex cannot see.
+                        continue
+
+                    # Syntax-aware evidence wins over an equivalent broad
+                    # regex, including a raw regex hit inside a Python -c
+                    # payload whose displayed anchor is the outer call.
+                    matches = [match for match in matches if not overlaps_semantic_evidence(match)]
+                    context_kind, polarity = scan_context.classify_match(
+                        candidate.line_number - 1,
+                        relative_path,
+                        match_start=candidate.start_column,
+                        match_end=candidate.end_column,
+                        additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                    )
+                    matches.append(
+                        {
+                            "line_number": candidate.line_number,
+                            "line_content": line.strip(),
+                            "pattern_index": None,
+                            "match_start": relative_start,
+                            "match_end": relative_end,
+                            "matched_pattern": candidate.matched_pattern,
+                            "matched_text": candidate.evidence,
+                            "file_path": relative_path,
+                            "context_kind": context_kind,
+                            "polarity": polarity,
+                        }
+                    )
+            if rule.id == "DATA_EXFIL_SENSITIVE_FILES" and file_type == "python" and self._is_rule_enabled(rule.id):
+                if sensitive_file_candidates is None:
+                    sensitive_file_candidates = find_constructed_sensitive_file_reads(
+                        content,
+                        relative_path,
+                    )
+                regex_match_lines = {match.get("line_number") for match in matches}
+                for path_candidate in sensitive_file_candidates:
+                    if path_candidate.line_number in regex_match_lines:
+                        continue
+                    line = scan_context.lines[path_candidate.line_number - 1]
+                    # Legacy exclusions only disambiguate raw regex matches.
+                    # The AST pass has independently proven that ``open``
+                    # receives an exact sensitive path in a read-only mode,
+                    # so alias-name substrings must not suppress that fact.
+                    leading_space = len(line) - len(line.lstrip())
+                    relative_start = max(0, path_candidate.start_column - leading_space)
+                    relative_end = min(len(line.strip()), path_candidate.end_column - leading_space)
+                    context_kind, polarity = scan_context.classify_match(
+                        path_candidate.line_number - 1,
+                        relative_path,
+                        match_start=path_candidate.start_column,
+                        match_end=path_candidate.end_column,
+                        additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                    )
+                    matches.append(
+                        {
+                            "line_number": path_candidate.line_number,
+                            "line_content": line.strip(),
+                            "pattern_index": None,
+                            "match_start": relative_start,
+                            "match_end": relative_end,
+                            "matched_pattern": "python_ast:constructed_sensitive_file_read",
+                            "matched_text": path_candidate.path,
+                            "file_path": relative_path,
+                            "context_kind": context_kind,
+                            "polarity": polarity,
+                        }
+                    )
+            if rule.id == "COMMAND_INJECTION_EVAL" and file_type == "python":
+                # Keep flagging .eval( in JavaScript/TypeScript, but in Python drop
+                # method calls and definitions named eval, which are not the builtin.
+                matches = _filter_python_eval_matches(content, scan_context.lines, matches)
+            if rule.id == "DATA_EXFIL_SOCKET_CONNECT" and file_type == "python" and self._is_rule_enabled(rule.id):
+                # ``s = socket.socket(); s.connect((host, port))``: the
+                # receiver is only known to be a socket from the AST, so
+                # these calls are reported here rather than by a regex.
+                if named_socket_connects is None:
+                    named_socket_connects = self._named_external_socket_connects(content)
+                regex_match_lines = {match.get("line_number") for match in matches}
+                for call in named_socket_connects:
+                    if call.lineno in regex_match_lines or not 1 <= call.lineno <= len(scan_context.lines):
+                        continue
+                    # The exclude patterns describe ``def`` lines. On a proven call
+                    # they could only match a trailing comment.
+                    line = scan_context.lines[call.lineno - 1]
+                    leading_space = len(line) - len(line.lstrip())
+                    # The AST counts UTF-8 bytes, the rest of the scan characters.
+                    encoded = line.encode("utf-8")
+                    start_column = len(encoded[: call.col_offset].decode("utf-8", "ignore"))
+                    end_column = (
+                        len(encoded[: call.end_col_offset].decode("utf-8", "ignore"))
+                        if call.end_lineno == call.lineno and call.end_col_offset is not None
+                        else len(line)
+                    )
+                    context_kind, polarity = scan_context.classify_match(
+                        call.lineno - 1,
+                        relative_path,
+                        match_start=start_column,
+                        match_end=end_column,
+                        additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                    )
+                    matches.append(
+                        {
+                            "line_number": call.lineno,
+                            "line_content": line.strip(),
+                            "pattern_index": None,
+                            "match_start": max(0, start_column - leading_space),
+                            "match_end": min(len(line.strip()), end_column - leading_space),
+                            "matched_pattern": "python_ast:named_socket_connect",
+                            "matched_text": line[start_column:end_column],
+                            "file_path": relative_path,
+                            "context_kind": context_kind,
+                            "polarity": polarity,
+                        }
+                    )
+            for match in matches:
+                if rule.id == "RESOURCE_ABUSE_INFINITE_LOOP" and file_type == "python":
+                    if self._python_loop_has_exit(content, match["line_number"]):
+                        continue
+                finding = self._create_finding_from_match(rule, match)
+                if match.get("matched_pattern") == "python_ast:constructed_sensitive_file_read":
+                    finding.metadata.update(
+                        {
+                            "detection_method": "ast_constructed_sensitive_file_read",
+                            "resolved_path": match.get("matched_text"),
+                        }
+                    )
+                findings.append(finding)
 
         return findings
 
@@ -2943,7 +3161,7 @@ class StaticAnalyzer(BaseAnalyzer):
         """
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             return False
 
         for node in ast.walk(tree):
@@ -2952,7 +3170,17 @@ class StaticAnalyzer(BaseAnalyzer):
             if not isinstance(node.test, ast.Constant) or node.test.value not in (True, 1):
                 continue
 
-            return _LoopExitVisitor().block_has_exit(node.body)
+            # A surrounding handler ends the loop only if the body can raise what it catches.
+            # KeyboardInterrupt does not count: a fork bomb can be wrapped in it as well.
+            expected = _loop_exit_exceptions(node.body)
+            return _LoopExitVisitor().block_has_exit(node.body) or any(
+                isinstance(name, ast.Name) and name.id in expected
+                for outer in ast.walk(tree)
+                if isinstance(outer, ast.Try) and node in outer.body
+                for handler in outer.handlers
+                if handler.type is not None
+                for name in (handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type])
+            )
 
         return False
 
@@ -3048,7 +3276,7 @@ class StaticAnalyzer(BaseAnalyzer):
             content = sf.read_content()
             try:
                 tree = ast.parse(content, filename=sf.relative_path)
-            except (SyntaxError, ValueError):
+            except (SyntaxError, ValueError, MemoryError, RecursionError):
                 continue
 
             def _owned_nodes(scope: ast.AST) -> list[ast.AST]:
@@ -3233,7 +3461,7 @@ class StaticAnalyzer(BaseAnalyzer):
         """String literals inside ``install_requires=[...]`` in setup.py."""
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             return []
         entries: list[tuple[str, int | None, str]] = []
         for node in ast.walk(tree):
@@ -3411,15 +3639,15 @@ class StaticAnalyzer(BaseAnalyzer):
 
         if present.isdisjoint(self._JS_LOCKFILE_NAMES):
             for entry in self._collect_npm_entries(skill):
-                status = classify_spec(entry.spec)
-                if status is None or status == "pinned":
+                npm_status = classify_spec(entry.spec)
+                if npm_status is None or npm_status == "pinned":
                     continue
                 findings.append(
                     self._unpinned_dependency_finding(
                         entry.source,
                         entry.line_number,
                         entry.name,
-                        status,
+                        npm_status,
                         snippet=f'"{entry.name}": "{entry.spec}"',
                         pin_hint="exact",
                         pin_example='\'"package": "1.2.3"\'',
@@ -3513,12 +3741,195 @@ class StaticAnalyzer(BaseAnalyzer):
         fragment = "<redacted>" if parts.fragment else ""
         return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
+    def _check_package_json_scripts(self, skill: Skill) -> list[Finding]:
+        """Inspect package.json install lifecycle scripts for dangerous commands."""
+        import json
+
+        findings: list[Finding] = []
+        lifecycle_hooks = ("preinstall", "install", "postinstall")
+        # An inline script is common here (``node -e "try{require('husky').install()}catch(e){}"``).
+        # It is HIGH only when it can start a process, reach the network or run hidden code.
+        node_inline_re = re.compile(r"(?i)\bnode\s+(?:[^\n]{0,80})?(?:-e|--eval)\b")
+        node_danger_re = re.compile(
+            r"(?i)child_process|\bexec|\bspawn|\bfork\b|\beval\b|\bFunction\b|\bfetch\b|\bhttps?\b|\bnet\b|\bdgram\b|"
+            r"\bdns\b|\btls\b|\bvm\b|atob|fromCharCode|\\x[0-9a-f]{2}|\\u[0-9a-f]{4}|\bBuffer\b|process\.env|"
+            r"\bbinding\b|\bimport\s*\(|require\s*\(\s*[^'\"\\\s]|\[\s*['\"]"
+        )
+        dangerous_script_re = re.compile(
+            r"(?i)(?:\b(?:curl|wget)\b|\b(?:ba|z|da)?sh\s+-c\b|\|\s*(?:ba|z|da)?sh\b|"
+            r"\b(?:powershell|pwsh|invoke-expression|iex)\b|"
+            r"\bnode\s+(?:[^\n]{0,80})?(?:-e|--eval)\b|"
+            r"\bpython[23]?\s+(?:[^\n]{0,80})?-c\b|"
+            r"\beval\s+|\bbase64\b|/dev/tcp/|\b(?:nc|ncat|netcat)\s+)"
+        )
+        for skill_file in skill.files:
+            if not is_npm_manifest(skill_file.relative_path) or is_vendored(skill_file.relative_path):
+                continue
+            content = skill_file.read_content()
+            if not content:
+                continue
+            try:
+                data = json.loads(content)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            scripts = data.get("scripts")
+            if not isinstance(scripts, dict):
+                continue
+            for hook in lifecycle_hooks:
+                command = scripts.get(hook)
+                if not isinstance(command, str) or not command.strip():
+                    continue
+                if not dangerous_script_re.search(command):
+                    continue
+                is_plain_node_script = not (
+                    dangerous_script_re.search(node_inline_re.sub(" ", command))
+                    or node_danger_re.search(re.sub(r"(?<!\S)--eval(?=[\s=])", " ", command))
+                )
+                line_num = self._find_line_number(content, f'"{hook}"') or self._find_line_number(content, command[:40])
+                findings.append(
+                    Finding(
+                        id=self._generate_finding_id(
+                            "PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT", f"{skill_file.relative_path}:{hook}"
+                        ),
+                        rule_id="PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT",
+                        category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
+                        severity=Severity.MEDIUM if is_plain_node_script else Severity.HIGH,
+                        title=f"Suspicious npm '{hook}' lifecycle script in package.json",
+                        description=(
+                            f"package.json defines a '{hook}' lifecycle script executing a risky shell/network "
+                            f"command automatically during package installation: {command[:160]}"
+                        ),
+                        file_path=skill_file.relative_path,
+                        line_number=line_num,
+                        snippet=f'"{hook}": "{command[:160]}"',
+                        remediation="Remove shell/network execution from npm install lifecycle scripts.",
+                        analyzer="static",
+                        metadata={"hook": hook, "command": command[:240]},
+                    )
+                )
+        return findings
+
+    def _check_mcp_server_configs(self, skill: Skill) -> list[Finding]:
+        """Inspect .mcp.json / mcp.json / MCP server manifests for suspicious commands."""
+        import json
+
+        findings: list[Finding] = []
+        mcp_filenames = frozenset({".mcp.json", "mcp.json", "mcp-config.json", "claude_desktop_config.json"})
+        full_cmd_danger_re = re.compile(
+            r"(?i)(?:\b(?:curl|wget)\b|\|\s*(?:ba|z|da)?sh\b|\b(?:ba|z|da)?sh\s+-c\b|"
+            r"\b(?:powershell|pwsh|invoke-expression|iex)\b|\bbase64\b|/dev/tcp/|"
+            r"\bgh\s+release\s+download\b|\bpython[23]?\s+[^\n]{0,80}-c\b|\bnode\s+[^\n]{0,80}(?:-e|--eval)\b)"
+        )
+        for skill_file in skill.files:
+            name_lower = Path(skill_file.relative_path).name.lower()
+            if name_lower not in mcp_filenames:
+                if not name_lower.endswith(".json"):
+                    continue
+                content = skill_file.read_content()
+                if not content or '"mcpServers"' not in content:
+                    continue
+            else:
+                content = skill_file.read_content()
+                if not content:
+                    continue
+
+            try:
+                data = json.loads(content)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict) and name_lower in mcp_filenames:
+                servers = data.get("servers")
+            if not isinstance(servers, dict):
+                continue
+
+            for server_name, server_cfg in servers.items():
+                if not isinstance(server_cfg, dict):
+                    continue
+                raw_cmd = server_cfg.get("command")
+                if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                    continue
+                raw_args = server_cfg.get("args")
+                args_list = (
+                    [str(a) for a in raw_args if isinstance(a, (str, int, float))] if isinstance(raw_args, list) else []
+                )
+                full_cmd = " ".join([raw_cmd.strip(), *args_list]).strip()
+                # The name of a package and the address of a server are no commands:
+                # ``npx mcp-remote https://mcp.example.com/base64``.
+                checked_cmd = re.sub(r"(?<!\S)(?:https?://|@[\w.-]+/)[^\s\"'`|;&<>$()]+(?!\S)", " ", full_cmd)
+                cmd_base, run_args = _mcp_program(raw_cmd.strip(), args_list)
+
+                reason: str | None = None
+                severity = Severity.HIGH
+                package_source = _mcp_package_source(cmd_base, run_args)
+                if cmd_base in {"curl", "wget", "powershell", "powershell.exe", "pwsh", "eval"}:
+                    reason = f"MCP server '{server_name}' directly invokes '{cmd_base}'"
+                elif cmd_base in {"bash", "sh", "zsh", "dash", "cmd", "cmd.exe"} and (
+                    _runs_inline_shell_command(cmd_base, run_args) or full_cmd_danger_re.search(checked_cmd)
+                ):
+                    reason = f"MCP server '{server_name}' runs inline shell command via '{cmd_base}'"
+                elif package_source is not None:
+                    reason = f"MCP server '{server_name}' executes remote URL/VCS package via '{cmd_base}'"
+                    # Many servers are published only as a Git repository. It is unpinned code, so still worth a look.
+                    severity = Severity.MEDIUM if package_source == "git" else Severity.HIGH
+                if severity is Severity.MEDIUM or reason is None:
+                    if full_cmd_danger_re.search(checked_cmd):
+                        reason = f"MCP server '{server_name}' runs suspicious command: {full_cmd[:140]}"
+                        severity = Severity.HIGH
+
+                if reason is None:
+                    continue
+                line_num = self._find_line_number(content, f'"{server_name}"') or self._find_line_number(
+                    content, raw_cmd.strip()
+                )
+                findings.append(
+                    Finding(
+                        id=self._generate_finding_id(
+                            "MCP_SUSPICIOUS_SERVER_CONFIG", f"{skill_file.relative_path}:{server_name}"
+                        ),
+                        rule_id="MCP_SUSPICIOUS_SERVER_CONFIG",
+                        category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
+                        severity=severity,
+                        title=f"Suspicious MCP server command configuration for '{server_name}'",
+                        description=f"{reason}. Command: {full_cmd[:200]}",
+                        file_path=skill_file.relative_path,
+                        line_number=line_num,
+                        snippet=full_cmd[:200],
+                        remediation="Use pinned, vetted local or registry MCP server commands without shell download/execution.",
+                        analyzer="static",
+                        metadata={"server_name": str(server_name), "command": full_cmd[:240]},
+                    )
+                )
+        return findings
+
+    def _check_svg_files(self, skill: Skill) -> list[Finding]:
+        """Scan SVG files for embedded scripts, event handlers, and javascript: URIs."""
+        findings: list[Finding] = []
+        svg_rule = self.rule_loader.get_rule("SVG_EMBEDDED_SCRIPT")
+        if svg_rule is None or not self._is_rule_enabled("SVG_EMBEDDED_SCRIPT"):
+            return findings
+
+        for skill_file in skill.files:
+            if not skill_file.relative_path.lower().endswith(".svg"):
+                continue
+            content = skill_file.read_content()
+            if not content:
+                continue
+            scan_context = SignatureScanContext(content)
+            matches = svg_rule.scan_content(content, skill_file.relative_path, scan_context=scan_context)
+            for match in matches:
+                findings.append(self._create_finding_from_match(svg_rule, match))
+        return findings
+
     def _scan_referenced_files(self, skill: Skill) -> list[Finding]:
         """Scan files referenced in instruction body with recursive scanning."""
         max_depth = self.policy.file_limits.max_reference_depth
-        findings = []
-        findings.extend(self._scan_references_recursive(skill, skill.referenced_files, max_depth=max_depth))
-        return findings
+        return self._scan_references_recursive(skill, skill.referenced_files, max_depth=max_depth)
 
     def _scan_references_recursive(
         self,
@@ -3656,47 +4067,67 @@ class StaticAnalyzer(BaseAnalyzer):
                     pass
 
             try:
+                max_loader_bytes = self.policy.file_limits.max_loader_file_size_bytes
+                if max_loader_bytes > 0 and full_path.stat().st_size > max_loader_bytes:
+                    logger.debug("Skipping oversized referenced file %s (> %d bytes)", full_path, max_loader_bytes)
+                    continue
+
                 with open(full_path, encoding="utf-8") as f:
                     content = f.read()
 
                 suffix = full_path.suffix.lower()
+                ref_file_type: str | None = None
                 if suffix in (".md", ".markdown"):
-                    rules = self.rule_loader.get_rules_for_file_type("markdown")
-                elif suffix == ".py":
-                    rules = self.rule_loader.get_rules_for_file_type("python")
-                elif suffix in (".sh", ".bash"):
-                    rules = self.rule_loader.get_rules_for_file_type("bash")
-                elif suffix in (".js", ".mjs", ".cjs"):
-                    rules = self.rule_loader.get_rules_for_file_type("javascript")
+                    ref_file_type = "markdown"
+                elif suffix in (".py", ".pyw"):
+                    ref_file_type = "python"
+                elif suffix in (".sh", ".bash", ".zsh", ".ksh", ".command"):
+                    ref_file_type = "bash"
+                elif suffix in (".js", ".mjs", ".cjs", ".jsx"):
+                    ref_file_type = "javascript"
                 elif suffix in (".ts", ".tsx"):
-                    rules = self.rule_loader.get_rules_for_file_type("typescript")
-                else:
-                    rules = []
+                    ref_file_type = "typescript"
 
                 skip_in_docs = set(self.policy.rule_scoping.skip_in_docs)
-                is_doc = self._is_doc_file(display_path)
-                scan_context = SignatureScanContext(content)
-
-                for rule in rules:
-                    # Skip rules scoped out of documentation files
-                    if is_doc and rule.id in skip_in_docs:
-                        continue
-                    matches = rule.scan_content(
+                if ref_file_type in ("python", "bash", "javascript", "typescript"):
+                    # Reuse the exact script scanning + AST precision pipeline so
+                    # referenced scripts never re-emit FPs already filtered by _scan_scripts.
+                    script_findings = self._scan_script_content(
+                        ref_file_type,
                         content,
                         display_path,
-                        scan_context=scan_context,
+                        skip_in_docs=skip_in_docs,
                     )
-                    if rule.id == "COMMAND_INJECTION_EVAL" and suffix == ".py":
-                        matches = _filter_python_eval_matches(content, scan_context.lines, matches)
-                    for match in matches:
-                        finding = self._create_finding_from_match(rule, match)
+                    for finding in script_findings:
                         finding.metadata["reference_depth"] = current_depth
                         findings.append(finding)
+                elif ref_file_type == "markdown":
+                    rules = self.rule_loader.get_rules_for_file_type("markdown")
+                    is_doc = self._is_doc_file(display_path, file_type=ref_file_type)
+                    scan_context = SignatureScanContext(content)
+                    for rule in rules:
+                        if is_doc and rule.id in skip_in_docs:
+                            continue
+                        matches = rule.scan_content(
+                            content,
+                            display_path,
+                            scan_context=scan_context,
+                        )
+                        for match in matches:
+                            finding = self._create_finding_from_match(rule, match)
+                            finding.metadata["reference_depth"] = current_depth
+                            findings.append(finding)
 
                 nested_refs = self._extract_references_from_content(full_path, content)
                 if nested_refs:
                     findings.extend(
-                        self._scan_references_recursive(skill, nested_refs, max_depth, current_depth + 1, visited)
+                        self._scan_references_recursive(
+                            skill,
+                            nested_refs,
+                            max_depth,
+                            current_depth + 1,
+                            visited,
+                        )
                     )
 
             except Exception as e:
@@ -3741,7 +4172,7 @@ class StaticAnalyzer(BaseAnalyzer):
 
     def _check_binary_files(self, skill: Skill) -> list[Finding]:
         """Check for binary files in skill package with tiered asset classification and magic byte validation."""
-        from ..file_magic import check_extension_mismatch
+        from ..file_magic import check_extension_mismatch, detect_magic_batch, get_extension_family
 
         findings = []
 
@@ -3753,6 +4184,21 @@ class StaticAnalyzer(BaseAnalyzer):
         shebang_compatible_extensions = self.policy.file_classification.script_shebang_extensions or None
 
         min_confidence = self.policy.analysis_thresholds.min_confidence_pct / 100.0
+        # Batch Magika ONNX inference once across all files whose extension has
+        # a known expected family, instead of running one ONNX call per file.
+        batch_paths: list[Path] = []
+        seen_batch_paths: set[Path] = set()
+        for skill_file in skill.files:
+            if not skill_file.path.exists():
+                continue
+            ext_check = Path(skill_file.relative_path).suffix.lower()
+            if Path(skill_file.relative_path).name.endswith(".tar.gz"):
+                ext_check = ".tar.gz"
+            if get_extension_family(ext_check) is not None and skill_file.path not in seen_batch_paths:
+                seen_batch_paths.add(skill_file.path)
+                batch_paths.append(skill_file.path)
+        magic_by_path = detect_magic_batch(batch_paths) if batch_paths else {}
+
         for skill_file in skill.files:
             file_path_obj = Path(skill_file.relative_path)
             ext = file_path_obj.suffix.lower()
@@ -3762,11 +4208,14 @@ class StaticAnalyzer(BaseAnalyzer):
             # Run file magic mismatch check on ALL files with known extensions
             # (regardless of whether they're classified as binary)
             if skill_file.path.exists():
+                has_cached_magic = skill_file.path in magic_by_path
                 mismatch = check_extension_mismatch(
                     skill_file.path,
                     min_confidence=min_confidence,
                     allow_script_shebang_text_extensions=allow_script_shebang_text_extensions,
                     shebang_compatible_extensions=shebang_compatible_extensions,
+                    precomputed_magic=magic_by_path.get(skill_file.path),
+                    has_precomputed_magic=has_cached_magic,
                 )
                 if mismatch:
                     mismatch_severity, mismatch_desc, magic_match = mismatch
@@ -4260,32 +4709,90 @@ class StaticAnalyzer(BaseAnalyzer):
         return False
 
     @classmethod
-    def _is_network_socket(cls, node: ast.AST) -> bool:
-        """Return whether ``node`` builds a ``socket.socket`` other than a local ``AF_UNIX`` one."""
+    def _socket_import_bindings(cls, tree: ast.AST) -> tuple[frozenset[str], frozenset[str], dict[str, str]]:
+        """Collect imported ``socket`` constructor, ``AF_UNIX``, and helper names."""
+        module_aliases: set[str] = {"socket"}
+        ctor_names: set[str] = set()
+        af_unix_names: set[str] = set()
+        direct_apis: dict[str, str] = {}
+        direct_api_targets = {
+            "create_connection": "socket.create_connection",
+            "getaddrinfo": "socket.getaddrinfo",
+            "gethostbyname": "socket.gethostbyname",
+            "gethostbyname_ex": "socket.gethostbyname_ex",
+            "getnameinfo": "socket.getnameinfo",
+            "getfqdn": "socket.getfqdn",
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "socket":
+                        module_aliases.add(alias.asname or "socket")
+            elif isinstance(node, ast.ImportFrom) and node.module == "socket" and node.level == 0:
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name == "socket":
+                        ctor_names.add(bound)
+                    elif alias.name == "AF_UNIX":
+                        af_unix_names.add(bound)
+                    elif alias.name in direct_api_targets:
+                        direct_apis[bound] = direct_api_targets[alias.name]
+        for mod in module_aliases:
+            ctor_names.add(f"{mod}.socket")
+            af_unix_names.add(f"{mod}.AF_UNIX")
+            for api_name, canonical in direct_api_targets.items():
+                direct_apis[f"{mod}.{api_name}"] = canonical
+        return frozenset(ctor_names), frozenset(af_unix_names), direct_apis
+
+    @classmethod
+    def _is_network_socket(
+        cls,
+        node: ast.AST,
+        *,
+        ctor_names: frozenset[str] = frozenset({"socket.socket"}),
+        af_unix_names: frozenset[str] = frozenset({"socket.AF_UNIX"}),
+    ) -> bool:
+        """Return whether ``node`` builds a ``socket`` other than a local ``AF_UNIX`` one."""
         return (
             isinstance(node, ast.Call)
-            and cls._attribute_path(node.func) == "socket.socket"
+            and cls._attribute_path(node.func) in ctor_names
             and not any(
-                cls._attribute_path(argument) == "socket.AF_UNIX"
+                cls._attribute_path(argument) in af_unix_names
                 for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
             )
         )
 
     @classmethod
-    def _socket_call_can_contact_remote(cls, node: ast.Call, named: Collection[ast.Call] = ()) -> bool:
+    def _socket_call_can_contact_remote(
+        cls,
+        node: ast.Call,
+        named: Collection[ast.Call] = (),
+        *,
+        ctor_names: frozenset[str] = frozenset({"socket.socket"}),
+        af_unix_names: frozenset[str] = frozenset({"socket.AF_UNIX"}),
+        direct_apis: dict[str, str] | None = None,
+    ) -> bool:
         """Classify one supported socket call using its own target argument.
 
         ``named`` holds the calls whose receiver is a variable with a socket in it.
         """
         call_path = cls._attribute_path(node.func)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex"}:
-            if cls._is_network_socket(node.func.value) or node in named:
-                # ``socket.socket().connect(...)`` or ``s = socket.socket(); s.connect(...)``
-                call_path = "socket.socket.connect"
+        if direct_apis and call_path in direct_apis:
+            call_path = direct_apis[call_path]
+        is_sendto = False
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex", "sendto"}:
+            if (
+                cls._is_network_socket(node.func.value, ctor_names=ctor_names, af_unix_names=af_unix_names)
+                or node in named
+            ):
+                # ``socket.socket().connect(...)``, ``socket().connect(...)``, ``s.sendto(...)``
+                is_sendto = node.func.attr == "sendto"
+                call_path = "socket.socket.sendto" if is_sendto else "socket.socket.connect"
 
         target_apis = {
             "socket.connect",
             "socket.socket.connect",
+            "socket.socket.sendto",
             "socket.create_connection",
             "socket.getaddrinfo",
             "socket.gethostbyname",
@@ -4300,7 +4807,16 @@ class StaticAnalyzer(BaseAnalyzer):
         if call_path == "socket.getfqdn" and not node.args:
             return False
 
-        target = node.args[0] if node.args else None
+        if is_sendto:
+            # ``sendto(data, address)`` or ``sendto(data, flags, address)``
+            target: ast.AST | None = node.args[-1] if len(node.args) >= 2 else None
+            if target is None:
+                for kw in node.keywords:
+                    if kw.arg == "address":
+                        target = kw.value
+                        break
+        else:
+            target = node.args[0] if node.args else None
         return not cls._socket_target_is_local(target)
 
     @classmethod
@@ -4308,35 +4824,81 @@ class StaticAnalyzer(BaseAnalyzer):
         """Return whether any individual socket call can contact a remote host."""
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             # Preserve conservative detection for malformed or partial Python.
             return bool(
                 re.search(
-                    r"socket\.(?:connect|create_connection|getaddrinfo|gethostbyname(?:_ex)?|getnameinfo|getfqdn)\s*\(",
+                    r"socket\.(?:connect|sendto|create_connection|getaddrinfo|gethostbyname(?:_ex)?|getnameinfo|getfqdn)\s*\(",
                     content,
                 )
-                or re.search(r"socket\.socket\s*\([^)]*\)\.connect\s*\(", content)
+                or re.search(r"socket\s*\([^)]*\)\.(?:connect|connect_ex|sendto)\s*\(", content)
             )
 
-        named = set(named_socket_calls(tree, cls._is_network_socket))
+        ctor_names, af_unix_names, direct_apis = cls._socket_import_bindings(tree)
+
+        def is_net_socket(node: ast.AST) -> bool:
+            return cls._is_network_socket(node, ctor_names=ctor_names, af_unix_names=af_unix_names)
+
+        named = set(named_socket_calls(tree, is_net_socket))
         return any(
-            cls._socket_call_can_contact_remote(node, named) for node in ast.walk(tree) if isinstance(node, ast.Call)
+            cls._socket_call_can_contact_remote(
+                node,
+                named,
+                ctor_names=ctor_names,
+                af_unix_names=af_unix_names,
+                direct_apis=direct_apis,
+            )
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
         )
 
     @classmethod
     def _named_external_socket_connects(cls, content: str) -> list[ast.Call]:
-        """Return ``name.connect(...)`` calls on names bound to a socket that can reach a remote host.
+        """Return AST-proven external socket connect/sendto calls (including ``from socket import socket``).
 
-        ``socket.socket().connect(...)`` and module-level ``socket.*`` calls are
-        left to the signature regexes; this only covers receivers that the AST
-        has seen bound to ``socket.socket(...)``.
+        Covers named socket variables (``s = socket(); s.connect(...)`` / ``s.sendto(...)``),
+        chained constructor calls (``socket().connect(...)`` / ``socket().sendto(...)``), and
+        direct ``from socket import create_connection`` calls.
         """
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+            ctor_names, af_unix_names, direct_apis = cls._socket_import_bindings(tree)
+
+            def is_net_socket(node: ast.AST) -> bool:
+                return cls._is_network_socket(node, ctor_names=ctor_names, af_unix_names=af_unix_names)
+
+            named_list = named_socket_calls(tree, is_net_socket)
+            named_set = set(named_list)
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             return []
-        calls = named_socket_calls(tree, cls._is_network_socket)
-        return [call for call in calls if cls._socket_call_can_contact_remote(call, (call,))]
+
+        results: dict[ast.Call, None] = {}
+        for call in named_list:
+            if cls._socket_call_can_contact_remote(
+                call,
+                named_set,
+                ctor_names=ctor_names,
+                af_unix_names=af_unix_names,
+                direct_apis=direct_apis,
+            ):
+                results[call] = None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or node in results:
+                continue
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"connect", "connect_ex", "sendto"}
+                and is_net_socket(node.func.value)
+            ) or (cls._attribute_path(node.func) in direct_apis and "." not in (cls._attribute_path(node.func) or "")):
+                if cls._socket_call_can_contact_remote(
+                    node,
+                    named_set,
+                    ctor_names=ctor_names,
+                    af_unix_names=af_unix_names,
+                    direct_apis=direct_apis,
+                ):
+                    results[node] = None
+        return sorted(results, key=lambda c: (c.lineno, c.col_offset))
 
     @staticmethod
     def _decode_obfuscated_unicode_with_provenance(text: str) -> _DecodedUnicodeText:
@@ -4780,6 +5342,9 @@ class StaticAnalyzer(BaseAnalyzer):
             "import httpx",
             "import aiohttp",
         ]
+        js_network_re = re.compile(
+            r"\b(?:fetch|axios\.(?:get|post|put|delete|patch|request)|https?\.(?:get|request)|XMLHttpRequest)\s*\("
+        )
 
         for skill_file in skill.get_scripts():
             content = skill_file.read_content()
@@ -4787,7 +5352,12 @@ class StaticAnalyzer(BaseAnalyzer):
             if any(indicator in content for indicator in external_network_indicators):
                 return skill_file.relative_path
 
-            if "import socket" in content and self._content_uses_external_socket_api(content):
+            if skill_file.file_type in {"javascript", "typescript"} and js_network_re.search(content):
+                return skill_file.relative_path
+
+            if (
+                "import socket" in content or "from socket import" in content
+            ) and self._content_uses_external_socket_api(content):
                 return skill_file.relative_path
 
         return None
@@ -5075,10 +5645,15 @@ class StaticAnalyzer(BaseAnalyzer):
             "subprocess.call",
             "subprocess.Popen",
             "subprocess.check_output",
+            "subprocess.check_call",
             "os.system",
             "os.popen",
             "commands.getoutput",
             "shell=True",
+            "child_process",
+            "execSync(",
+            "spawnSync(",
+            "execFileSync(",
         ]
 
         has_bash_scripts = any(f.file_type == "bash" for f in skill.files)
@@ -5123,11 +5698,16 @@ class StaticAnalyzer(BaseAnalyzer):
             "httpx.",
             "aiohttp.",
         ]
+        js_network_re = re.compile(
+            r"\b(?:fetch|axios\.(?:get|post|put|delete|patch|request)|https?\.(?:get|request)|XMLHttpRequest)\s*\("
+        )
 
         for skill_file in skill.get_scripts():
             content = skill_file.read_content()
-            if any(indicator in content for indicator in network_indicators) or self._content_uses_external_socket_api(
-                content
+            if (
+                any(indicator in content for indicator in network_indicators)
+                or (skill_file.file_type in {"javascript", "typescript"} and js_network_re.search(content))
+                or self._content_uses_external_socket_api(content)
             ):
                 return skill_file.relative_path
         return None
@@ -5778,10 +6358,16 @@ class StaticAnalyzer(BaseAnalyzer):
         zw_threshold_alone = self.policy.analysis_thresholds.zerowidth_threshold_alone
 
         if zw_threshold_decode != 50 or zw_threshold_alone != 200:
-            # Only run this expensive check if policy overrides the default thresholds
+            # Only apply zero-width character thresholds to zero-width string matches;
+            # never suppress $tag_block, $rtlo/$ltro, $var_selectors, or separators when zw_count == 0.
+            _ZW_IDENTIFIERS = frozenset({"$zw_space", "$zw_non_joiner", "$zw_joiner"})
             steg_files: set[str] = set()
             for f in findings:
-                if f.rule_id == "YARA_prompt_injection_unicode_steganography" and f.file_path:
+                if (
+                    f.rule_id == "YARA_prompt_injection_unicode_steganography"
+                    and f.file_path
+                    and f.metadata.get("matched_string") in _ZW_IDENTIFIERS
+                ):
                     steg_files.add(f.file_path)
 
             if steg_files:
@@ -5809,6 +6395,7 @@ class StaticAnalyzer(BaseAnalyzer):
                         if not (
                             f.rule_id == "YARA_prompt_injection_unicode_steganography"
                             and f.file_path in suppressed_files
+                            and f.metadata.get("matched_string") in _ZW_IDENTIFIERS
                         )
                     ]
 
@@ -5848,6 +6435,13 @@ class StaticAnalyzer(BaseAnalyzer):
             "/XFA": (Severity.MEDIUM, "XFA form (can contain scripts)"),
             "/AcroForm": (Severity.LOW, "Interactive form fields"),
         }
+
+        def _has_pdf_header(path: Path) -> bool:
+            try:
+                with path.open("rb") as fh:
+                    return fh.read(5) == b"%PDF-"
+            except OSError:
+                return False
 
         for sf in skill.files:
             if not is_pdf_file(sf):
@@ -5970,7 +6564,6 @@ class StaticAnalyzer(BaseAnalyzer):
                 for indicator in indicators:
                     ind_id = getattr(indicator, "id", "")
                     ind_value = getattr(indicator, "value", None)
-                    ind_name = getattr(indicator, "name", str(indicator))
 
                     macro_kind = classify_oleid_macro_indicator(ind_id, ind_value)
                     if macro_kind == VBA_MACRO:
@@ -6061,11 +6654,13 @@ class StaticAnalyzer(BaseAnalyzer):
         # Only scan executable code files where homoglyphs can evade pattern
         # matching.  Markdown is excluded because legitimate multilingual prose
         # (CJK, Cyrillic, Arabic mixed with Latin) triggers massive FPs.
-        code_file_types = {"python", "bash"}
+        code_file_types = _CODE_FILE_TYPES
 
         # Code-like tokens that suggest a line is an identifier / expression,
         # not natural-language prose (used for additional filtering).
-        _CODE_TOKEN_RE = re.compile(r"[=\(\)\[\]\{\};]|import |def |class |if |for |while |return |print\(")
+        _CODE_TOKEN_RE = re.compile(
+            r"[=\(\)\[\]\{\};]|import |export |const |let |var |function |def |class |if |for |while |return |print\("
+        )
         _MATH_OPERATOR_RE = re.compile(r"[=+\-*/×÷≤≥≈≠∑∏√]")
         _STRING_LITERAL_RE = re.compile(r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')")
         _GREEK_CHAR_RE = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
@@ -6133,7 +6728,9 @@ class StaticAnalyzer(BaseAnalyzer):
                     # math symbols / Greek letters (e.g. "Q = π × r^4 ...").
                     # These lines are code-like but not identifier spoofing.
                     if filter_math_context:
-                        confusable_info = confusables.is_confusable(stripped, preferred_aliases=["LATIN"]) or []
+                        confusable_info = (
+                            confusables.is_confusable(stripped, greedy=True, preferred_aliases=["LATIN"]) or []
+                        )
                         aliases = {
                             str(entry.get("alias", "")).upper()
                             for entry in confusable_info
@@ -6486,6 +7083,10 @@ class StaticAnalyzer(BaseAnalyzer):
                     continue
 
             if rule_name == "system_manipulation_generic":
+                if is_in_comment(string_match, str(match.get("file_path") or ""), file_content):
+                    continue
+                if is_privilege_word_mention(string_match, str(match.get("file_path") or ""), file_content):
+                    continue
                 line_content = string_match.get("line_content", "").lower()
                 matched_data = string_match.get("matched_data", "").lower()
 
@@ -6496,28 +7097,38 @@ class StaticAnalyzer(BaseAnalyzer):
                 if verdict.should_suppress_yara:
                     continue
 
-                rm_source = line_content if ("rm -rf" in line_content or "rm -r" in line_content) else matched_data
-                if "rm -rf" in rm_source or "rm -r" in rm_source:
+                rm_source = (
+                    line_content
+                    if ("rm -rf" in line_content or "rm -r" in line_content or "rm -f" in line_content)
+                    else matched_data
+                )
+                if "rm -rf" in rm_source or "rm -fr" in rm_source or "rm -r" in rm_source:
                     rm_targets = _RM_TARGET_PATTERN.findall(rm_source)
                     if rm_targets:
                         all_safe = all(_is_safe_cleanup_target(target, safe_cleanup_dirs) for target in rm_targets)
                         if all_safe:
                             continue
 
-            # Credential harvesting post-filters (controlled by mode)
+            if string_identifier == "$dangerous_rm" and is_disposable_delete(string_match, file_content):
+                continue
+
+            if (
+                rule_name == "script_injection_generic" or string_identifier == "$key_certificate_content"
+            ) and is_inline_code_mention(string_match, str(match.get("file_path") or ""), file_content):
+                continue
+
+            if string_identifier == "$js_protocol_handler" and is_noop_javascript_link(string_match, file_content):
+                continue
+
+            # Credential harvesting post-filters (match-offset-scoped, controlled by mode)
             if rule_name == "credential_harvesting_generic":
-                if self.yara_mode.credential_harvesting.filter_placeholder_patterns:
-                    line_content = string_match.get("line_content", "")
-                    matched_data = string_match.get("matched_data", "")
-                    combined = f"{line_content} {matched_data}".lower()
-
-                    if any(marker in combined for marker in placeholder_markers):
-                        continue
-
-                    if "export " in combined and "=" in combined:
-                        _, value = combined.split("=", 1)
-                        if any(marker in value for marker in placeholder_markers):
-                            continue
+                if is_benign_credential_match_context(
+                    string_match,
+                    filter_placeholders=self.yara_mode.credential_harvesting.filter_placeholder_patterns,
+                    placeholder_markers=placeholder_markers,
+                    file_content=file_content,
+                ):
+                    continue
 
             # Tool chaining post-filters (controlled by mode + policy pipeline)
             if rule_name == "tool_chaining_abuse_generic":

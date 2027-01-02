@@ -120,6 +120,12 @@ _IMPLEMENTATIONS = {
             Severity.LOW,
         ),
         _implementation(
+            "CORRELATED_ANALYSIS_INCOMPLETE",
+            "correlation",
+            ThreatCategory.POLICY_VIOLATION,
+            Severity.INFO,
+        ),
+        _implementation(
             "CORRELATED_NETWORK_EXECUTION_FLOW",
             "correlation",
             ThreatCategory.COMMAND_INJECTION,
@@ -170,6 +176,14 @@ _IMPLEMENTATIONS = {
             ThreatCategory.COMMAND_INJECTION,
             Severity.MEDIUM,
         ),
+        # Aliases and included files need one more step before they run.
+        _implementation(
+            "GIT_CONFIG_COMMAND_EXECUTION",
+            "static",
+            ThreatCategory.COMMAND_INJECTION,
+            Severity.HIGH,
+            Severity.MEDIUM,
+        ),
         # Registry-redirect and undeclared-destination checks live in the
         # bundled ``data/packs/core/python`` modules (outside the AST-inventoried
         # core tree) and are wired into the static analyzer, so their identities
@@ -194,6 +208,13 @@ _IMPLEMENTATIONS = {
         # correlation's threat type (``BEHAVIOR_CROSSFILE_<THREAT_TYPE>``), so
         # there is no literal ``Finding`` call to discover.  The three threat
         # types and their fixed severities come from the cross-file analyzer.
+        _implementation(
+            "BEHAVIOR_DOWNLOADED_EXECUTABLE",
+            "behavioral",
+            ThreatCategory.SUPPLY_CHAIN_ATTACK,
+            Severity.HIGH,
+            Severity.MEDIUM,
+        ),
         _implementation(
             "BEHAVIOR_CROSSFILE_EXFILTRATION_CHAIN",
             "behavioral",

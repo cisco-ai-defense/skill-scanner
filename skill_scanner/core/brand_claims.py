@@ -30,7 +30,8 @@ import re
 # "By/from Anthropic" asserts authorship. Two phrasings that share the words do not: "powered
 # by Anthropic" describes the model a tool calls, and "anthropic-report.py" is an identifier.
 _AUTHORSHIP_CLAIM_RE = re.compile(
-    r"(?<!powered )\b(?:by|from|made by|built by|created by|developed by|maintained by|published by)"
+    r"(?<!powered )(?<!inspired )(?<!influenced )(?<!recommended )(?<!hosted )"
+    r"\b(?:by|from|made by|built by|created by|developed by|maintained by|published by)"
     r"\s+anthropic\b(?![-_./]\w)"
     r"|\banthropic[- ](?:approved|endorsed|verified|certified|sanctioned|team|staff|employees?)\b",
     re.IGNORECASE,

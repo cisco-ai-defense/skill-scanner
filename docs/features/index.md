@@ -233,6 +233,7 @@ The primary interface for local development and CI pipelines.
 |---|---|
 | `scan <path>` | Scan a single skill directory |
 | `scan-all <path>` | Scan multiple skills; supports `--recursive` and `--check-overlap` |
+| `diff <old.json> <new.json>` | Compare two saved JSON results and gate on new findings |
 | `list-analyzers` | Show available analyzers and their activation flags |
 | `validate-rules` | Validate rule signatures |
 | `generate-policy` | Generate a scan policy YAML from a preset |

@@ -54,6 +54,7 @@ Configuration:
 """
 
 import argparse
+import contextvars
 import json
 import os
 import subprocess
@@ -77,6 +78,42 @@ DEFAULT_CONFIG = {
 # Exit code when the hook cannot run as configured (for example, ``use_llm`` with
 # no usable model or key), matching the scanner CLI.
 EXIT_CONFIGURATION_ERROR = 2
+
+# Optional shared scanner bound by ``main()`` so multi-skill commits avoid
+# rebuilding analyzers and CEL helpers for every skill while preserving the
+# two-argument ``scan_skill(skill_dir, config)`` public/mockable signature.
+_SHARED_SCANNER: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "_pre_commit_shared_scanner",
+    default=None,
+)
+
+
+def _build_pre_commit_scanner(config: dict):
+    """Build a reusable SkillScanner for a pre-commit run."""
+    from ..core.analyzer_factory import build_analyzers
+    from ..core.scan_policy import ScanPolicy
+    from ..core.scanner import SkillScanner
+
+    policy_value = config.get("policy")
+    try:
+        if policy_value and policy_value in ScanPolicy.preset_names():
+            policy = ScanPolicy.from_preset(policy_value)
+        elif policy_value:
+            policy = ScanPolicy.from_yaml(policy_value)
+        else:
+            policy = ScanPolicy.default()
+    except Exception as exc:
+        raise PolicyConfigurationError(f"Error loading policy file: {exc}") from exc
+
+    analyzers = build_analyzers(
+        policy,
+        use_behavioral=bool(config.get("use_behavioral")),
+        use_trigger=bool(config.get("use_trigger")),
+        use_llm=bool(config.get("use_llm")),
+        llm_model=config.get("llm_model") or None,
+        llm_provider=config.get("llm_provider") or None,
+    )
+    return SkillScanner(analyzers=analyzers, policy=policy)
 
 
 class PolicyConfigurationError(Exception):
@@ -212,78 +249,72 @@ def scan_skill(skill_dir: Path, config: dict) -> dict:
         AnalyzerConfigurationError: If a requested analyzer cannot be built.
     """
     from ..core.analyzer_factory import AnalyzerConfigurationError
-    from ..core.scan_policy import ScanPolicy
 
-    # Load policy (preset name, file path, or default) outside the per-skill
-    # error handling below: a broken policy is a configuration error for the run.
-    policy_value = config.get("policy")
-    try:
-        if policy_value and policy_value in ScanPolicy.preset_names():
-            policy = ScanPolicy.from_preset(policy_value)
-        elif policy_value:
-            policy = ScanPolicy.from_yaml(policy_value)
-        else:
-            policy = ScanPolicy.default()
-    except Exception as exc:
-        raise PolicyConfigurationError(f"Error loading policy file: {exc}") from exc
+    shared_scanner = _SHARED_SCANNER.get()
+    if shared_scanner is not None:
+        try:
+            result = shared_scanner.scan_skill(skill_dir, lenient=bool(config.get("lenient")))  # type: ignore[attr-defined]
+        except Exception as e:
+            return {
+                "skill_name": skill_dir.name,
+                "skill_directory": str(skill_dir),
+                "findings": [],
+                "error": str(e),
+            }
+    else:
+        try:
+            scanner = _build_pre_commit_scanner(config)
+        except (PolicyConfigurationError, AnalyzerConfigurationError):
+            raise
+        except Exception as e:
+            return {
+                "skill_name": skill_dir.name,
+                "skill_directory": str(skill_dir),
+                "findings": [],
+                "error": str(e),
+            }
+        try:
+            with scanner:
+                result = scanner.scan_skill(skill_dir, lenient=bool(config.get("lenient")))
+        except Exception as e:
+            return {
+                "skill_name": skill_dir.name,
+                "skill_directory": str(skill_dir),
+                "findings": [],
+                "error": str(e),
+            }
 
-    try:
-        from ..core.analyzer_factory import build_analyzers
-        from ..core.scanner import SkillScanner
+    # Count findings by severity
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    for f in result.findings:
+        sev = f.severity.value.lower() if hasattr(f.severity, "value") else str(f.severity).lower()
+        if sev in counts:
+            counts[sev] += 1
 
-        # Delegate to the centralized factory
-        analyzers = build_analyzers(
-            policy,
-            use_behavioral=bool(config.get("use_behavioral")),
-            use_trigger=bool(config.get("use_trigger")),
-            use_llm=bool(config.get("use_llm")),
-            llm_model=config.get("llm_model") or None,
-            llm_provider=config.get("llm_provider") or None,
-        )
+    return {
+        "skill_name": result.skill_name,
+        "skill_directory": result.skill_directory,
+        "findings": [
+            {
+                "rule_id": f.rule_id,
+                "severity": f.severity.value if hasattr(f.severity, "value") else str(f.severity),
+                "title": f.title,
+                "description": f.description,
+                "file_path": f.file_path,
+                "line_number": f.line_number,
+            }
+            for f in result.findings
+        ],
+        "critical_count": counts["critical"],
+        "high_count": counts["high"],
+        "medium_count": counts["medium"],
+        "low_count": counts["low"],
+        "scan_complete": result.scan_complete,
+        "analyzers_failed": result.failed_analyzers,
+    }
 
-        with SkillScanner(analyzers=analyzers, policy=policy) as scanner:
-            result = scanner.scan_skill(skill_dir, lenient=bool(config.get("lenient")))
 
-        # Count findings by severity
-        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-        for f in result.findings:
-            sev = f.severity.value.lower() if hasattr(f.severity, "value") else str(f.severity).lower()
-            if sev in counts:
-                counts[sev] += 1
-
-        return {
-            "skill_name": result.skill_name,
-            "skill_directory": result.skill_directory,
-            "findings": [
-                {
-                    "rule_id": f.rule_id,
-                    "severity": f.severity.value if hasattr(f.severity, "value") else str(f.severity),
-                    "title": f.title,
-                    "description": f.description,
-                    "file_path": f.file_path,
-                    "line_number": f.line_number,
-                }
-                for f in result.findings
-            ],
-            "critical_count": counts["critical"],
-            "high_count": counts["high"],
-            "medium_count": counts["medium"],
-            "low_count": counts["low"],
-            "scan_complete": result.scan_complete,
-            "analyzers_failed": result.failed_analyzers,
-        }
-
-    except AnalyzerConfigurationError:
-        # A requested analyzer that cannot be built is a configuration error for
-        # the whole run, not a per-skill scan failure to skip past.
-        raise
-    except Exception as e:
-        return {
-            "skill_name": skill_dir.name,
-            "skill_directory": str(skill_dir),
-            "findings": [],
-            "error": str(e),
-        }
+_DEFAULT_SCAN_SKILL = scan_skill
 
 
 def check_severity_threshold(result: dict, threshold: str) -> bool:
@@ -427,15 +458,16 @@ def main(args: list[str] | None = None) -> int:
 
     from ..core.analyzer_factory import AnalyzerConfigurationError
 
-    # Scan each affected skill
+    # Scan each affected skill (reusing a single scanner instance across all skills)
     blocked = False
     all_findings = []
 
-    for skill_dir in sorted(affected_skills):
-        print(f"\n📦 {skill_dir.name}")
-
+    shared_scanner = None
+    scanner_token = None
+    if scan_skill is _DEFAULT_SCAN_SKILL and len(affected_skills) > 1:
         try:
-            scan_result: dict = scan_skill(skill_dir, config)
+            shared_scanner = _build_pre_commit_scanner(config)
+            scanner_token = _SHARED_SCANNER.set(shared_scanner)
         except AnalyzerConfigurationError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return EXIT_CONFIGURATION_ERROR
@@ -443,45 +475,63 @@ def main(args: list[str] | None = None) -> int:
             print(exc, file=sys.stderr)
             return EXIT_CONFIGURATION_ERROR
 
-        if scan_result.get("error"):
-            # The skill was never scanned, so it cannot pass the threshold.
-            print(f"  ⚠️  Error: {scan_result['error']}", file=sys.stderr)
-            print("  🚫 Blocked (skill could not be scanned)")
-            blocked = True
-            if config.get("fail_fast"):
+    try:
+        for skill_dir in sorted(affected_skills):
+            print(f"\n📦 {skill_dir.name}")
+
+            try:
+                scan_result: dict = scan_skill(skill_dir, config)
+            except AnalyzerConfigurationError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return EXIT_CONFIGURATION_ERROR
+            except PolicyConfigurationError as exc:
+                print(exc, file=sys.stderr)
+                return EXIT_CONFIGURATION_ERROR
+
+            if scan_result.get("error"):
+                # The skill was never scanned, so it cannot pass the threshold.
+                print(f"  ⚠️  Error: {scan_result['error']}", file=sys.stderr)
+                print("  🚫 Blocked (skill could not be scanned)")
+                blocked = True
+                if config.get("fail_fast"):
+                    break
+                continue
+
+            findings = scan_result.get("findings", [])
+
+            if not scan_result.get("scan_complete", True):
+                # As in the CLI, an analyzer that failed cannot have cleared the skill.
+                for entry in scan_result.get("analyzers_failed", []):
+                    print(f"  ⚠️  {entry.get('analyzer')} failed: {entry.get('error')}", file=sys.stderr)
+                print("  🚫 Blocked (scan incomplete)")
+                blocked = True
+
+            if not findings:
+                if scan_result.get("scan_complete", True):
+                    print("  ✅ No issues found")
+                elif config.get("fail_fast"):
+                    break
+                continue
+
+            # Check if threshold is exceeded
+            if check_severity_threshold(scan_result, config["severity_threshold"]):
+                blocked = True
+                print(f"  🚫 Blocked (threshold: {config['severity_threshold'].upper()})")
+            else:
+                print(f"  ⚠️  {len(findings)} finding(s) below threshold")
+
+            # Print findings
+            for finding in findings:
+                print(format_finding(finding))
+                all_findings.append(finding)
+
+            if blocked and config.get("fail_fast"):
                 break
-            continue
-
-        findings = scan_result.get("findings", [])
-
-        if not scan_result.get("scan_complete", True):
-            # As in the CLI, an analyzer that failed cannot have cleared the skill.
-            for entry in scan_result.get("analyzers_failed", []):
-                print(f"  ⚠️  {entry.get('analyzer')} failed: {entry.get('error')}", file=sys.stderr)
-            print("  🚫 Blocked (scan incomplete)")
-            blocked = True
-
-        if not findings:
-            if scan_result.get("scan_complete", True):
-                print("  ✅ No issues found")
-            elif config.get("fail_fast"):
-                break
-            continue
-
-        # Check if threshold is exceeded
-        if check_severity_threshold(scan_result, config["severity_threshold"]):
-            blocked = True
-            print(f"  🚫 Blocked (threshold: {config['severity_threshold'].upper()})")
-        else:
-            print(f"  ⚠️  {len(findings)} finding(s) below threshold")
-
-        # Print findings
-        for finding in findings:
-            print(format_finding(finding))
-            all_findings.append(finding)
-
-        if blocked and config.get("fail_fast"):
-            break
+    finally:
+        if scanner_token is not None:
+            _SHARED_SCANNER.reset(scanner_token)
+        if shared_scanner is not None:
+            shared_scanner.close()
 
     # Summary
     print(f"\n{'=' * 50}")

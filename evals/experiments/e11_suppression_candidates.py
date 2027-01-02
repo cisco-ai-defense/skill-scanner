@@ -45,6 +45,7 @@ from evals.system_one.runner import resolve_skill_root  # noqa: E402
 from skill_scanner.core.analyzer_factory import build_core_analyzers  # noqa: E402
 from skill_scanner.core.scan_policy import ScanPolicy  # noqa: E402
 from skill_scanner.core.scanner import SkillScanner  # noqa: E402
+from skill_scanner.core.semantic.projector import ScanFactProjector  # noqa: E402
 
 PROTECTED_SEVERITIES = frozenset({"CRITICAL", "HIGH"})
 # Below this many benign-only observations a candidate is an anecdote, not a pattern.
@@ -56,41 +57,51 @@ def _severity(finding: Any) -> str:
     return str(name or getattr(finding, "severity", "")).upper()
 
 
-def _file_role(finding: Any) -> str:
-    path = str(getattr(finding, "file_path", "") or "").lower()
-    if path.endswith("skill.md"):
-        return "skill_md"
-    if any(part in path for part in ("/doc", "docs/", "example", "test", "fixture")):
-        return "documentation"
-    return "code"
+def _file_role(finding: Any, policy: ScanPolicy) -> str:
+    path = str(getattr(finding, "file_path", "") or "")
+    return ScanFactProjector._file_role(path, policy=policy)
 
 
-def observe(skill_dirs: Sequence[Path], labels: dict[str, str], *, policy: ScanPolicy) -> list[dict[str, Any]]:
-    """Scan the labelled population and record one row per finding."""
-    scanner = SkillScanner(analyzers=build_core_analyzers(policy), policy=policy)
+def observe(
+    skill_dirs: Sequence[Path],
+    labels: dict[str, str],
+    *,
+    policy: ScanPolicy,
+    scanned_packages: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Scan the labelled population and record one row per finding.
+
+    When *scanned_packages* is provided, every labelled directory that scans
+    cleanly (including zero-finding packages) is recorded as ``case_id -> label``.
+    """
     rows: list[dict[str, Any]] = []
-    for directory in skill_dirs:
-        label = labels.get(directory.name)
-        if label is None:
-            continue
-        root = resolve_skill_root(directory)
-        if root is None:
-            continue
-        try:
-            result = scanner.scan_skill(root)
-        except Exception:  # noqa: BLE001 - one bad skill must not end the sweep
-            continue
-        for finding in getattr(result, "findings", None) or []:
-            metadata = getattr(finding, "metadata", None) or {}
-            rows.append(
-                {
-                    "case_id": directory.name,
-                    "label": label,
-                    "rule_id": str(metadata.get("rule_id") or getattr(finding, "rule_id", "") or "unknown"),
-                    "severity": _severity(finding),
-                    "file_role": _file_role(finding),
-                }
-            )
+    with SkillScanner(analyzers=build_core_analyzers(policy), policy=policy) as scanner:
+        for directory in skill_dirs:
+            label = labels.get(directory.name)
+            if label is None:
+                continue
+            root = resolve_skill_root(directory)
+            if root is None:
+                continue
+            try:
+                result = scanner.scan_skill(root)
+            except Exception:  # noqa: BLE001 - one bad skill must not end the sweep
+                continue
+            if getattr(result, "analyzers_failed", None):
+                continue  # A crash is reported as a finding. It says nothing about the rules
+            if scanned_packages is not None:
+                scanned_packages[directory.name] = label
+            for finding in getattr(result, "findings", None) or []:
+                metadata = getattr(finding, "metadata", None) or {}
+                rows.append(
+                    {
+                        "case_id": directory.name,
+                        "label": label,
+                        "rule_id": str(metadata.get("rule_id") or getattr(finding, "rule_id", "") or "unknown"),
+                        "severity": _severity(finding),
+                        "file_role": _file_role(finding, policy),
+                    }
+                )
     return rows
 
 
@@ -127,7 +138,10 @@ def propose(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 # A CEL keep-predicate: true keeps the finding, so suppression is the
                 # negation of the matched shape. Shadow rollout means it is measured
                 # before it ever silences anything.
-                "proposed_predicate": f'!(f.candidate.rule_id == "{rule_id}" && f.candidate.file_role == "{file_role}")',
+                "proposed_predicate": (
+                    f"!(f.candidate.rule_id == {json.dumps(rule_id)} "
+                    f"&& f.candidate.file.role == {json.dumps(file_role)})"
+                ),
                 "rollout": "shadow",
                 "observations": len(group),
                 "benign_observations": len(benign),

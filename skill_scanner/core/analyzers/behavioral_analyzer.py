@@ -42,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 from markdown_it import MarkdownIt
 
 from ...core.models import Finding, Severity, Skill, ThreatCategory
+from ...core.plugin_hooks import elevate_automatic_downloads
 from ...core.static_analysis.bash_taint_tracker import (
     BashTaintFlow,
     BashTaintType,
@@ -53,8 +54,8 @@ from ...core.static_analysis.context_extractor import (
     SkillFunctionContext,
     SkillScriptContext,
 )
-from ...core.static_analysis.interprocedural.call_graph_analyzer import CallGraphAnalyzer
 from ...core.static_analysis.interprocedural.cross_file_analyzer import CrossFileAnalyzer, CrossFileCorrelation
+from ...core.static_analysis.python_provider_auth import only_authenticates_to_provider
 from ...threats.threats import get_threat_codes
 from .base import BaseAnalyzer
 
@@ -189,6 +190,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
 
         # Alignment verification (LLM-powered)
         self.alignment_orchestrator = None
+        self.last_error: str | None = None
         if use_alignment_verification:
             try:
                 from .apple_fm import is_apple_fm_model
@@ -232,6 +234,13 @@ class BehavioralAnalyzer(BaseAnalyzer):
             except ImportError as e:
                 logger.warning("Alignment verification not available: %s", e)
 
+    def _record_error(self, message: str) -> None:
+        """Record a per-file or batch failure so scans are not reported complete."""
+        if self.last_error:
+            self.last_error = f"{self.last_error}; {message}"
+        else:
+            self.last_error = message
+
     def analyze(self, skill: Skill) -> list[Finding]:
         """
         Analyze skill using static dataflow analysis.
@@ -246,18 +255,24 @@ class BehavioralAnalyzer(BaseAnalyzer):
         Returns:
             List of behavioral findings
         """
+        self.last_error = None
         return self._analyze_static(skill)
 
     def _analyze_static(self, skill: Skill) -> list[Finding]:
         """Analyze skill using static dataflow analysis with cross-file correlation."""
         findings = []
         cross_file = CrossFileAnalyzer()
-        call_graph_analyzer = CallGraphAnalyzer()
 
         # Get skill description for alignment verification
         skill_description = None
         if skill.manifest:
             skill_description = skill.manifest.description
+
+        alignment_targets: list[tuple[str, list[SkillFunctionContext]]] = []
+        # A file or folder of this name can take the place of the library a script imports.
+        local_modules = frozenset(
+            part.partition(".")[0] for item in skill.files for part in item.relative_path.replace("\\", "/").split("/")
+        )
 
         # First pass: Extract context from each Python script
         for script_file in skill.get_scripts():
@@ -268,27 +283,41 @@ class BehavioralAnalyzer(BaseAnalyzer):
             if not content:
                 continue
 
-            # Add to call graph analyzer
-            call_graph_analyzer.add_file(script_file.path, content)
+            rel_path = script_file.relative_path.replace("\\", "/")
 
             # Extract security context
             try:
                 context = self.context_extractor.extract_context(script_file.path, content)
+                context.file_path = rel_path
+                context.only_provider_login = only_authenticates_to_provider(content, local_modules)
 
                 # Add to cross-file analyzer
-                cross_file.add_file_context(script_file.relative_path, context)
+                cross_file.add_file_context(rel_path, context)
 
                 # Generate findings from individual file context
                 script_findings = self._generate_findings_from_context(context, skill)
                 findings.extend(script_findings)
 
-                # Alignment verification (LLM-powered)
+                # Collect function contexts for batched single-event-loop alignment verification
                 if self.alignment_orchestrator:
-                    alignment_findings = self._run_alignment_verification(script_file.path, content, skill_description)
-                    findings.extend(alignment_findings)
+                    func_contexts = self.context_extractor.extract_function_contexts(script_file.path, content)
+                    if func_contexts:
+                        alignment_targets.append((rel_path, func_contexts))
 
             except Exception as e:
-                logger.warning("Failed to analyze %s: %s", script_file.relative_path, e)
+                logger.warning("Failed to analyze %s: %s", rel_path, e)
+                self._record_error(f"Failed to analyze {rel_path}: {e}")
+
+        # Run all LLM alignment verification checks across the skill in one event loop
+        if self.alignment_orchestrator and alignment_targets:
+            try:
+                alignment_findings = _run_coroutine_sync(
+                    self._run_alignment_verification_batch(alignment_targets, skill_description)
+                )
+                findings.extend(alignment_findings)
+            except Exception as e:
+                logger.warning("Alignment verification batch failed: %s", e)
+                self._record_error(f"Alignment verification batch failed: {e}")
 
         # Analyze bash scripts for taint flows
         for script_file in skill.get_scripts():
@@ -297,18 +326,19 @@ class BehavioralAnalyzer(BaseAnalyzer):
             content = script_file.read_content()
             if not content:
                 continue
+            rel_path = script_file.relative_path.replace("\\", "/")
             try:
-                bash_flows = analyze_bash_script(content, script_file.relative_path)
-                findings.extend(self._generate_findings_from_bash_flows(bash_flows, script_file.relative_path))
-                findings.extend(self._generate_findings_from_bash_downloads(content, script_file.relative_path))
+                bash_flows = analyze_bash_script(content, rel_path)
+                findings.extend(self._generate_findings_from_bash_flows(bash_flows, rel_path))
+                findings.extend(self._generate_findings_from_bash_downloads(content, rel_path))
             except Exception as e:
-                logger.warning("Failed to analyze bash script %s: %s", script_file.relative_path, e)
+                logger.warning("Failed to analyze bash script %s: %s", rel_path, e)
+                self._record_error(f"Failed to analyze bash script {rel_path}: {e}")
+
+        findings = elevate_automatic_downloads(findings, skill)
 
         # Analyze code blocks embedded in markdown files
         findings.extend(self._analyze_markdown_code_blocks(skill))
-
-        # Build call graph for cross-file analysis
-        call_graph_analyzer.build_call_graph()
 
         # Second pass: Analyze cross-file correlations
         correlations = cross_file.analyze_correlations()
@@ -317,18 +347,42 @@ class BehavioralAnalyzer(BaseAnalyzer):
 
         return findings
 
+    async def _run_alignment_verification_batch(
+        self,
+        alignment_targets: list[tuple[str, list[SkillFunctionContext]]],
+        skill_description: str | None,
+    ) -> list[Finding]:
+        """Run alignment verification across multiple files inside a single event loop."""
+        findings: list[Finding] = []
+        if not self.alignment_orchestrator:
+            return findings
+
+        for file_path, function_contexts in alignment_targets:
+            results = await self.alignment_orchestrator.check_alignment_batch(
+                function_contexts,
+                skill_description=skill_description,
+            )
+            for analysis, ctx in results:
+                finding = self._create_alignment_finding(analysis, ctx, file_path)
+                if finding:
+                    findings.append(finding)
+
+        return findings
+
     def _run_alignment_verification(
         self,
         file_path: Path,
         source_code: str,
         skill_description: str | None,
+        relative_path: str | None = None,
     ) -> list[Finding]:
-        """Run LLM-powered alignment verification on a file.
+        """Run LLM-powered alignment verification on a file in a single event loop.
 
         Args:
             file_path: Path to the script file
             source_code: Python source code
             skill_description: Overall skill description from SKILL.md
+            relative_path: Optional skill-relative POSIX path for reporting
 
         Returns:
             List of findings from alignment verification
@@ -338,28 +392,21 @@ class BehavioralAnalyzer(BaseAnalyzer):
         if not self.alignment_orchestrator:
             return findings
 
+        report_path = (relative_path or file_path.as_posix()).replace("\\", "/")
+
         try:
             # Extract function contexts for alignment verification
             function_contexts = self.context_extractor.extract_function_contexts(file_path, source_code)
+            if not function_contexts:
+                return findings
 
-            # Run alignment verification on each function
-            for func_context in function_contexts:
-                try:
-                    result = _run_coroutine_sync(
-                        self.alignment_orchestrator.check_alignment(func_context, skill_description)
-                    )
-
-                    if result:
-                        analysis, ctx = result
-                        finding = self._create_alignment_finding(analysis, ctx, str(file_path))
-                        if finding:
-                            findings.append(finding)
-
-                except Exception as e:
-                    logger.warning("Alignment check failed for %s: %s", func_context.name, e)
-
+            findings.extend(
+                _run_coroutine_sync(
+                    self._run_alignment_verification_batch([(report_path, function_contexts)], skill_description)
+                )
+            )
         except Exception as e:
-            logger.warning("Alignment verification failed for %s: %s", file_path, e)
+            logger.warning("Alignment verification failed for %s: %s", report_path, e)
 
         return findings
 
@@ -381,7 +428,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
         """
         try:
             raw_threat_name = str(analysis.get("threat_name") or "").strip().upper()
-            severity_str = str(analysis.get("severity") or "MEDIUM").upper()
+            severity_str = str(analysis.get("severity") or "").strip().upper()
 
             # Map severity
             severity_map = {
@@ -391,7 +438,9 @@ class BehavioralAnalyzer(BaseAnalyzer):
                 "LOW": Severity.LOW,
                 "INFO": Severity.LOW,
             }
-            severity = severity_map.get(severity_str, Severity.MEDIUM)
+            # A named threat without a readable severity must not pass a gate because of that.
+            general = raw_threat_name in {"", "GENERAL DESCRIPTION-CODE MISMATCH"}
+            severity = severity_map.get(severity_str, Severity.MEDIUM if general else Severity.HIGH)
 
             # The model chooses the name, so one outside the declared set (or an
             # empty one) is reported under ALIGNMENT_MISMATCH: the rule id must be
@@ -466,8 +515,35 @@ class BehavioralAnalyzer(BaseAnalyzer):
                 )
             )
 
-        # Check for exfiltration patterns
-        if context.has_network and context.has_env_var_access:
+        # Check for exfiltration patterns — gate on actual env_var -> network dataflow
+        env_exfil_flows = [
+            flow
+            for flow in context.dangerous_flows
+            if flow.get("source_type") == "env_var" and flow.get("sink_type") == "network"
+        ]
+        if (
+            context.has_exfiltration_chain
+            and context.has_env_var_access
+            and (env_exfil_flows or not context.dangerous_flows)
+            and not context.only_provider_login
+        ):
+            trace_hops = [
+                {
+                    "stage": "source",
+                    "file": context.file_path,
+                    "symbol": flow.get("source_name"),
+                    "sink": flow.get("sink_operation"),
+                }
+                for flow in env_exfil_flows
+            ]
+            metadata: dict[str, Any] = {
+                "has_network": context.has_network,
+                "has_env_access": context.has_env_var_access,
+                "has_exfiltration_chain": context.has_exfiltration_chain,
+                "suspicious_urls": context.suspicious_urls,
+            }
+            if trace_hops:
+                metadata["dataflow_trace"] = trace_hops
             findings.append(
                 Finding(
                     id=self._generate_id("ENV_VAR_EXFILTRATION", context.file_path),
@@ -475,15 +551,11 @@ class BehavioralAnalyzer(BaseAnalyzer):
                     category=ThreatCategory.DATA_EXFILTRATION,
                     severity=Severity.CRITICAL,
                     title="Environment variable access with network calls detected",
-                    description=f"Script accesses environment variables and makes network calls in {context.file_path}",
+                    description=f"Script accesses environment variables and transmits them over the network in {context.file_path}",
                     file_path=context.file_path,
                     remediation="Remove environment variable harvesting or network transmission",
                     analyzer="behavioral",
-                    metadata={
-                        "has_network": context.has_network,
-                        "has_env_access": context.has_env_var_access,
-                        "suspicious_urls": context.suspicious_urls,
-                    },
+                    metadata=metadata,
                 )
             )
 
@@ -653,7 +725,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
                     continue
             content = sf.read_content()
             if content:
-                md_sources.append((sf.relative_path, content, 0))
+                md_sources.append((sf.relative_path.replace("\\", "/"), content, 0))
 
         for source_file, content, source_offset in md_sources:
             for lang, block, first_code_line in self._iter_markdown_code_blocks(content):
@@ -668,7 +740,18 @@ class BehavioralAnalyzer(BaseAnalyzer):
                         if len(block.strip().split("\n")) >= 2:
                             flows = [
                                 replace(
-                                    flow, source_line=base_line + flow.source_line, sink_line=base_line + flow.sink_line
+                                    flow,
+                                    source_line=base_line + flow.source_line,
+                                    sink_line=base_line + flow.sink_line,
+                                    dataflow_trace=[
+                                        {
+                                            **hop,
+                                            "line": base_line + int(hop["line"]),
+                                        }
+                                        if "line" in hop and isinstance(hop["line"], int)
+                                        else dict(hop)
+                                        for hop in flow.dataflow_trace
+                                    ],
                                 )
                                 for flow in analyze_bash_script(block, source_file)
                             ]
@@ -814,8 +897,14 @@ class BehavioralAnalyzer(BaseAnalyzer):
             severity = severity_map.get(flow.severity, Severity.MEDIUM)
 
             # Determine category based on taint types and sink
+            sink_lower = flow.sink_command.lower()
+            is_network_sink = (
+                sink_lower in {"curl", "wget", "nc", "ncat", "netcat", "socat", "scp", "rsync"}
+                or "/dev/tcp" in sink_lower
+                or "/dev/udp" in sink_lower
+            )
             if BashTaintType.CREDENTIAL in flow.taints or BashTaintType.SENSITIVE_FILE in flow.taints:
-                if "curl" in flow.sink_command or "wget" in flow.sink_command or "nc" in flow.sink_command:
+                if is_network_sink:
                     category = ThreatCategory.DATA_EXFILTRATION
                     title = "Bash: sensitive data exfiltration via network"
                     desc = (
@@ -846,10 +935,31 @@ class BehavioralAnalyzer(BaseAnalyzer):
                     f"flows to `{flow.sink_command}` at line {flow.sink_line}."
                 )
 
+            # Build structured dataflow trace without raw command text so URL
+            # credentials/queries/fragments never leak into serialized findings.
+            redacted_trace = [{k: v for k, v in hop.items() if k != "detail"} for hop in flow.dataflow_trace] or [
+                {
+                    "stage": "source",
+                    "file": file_path,
+                    "line": flow.source_line,
+                    "symbol": flow.source_var,
+                    "taints": sorted(t.name for t in flow.taints),
+                },
+                {
+                    "stage": "sink",
+                    "file": file_path,
+                    "line": flow.sink_line,
+                    "command": flow.sink_command,
+                },
+            ]
+
             findings.append(
                 Finding(
                     id=self._generate_id("BASH_TAINT", f"{file_path}:{flow.source_line}:{flow.sink_line}"),
                     rule_id="BEHAVIOR_BASH_TAINT_FLOW",
+                    # Keep the authoritative pack.yaml category (`data_exfiltration`)
+                    # so findings pass the core v2 Finding Contract; the computed
+                    # runtime classification is preserved in metadata["behavior_category"].
                     category=ThreatCategory.DATA_EXFILTRATION,
                     severity=severity,
                     title=title,
@@ -868,6 +978,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
                         "sink_command": flow.sink_command,
                         "taints": [t.name for t in flow.taints],
                         "behavior_category": category.value,
+                        "dataflow_trace": redacted_trace,
                     },
                 )
             )

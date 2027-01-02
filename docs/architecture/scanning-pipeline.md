@@ -71,8 +71,10 @@ flowchart TD
    - Validate skill directory and locate metadata file (`SKILL.md` by default, or `--skill-file`)
    - When `--lenient` is set and no `SKILL.md` exists, fall back to scanning `.md` files in the directory as instruction bodies (supports non-Codex/Cursor formats such as Claude Code commands)
    - Parse frontmatter (name, description, metadata)
-   - Discover files recursively (excluding `.git` internals)
+   - Discover files recursively (from `.git` folders only hooks, scripts and config files with commands)
    - Classify file types (python, bash, markdown, binary, other)
+   - Add the code cells of a Jupyter notebook as `<notebook>!/cells.py`, its `%%bash` cells and `!` lines as `<notebook>!/shell_magics.sh`, and Python cells that cannot be parsed as `<notebook>!/unparsed_cells.py`
+   - Add the decoded text of a Python file that declares an encoding in which Python reads other code than the file shows (`# coding: utf-7`) as `<file>!/decoded-<encoding>.py`. Both texts are analyzed, and `UNUSUAL_SOURCE_ENCODING` reports the declaration
    - Extract referenced file hints from instruction content
 
 2. **Extract archives** via `ContentExtractor`:
@@ -100,13 +102,16 @@ During Phase 1, the scanner also collects:
 - **Validated binary files** from the VirusTotal analyzer (used to suppress duplicate findings later)
 - **Unreferenced scripts** from the static analyzer (passed as enrichment context to LLM analyzers)
 
+**When an analyzer crashes**, in this phase or in Phase 2, the findings of the others are kept. The result also gets a HIGH `SKILL_SCAN_FAILED` finding that names the analyzer, so the skill is not reported as safe, and `scan_complete` is `false`. `scan` then exits with 1 even without a gate option.
+
 ## Stage 3: Typed CEL Decision Layer
 
 After exact candidate deduplication and finding-contract validation, the
 scanner projects bounded analyzer-owned facts into
 `skill_scanner.semantic.v1.ScanFacts`. CEL can gate only an existing candidate;
 it cannot create findings or change rule ID, category, or severity. Incomplete
-projections and runtime errors fail open.
+projections and runtime errors fail open. So does a Phase 1 analyzer that failed:
+its facts are then missing rather than absent, and every candidate is kept.
 
 Balanced/default and strict policies run CEL in `shadow`; permissive runs it
 `off`. Every bundled gate currently has per-rule `rollout: shadow`, so no
@@ -135,7 +140,7 @@ Between analysis and reporting, the scanner runs a series of normalization and p
 3. **Severity overrides** -- `policy.severity_overrides` are applied, promoting or demoting finding severities
 4. **Analyzability scoring** -- `compute_analyzability()` evaluates how much of the skill content could actually be inspected
 5. **Analyzability findings** -- Fail-closed posture: `UNANALYZABLE_BINARY` (per-file) and `LOW_ANALYZABILITY` (aggregate) findings are generated for opaque content
-6. **Finding normalization** -- Duplicate findings are collapsed based on policy-controlled dedup settings
+6. **Finding normalization** -- Duplicate findings are merged based on policy-controlled dedup settings. An LLM finding that cites a deterministic one stays separate and is linked to it through `metadata.linked_deterministic_rule_ids` and `metadata.linked_llm_rule_ids`
 7. **Co-occurrence metadata** -- Same-path rule co-occurrence annotations are attached (policy-controlled via `finding_output`)
 8. **Policy fingerprint** -- Traceability metadata (policy hash, LLM assessment if available) is attached to findings
 
@@ -165,6 +170,8 @@ When scanning a directory of skills via `scan_directory()`, additional steps run
 - **Cross-skill analysis** -- `CrossSkillScanner.analyze_skill_set()` checks for data relay patterns, shared external URLs, complementary triggers, and shared suspicious patterns across the skill set
 
 These are controlled by the `--check-overlap` flag in `scan-all`.
+
+Skills are scanned one after another. An analyzer keeps the error of its last scan on itself, so use one scanner per thread to scan in parallel.
 
 ## Control Plane Inputs
 

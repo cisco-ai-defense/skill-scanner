@@ -78,22 +78,38 @@ class TestPassOrchestration:
         base = analyzer.prompt_builder.threat_analysis_prompt
         seen: list[str] = []
 
-        async def fake_single(skill: Any) -> list[Finding]:
-            seen.append(analyzer.prompt_builder.threat_analysis_prompt)
+        async def fake_single(skill: Any, *, focus_suffix: str | None = None) -> list[Finding]:
+            # Shared threat_analysis_prompt is never mutated across concurrent passes;
+            # each pass receives its focus via focus_suffix instead.
+            assert analyzer.prompt_builder.threat_analysis_prompt == base
+            seen.append(focus_suffix or "")
             return [_finding(f"RULE_{len(seen)}")]
 
         monkeypatch.setattr(analyzer, "_analyze_single", fake_single)
         findings = asyncio.run(analyzer._analyze_decomposed(object()))
 
         assert len(seen) == len(analyzer.prompt_builder.decomposed_focuses)
-        # Every pass must start from the shipped prompt, not from the previous focus.
-        for prompt in seen:
-            assert prompt.startswith(base)
-        assert len({p for p in seen}) == len(seen), "each pass should use a distinct focus"
-        # The prompt is shared mutable state; leaving a focus applied would silently
-        # change every later scan in the same process.
+        assert all(focus.strip() for focus in seen)
+        assert len(set(seen)) == len(seen), "each pass should use a distinct focus"
         assert analyzer.prompt_builder.threat_analysis_prompt == base
         assert len(findings) == len(seen)
+
+    def test_each_request_holds_its_focus_and_the_shared_prompt(self, make_skill) -> None:
+        analyzer = _analyzer(decompose=True)
+        prompts: list[str] = []
+
+        async def answer(messages: list[dict[str, str]], context: str = "") -> str:
+            prompts.append(messages[-1]["content"])
+            return json.dumps({"findings": [], "overall_assessment": "", "verdict": "SAFE", "primary_threats": []})
+
+        analyzer.request_handler.make_request = answer  # type: ignore[method-assign]
+        asyncio.run(analyzer._analyze_decomposed(make_skill({"helper.py": "print('shared text')\n"})))
+
+        focuses = analyzer.prompt_builder.decomposed_focuses
+        assert len(prompts) == len(focuses) >= 2
+        for focus in focuses:
+            assert sum(focus.strip() in prompt for prompt in prompts) == 1
+        assert all("shared text" in prompt for prompt in prompts)
 
     def test_findings_are_unioned_on_rule_and_category(self, monkeypatch: pytest.MonkeyPatch) -> None:
         analyzer = _analyzer(decompose=True)

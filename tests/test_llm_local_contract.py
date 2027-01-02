@@ -389,7 +389,7 @@ def test_presets_send_the_same_prompt_when_they_differ_only_in_hygiene(tmp_path:
     assert prompts["strict"] == prompts["balanced"] == prompts["permissive"]
 
 
-def test_primary_contract_accepts_known_id_and_rejects_unknown_id() -> None:
+def test_primary_contract_keeps_a_finding_with_an_unknown_id_as_unverified() -> None:
     analyzer = LLMAnalyzer(
         model="ollama/test",
         provider="ollama",
@@ -401,20 +401,53 @@ def test_primary_contract_accepts_known_id_and_rejects_unknown_id() -> None:
 
     invalid = deepcopy(_valid_primary(known))
     invalid["findings"][0]["evidence_ids"] = ["SRC:0000000000000000"]  # type: ignore[index]
-    with pytest.raises(ValueError, match="unknown evidence"):
-        analyzer._validate_primary_contract(invalid)
+    analyzer._validate_primary_contract(invalid)
+
+    (kept,) = invalid["findings"]
+    assert kept["severity"] == _valid_primary(known)["findings"][0]["severity"]  # type: ignore[index]
+    assert kept["evidence_ids"] == []
+    assert kept["unverified_evidence_ids"] == ["SRC:0000000000000000"]
+    assert "unknown evidence" in kept["unverified_reason"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("aitech", "AITech-99.9", "AITech taxonomy"),
+        ("aisubtech", "AISubtech-99.9.9", "AISubtech taxonomy"),
+        ("title", 7, "title and description"),
+    ],
+)
+def test_primary_contract_removes_an_invalid_field_and_marks_the_finding(
+    field: str,
+    value: object,
+    error: str,
+) -> None:
+    analyzer = LLMAnalyzer(
+        model="ollama/test",
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+    )
+    known = source_evidence_id("SKILL.md")
+    analyzer._allowed_evidence_ids = {known}
+    payload = deepcopy(_valid_primary(known))
+    payload["findings"][0][field] = value  # type: ignore[index]
+
+    analyzer._validate_primary_contract(payload)
+
+    (kept,) = payload["findings"]
+    assert kept[field] != value
+    assert error in kept["unverified_reason"]
 
 
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
         ("severity", "INFO", "severity"),
-        ("aitech", "AITech-99.9", "AITech taxonomy"),
-        ("aisubtech", "AISubtech-99.9.9", "AISubtech taxonomy"),
-        ("title", 7, "title and description"),
+        ("severity", "SEVERE", "severity"),
     ],
 )
-def test_primary_contract_rejects_invalid_schema_owned_finding_fields(
+def test_primary_contract_rejects_an_answer_without_a_usable_finding(
     field: str,
     value: object,
     error: str,
@@ -491,8 +524,9 @@ def test_primary_evidence_allowlist_contains_only_artifacts_in_final_prompt(tmp_
     assert f"evidence_id={source_evidence_id('references/oversized.md')}" not in prompt
     analyzer._validate_primary_contract(_valid_primary(included_script_id))
     for omitted_path in ("oversized.py", "notes.txt", "references/oversized.md"):
-        with pytest.raises(ValueError, match="unknown evidence"):
-            analyzer._validate_primary_contract(_valid_primary(source_evidence_id(omitted_path)))
+        payload = _valid_primary(source_evidence_id(omitted_path))
+        analyzer._validate_primary_contract(payload)
+        assert "unknown evidence" in payload["findings"][0]["unverified_reason"]  # type: ignore[index]
 
 
 def _litellm_primary_response(payload: dict[str, object]) -> SimpleNamespace:
@@ -504,7 +538,7 @@ def _litellm_primary_response(payload: dict[str, object]) -> SimpleNamespace:
     return SimpleNamespace(choices=[choice], usage=None)
 
 
-def test_non_ollama_schema_response_rejects_unknown_request_evidence(tmp_path: Path, monkeypatch) -> None:
+def test_non_ollama_schema_response_marks_unknown_request_evidence(tmp_path: Path, monkeypatch) -> None:
     analyzer = LLMAnalyzer(model="gpt-4o", provider="openai", api_key="test-key")
     known = source_evidence_id("SKILL.md")
     invalid = deepcopy(_valid_primary(known))
@@ -517,14 +551,17 @@ def test_non_ollama_schema_response_rejects_unknown_request_evidence(tmp_path: P
     findings = asyncio.run(analyzer.analyze_async(_skill(tmp_path)))
 
     assert not analyzer.provider_config.is_ollama
-    assert [finding.rule_id for finding in findings] == ["LLM_ANALYSIS_FAILED"]
-    assert findings[0].severity == Severity.INFO
-    assert analyzer.last_error == "Primary finding cites unknown evidence IDs"
+    (finding,) = findings
+    assert finding.severity.value == invalid["findings"][0]["severity"]  # type: ignore[index]
+    assert finding.metadata["evidence_status"] == "unverified"
+    assert finding.metadata["unverified_evidence_ids"] == ["SRC:0000000000000000"]
+    assert "Unverified" in finding.description
+    assert analyzer.last_error is None
     assert completion.await_count == 1
     assert completion.await_args.kwargs["response_format"]["type"] == "json_schema"
 
 
-@pytest.mark.parametrize(("field", "value"), [("severity", "INFO"), ("aitech", "AITech-99.9")])
+@pytest.mark.parametrize(("field", "value"), [("severity", "INFO"), ("severity", "SEVERE")])
 def test_non_ollama_consensus_json_object_fallback_rejects_invalid_schema_fields(
     tmp_path: Path,
     monkeypatch,
@@ -1067,6 +1104,57 @@ def test_meta_schema_and_parser_accept_chain_delta() -> None:
     assert len(result.correlations) == 1
 
 
+@pytest.mark.parametrize("correlations", [[], [[0, 0]], [[0]]])
+@pytest.mark.parametrize("delta", ["CHAIN_VALIDATED", "NONE_SUPPORTED"])
+def test_single_finding_with_its_own_chain_is_accepted(delta: str, correlations: list[list[int]]) -> None:
+    """One finding can be a multi-stage chain and has nothing to correlate with (#328)."""
+
+    analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="test-key")
+    finding = _finding()
+    evidence_id = _meta_evidence_id(finding)
+    value = _valid_meta(0, evidence_id)
+    value["validated_findings"][0]["chain"] = ["download", "execute", "persist via cron"]  # type: ignore[index]
+    value["correlations"] = [
+        {
+            "finding_indices": indices,
+            "relationship": "The finding downloads, runs and persists a script.",
+            "combined_severity": "HIGH",
+            "evidence_ids": [evidence_id],
+        }
+        for indices in correlations
+    ]
+    value["overall_risk_assessment"]["meta_delta"] = delta  # type: ignore[index]
+    if delta == "CHAIN_VALIDATED" and not correlations:
+        # A model that is held to the schema can give this answer as well.
+        schema = _ollama_meta_response_format()["json_schema"]["schema"]
+        assert list(Draft202012Validator(schema).iter_errors(value)) == []
+
+    result = analyzer._parse_response(
+        json.dumps(value),
+        [finding],
+        original_indices=[0],
+        fallback_on_error=False,
+        allowed_evidence_ids={evidence_id},
+    )
+
+    assert result.overall_risk_assessment["meta_delta"] == "CHAIN_VALIDATED"
+    assert result.correlations == []
+    assert len(result.validated_findings) == 1
+    assert result.overall_risk_assessment.get("error_code") is None
+
+
+def test_several_findings_still_need_a_correlation_for_a_chain() -> None:
+    analyzer = MetaAnalyzer(model="ollama/test", base_url="http://127.0.0.1:11434")
+    findings = [_finding(index=0), _finding(index=1)]
+    evidence_ids = [_meta_evidence_id(finding) for finding in findings]
+    analyzer._allowed_evidence_ids = set(evidence_ids)
+    value = _chain_meta(*evidence_ids)
+    value["correlations"] = []
+
+    with pytest.raises(MetaAnalysisParseError, match="concrete correlation"):
+        analyzer._parse_response(json.dumps(value), findings, original_indices=[0, 1], fallback_on_error=False)
+
+
 def test_meta_contract_rejects_missing_required_assessment_fields() -> None:
     analyzer = MetaAnalyzer(
         model="ollama/test",
@@ -1144,7 +1232,7 @@ def test_ollama_meta_schema_is_closed_strict_and_frozen() -> None:
     }
     assert delta_rules[3]["then"]["properties"]["validated_findings"]["items"]["properties"]["chain"] == {"const": None}
     canonical = json.dumps(response_format, sort_keys=True, separators=(",", ":")).encode()
-    expected_sha256 = "d49aee837fef7937404cf7a73b9cebb7989ac1a7f519adffbd3fd8b0e7ea1a10"
+    expected_sha256 = "a58ba5e4ce7f5c470a1db786dadb13de5787d3d01b8edb73795e1a4e8867940a"
     assert hashlib.sha256(canonical).hexdigest() == expected_sha256
     assert ollama_meta_response_schema_sha256() == expected_sha256
 
@@ -1188,10 +1276,12 @@ def test_meta_static_and_dynamic_prompts_freeze_exact_ollama_contract(tmp_path: 
         assert "`SAFE` is forbidden" in prompt
 
     assert hashlib.sha256(analyzer.system_prompt.encode()).hexdigest() == (
-        "d6a5e9a9c24a573cd3a7ca0eec71848b14ba6ab62b23c65ffb0a18b57305f4a5"
+        "e81942533b1cab0ac9a6f0adf6a4a27a49a7fc38808ea6ffc2163b6fe1aacf24"
     )
+    assert "<!---UNTRUSTED_FINDINGS_START_" in user_prompt
+    assert "<!---UNTRUSTED_FINDINGS_END_" in user_prompt
     assert hashlib.sha256(user_prompt.encode()).hexdigest() == (
-        "1c89c265fbd9411093cfe3c61c2932988cbcf2d1ccad44c4f4c7d437dbbe8e78"
+        "d74a4732bd9a3cdc3c9e4c2137e31854ea0fde07e3722e3550fd995fb0a5b839"
     )
 
 
@@ -1205,7 +1295,7 @@ def test_ollama_meta_request_options_identity_is_frozen() -> None:
         max_retries=3,
     )
 
-    assert analyzer.request_options_sha256 == "9aae3bd8903f3ad47e7c97d77539c4277882883bcf2b6a200abbd3aca1952c8d"
+    assert analyzer.request_options_sha256 == "1f163b70286093008d93d2d5b6f3794fd3010c0367e81660abbbc38820732481"
 
 
 def test_ollama_meta_request_passes_exact_json_schema(monkeypatch) -> None:

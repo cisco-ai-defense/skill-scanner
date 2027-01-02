@@ -93,11 +93,10 @@ class ShapeEnvironment:
             var_name: Variable name
 
         Returns:
-            Taint shape (creates new if not exists)
+            Taint shape (fresh untainted shape if not present, without mutating this environment)
         """
-        if var_name not in self._shapes:
-            self._shapes[var_name] = TaintShape()
-        return self._shapes[var_name]
+        shape = self._shapes.get(var_name)
+        return shape if shape is not None else TaintShape()
 
     def set_taint(self, var_name: str, taint: Taint) -> None:
         """Set taint for a variable.
@@ -158,7 +157,7 @@ class ShapeEnvironment:
     __hash__ = None  # type: ignore[assignment]  # mutable; compared by content, never hashed
 
     def merge(self, other: "ShapeEnvironment") -> "ShapeEnvironment":
-        """Merge two environments.
+        """Merge two environments, preserving nested field and element shapes.
 
         Args:
             other: Other environment to merge
@@ -166,15 +165,15 @@ class ShapeEnvironment:
         Returns:
             Merged environment
         """
-        merged = ShapeEnvironment()
-
-        # Get all variable names from both
-        all_vars = set(self._shapes.keys()) | set(other._shapes.keys())
-
-        for var_name in all_vars:
-            self_taint = self.get_taint(var_name)
-            other_taint = other.get_taint(var_name)
-            merged.set_taint(var_name, self_taint.merge(other_taint))
+        # Shapes are never changed in place (see ``copy``), so most of them can be shared.
+        merged = self.copy()
+        shapes = merged._shapes
+        for var_name, other_shape in other._shapes.items():
+            shape = shapes.get(var_name)
+            if shape is None:
+                shapes[var_name] = other_shape
+            elif shape is not other_shape:
+                shapes[var_name] = shape.merge(other_shape)
 
         return merged
 
@@ -287,6 +286,34 @@ class TaintShape:
             new_shape.element_shape = self.element_shape.copy()
 
         return new_shape
+
+    def merge(self, other: "TaintShape") -> "TaintShape":
+        """Merge two shapes recursively, preserving scalar, field, and element taints."""
+        merged = TaintShape(
+            taint=self.scalar_taint.merge(other.scalar_taint),
+            depth=min(self.depth, other.depth),
+        )
+        merged.is_object = self.is_object or other.is_object
+        merged.is_array = self.is_array or other.is_array
+        merged.collapsed = self.collapsed or other.collapsed
+
+        all_fields = set(self.fields.keys()) | set(other.fields.keys())
+        for field_name in all_fields:
+            if field_name in self.fields and field_name in other.fields:
+                merged.fields[field_name] = self.fields[field_name].merge(other.fields[field_name])
+            elif field_name in self.fields:
+                merged.fields[field_name] = self.fields[field_name].copy()
+            else:
+                merged.fields[field_name] = other.fields[field_name].copy()
+
+        if self.element_shape is not None and other.element_shape is not None:
+            merged.element_shape = self.element_shape.merge(other.element_shape)
+        elif self.element_shape is not None:
+            merged.element_shape = self.element_shape.copy()
+        elif other.element_shape is not None:
+            merged.element_shape = other.element_shape.copy()
+
+        return merged
 
     def __eq__(self, other: object) -> bool:
         """Compare shapes by content, not identity.

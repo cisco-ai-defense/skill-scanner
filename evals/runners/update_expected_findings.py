@@ -35,6 +35,7 @@ from typing import Any
 # Add repository root to path when invoked as a script.
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from evals.lib.ground_truth import hide_ground_truth
 from evals.runners.finding_matcher import match_findings, validate_expectation_document
 from skill_scanner.core.analyzer_factory import build_analyzers
 from skill_scanner.core.scan_policy import ScanPolicy
@@ -62,7 +63,9 @@ def _finding_observation(finding: Any) -> dict[str, Any]:
 
 def _build_scanner(use_llm: bool) -> SkillScanner:
     policy = ScanPolicy.default()
-    return SkillScanner(analyzers=build_analyzers(policy, use_llm=use_llm), policy=policy)
+    analyzers = build_analyzers(policy, use_llm=use_llm)
+    hide_ground_truth(analyzers)
+    return SkillScanner(analyzers=analyzers, policy=policy)
 
 
 def observe_fixture(scanner: SkillScanner, expected_file: Path) -> dict[str, Any]:

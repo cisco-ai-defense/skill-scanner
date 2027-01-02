@@ -201,6 +201,6 @@ export SKILL_SCANNER_LLM_MODEL=anthropic/claude-sonnet-5-5
 
 ### Slow performance
 
-- Enable caching for repeated scans
+- Compare the first scan with later requests to the same worker. [Rule and policy reuse](api-server.md#performance) is automatic.
 - Use batch endpoints instead of individual scans
 - Consider horizontal scaling

@@ -7,8 +7,9 @@
     "analyzer": "static",
     "category": "command_injection",
     "severity": "HIGH",
-    "implementation_sha256": "2caaaa08a261c36497ed23c8733521b2affc68b8f89b61a094b36c162b5e99b9",
-    "tokenizer_sha256": "f84a5948a8bd9044e3ddda77a0719e2ecb7b5a5565caed0d495d49985e59e47a",
+    "implementation_sha256": "7f0d2a866c9a77afbe4c13946855321ff7ff8914b97f8535b61fa1f5398b04cc",
+    "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
+    "tokenizer_sha256": "81cd2e1943434d43cf4f5e4c09f614caf39005ab99b4be9c3dbd7a274ddfbf66",
     "reviewed_api_set": {
       "javascript": [
         "eval",
@@ -22,7 +23,27 @@
         "subprocess.call",
         "subprocess.run"
       ]
-    }
+    },
+    "changes_since_measurement": [
+      {
+        "change": "Text under an example heading is now judged when an order introduces it (issue #343); the shared check is in operative_directive.py; text under other headings is judged as before",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "The shared JavaScript lexer reads a slash after a property name or a TypeScript non-null assertion as a division, and a regex literal must close on its line; the rule itself is unchanged",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "Counted again on the same development split with commit d77e7935: 182 malicious and 0 benign packages. Overlap, lift, coverage, call counts and the determinism report still describe the 180 packages of the first measurement",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "rule_hits_rerun",
+        "determinism_report_recomputed": false
+      }
+    ]
   },
   "dataset": {
     "id": "ProtectSkills/MaliciousSkillBench",
@@ -45,7 +66,7 @@
   "package_results": {
     "incremental_comparator_scope": "current core findings within direct-hit packages, excluding ACTIVE_DYNAMIC_EXECUTION",
     "direct_hit_packages_scanned": 180,
-    "rule_hits_malicious": 180,
+    "rule_hits_malicious": 182,
     "rule_hits_benign": 0,
     "overlap_existing_core_malicious": 75,
     "net_core_blocker_lift_malicious": 105,
@@ -55,15 +76,15 @@
   },
   "rule_confusion": {
     "all_denominator": {
-      "true_positive": 180,
-      "false_negative": 5078,
+      "true_positive": 182,
+      "false_negative": 5076,
       "false_positive": 0,
       "no_finding_benign": 1339,
       "note": "False negatives include two unavailable malicious packages; one no-finding benign package was unavailable and is not claimed as an inspected true negative."
     },
     "available_only": {
-      "true_positive": 180,
-      "false_negative": 5076,
+      "true_positive": 182,
+      "false_negative": 5074,
       "false_positive": 0,
       "true_negative": 1338
     }

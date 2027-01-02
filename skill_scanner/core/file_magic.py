@@ -20,6 +20,9 @@ File content type detection using Google Magika (AI-powered, 200+ types).
 Uses Magika's deep learning model for high-accuracy content type identification,
 with a fallback to classic magic byte signatures for cases where Magika returns
 low-confidence results (e.g., truncated or synthetic files).
+
+Python 3.11 to 3.14 use Magika 1, which runs on ONNX Runtime. Python 3.15 uses
+Magika 2, which has its own engine, because ONNX Runtime has no 3.15 wheels.
 """
 
 from __future__ import annotations
@@ -29,6 +32,9 @@ import logging
 import os
 import re
 import shlex
+import threading
+from functools import cache
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -52,10 +58,23 @@ class MagicMatch(NamedTuple):
 # ---------------------------------------------------------------------------
 
 _magika_instance = None
+_magika_lock = threading.Lock()
+
+
+@cache
+def _magika_major_version() -> int:
+    """Return the major version of the installed Magika package."""
+    try:
+        return int(version("magika").split(".", 1)[0])
+    except (PackageNotFoundError, ValueError):
+        return 1
 
 
 def _magika_threads() -> int:
-    """ONNX intra-op threads for content detection; ``SKILL_SCANNER_MAGIKA_THREADS``, default 1."""
+    """ONNX intra-op threads for content detection; ``SKILL_SCANNER_MAGIKA_THREADS``, default 1.
+
+    This only applies to Magika 1. Magika 2 has no thread setting.
+    """
 
     raw = os.getenv("SKILL_SCANNER_MAGIKA_THREADS", "").strip()
     try:
@@ -75,9 +94,17 @@ def _bounded_magika():
     scanner processes in parallel over 1.88M skills, those pools oversubscribed the CPU
     and throttled useful work several-fold. Falls back to stock Magika if its internals
     change, so detection itself never depends on this.
+
+    Magika 2 has no ONNX session and no thread setting, so it is used as it is. It starts
+    worker threads for a batch and they do not spin while they wait.
     """
 
     from magika import Magika
+
+    if _magika_major_version() >= 2:
+        if os.getenv("SKILL_SCANNER_MAGIKA_THREADS", "").strip():
+            logger.warning("SKILL_SCANNER_MAGIKA_THREADS has no effect with Magika 2, which Python 3.15 uses.")
+        return Magika()
 
     try:
         import onnxruntime as rt  # type: ignore[import-untyped]
@@ -106,7 +133,9 @@ def _get_magika():
     """Lazy-init singleton Magika instance (~100ms first call, ~5ms/file after)."""
     global _magika_instance
     if _magika_instance is None:
-        _magika_instance = _bounded_magika()
+        with _magika_lock:
+            if _magika_instance is None:
+                _magika_instance = _bounded_magika()
     return _magika_instance
 
 
@@ -274,6 +303,27 @@ _EXTENSION_EXPECTED_LABELS: dict[str, frozenset[str]] = {
     ".conf": frozenset({"ini", "txt", "txtascii", "txtutf8", "shell"}),
 }
 
+# Magika 2 checks fixed rules before it runs its model. A rule match always scores 1.0, so
+# the confidence threshold cannot filter it. These labels are normal for valid files with
+# these extensions. Magika 1 calls the same files plain JSON, XML, HTML, Markdown or text.
+# Most of these labels are in the "application" or "image" group, so they must be accepted
+# before the family check. Formats that can start a program, such as HTA, are left out.
+_MAGIKA_2_TEXT_LABELS: dict[str, frozenset[str]] = {
+    ".json": frozenset({"geojson", "gltf", "tensorflowjs"}),
+    ".xml": frozenset({"collada", "gml", "gpx", "kml", "openvino_ir", "osm", "svd", "xsd"}),
+    ".txt": frozenset({"fasta", "fastq", "vcard", "wkt"}),
+    # An inline <svg> or a leading tag is enough for these labels. They are only accepted
+    # when the file starts as HTML.
+    ".html": frozenset({"svg", "xml"}),
+    ".md": frozenset({"svg", "xml"}),
+}
+_HTML_START = re.compile(
+    rb"(?:\xef\xbb\xbf)?\s*+(?:<\?xml[^>]*+>\s*+)?(?:(?><!--.*?-->)\s*+)*+"
+    rb"<(?:!doctype\s+html|html|head|body|a|article|b|blockquote|br|center|details|div|footer|form|h[1-6]|header|hr|"
+    rb"img|main|nav|ol|p|picture|pre|script|section|span|strong|style|sub|summary|sup|table|template|ul)[\s/>]",
+    re.IGNORECASE | re.DOTALL,
+)
+
 # Script extensions where a shebang header is normal and not deceptive.
 _DEFAULT_SHEBANG_COMPATIBLE_EXTENSIONS = frozenset(
     {
@@ -390,6 +440,7 @@ _MAGIC_SIGNATURES: list[tuple[int, bytes, MagicMatch]] = [
     (0, b"\xef\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.13 dev build)")),
     (0, b"\xf3\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.13)")),
     (0, b"+\x0e\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.14)")),
+    (0, b"R\x0e\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.15)")),
     # Fonts
     (0, b"\x00\x01\x00\x00", MagicMatch("font/ttf", "font", "TrueType font")),
     (0, b"OTTO", MagicMatch("font/otf", "font", "OpenType font")),
@@ -466,6 +517,41 @@ def _magika_result_to_match(result) -> MagicMatch | None:
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def detect_magic_batch(file_paths: list[Path]) -> dict[Path, MagicMatch | None]:
+    """Detect content types for multiple files in a single batched Magika pass.
+
+    Produces identical results to calling :func:`detect_magic` per path while
+    amortizing inference overhead across the batch.
+    """
+    if not file_paths:
+        return {}
+    if len(file_paths) == 1:
+        only = file_paths[0]
+        return {only: detect_magic(only)}
+
+    results: dict[Path, MagicMatch | None] = {}
+    magika_matches: list[MagicMatch | None] | None = None
+    try:
+        raw_results = _get_magika().identify_paths(file_paths)
+        if len(raw_results) == len(file_paths):
+            magika_matches = [_magika_result_to_match(res) for res in raw_results]
+    except Exception:
+        logger.debug("Batched Magika failed for %d files; falling back per-file", len(file_paths))
+
+    if magika_matches is None:
+        for path in file_paths:
+            results[path] = detect_magic(path)
+        return results
+
+    for path, magika_match in zip(file_paths, magika_matches, strict=True):
+        if magika_match is not None and magika_match.score >= _MAGIKA_CONFIDENCE_FLOOR:
+            results[path] = magika_match
+            continue
+        legacy = _detect_magic_legacy(path)
+        results[path] = legacy if legacy is not None else magika_match
+    return results
 
 
 def detect_magic(file_path: Path) -> MagicMatch | None:
@@ -624,11 +710,35 @@ def _is_structured_text_without_conflicting_magic(file_path: Path, ext: str) -> 
     return False
 
 
+def _is_valid_magika_2_text_label(file_path: Path, ext: str, magic: MagicMatch) -> bool:
+    """Return whether a label that only matters with Magika 2 is normal for this text file.
+
+    The start of the file must be text. Some of these formats also have a binary form, such
+    as GLB for glTF, and binary data behind a text extension must stay a mismatch.
+    """
+    if _magika_major_version() < 2:
+        return False
+    label = magic.content_type.rpartition("/")[2]
+    if label not in _MAGIKA_2_TEXT_LABELS.get(ext, frozenset()):
+        return False
+    try:
+        with open(file_path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    if not all(byte >= 32 or byte in (9, 10, 12, 13) for byte in head):
+        return False
+    return label not in {"svg", "xml"} or _HTML_START.match(head) is not None
+
+
 def check_extension_mismatch(
     file_path: Path,
     min_confidence: float = 0.8,
     allow_script_shebang_text_extensions: bool = True,
     shebang_compatible_extensions: set[str] | frozenset[str] | None = None,
+    *,
+    precomputed_magic: MagicMatch | None = None,
+    has_precomputed_magic: bool = False,
 ) -> tuple[str, str, MagicMatch] | None:
     """
     Check if a file's extension mismatches its actual content type.
@@ -663,13 +773,16 @@ def check_extension_mismatch(
     if expected_family is None:
         return None  # Unknown extension, can't compare
 
-    magic = detect_magic(file_path)
+    magic = precomputed_magic if has_precomputed_magic else detect_magic(file_path)
     if magic is None:
         return None  # Can't determine actual type
 
     # Confidence gating: skip if Magika is uncertain (but always trust legacy
     # fallback matches which have score == 1.0)
     if magic.score < min_confidence:
+        return None
+
+    if _is_valid_magika_2_text_label(file_path, ext, magic):
         return None
 
     actual_family = magic.content_family

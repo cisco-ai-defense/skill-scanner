@@ -58,6 +58,16 @@ One YAML file per category (e.g., [`command_injection.yaml`](https://github.com/
   remediation: "Avoid eval(), exec(), and compile(). Use safer alternatives like ast.literal_eval()"
 ```
 
+**How patterns are matched:**
+
+- A pattern is tried on each line on its own. Only a pattern that contains `\n` outside a character class is also tried on the whole file: `foo\s*\n\s*bar` is, `foo[^\n]{0,80}\s+bar` is not.
+- For rules whose `file_types` are only Python, Bash, JavaScript or TypeScript, a match that starts inside a comment is dropped. Prompt-injection and secret rules, and rules with `#`, `//` or `/*` in a pattern, still read comments. In JavaScript only lines that start with `//` count as comments. When it is unclear where a comment starts, the text is treated as code.
+- `exclude_patterns` look at the whole line without its comments. The author of a skill controls that line, so exclude only what makes the match itself harmless, not a word that may stand next to it.
+- A pattern can start with an optional group named `negated`, for example `(?P<negated>\bnever\s+)?\bsilently\s+read\b`. A match that fills the group is a prohibition and is dropped. The search goes on after it, so "never silently read it; silently read it" is still reported.
+- Describe what the text or code does. A pattern copied from one sample misses a reworded attack and hits ordinary text.
+- A pattern runs only when the file has the words that every match needs. The scanner reads these words from the pattern itself, so a pattern with plain words in it (`curl`, `password`) is fast, and one made only of character classes runs on every file. A scoped flag such as `(?i:...)` hides its words from this check; write `(?i)` at the start instead.
+- Patterns run on hostile files. Limit every gap (`[^\n]{0,80}`) and avoid nested repeats.
+
 ---
 
 ## YARA Rules

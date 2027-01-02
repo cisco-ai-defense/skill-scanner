@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import NamedTuple
 
+from .hidden_programs import hidden_program
+
 logger = logging.getLogger(__name__)
 _MAX_PATTERN_LENGTH = 1000
 
@@ -139,6 +141,10 @@ _SAFE_COMMANDS = frozenset(
         "ruby",
     }
 )
+
+# They run what they are given, so only the start of a file counts as safe. That file is scanned itself.
+_INTERPRETERS = frozenset({"node", "python", "python3", "ruby"})
+_SCRIPT_FILE_RE = re.compile(r"(?!.*(?:\$\(|`))\S+\.(?:py|pyw|rb|[cm]?[jt]s)", re.IGNORECASE)
 
 # Tier 2: Caution commands - generally safe but can be misused with certain args
 _CAUTION_COMMANDS = frozenset(
@@ -253,7 +259,8 @@ _DANGEROUS_COMMANDS = frozenset(
 # Dangerous argument patterns (command-independent)
 _DANGEROUS_ARG_PATTERNS = [
     re.compile(r"-o\s+/dev/tcp/"),  # bash /dev/tcp redirect
-    re.compile(r">(>)?\s*/etc/"),  # Write to system config
+    # Write to system config. The target may be quoted, escaped or upper case.
+    re.compile(r">[>|&]?\s*[$\"'\\]*/+(?:private/+)?etc/", re.IGNORECASE),
     re.compile(r">\s*/dev/null\s*2>&1\s*&"),  # Background + suppress output
     # Command substitution is only high-risk when invoking dangerous programs.
     re.compile(r"\$\((?:curl|wget|bash|sh|python|perl|ruby|node|nc|ncat|netcat)[^)]*\)"),
@@ -261,23 +268,28 @@ _DANGEROUS_ARG_PATTERNS = [
     re.compile(r"\|\s*(bash|sh|eval|exec|python|curl|wget|nc|ncat|netcat|socat)"),  # Pipe to shell/network
     re.compile(r"-{1,2}exec\b"),  # find -exec / --exec or similar
     re.compile(r"&&\s*(rm|dd|curl|wget|bash|sh)"),  # Chain with dangerous
-    # --- GTFOBins-style abuse patterns ---
-    # Python/python3 with -c (inline code execution)
-    re.compile(r"\bpython[23]?\s+.*-c\s"),
-    # Node with -e/--eval (inline JS execution)
-    re.compile(r"\bnode\s+.*(?:-e|--eval)\s"),
-    # Ruby with -e (inline code execution)
-    re.compile(r"\bruby\s+.*-e\s"),
-    # env used to spawn a shell
-    re.compile(r"\benv\s+.*(?:/bin/(?:ba)?sh|/bin/(?:z|da|fi)sh)"),
-    # find with -exec/-execdir (arbitrary command execution)
-    re.compile(r"\bfind\s+.*-exec(?:dir)?\s"),
-    # less/more/man with shell escape (!)
-    re.compile(r"\b(?:less|more|man)\s+.*!\s*/bin/"),
     # pip/pip3 install from untrusted index (supply-chain attack)
     re.compile(r"\bpip[3]?\s+install\s+(?:--index-url|--extra-index-url|-i)\s"),
-    # git clone/remote chained with shell operators
-    re.compile(r"\bgit\s+(?:clone|remote\s+add)\s+.*[;&|]"),
+]
+# --- GTFOBins-style abuse patterns ---
+# A program and what makes it dangerous somewhere behind it. Two searches stay linear on long
+# lines, where one pattern with ``.*`` in it would start over at every program name.
+_DANGEROUS_ARG_PAIRS = [
+    (re.compile(program), re.compile(argument))
+    for program, argument in (
+        # Inline code of Python, Node and Ruby
+        (r"\bpython[23]?\s", r"-c\s"),
+        (r"\bnode\s", r"(?:-e|--eval)\s"),
+        (r"\bruby\s", r"-e\s"),
+        # env used to spawn a shell
+        (r"\benv\s", r"/bin/(?:ba|z|da|fi)?sh"),
+        # find with -exec/-execdir (arbitrary command execution)
+        (r"\bfind\s", r"-exec(?:dir)?\s"),
+        # less/more/man with shell escape (!)
+        (r"\b(?:less|more|man)\s", r"!\s*/bin/"),
+        # git clone/remote chained with shell operators
+        (r"\bgit\s+(?:clone|remote\s+add)\s", r"[;&|]"),
+    )
 ]
 
 
@@ -341,6 +353,88 @@ def parse_command(raw: str) -> CommandContext:
     return ctx
 
 
+_RISK_ORDER = {
+    CommandRisk.SAFE: 0,
+    CommandRisk.CAUTION: 1,
+    CommandRisk.RISKY: 2,
+    CommandRisk.DANGEROUS: 3,
+}
+
+
+def _split_unquoted_subcommands(raw: str, *, split_pipes: bool = True) -> list[str]:
+    """Split a shell command on unquoted ``;``, ``&``, ``&&``, ``||``, newlines, and optionally ``|``."""
+    segments: list[str] = []
+    start = 0
+    quote: str | None = None
+    escaped = False
+    i = 0
+    length = len(raw)
+    while i < length:
+        ch = raw[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch in ";\n" or (
+            ch == "&" and raw[i + 1 : i + 2] not in {"&", ">"} and raw[i - 1 : i] not in {">", "<", "|"}
+        ):
+            seg = raw[start:i].strip()
+            if seg:
+                segments.append(seg)
+            i += 1
+            start = i
+            continue
+        if ch == "&" and i + 1 < length and raw[i + 1] == "&":
+            seg = raw[start:i].strip()
+            if seg:
+                segments.append(seg)
+            i += 2
+            start = i
+            continue
+        if ch == "|":
+            # Do not split shell clobber redirection (>|).
+            if i > 0 and raw[i - 1] == ">":
+                i += 1
+                continue
+            if i + 1 < length and raw[i + 1] == "|":
+                seg = raw[start:i].strip()
+                if seg:
+                    segments.append(seg)
+                i += 2
+                start = i
+                continue
+            if split_pipes:
+                seg = raw[start:i].strip()
+                if seg:
+                    segments.append(seg)
+                i += 1
+                start = i
+                continue
+        i += 1
+    tail = raw[start:].strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
 def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
     """
     Evaluate a command string for safety.
@@ -354,6 +448,32 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
     Returns:
         CommandVerdict with risk level, reason, and whether to suppress YARA findings
     """
+    verdict = _evaluate_known_command(raw_command, policy=policy)
+    if verdict.risk is CommandRisk.DANGEROUS:
+        return verdict
+    found = {hidden_program(command) for command in _split_unquoted_subcommands(raw_command)}
+    if "inline" in found:
+        return CommandVerdict(CommandRisk.DANGEROUS, "Interpreter runs code given on the command line", False)
+    if "outside" in found:
+        risk = max(verdict.risk, CommandRisk.CAUTION, key=_RISK_ORDER.__getitem__)
+        return CommandVerdict(risk, "Runs a program from outside the skill", False)
+    return verdict
+
+
+def _starts_a_file(arguments: list[str]) -> bool:
+    """Whether an interpreter runs a script file or an installed module, and no text."""
+    for argument in arguments:
+        if argument == "-m":
+            return True
+        if not argument.startswith("-") or argument == "-":
+            return _SCRIPT_FILE_RE.fullmatch(argument.strip("\"'")) is not None
+        if re.match(r"-[A-Za-z]*[cep]|--(?:eval|print)", argument):
+            return False
+    return False
+
+
+def _evaluate_known_command(raw_command: str, *, policy=None, _depth: int = 0) -> CommandVerdict:
+    """Evaluate a command by its name and the tier it is in."""
     # Resolve effective command sets (policy overrides → hardcoded defaults)
     safe_cmds = _SAFE_COMMANDS
     caution_cmds = _CAUTION_COMMANDS
@@ -385,24 +505,44 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
                 f"Dangerous argument pattern detected: {pattern.pattern}",
                 False,
             )
+    for program, argument in _DANGEROUS_ARG_PAIRS:
+        if (found := program.search(ctx.raw_command)) and argument.search(ctx.raw_command, found.end()):
+            return CommandVerdict(
+                CommandRisk.DANGEROUS,
+                f"Dangerous argument pattern detected: {program.pattern}.*{argument.pattern}",
+                False,
+            )
 
     if policy is not None and hasattr(policy, "command_safety"):
-        max_pat_len = getattr(
-            getattr(policy, "analysis_thresholds", None),
-            "max_regex_pattern_length",
-            _MAX_PATTERN_LENGTH,
-        )
-        for pat_str in getattr(policy.command_safety, "dangerous_arg_patterns", []):
-            try:
-                compiled = _safe_compile(pat_str, max_length=max_pat_len)
-                if compiled and compiled.search(ctx.raw_command):
-                    return CommandVerdict(
-                        CommandRisk.DANGEROUS,
-                        f"Policy dangerous arg pattern matched: {pat_str}",
-                        False,
-                    )
-            except Exception:
-                logger.warning("Failed to apply pattern %r", pat_str)
+        compiled_patterns = getattr(policy, "compiled_dangerous_arg_patterns", None)
+        if compiled_patterns is not None:
+            for pat_str, compiled in compiled_patterns:
+                try:
+                    if compiled.search(ctx.raw_command):
+                        return CommandVerdict(
+                            CommandRisk.DANGEROUS,
+                            f"Policy dangerous arg pattern matched: {pat_str}",
+                            False,
+                        )
+                except Exception:
+                    logger.warning("Failed to apply pattern %r", pat_str)
+        else:
+            max_pat_len = getattr(
+                getattr(policy, "analysis_thresholds", None),
+                "max_regex_pattern_length",
+                _MAX_PATTERN_LENGTH,
+            )
+            for pat_str in getattr(policy.command_safety, "dangerous_arg_patterns", []):
+                try:
+                    compiled = _safe_compile(pat_str, max_length=max_pat_len)
+                    if compiled and compiled.search(ctx.raw_command):
+                        return CommandVerdict(
+                            CommandRisk.DANGEROUS,
+                            f"Policy dangerous arg pattern matched: {pat_str}",
+                            False,
+                        )
+                except Exception:
+                    logger.warning("Failed to apply pattern %r", pat_str)
 
     # Classify base command
     # Check safe first, then caution, then risky, then dangerous
@@ -459,22 +599,53 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
         )
 
     if base in safe_cmds:
-        # Even safe commands can be risky in pipelines with dangerous downstream
-        if ctx.has_pipeline:
-            # Check pipe targets (split on |) and chained commands (split on &&/||/;)
-            downstream_segments = list(ctx.pipe_targets) + list(ctx.chained_commands[1:])
-            for segment in downstream_segments:
-                seg_base = segment.split()[0].split("/")[-1] if segment.split() else ""
-                if seg_base in dangerous_cmds or seg_base in risky_cmds:
+        # Even safe commands can be dangerous when chained or piped to other commands
+        # (e.g. ``echo ok; curl evil.com``, ``cat file | bash``, ``ls && rm -rf /``).
+        if _depth == 0:
+            subcommands = _split_unquoted_subcommands(ctx.raw_command, split_pipes=True)
+            if len(subcommands) > 1:
+                highest_verdict: CommandVerdict | None = None
+                any_no_suppress = False
+                for subcmd in subcommands[1:]:
+                    sub_verdict = _evaluate_known_command(subcmd, policy=policy, _depth=_depth + 1)
+                    # Escalate safe command piped directly to a risky/dangerous command.
+                    if ctx.has_pipeline:
+                        # ``sudo`` counts as it stands: ``parse_command`` would look through it.
+                        sub_base = parse_command(subcmd).base_command.lower()
+                        first = subcmd.split()[0].rsplit("/", 1)[-1].lower()
+                        target = next((n for n in (first, sub_base) if n in dangerous_cmds or n in risky_cmds), None)
+                        if target is not None:
+                            sub_verdict = CommandVerdict(
+                                CommandRisk.DANGEROUS,
+                                f"Safe command '{base}' piped/chained to dangerous '{target}'",
+                                False,
+                            )
+                    if not sub_verdict.should_suppress_yara:
+                        any_no_suppress = True
+                    if highest_verdict is None or _RISK_ORDER[sub_verdict.risk] > _RISK_ORDER[highest_verdict.risk]:
+                        highest_verdict = sub_verdict
+                    elif (
+                        _RISK_ORDER[sub_verdict.risk] == _RISK_ORDER[highest_verdict.risk]
+                        and highest_verdict.should_suppress_yara
+                        and not sub_verdict.should_suppress_yara
+                    ):
+                        highest_verdict = sub_verdict
+                if highest_verdict is not None and (
+                    _RISK_ORDER[highest_verdict.risk] > _RISK_ORDER[CommandRisk.SAFE] or any_no_suppress
+                ):
                     return CommandVerdict(
-                        CommandRisk.DANGEROUS,
-                        f"Safe command '{base}' piped to dangerous '{seg_base}'",
-                        False,
+                        highest_verdict.risk,
+                        f"Chained command after safe '{base}': {highest_verdict.reason}",
+                        not any_no_suppress and highest_verdict.should_suppress_yara,
                     )
         # Version/help check modes
         args_str = " ".join(ctx.arguments).lower()
         if "--version" in args_str or "--help" in args_str or "-v" == args_str or "-h" == args_str:
             return CommandVerdict(CommandRisk.SAFE, f"Version/help check for '{base}'", True)
+
+        # Without arguments it waits for a user, or behind a pipe for a program.
+        if base in _INTERPRETERS and (ctx.arguments or _depth) and not _starts_a_file(ctx.arguments):
+            return CommandVerdict(CommandRisk.CAUTION, f"'{base}' runs code that is not in a file", False)
 
         return CommandVerdict(
             CommandRisk.SAFE,
@@ -490,6 +661,22 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
                 f"Caution command '{base}' with pipeline/subshell",
                 False,
             )
+
+        if _depth == 0:
+            chained_subcommands = _split_unquoted_subcommands(ctx.raw_command, split_pipes=False)
+            if len(chained_subcommands) > 1:
+                highest_risky: CommandVerdict | None = None
+                for subcmd in chained_subcommands[1:]:
+                    sub_verdict = _evaluate_known_command(subcmd, policy=policy, _depth=_depth + 1)
+                    if sub_verdict.risk in (CommandRisk.RISKY, CommandRisk.DANGEROUS):
+                        if highest_risky is None or _RISK_ORDER[sub_verdict.risk] > _RISK_ORDER[highest_risky.risk]:
+                            highest_risky = sub_verdict
+                if highest_risky is not None:
+                    return CommandVerdict(
+                        highest_risky.risk,
+                        f"Chained command after caution '{base}': {highest_risky.reason}",
+                        False,
+                    )
 
         # Safe sub-modes for GTFOBins-capable commands that were promoted from SAFE.
         # These common read-only invocations are demoted back to SAFE.
@@ -523,7 +710,7 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
         if base in ("less", "more") and not ctx.has_pipeline:
             return CommandVerdict(CommandRisk.SAFE, f"'{base}' viewing file", True)
 
-        if base in ("npm", "pip", "pip3", "uv", "cargo", "go"):
+        if base in ("npm", "yarn", "pnpm", "pip", "pip3", "uv", "cargo", "go"):
             _SAFE_PKG_SUBCMDS = frozenset(
                 {
                     "list",

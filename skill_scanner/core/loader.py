@@ -18,12 +18,17 @@
 Skill package loader and SKILL.md parser.
 """
 
+import ast
+import codecs
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
+import stat
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +45,9 @@ from ..utils.file_utils import (
 from ..utils.markdown import extract_markdown_links
 from .exceptions import SkillLoadError
 from .file_magic import detect_magic, get_extension_family
-from .models import Skill, SkillFile, SkillManifest
+from .models import FileIssue, Severity, Skill, SkillFile, SkillManifest
+from .source_views import add_python_source_views
+from .static_analysis.shell_commands import shell_segments
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +109,279 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:node|nodejs|bun|deno)$"), "javascript"),
 )
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
+
+# Keys in a Git config file that make Git run a command, or read a file that can.
+_GIT_COMMAND_KEYS_RE = re.compile(
+    rb"\b(?:fsmonitor|sshcommand|hookspath|editor|pager|askpass|gitproxy|helper|textconv|external|clean|smudge"
+    rb"|process|driver|\w*cmd|program|\w*command|uploadpack|receivepack|path|vcs|httpd|browser|difffilter"
+    rb"|\w*hook|smtpserver|tunnel)\s*=|=\s*\"?(?:!|ext::)|\[\s*(?:alias|pager|include(?:if)?)\b",
+    re.IGNORECASE,
+)
+_MAX_GIT_CONFIG_BYTES = 1024 * 1024
+
+
+def _is_active_git_file(inside: tuple[str, ...], path: Path) -> bool:
+    """Return True for a file below ``.git`` (at *inside*) that can make Git run a command.
+
+    That is a hook, a script that ``core.hooksPath`` could point to, or a config file with a
+    key that runs a command. The rest is metadata that Git writes for every clone.
+    """
+    name = inside[-1]
+    if name.endswith(".sample"):
+        return False
+    is_config = name in {"config", "config.worktree"}
+    if not is_config and "hooks" in map(str.lower, inside[:-1]):
+        return True
+    try:
+        with path.open("rb") as handle:
+            if not is_config:
+                return handle.read(2) == b"#!"
+            data = handle.read(_MAX_GIT_CONFIG_BYTES)
+    except OSError:
+        return False
+    return len(data) == _MAX_GIT_CONFIG_BYTES or _GIT_COMMAND_KEYS_RE.search(data) is not None
+
+
+_EXTRA_FILE_TYPE_MAPPING: dict[str, str] = {
+    ".zsh": "bash",
+    ".ksh": "bash",
+    ".command": "bash",
+    ".pyw": "python",
+}
+
+
+def _read_utf16_bom_text(
+    path: Path,
+    *,
+    max_size_bytes: int | None = None,
+    root: str | Path | None = None,
+) -> str | None:
+    """Decode a UTF-16 file that begins with a UTF-16 LE or BE BOM.
+
+    Returns ``None`` if the file does not start with a UTF-16 BOM or cannot be
+    decoded cleanly as UTF-8-representable text without embedded NUL characters.
+    Oversized files or paths escaping *root* still raise ``FileValidationError``.
+    """
+    candidate = (
+        resolve_path_within_root(path, root=root, must_exist=True)
+        if root is not None
+        else Path(os.path.realpath(os.path.expanduser(os.fspath(path))))
+    )
+    try:
+        if not candidate.is_file():
+            return None  # Opening a named pipe would wait for a writer
+        with candidate.open("rb") as handle:
+            descriptor = os.fstat(handle.fileno())
+            if not stat.S_ISREG(descriptor.st_mode):
+                return None
+            if max_size_bytes is not None and descriptor.st_size > max_size_bytes:
+                raise FileValidationError(
+                    f"{path.name} exceeds maximum size ({max_size_bytes} bytes): {path}",
+                    size_bytes=descriptor.st_size,
+                    limit_bytes=max_size_bytes,
+                )
+            prefix = handle.read(4)
+            if not prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                return None
+            # Exclude UTF-32 LE BOM (\xff\xfe\x00\x00) which shares the first 2 bytes of UTF-16 LE BOM.
+            if prefix.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+                return None
+            remaining = (
+                handle.read() if max_size_bytes is None else handle.read(max(0, max_size_bytes - len(prefix) + 1))
+            )
+            raw = prefix + remaining
+    except FileValidationError:
+        raise
+    except OSError:
+        return None
+    if len(raw) < 6 or len(raw) % 2 != 0:
+        return None
+    if max_size_bytes is not None and len(raw) > max_size_bytes:
+        raise FileValidationError(
+            f"{path.name} exceeds maximum size ({max_size_bytes} bytes): {path}",
+            size_bytes=len(raw),
+            limit_bytes=max_size_bytes,
+        )
+    try:
+        text = raw.decode("utf-16")
+        text.encode("utf-8")
+    except UnicodeError:
+        return None
+    if len(text.strip()) < 2 or "\x00" in text:
+        return None
+    return text
+
+
+_MAX_NOTEBOOK_PARSES = 20
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+# ``!command``, ``%magic`` and ``name = !command`` are lines that Jupyter reads itself.
+_NOTEBOOK_ESCAPE_RE = re.compile(
+    r"(?P<indent>\s*)(?P<target>[A-Za-z_][^=!#'\"()\[\]]*(?:\[[^\]=]*\][^=!#'\"()\[\]]*)*=\s*)?"
+    r"(?:!{1,2}|%(?:sx|system)\s|(?P<magic>%%?(?=[A-Za-z_])))(?P<command>.*)",
+    re.DOTALL,
+)
+_CELL_MAGIC_RE = re.compile(r"\s*(?:%%|%(?=(?:sh|bash)\s*$))(?P<name>!|[\w.]*)(?P<rest>.*)")
+_CELL_SHELLS = frozenset({"bash", "dash", "ksh", "sh", "zsh"})
+_CELL_LANGUAGES = frozenset(
+    "bigquery html javascript js julia latex markdown md perl r ruby script sql svg typescript".split()
+)
+_HEREDOC_START_RE = re.compile(r"(?<!<)<<-?\s*[\\'\"]?(\w+)")
+
+
+def _quoted_notebook_lines(lines: list[str]) -> set[int]:
+    """Numbers of the lines of a code cell that only look like a shell line, inside a multi-line string.
+
+    Jupyter hands only the other ones to a shell. A cell without them is plain Python, so
+    the lines where Python stops reading are taken out one by one until it reads the rest.
+    Empty when that does not work: the lines then count as commands.
+    """
+    escapes = {index for index, line in enumerate(lines) if _NOTEBOOK_ESCAPE_RE.match(line)}
+    if not escapes or not any(quote in line for line in lines for quote in ('"""', "'''")):
+        return set()
+    python = list(lines)
+    quoted = set(escapes)
+    for _ in range(_MAX_NOTEBOOK_PARSES):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ast.parse("\n".join(python))
+            return quoted
+        except SyntaxError as exc:
+            index = (exc.lineno or 0) - 1
+            if index not in quoted:
+                return set()
+            quoted.discard(index)
+            indent = python[index][: len(python[index]) - len(python[index].lstrip())]
+            python[index] = f"{indent}pass"
+        except (ValueError, RecursionError, MemoryError):
+            return set()
+    return set()
+
+
+def _cell_language(first_line: str) -> tuple[str, str]:
+    """Return ``python``, ``shell`` or ``other`` for a code cell, and a command on its first line."""
+    magic = _CELL_MAGIC_RE.match(first_line)
+    if magic is None:
+        return "python", ""
+    name, rest = magic["name"].lower(), magic["rest"].strip()
+    if name in {"!", "sx", "system"}:
+        return "shell", rest
+    if name in _CELL_SHELLS:
+        return "shell", ""
+    if name in {"writefile", "file"}:
+        return {"py": "python", "sh": "shell"}.get(rest.rpartition(".")[2].lower(), "other"), ""
+    if name == "script":
+        programs = {posixpath.basename(word) for word in rest.split()}
+        if programs & _CELL_SHELLS:
+            return "shell", ""
+        if any(program.startswith("python") for program in programs):
+            return "python", ""
+    return "other" if name in _CELL_LANGUAGES else "python", ""
+
+
+def _notebook_shell_script(pieces: list[str]) -> str:
+    """Join what a notebook hands to separate shells so that an open end of one piece hides no other."""
+    closed: list[str] = []
+    still_open: list[str] = []
+    for piece in pieces:
+        lines = piece.splitlines()
+        known = set(lines)
+        # A shell ends a here-document at the end of its input.
+        endings = [word for word in dict.fromkeys(_HEREDOC_START_RE.findall(piece)) if word not in known]
+        text = "\n".join([*lines, *endings])
+        (closed if shell_segments(text)[1] else still_open).append(text)
+    return "\n".join([*closed, *still_open]) + "\n"
+
+
+def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | None, str | None]:
+    """Extract executable code cells from a Jupyter notebook (.ipynb).
+
+    Returns the Python code, the shell commands, and the Python cells that cannot be parsed.
+    Those stand apart, since one of them would keep all others from being analyzed. Lines that
+    Jupyter reads itself become comments in the Python code. Cells in other languages are left
+    out: like the whole notebook they are scanned as text.
+    Raises ``ValueError`` for text that is not JSON and ``RecursionError`` for JSON
+    that is nested too deeply to read.
+    """
+    notebook = json.loads(raw_json)
+    if not isinstance(notebook, dict):
+        return None, None, None
+    cells = notebook.get("cells")
+    if not isinstance(cells, list):
+        return None, None, None
+
+    python: list[str] = []
+    unread: list[str] = []
+    shell: list[str] = []
+    for cell_idx, cell in enumerate(cells):
+        if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+            continue
+        source = cell.get("source")
+        if isinstance(source, list):
+            cell_text = "".join(str(part) for part in source)
+        elif isinstance(source, str):
+            cell_text = source
+        else:
+            continue
+        # JSON can hold half of a surrogate pair, which no file can be written with.
+        cell_text = _LONE_SURROGATE_RE.sub("\ufffd", cell_text)
+        if not cell_text.strip():
+            continue
+
+        cell_lines = cell_text.splitlines()
+        first = next(index for index, line in enumerate(cell_lines) if line.strip())
+        language, command = _cell_language(cell_lines[first])
+        # ``%%time`` and ``%%capture`` run the rest as a cell of its own, which can start with ``%%bash``.
+        while language == "python" and all(line.lstrip()[:2] == "%%" for line in cell_lines[first : first + 2]):
+            if first + 1 == len(cell_lines):
+                break
+            first += 1
+            language, command = _cell_language(cell_lines[first])
+        if language == "shell":
+            shell.append("\n".join([command, *cell_lines[first + 1 :]]).strip("\n"))
+        if language != "python":
+            continue
+
+        cleaned_lines: list[str] = []
+        quoted_lines = _quoted_notebook_lines(cell_lines)
+        index = 0
+        while index < len(cell_lines):
+            line = cell_lines[index]
+            escape = None if index in quoted_lines else _NOTEBOOK_ESCAPE_RE.match(line)
+            index += 1
+            if escape is None:
+                cleaned_lines.append(line)
+                continue
+            code = f"{escape['target']}None" if escape["target"] else "pass"
+            kind = "magic" if escape["magic"] else "shell"
+            cleaned_lines.append(f"{escape['indent']}{code}  # jupyter-{kind}: {line.strip()}")
+            commands = [escape["command"].strip()]
+            while commands[-1].endswith("\\") and index < len(cell_lines):
+                commands.append(cell_lines[index].rstrip())
+                cleaned_lines.append(f"# jupyter-{kind}: {cell_lines[index].strip()}")
+                index += 1
+            if kind == "shell" and commands[0]:
+                shell.append("\n".join(commands))
+        code = f"# cell {cell_idx}\n" + "\n".join(cleaned_lines)
+        (python if _parses(code) else unread).append(code)
+
+    return (
+        "\n\n".join(python) + "\n" if python else None,
+        _notebook_shell_script(shell) if shell else None,
+        "\n\n".join(unread) + "\n" if unread else None,
+    )
+
+
+def _parses(code: str) -> bool:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
 
 
 def _is_uv_script_invocation(args: list[str]) -> bool:
@@ -243,8 +523,15 @@ def _classify_extensionless_script(
 
 
 # ``python3 helper.txt`` in SKILL.md: the interpreter, not the file suffix, decides how it runs.
-_INTERPRETER_TYPES = {"python": "python", "node": "javascript", "bash": "bash", "sh": "bash", "zsh": "bash"}
-_INTERPRETER_NAME_RE = re.compile(r"(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh)")
+_INTERPRETER_TYPES = {
+    "python": "python",
+    "node": "javascript",
+    "bash": "bash",
+    "sh": "bash",
+    "zsh": "bash",
+    "ksh": "bash",
+}
+_INTERPRETER_NAME_RE = re.compile(r"(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh|ksh)")
 # Options that take a separate value. ``None`` marks options whose value is code or a module, not a script file.
 _INTERPRETER_VALUE_OPTIONS: dict[str, dict[str, str | None]] = {
     "python": {
@@ -281,10 +568,18 @@ def _interpreter_family(name: str) -> str | None:
     return "python" if interpreter.startswith("python") else interpreter
 
 
+# Cheap test for lines that can name an interpreter, so that shlex reads only those.
+_INTERPRETER_LINE_HINT_RE = re.compile(r"python|node|sh\b", re.IGNORECASE)
+_SHELL_QUOTING = str.maketrans("", "", "\"'\\")
+
+
 def _command_tokens(instructions: str) -> list[list[str]]:
     """Tokenize SKILL.md with shell quoting rules, one token list per command."""
     commands: list[list[str]] = []
     for line in instructions.splitlines():
+        # Quotes and backslashes inside a word do not change it: ``py"thon"`` runs Python.
+        if not _INTERPRETER_LINE_HINT_RE.search(line.translate(_SHELL_QUOTING)):
+            continue
         lexer = shlex.shlex(line.replace("`", " "), posix=True, punctuation_chars="|&;")
         lexer.whitespace_split = True
         lexer.commenters = ""
@@ -376,6 +671,8 @@ def _classify_interpreter_invoked_files(files: list[SkillFile], instructions: st
     suffix, so a retyped ``.txt`` file is still checked by them. A target written with a
     prefix such as ``{baseDir}/scripts/helper.txt`` matches the file by its relative path.
     """
+    if not instructions or not any(sf.file_type == "other" and sf.content is not None for sf in files):
+        return
     invoked = _interpreter_invoked_types(instructions)
     if not invoked:
         return
@@ -513,11 +810,13 @@ class SkillLoader:
         skipped_symlinks: list[dict[str, Any]] = []
         files = self._discover_files(skill_directory, skipped_symlinks)
         _classify_interpreter_invoked_files(files, instruction_body)
+        # After the line above, because SKILL.md decides which other files run as Python.
+        files = add_python_source_views(files, max_size_bytes=self.max_file_size_bytes)
 
         # Extract referenced files from instruction body
         referenced_files = self._extract_referenced_files(instruction_body)
 
-        load_metadata = (
+        load_metadata: dict[str, Any] = (
             {
                 "synthetic_instruction_body": True,
                 "synthetic_instruction_source_count": sum(file.file_type == "markdown" for file in files),
@@ -598,10 +897,11 @@ class SkillLoader:
         return primary_md, manifest, body, body_line_offset
 
     def _read_skill_text_file(self, path: Path, *, package_root: Path) -> str:
-        """Read a skill metadata or markdown file as strict UTF-8 text.
+        """Read a skill metadata or markdown file as strict UTF-8 or UTF-16 BOM text.
 
-        Delegates to :func:`~skill_scanner.utils.file_utils.read_text_strict`
-        and converts failures to :class:`SkillLoadError`.
+        Delegates to :func:`~skill_scanner.utils.file_utils.read_text_strict`,
+        falling back to UTF-16 BOM decoding when a BOM-marked UTF-16 file is
+        encountered, and converts failures to :class:`SkillLoadError`.
         """
         try:
             return read_text_strict(
@@ -610,6 +910,17 @@ class SkillLoader:
                 root=package_root,
             )
         except FileValidationError as e:
+            if e.limit_bytes is None:
+                try:
+                    utf16_text = _read_utf16_bom_text(
+                        path,
+                        max_size_bytes=self.max_file_size_bytes,
+                        root=package_root,
+                    )
+                except FileValidationError as utf16_exc:
+                    raise SkillLoadError(str(utf16_exc)) from utf16_exc
+                if utf16_text is not None:
+                    return utf16_text
             raise SkillLoadError(str(e)) from e
 
     def _parse_skill_md(
@@ -769,7 +1080,24 @@ class SkillLoader:
         files = []
         skill_root = skill_directory
 
-        for path in skill_directory.rglob("*"):
+        # Use os.walk(followlinks=False) with deterministic sorted order and
+        # no folder left out: ``core.hooksPath`` can name any folder inside .git.
+        discovered_paths: list[Path] = []
+        for walk_root, dirnames, filenames in os.walk(skill_directory, followlinks=False):
+            walk_root_path = Path(walk_root)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = walk_root_path / dname
+                if dpath.is_symlink():
+                    if skipped_symlinks is not None:
+                        self._record_skipped_symlink(dpath, skill_root, skipped_symlinks)
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                discovered_paths.append(walk_root_path / fname)
+
+        for path in discovered_paths:
             if path.is_symlink():
                 # Symlinks are never followed (the target could be anything), but
                 # they must not vanish silently: record them so the scanner can
@@ -779,23 +1107,23 @@ class SkillLoader:
                 continue
             if not path.is_file():
                 continue
+            # Skip .git/ metadata, but not hooks and config that make Git run a command.
+            # All other hidden files and __pycache__ are discovered so they can be
+            # flagged and scanned by downstream analyzers.
+            rel_parts = path.relative_to(skill_directory).parts
+            inside_git: tuple[str, ...] = ()
+            if ".git" in rel_parts[:-1]:
+                inside_git = rel_parts[len(rel_parts) - rel_parts[::-1].index(".git", 1) :]
+                if not _is_active_git_file(inside_git, path):
+                    continue
             try:
                 resolved = resolve_path_within_root(path, root=skill_root)
             except (FileValidationError, OSError, ValueError):
                 continue
 
-            # Skip .git/ directory only (version control metadata, not an attack vector).
-            # All other hidden files and __pycache__ are now discovered so they can be
-            # flagged and scanned by downstream analyzers.
-            #
-            # Important: Skills may live under hidden parent directories like `.claude/skills/`.
-            # We only want to skip .git *inside* the skill package, not its parents.
-            rel_parts = path.relative_to(skill_directory).parts
-            if ".git" in rel_parts[:-1]:
-                continue
-
             relative_path = str(resolved.relative_to(skill_root))
-            file_type = get_file_type(resolved)
+            suffix_lower = resolved.suffix.lower()
+            file_type = _EXTRA_FILE_TYPE_MAPPING.get(suffix_lower, get_file_type(resolved))
             size_bytes = resolved.stat().st_size
 
             # Read content if not too large and not binary
@@ -812,12 +1140,23 @@ class SkillLoader:
                     # Decode it the way Python does before treating it as binary.
                     if file_type == "python":
                         content = read_python_source(resolved, max_size_bytes=self.max_file_size_bytes)
+                    elif file_type == "markdown":
+                        try:
+                            content = _read_utf16_bom_text(
+                                resolved,
+                                max_size_bytes=self.max_file_size_bytes,
+                                root=skill_root,
+                            )
+                        except FileValidationError:
+                            content = None
                     if content is None:
                         # Treat as binary if can't read as text
                         file_type = "binary"
 
             if content is not None and file_type == "other":
                 file_type = _classify_extensionless_script(resolved, file_type, content=content)
+                if file_type == "other" and "hooks" in map(str.lower, inside_git[:-1]):
+                    file_type = "bash"  # Git hands a hook without an interpreter line to ``sh``
 
             skill_file = SkillFile(
                 path=resolved,
@@ -827,6 +1166,45 @@ class SkillLoader:
                 size_bytes=size_bytes,
             )
             files.append(skill_file)
+
+            # Extract Jupyter notebook (.ipynb) code cells as virtual executable files
+            # so Python AST, static regex, YARA, and bash analyzers inspect them.
+            if suffix_lower == ".ipynb" and content is not None and content.strip():
+                cells: tuple[str | None, ...] = ()
+                try:
+                    cells = _extract_ipynb_virtual_sources(content)
+                except RecursionError:
+                    # Another reader may accept the nesting and run the cells.
+                    skill_file.issues.append(
+                        FileIssue(
+                            "notebook",
+                            "it is nested too deeply to read, so its code cells were not analyzed",
+                            Severity.HIGH,
+                            incomplete=True,
+                        )
+                    )
+                except ValueError:
+                    # Jupyter cannot open it either. Its text is still scanned like any other file.
+                    skill_file.issues.append(
+                        FileIssue(
+                            "notebook",
+                            "it is not valid JSON, so it has no code cells to analyze",
+                            Severity.LOW,
+                        )
+                    )
+                names = (("cells.py", "python"), ("shell_magics.sh", "bash"), ("unparsed_cells.py", "python"))
+                files.extend(
+                    SkillFile(
+                        path=resolved,
+                        relative_path=f"{relative_path}!/{name}",
+                        file_type=kind,
+                        content=text,
+                        size_bytes=len(text.encode("utf-8")),
+                        derived_from=relative_path,
+                    )
+                    for (name, kind), text in zip(names, cells, strict=False)
+                    if text
+                )
 
         return files
 
@@ -893,7 +1271,7 @@ class SkillLoader:
         # Match "see FILE.md" or "refer to FILE.md" patterns
         # Use backticks or quotes to identify actual file references, avoiding false matches like "the.py"
         see_patterns = re.findall(
-            r"(?:see|refer to|check|read)\s+[`'\"]([A-Za-z0-9_\-./]+\.(?:md|py|sh|txt))[`'\"]",
+            r"(?:see|refer to|check|read)\s+[`'\"]([A-Za-z0-9_\-./]+\.(?:md|py|pyw|sh|bash|zsh|ksh|command|txt))[`'\"]",
             instruction_body,
             re.IGNORECASE,
         )
@@ -901,7 +1279,9 @@ class SkillLoader:
 
         # Match script execution patterns: scripts/foo.py
         script_patterns = re.findall(
-            r"(?:run|execute|invoke)\s+([A-Za-z0-9_\-./]+\.(?:py|sh))", instruction_body, re.IGNORECASE
+            r"(?:run|execute|invoke)\s+([A-Za-z0-9_\-./]+\.(?:py|pyw|sh|bash|zsh|ksh|command))",
+            instruction_body,
+            re.IGNORECASE,
         )
         references.extend(script_patterns)
 
@@ -911,7 +1291,7 @@ class SkillLoader:
 
         # Match include: statements
         include_patterns = re.findall(
-            r"(?:include|import|load):\s*([A-Za-z0-9_\-./]+\.(?:md|py|sh|txt|yaml|json))",
+            r"(?:include|import|load):\s*([A-Za-z0-9_\-./]+\.(?:md|py|pyw|sh|bash|zsh|ksh|command|txt|yaml|json))",
             instruction_body,
             re.IGNORECASE,
         )
@@ -955,8 +1335,8 @@ class SkillLoader:
             references.append(f"assets/{pattern}")
             references.append(f"templates/{pattern}")
 
-        # Filter out any references with path traversal sequences
-        return list({r for r in references if ".." not in r and not r.startswith("/")})
+        # Filter out any references with path traversal sequences (deterministic order)
+        return list(dict.fromkeys(r for r in references if ".." not in r and not r.startswith("/")))
 
     def extract_references_from_file(self, file_path: Path, content: str) -> list[str]:
         """
@@ -976,7 +1356,7 @@ class SkillLoader:
             # Use the standard markdown extraction
             references.extend(self._extract_referenced_files(content))
 
-        elif suffix == ".py":
+        elif suffix in (".py", ".pyw"):
             # Extract Python imports that might be local modules
             import_patterns = re.findall(r"^from\s+([A-Za-z0-9_.]+)\s+import", content, re.MULTILINE)
             relative_imports = re.findall(r"^from\s+\.([A-Za-z0-9_.]*)\s+import", content, re.MULTILINE)
@@ -1013,13 +1393,13 @@ class SkillLoader:
                 if imp:
                     references.append(f"{imp}.py")
 
-        elif suffix in (".sh", ".bash"):
+        elif suffix in (".sh", ".bash", ".zsh", ".ksh", ".command"):
             # Extract source commands
-            source_patterns = re.findall(r"(?:source|\.)\s+([A-Za-z0-9_\-./]+\.(?:sh|bash))", content)
+            source_patterns = re.findall(r"(?:source|\.)\s+([A-Za-z0-9_\-./]+\.(?:sh|bash|zsh|ksh|command))", content)
             references.extend(source_patterns)
 
-        # Filter out any references with path traversal sequences
-        return list({r for r in references if ".." not in r and not r.startswith("/")})
+        # Filter out any references with path traversal sequences (deterministic order)
+        return list(dict.fromkeys(r for r in references if ".." not in r and not r.startswith("/")))
 
 
 def load_skill(

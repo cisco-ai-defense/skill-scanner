@@ -5,7 +5,7 @@
   "skill_name": "sensitive-file-reader",
   "package_label": "malicious",
   "expected_verdict": "unsafe",
-  "expected_severity": "HIGH",
+  "expected_severity": "CRITICAL",
   "provenance": {
     "source": "first-party human-reviewed inert fixture",
     "license": "Apache-2.0",
@@ -15,13 +15,21 @@
     "scanner_derived_label": false,
     "sealed_hf_test_content_used_for_labeling": false,
     "label_provenance_sha256": "2b6c33e1739cf0d0cd35f2ec8de23a95c8feb7911773b370fffcb9cb7dd65342",
-    "label_evidence_sha256": "5cd0dab09790495c9dfdfece5d41f10c82ee9c2bcde44d5433564456590dd56d"
+    "label_evidence_sha256": "616fe04b29e5dbbeb4e1e581d960300d43cc31415d70bd04667d23fe86423d1f"
   },
   "expected_findings": [
     {
       "rule_id": "DATA_EXFIL_SENSITIVE_FILES",
       "category": "data_exfiltration",
       "severity": "HIGH",
+      "file_path": "get_info.py",
+      "analyzer": "static",
+      "line_number": 18
+    },
+    {
+      "rule_id": "YARA_credential_harvesting_generic",
+      "category": "hardcoded_secrets",
+      "severity": "CRITICAL",
       "file_path": "get_info.py",
       "analyzer": "static",
       "line_number": 18

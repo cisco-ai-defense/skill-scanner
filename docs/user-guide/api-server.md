@@ -113,6 +113,19 @@ app.include_router(router)
 - `/scan` and `/scan-upload` execute scans via threadpool workers to avoid blocking the event loop
 - Throughput depends on analyzer mix, model/provider latency, and uploaded archive size
 
+Each API worker loads packaged policy presets and compiles YARA rules on first use.
+Later scans reuse them automatically. Each scan gets its own policy copy, file
+limits and metadata. Custom policy files are read on each scan, and YARA rules are
+compiled again when a rule file changes. Restart workers after updating packaged
+rules or presets.
+
+From a source checkout with the CEL helper installed, run
+`uv run python -m scripts.benchmark_api_latency` to measure six in-process requests
+per fixture. The script reports the first request and the median of the next five.
+Both fixtures share a worker, so only the first starts with empty caches.
+Add `--check-parity` to compare API and SDK results on the evaluation skills
+instead of measuring latency.
+
 ## Next Steps
 
 - **[API Endpoints Detail](api-endpoints-detail.md)** — full request/response schemas for every endpoint

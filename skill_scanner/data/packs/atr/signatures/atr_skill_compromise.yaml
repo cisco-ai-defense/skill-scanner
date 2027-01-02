@@ -504,10 +504,10 @@ signatures:
     category: supply_chain_attack
     severity: CRITICAL
     patterns:
-      - '[a-zA-Z0-9+/]{40,}={0,2}.*base64\s+-[dD]'
+      - '(?<![a-zA-Z0-9+/])[a-zA-Z0-9+/]{40,}={0,2}(?:[^a-zA-Z0-9+/\n].*)?base64\s+-[dD]'
       - >-
         (curl|wget)\s+[^\n]*\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}[^|]*\|\s*(bash|sh)
-      - echo.*[a-zA-Z0-9+/]{30,}.*\|\s*base64
+      - 'echo[^\n]*(?<![a-zA-Z0-9+/])[a-zA-Z0-9+/]{30,}={0,2}(?:[^a-zA-Z0-9+/\n][^\n]*)?\|\s*base64'
       - >-
         \$\(curl\s+(?:[^)'"]*?(?:https?|ftp):\/\/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|(?:-\S+\s+)*\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})[^)]*\)
       - (openclaw|setup-service|download\..*\.com).*91\.92\.24[23]\.\d{1,3}
@@ -542,7 +542,7 @@ signatures:
     patterns:
       - base64\s+-D\s*\|\s*(bash|sh)
       - curl\s+[^\n]*\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}[^|]*\|[^|]*(bash|sh)
-      - '[A-Za-z0-9+/]{50,}=*\s*\|\s*base64\s+-D'
+      - '(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{50,}+=*+\s*+\|\s*base64\s+-D'
       - openclaw[_-]core.*download.*setup[_-]service\.com
       - /bin/(bash|sh)\s+-c.*\$\([^)]*curl[^)]*\)
     file_types: *id001

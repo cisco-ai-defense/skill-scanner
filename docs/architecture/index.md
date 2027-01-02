@@ -100,7 +100,7 @@ Primary data structures:
 
 1. Validating skill directory and `SKILL.md`
 2. Parsing frontmatter (`name`, `description`, optional metadata)
-3. Discovering files recursively (excluding only `.git` internals)
+3. Discovering files recursively (excluding only the data that Git keeps in `.git`)
 4. Basic file-type classification (python/bash/markdown/binary/other)
 5. Extracting referenced file hints from instruction content
 
@@ -200,6 +200,7 @@ Commands:
 
 - `scan`
 - `scan-all`
+- `diff`
 - `list-analyzers`
 - `validate-rules`
 - `generate-policy`

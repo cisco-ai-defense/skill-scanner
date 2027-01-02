@@ -13,7 +13,8 @@ incomplete.
 
 - **Known-vulnerable dependency versions** — a dependency pinned to an exact
   release (`package==1.2.3`, or `"package": "1.2.3"`) that has one or more
-  advisories in OSV is flagged as `SUPPLY_CHAIN_KNOWN_VULNERABILITY` (HIGH),
+  advisories in OSV is flagged as `SUPPLY_CHAIN_KNOWN_VULNERABILITY` (HIGH, or
+  CRITICAL when OSV reports the package itself as malware),
   with the advisory IDs and links.
 
 Only dependencies pinned to an **exact** version are queried. An open range
@@ -32,6 +33,8 @@ that risk is surfaced by the static
 | `setup.cfg` | `[options] install_requires` and `[options.extras_require]` |
 | `setup.py` | String literals inside `install_requires=[...]` (parsed via AST, not executed) |
 | `Pipfile` | `[packages]` and `[dev-packages]` sections |
+| `uv.lock`, `poetry.lock`, `Pipfile.lock` | Every resolved package |
+| Inline script metadata | `dependencies` in the `# /// script` block of a Python file (PEP 723) |
 | Manifest `metadata.dependencies` | Optional list of requirement strings in SKILL.md frontmatter |
 
 ### npm
@@ -39,6 +42,7 @@ that risk is surfaced by the static
 | Source | Notes |
 |--------|-------|
 | `package.json` | `dependencies`, `devDependencies` (recorded with `dev: true` in metadata) and `optionalDependencies` |
+| `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock` | Every resolved package; lockfiles inside `node_modules` are skipped |
 
 `peerDependencies` is excluded — the declaring package does not install its
 peers, the consumer does. `bundleDependencies` lists names already declared
@@ -65,23 +69,15 @@ the resolved lockfile flagged 97 packages, so the ~78 difference is entirely
 indirect dependencies — real advisories, but not ones the manifest declares or
 the author can fix by editing it.
 
-### Lockfiles are not a source
+### Lockfiles
 
-No lockfile is parsed, in either ecosystem: not `Pipfile.lock`, `poetry.lock` or
-`uv.lock`, and not `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`. The
-analyzer reads what a package *declares*, not what a particular install
-resolved.
+A lockfile names every package an install resolves, direct or not, so a project
+whose manifest holds only ranges is still checked when it ships one. Expect more
+findings from it: most are transitive, and many are not reachable from the
+skill's own code.
 
-Two consequences are worth knowing. Transitive dependencies are never checked,
-whatever the manifest says. And a fully locked project whose manifest holds only
-ranges produces no OSV findings at all, with its unpinned-dependency findings
-suppressed too because a lockfile is present (see
-[static analyzer](static-analyzer.md)).
-
-Reading lockfiles would close both gaps and is the natural follow-up. It needs
-advisory-volume handling first: a real monorepo lockfile flags on the order of a
-hundred packages, mostly transitive and mostly not reachable from the skill's
-own code, and every finding is currently HIGH.
+Manifests are read before lockfiles. When a skill has more dependencies than the
+[limit](#bounds), the ones its author chose are therefore checked first.
 
 ## Usage
 
@@ -135,7 +131,7 @@ proportionate:
 | Limit | Default | Behavior |
 |-------|---------|----------|
 | `QUERY_CHUNK_SIZE` | 200 queries per request | Keeps each request well inside OSV's pagination thresholds |
-| `MAX_DEPENDENCIES` | 1000 per skill | Beyond this, the analyzer logs a warning and queries the first 1000 |
+| `MAX_DEPENDENCIES` | 1000 per skill | The first 1000 are queried. The scan is incomplete, and `analyzers_failed` says how many were not checked |
 
 Both are constructor arguments (`chunk_size`, `max_dependencies`) for callers
 that need different bounds.
@@ -151,6 +147,10 @@ rather than discarding the chunks that succeeded. The packages OSV did not answe
 for are counted in `analyzers_failed` and `scan_complete` is `false`, so a gate
 such as `--fail-on-severity` does not pass on a check that did not run. Leave
 `--use-osv` off in an offline or air-gapped environment.
+
+A manifest or lockfile that cannot be parsed is reported in the same way, because
+its dependencies are unknown. The first ten are listed by name and with the reason,
+any others as a number. The other files are still checked.
 
 ## Dependencies
 

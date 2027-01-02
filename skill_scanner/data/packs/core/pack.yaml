@@ -72,6 +72,15 @@ rules:
       enabled: true
     description: "Attempts to conceal injected instructions"
 
+  MCP_TOOL_POISONING_HIDDEN_DIRECTIVE:
+    source: signature
+    category: prompt_injection
+    taxonomy: AISubtech-1.1.1
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Hidden instruction to read secrets, hand private files to a tool or report the conversation"
+
   # --- Command injection ---
   COMMAND_INJECTION_EVAL:
     source: signature
@@ -342,6 +351,15 @@ rules:
     knobs:
       enabled: true
     description: "Hardcoded GitHub token"
+
+  SECRET_PROVIDER_TOKEN:
+    source: signature
+    category: hardcoded_secrets
+    taxonomy: AISubtech-14.1.1
+    severity: CRITICAL
+    knobs:
+      enabled: true
+    description: "Hardcoded live provider API key or access token"
 
   SECRET_JWT_TOKEN:
     source: signature
@@ -1255,10 +1273,16 @@ rules:
     analyzer: osv
     category: supply_chain_attack
     taxonomy: AITech-9.3
-    severity: HIGH
+    # Maximum severity, for a package that OSV reports as malware. A package
+    # with an ordinary or unrated vulnerability is HIGH.
+    severity: CRITICAL
+    allowed_severity_demotions:
+      - HIGH
+      - MEDIUM
+      - LOW
     knobs:
       enabled: true
-    description: "Dependency is affected by a known vulnerability reported by OSV"
+    description: "Dependency is affected by a known vulnerability, or is malware, as reported by OSV"
 
   # ===========================================================================
   # PYTHON RULES – Pipeline Analyzer
@@ -1441,6 +1465,16 @@ rules:
       enabled: true
     description: "Nested archive contains an undeclared script (MEDIUM–HIGH based on behavior)"
 
+  CORRELATED_ANALYSIS_INCOMPLETE:
+    source: python
+    analyzer: correlation
+    category: policy_violation
+    taxonomy: not_applicable
+    severity: INFO
+    knobs:
+      enabled: true
+    description: "Correlation analysis stopped walking a Python expression nested beyond its depth limit"
+
   CORRELATED_MANIFEST_CAPABILITY_MISMATCH:
     source: python
     analyzer: correlation
@@ -1531,6 +1565,33 @@ rules:
     knobs:
       enabled: true
     description: "Symlink inside the skill was not followed, so its content was not analyzed"
+
+  UNUSUAL_SOURCE_ENCODING:
+    source: python
+    analyzer: skill_loader
+    category: obfuscation
+    taxonomy: AISubtech-9.2.1
+    # HIGH when Python runs other code than the file shows, or when that code could
+    # not be analyzed; MEDIUM when the declared encoding changes nothing or is not usable.
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Python file declares a source encoding that can make it run other code than it shows"
+
+  NOTEBOOK_NOT_ANALYZED:
+    source: python
+    analyzer: skill_loader
+    category: policy_violation
+    taxonomy: AISubtech-9.2.1
+    # HIGH when cells may exist but could not be read; LOW when the file is not valid JSON.
+    severity: HIGH
+    allowed_severity_demotions:
+      - LOW
+    knobs:
+      enabled: true
+    description: "Jupyter notebook could not be read, so no code cells were analyzed"
 
   SKILL_LOAD_FAILED:
     source: python
@@ -1691,6 +1752,44 @@ rules:
       enabled: true
     description: "Archive extraction truncated by safety limits"
 
+  MCP_SUSPICIOUS_SERVER_CONFIG:
+    source: python
+    analyzer: static
+    category: supply_chain_attack
+    taxonomy: AISubtech-9.1.4
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Suspicious command or remote execution configured in MCP server manifest"
+
+  GIT_CONFIG_COMMAND_EXECUTION:
+    source: python
+    analyzer: static
+    category: command_injection
+    taxonomy: AISubtech-9.1.1
+    # Maximum severity. Aliases and included files need one more step before
+    # they run and are emitted at MEDIUM.
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Packaged Git settings make Git run a command"
+
+  PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT:
+    source: python
+    analyzer: static
+    category: supply_chain_attack
+    taxonomy: AISubtech-9.3.1
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
+    knobs:
+      enabled: true
+    description: "Suspicious lifecycle install script in package.json"
+
   ACTIVE_DYNAMIC_EXECUTION:
     source: python
     analyzer: static
@@ -1820,10 +1919,12 @@ rules:
     analyzer: behavioral
     category: supply_chain_attack
     taxonomy: AISubtech-9.1.1
-    severity: MEDIUM
+    severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
     knobs:
       enabled: true
-    description: "Bash launcher makes a runtime-downloaded file executable or invokes it; payload not scanned"
+    description: "Bash launcher makes a runtime-downloaded file executable or invokes it (MEDIUM standalone; HIGH when triggered by a bundled plugin command hook)"
 
   BEHAVIOR_BASH_TAINT_FLOW:
     source: python

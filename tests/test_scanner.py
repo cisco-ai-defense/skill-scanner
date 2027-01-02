@@ -59,9 +59,9 @@ def example_skills_dir():
 
 
 @pytest.fixture
-def scanner():
-    """Create a scanner instance."""
-    return SkillScanner()
+def scanner(default_scanner: SkillScanner) -> SkillScanner:
+    """Reuse the session-scoped read-only SkillScanner instance."""
+    return default_scanner
 
 
 def test_scan_single_skill(scanner, example_skills_dir):
@@ -282,7 +282,8 @@ def test_rule_wide_override_does_not_raise_an_adjudicator_demotion():
     )
     finding.metadata["adjudication"] = {"demoted_to": "INFO"}
 
-    SkillScanner(analyzers=[], policy=policy)._apply_severity_overrides([finding])
+    with SkillScanner(analyzers=[], policy=policy, cel_rules=[]) as local_scanner:
+        local_scanner._apply_severity_overrides([finding])
 
     assert finding.severity == Severity.INFO
 
@@ -330,27 +331,29 @@ def test_finding_output_dedupe_exact_knob(example_skills_dir):
     dedupe_policy = ScanPolicy.default()
     dedupe_policy.finding_output.dedupe_exact_findings = True
     dedupe_policy.finding_output.dedupe_same_issue_per_location = False
-    scanner_dedupe = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [f1], policy=dedupe_policy),
             _StubAnalyzer("a2", [f2], policy=dedupe_policy),
         ],
         policy=dedupe_policy,
-    )
-    deduped = scanner_dedupe.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_dedupe:
+        deduped = scanner_dedupe.scan_skill(skill_dir)
     assert len(deduped.findings) == 1
 
     raw_policy = ScanPolicy.default()
     raw_policy.finding_output.dedupe_exact_findings = False
     raw_policy.finding_output.dedupe_same_issue_per_location = False
-    scanner_raw = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [f1], policy=raw_policy),
             _StubAnalyzer("a2", [f2], policy=raw_policy),
         ],
         policy=raw_policy,
-    )
-    raw = scanner_raw.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_raw:
+        raw = scanner_raw.scan_skill(skill_dir)
     assert len(raw.findings) == 2
 
 
@@ -373,14 +376,15 @@ def test_finding_output_same_issue_dedupe_knob(example_skills_dir):
     dedupe_policy = ScanPolicy.default()
     dedupe_policy.finding_output.dedupe_exact_findings = False
     dedupe_policy.finding_output.dedupe_same_issue_per_location = True
-    scanner_dedupe = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [high], policy=dedupe_policy),
             _StubAnalyzer("a2", [medium], policy=dedupe_policy),
         ],
         policy=dedupe_policy,
-    )
-    deduped = scanner_dedupe.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_dedupe:
+        deduped = scanner_dedupe.scan_skill(skill_dir)
     assert len(deduped.findings) == 1
     assert deduped.findings[0].rule_id == "RULE_HIGH"
     assert deduped.findings[0].metadata.get("deduped_rule_ids") == ["RULE_MEDIUM"]
@@ -389,14 +393,15 @@ def test_finding_output_same_issue_dedupe_knob(example_skills_dir):
     raw_policy = ScanPolicy.default()
     raw_policy.finding_output.dedupe_exact_findings = False
     raw_policy.finding_output.dedupe_same_issue_per_location = False
-    scanner_raw = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [high], policy=raw_policy),
             _StubAnalyzer("a2", [medium], policy=raw_policy),
         ],
         policy=raw_policy,
-    )
-    raw = scanner_raw.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_raw:
+        raw = scanner_raw.scan_skill(skill_dir)
     assert len(raw.findings) == 2
 
 
@@ -411,11 +416,12 @@ def test_policy_fingerprint_metadata_knob(example_skills_dir):
 
     enabled_policy = ScanPolicy.default()
     enabled_policy.finding_output.attach_policy_fingerprint = True
-    scanner_enabled = SkillScanner(
+    with SkillScanner(
         analyzers=[_StubAnalyzer("a1", [f], policy=enabled_policy)],
         policy=enabled_policy,
-    )
-    enabled = scanner_enabled.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_enabled:
+        enabled = scanner_enabled.scan_skill(skill_dir)
     md = enabled.findings[0].metadata
     assert md.get("scan_policy_name") == enabled_policy.policy_name
     assert md.get("scan_policy_version") == enabled_policy.policy_version
@@ -430,17 +436,36 @@ def test_policy_fingerprint_metadata_knob(example_skills_dir):
         category=ThreatCategory.COMMAND_INJECTION,
         severity=Severity.HIGH,
     )
-    scanner_disabled = SkillScanner(
+    with SkillScanner(
         analyzers=[_StubAnalyzer("a1", [f_disabled], policy=disabled_policy)],
         policy=disabled_policy,
-    )
-    disabled = scanner_disabled.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_disabled:
+        disabled = scanner_disabled.scan_skill(skill_dir)
     md2 = disabled.findings[0].metadata
     assert "scan_policy_fingerprint_sha256" not in md2
 
 
-def test_same_issue_prefers_meta_and_preserves_context(example_skills_dir):
-    """Same-issue dedupe should prefer meta/LLM details while preserving max severity."""
+def test_a_more_severe_model_finding_does_not_replace_the_deterministic_one(example_skills_dir):
+    """Also when the policy prefers the model's analyzer."""
+    common = {"category": ThreatCategory.COMMAND_INJECTION, "snippet": "subprocess.run(cmd, shell=True)"}
+    static = _mk_finding(rule_id="RULE_STATIC", severity=Severity.MEDIUM, analyzer="static", **common)
+    meta = _mk_finding(rule_id="META_VALIDATED", severity=Severity.HIGH, analyzer="meta_analyzer", **common)
+    policy = ScanPolicy.default()
+    policy.finding_output.same_issue_preferred_analyzers = ["meta_analyzer", "static"]
+
+    with SkillScanner(
+        analyzers=[_StubAnalyzer("a1", [static], policy=policy), _StubAnalyzer("a2", [meta], policy=policy)],
+        policy=policy,
+        cel_rules=[],
+    ) as scanner:
+        (kept,) = scanner.scan_skill(example_skills_dir / "safe" / "simple-formatter").findings
+
+    assert (kept.rule_id, kept.analyzer, kept.severity) == ("RULE_STATIC", "static", Severity.HIGH)
+
+
+def test_same_issue_merge_keeps_the_deterministic_finding_and_lists_the_other(example_skills_dir):
+    """A finding from a model never replaces a deterministic one, whatever the policy prefers."""
     skill_dir = example_skills_dir / "safe" / "simple-formatter"
     static_high = _mk_finding(
         rule_id="RULE_STATIC_HIGH",
@@ -466,24 +491,31 @@ def test_same_issue_prefers_meta_and_preserves_context(example_skills_dir):
     policy.finding_output.dedupe_exact_findings = False
     policy.finding_output.dedupe_same_issue_per_location = True
 
-    scanner_dedupe = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [static_high], policy=policy),
             _StubAnalyzer("a2", [meta_medium], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner_dedupe.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_dedupe:
+        result = scanner_dedupe.scan_skill(skill_dir)
     assert len(result.findings) == 1
     kept = result.findings[0]
-    assert kept.rule_id == "META_VALIDATED"
-    assert kept.analyzer == "meta_analyzer"
+    assert kept.rule_id == "RULE_STATIC_HIGH"
+    assert kept.analyzer == "static"
     assert kept.severity == Severity.HIGH
     assert kept.remediation == "Avoid shell=True and pass args as a list."
-    assert kept.metadata.get("reasoning") == "taint reaches shell command construction"
-    assert kept.metadata.get("deduped_original_severity") == "MEDIUM"
-    assert kept.metadata.get("deduped_rule_ids") == ["RULE_STATIC_HIGH"]
-    assert kept.metadata.get("deduped_analyzers") == ["static"]
+    assert "deduped_original_severity" not in kept.metadata
+    assert kept.metadata.get("deduped_rule_ids") == ["META_VALIDATED"]
+    assert kept.metadata.get("deduped_analyzers") == ["meta_analyzer"]
+    assert [
+        (entry["rule_id"], entry["severity"], entry["title"], entry["file_path"], entry["line_number"])
+        for entry in kept.metadata["merged_findings"]
+    ] == [
+        ("RULE_STATIC_HIGH", "HIGH", static_high.title, kept.file_path, kept.line_number),
+        ("META_VALIDATED", "MEDIUM", "Meta-validated shell execution path", kept.file_path, kept.line_number),
+    ]
 
 
 def test_same_issue_precedence_is_policy_controlled(example_skills_dir):
@@ -511,14 +543,15 @@ def test_same_issue_precedence_is_policy_controlled(example_skills_dir):
     policy.finding_output.dedupe_same_issue_per_location = True
     policy.finding_output.same_issue_preferred_analyzers = ["static", "llm_analyzer"]
 
-    scanner_dedupe = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [static_medium], policy=policy),
             _StubAnalyzer("a2", [llm_medium], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner_dedupe.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_dedupe:
+        result = scanner_dedupe.scan_skill(skill_dir)
     assert len(result.findings) == 1
     kept = result.findings[0]
     assert kept.analyzer == "static"
@@ -549,14 +582,15 @@ def test_same_issue_does_not_collapse_within_single_analyzer(example_skills_dir)
     policy.finding_output.dedupe_same_issue_per_location = True
     policy.finding_output.same_issue_collapse_within_analyzer = False
 
-    scanner_dedupe = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [f1], policy=policy),
             _StubAnalyzer("a2", [f2], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner_dedupe.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_dedupe:
+        result = scanner_dedupe.scan_skill(skill_dir)
     assert len(result.findings) == 2
     assert {f.rule_id for f in result.findings} == {"RULE_STATIC_A", "RULE_STATIC_B"}
 
@@ -584,14 +618,15 @@ def test_same_issue_can_collapse_within_single_analyzer_when_enabled(example_ski
     policy.finding_output.dedupe_same_issue_per_location = True
     policy.finding_output.same_issue_collapse_within_analyzer = True
 
-    scanner_dedupe = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [f1], policy=policy),
             _StubAnalyzer("a2", [f2], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner_dedupe.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner_dedupe:
+        result = scanner_dedupe.scan_skill(skill_dir)
     assert len(result.findings) == 1
     assert result.findings[0].rule_id == "RULE_STATIC_A"
     assert result.findings[0].metadata.get("deduped_rule_ids") == ["RULE_STATIC_B"]
@@ -622,14 +657,15 @@ def test_same_path_other_rule_ids_metadata(example_skills_dir):
     policy.finding_output.dedupe_same_issue_per_location = False
     policy.finding_output.annotate_same_path_rule_cooccurrence = True
 
-    scanner = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [f1], policy=policy),
             _StubAnalyzer("a2", [f2], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner:
+        result = scanner.scan_skill(skill_dir)
     assert len(result.findings) == 2
 
     by_rule = {f.rule_id: f for f in result.findings}
@@ -664,14 +700,15 @@ def test_same_path_other_rule_ids_knob_disable(example_skills_dir):
     policy.finding_output.dedupe_same_issue_per_location = False
     policy.finding_output.annotate_same_path_rule_cooccurrence = False
 
-    scanner = SkillScanner(
+    with SkillScanner(
         analyzers=[
             _StubAnalyzer("a1", [f1], policy=policy),
             _StubAnalyzer("a2", [f2], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner:
+        result = scanner.scan_skill(skill_dir)
     assert len(result.findings) == 2
     for finding in result.findings:
         assert "same_path_other_rule_ids" not in finding.metadata
@@ -822,36 +859,39 @@ class TestSymlinkedSkillDiscovery:
 
 def test_same_issue_merge_keeps_an_unsuppressed_sibling_severity(example_skills_dir):
     skill_dir = example_skills_dir / "safe" / "simple-formatter"
-    static_high = _mk_finding(
-        rule_id="RULE_STATIC_HIGH",
+    meta_high = _mk_finding(
+        rule_id="META_VALIDATED",
         category=ThreatCategory.COMMAND_INJECTION,
         severity=Severity.HIGH,
         snippet="subprocess.run(cmd, shell=True)",
-        analyzer="static",
+        analyzer="meta_analyzer",
     )
-    meta_medium = _mk_finding(
-        rule_id="META_VALIDATED",
+    static_medium = _mk_finding(
+        rule_id="RULE_STATIC_MEDIUM",
         category=ThreatCategory.COMMAND_INJECTION,
         severity=Severity.MEDIUM,
         snippet="subprocess.run(cmd, shell=True)",
-        analyzer="meta_analyzer",
+        analyzer="static",
     )
 
     policy = ScanPolicy.default()
     policy.finding_output.dedupe_exact_findings = False
     policy.finding_output.dedupe_same_issue_per_location = True
     policy.suppressions = [
-        suppression_from_dict({"rule_id": "META_VALIDATED", "skills": ["*"], "severity": "LOW", "reason": "Reviewed"})
+        suppression_from_dict(
+            {"rule_id": "RULE_STATIC_MEDIUM", "skills": ["*"], "severity": "LOW", "reason": "Reviewed"}
+        )
     ]
 
-    scanner = SkillScanner(
+    with SkillScanner(
         analyzers=[
-            _StubAnalyzer("a1", [static_high], policy=policy),
-            _StubAnalyzer("a2", [meta_medium], policy=policy),
+            _StubAnalyzer("a1", [meta_high], policy=policy),
+            _StubAnalyzer("a2", [static_medium], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner:
+        result = scanner.scan_skill(skill_dir)
 
     assert len(result.findings) == 1
     kept = result.findings[0]
@@ -888,36 +928,39 @@ def test_contract_invalid_finding_cannot_be_hidden_by_scoped_suppression(example
 
 def test_same_issue_merge_leaves_a_re_rating_alone_without_a_higher_sibling(example_skills_dir):
     skill_dir = example_skills_dir / "safe" / "simple-formatter"
-    static_low = _mk_finding(
-        rule_id="RULE_STATIC_LOW",
+    meta_low = _mk_finding(
+        rule_id="META_VALIDATED",
         category=ThreatCategory.COMMAND_INJECTION,
         severity=Severity.LOW,
         snippet="subprocess.run(cmd, shell=True)",
-        analyzer="static",
+        analyzer="meta_analyzer",
     )
-    meta_medium = _mk_finding(
-        rule_id="META_VALIDATED",
+    static_medium = _mk_finding(
+        rule_id="RULE_STATIC_MEDIUM",
         category=ThreatCategory.COMMAND_INJECTION,
         severity=Severity.MEDIUM,
         snippet="subprocess.run(cmd, shell=True)",
-        analyzer="meta_analyzer",
+        analyzer="static",
     )
 
     policy = ScanPolicy.default()
     policy.finding_output.dedupe_exact_findings = False
     policy.finding_output.dedupe_same_issue_per_location = True
     policy.suppressions = [
-        suppression_from_dict({"rule_id": "META_VALIDATED", "skills": ["*"], "severity": "LOW", "reason": "Reviewed"})
+        suppression_from_dict(
+            {"rule_id": "RULE_STATIC_MEDIUM", "skills": ["*"], "severity": "LOW", "reason": "Reviewed"}
+        )
     ]
 
-    scanner = SkillScanner(
+    with SkillScanner(
         analyzers=[
-            _StubAnalyzer("a1", [static_low], policy=policy),
-            _StubAnalyzer("a2", [meta_medium], policy=policy),
+            _StubAnalyzer("a1", [meta_low], policy=policy),
+            _StubAnalyzer("a2", [static_medium], policy=policy),
         ],
         policy=policy,
-    )
-    result = scanner.scan_skill(skill_dir)
+        cel_rules=[],
+    ) as scanner:
+        result = scanner.scan_skill(skill_dir)
 
     assert len(result.findings) == 1
     kept = result.findings[0]

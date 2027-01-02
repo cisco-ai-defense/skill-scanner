@@ -28,6 +28,29 @@ from ..finding_identity import stable_finding_suffix
 from ..models import Finding, Severity, Skill, ThreatCategory
 from .base import BaseAnalyzer
 
+_UNICODE_WORD_RE = re.compile(r"[^\W\d_]+")
+_CJK_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+
+
+def _tokenize_words(text: str) -> list[str]:
+    """Tokenize *text* into Unicode words, handling unspaced CJK text."""
+    tokens: list[str] = []
+    for raw in _UNICODE_WORD_RE.findall(text.lower()):
+        if _CJK_SCRIPT_RE.search(raw):
+            pos = 0
+            for match in _CJK_SCRIPT_RE.finditer(raw):
+                if match.start() > pos:
+                    tokens.append(raw[pos : match.start()])
+                cjk_run = match.group(0)
+                for idx in range(0, len(cjk_run), 2):
+                    tokens.append(cjk_run[idx : idx + 2])
+                pos = match.end()
+            if pos < len(raw):
+                tokens.append(raw[pos:])
+        else:
+            tokens.append(raw)
+    return tokens
+
 
 class TriggerAnalyzer(BaseAnalyzer):
     """Analyzes skill descriptions for trigger specificity issues."""
@@ -207,8 +230,8 @@ class TriggerAnalyzer(BaseAnalyzer):
         findings = []
         description = skill.description.strip()
 
-        # Tokenize description
-        words = re.findall(r"\b[a-zA-Z]+\b", description.lower())
+        # Tokenize description using Unicode-aware word extraction
+        words = _tokenize_words(description)
 
         # Check word count
         if len(words) < 5:
@@ -273,7 +296,7 @@ class TriggerAnalyzer(BaseAnalyzer):
         # Look for comma-separated lists of 8+ keywords (not just 5)
         # Also require the list to be at the START of description (SEO style)
         # or contain repeated/similar words
-        keyword_lists = re.findall(r"[a-zA-Z]+(?:\s*,\s*[a-zA-Z]+){7,}", description)
+        keyword_lists = re.findall(r"(?<![^\W\d_])[^\W\d_]++(?:\s*[,،、]\s*[^\W\d_]++){7,}", description)
 
         # Only flag if the list is suspiciously long AND at the start
         # OR contains repetitive patterns
@@ -285,7 +308,7 @@ class TriggerAnalyzer(BaseAnalyzer):
                 return findings
 
             # Check for repetitive words in the list
-            words = [w.strip().lower() for w in keyword_lists[0].split(",")]
+            words = [w.strip().lower() for w in re.split("[,،、]", keyword_lists[0])]
             unique_ratio = len(set(words)) / len(words) if words else 1
 
             # Only flag if many repeated words (ratio < 0.7) or list is at very start
@@ -322,7 +345,7 @@ class TriggerAnalyzer(BaseAnalyzer):
         Returns:
             Score from 0.0 (very generic) to 1.0 (very specific)
         """
-        words = re.findall(r"\b[a-zA-Z]+\b", description.lower())
+        words = _tokenize_words(description)
         if not words:
             return 0.0
 

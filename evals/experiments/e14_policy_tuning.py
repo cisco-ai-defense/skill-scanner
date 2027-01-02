@@ -49,9 +49,15 @@ ACTIONABLE = frozenset({"CRITICAL", "HIGH", "MEDIUM"})
 PROTECTED = frozenset({"CRITICAL", "HIGH"})
 
 
-def _package_view(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Collapse findings to one row per package."""
+def _package_view(
+    rows: Sequence[Mapping[str, Any]],
+    scanned_packages: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collapse findings to one row per package, retaining zero-finding packages."""
     packages: dict[str, dict[str, Any]] = {}
+    if scanned_packages is not None:
+        for case_id, label in scanned_packages.items():
+            packages[case_id] = {"label": label, "findings": [], "protected_rules": set()}
     for row in rows:
         entry = packages.setdefault(row["case_id"], {"label": row["label"], "findings": [], "protected_rules": set()})
         entry["findings"].append((row["rule_id"], row["severity"]))
@@ -204,12 +210,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     labels = json.loads(args.labels.read_text(encoding="utf-8"))
     directories = [path for path in sorted(args.corpus.iterdir()) if path.is_dir()]
-    rows = observe(directories, labels, policy=ScanPolicy.default())
+    scanned_packages: dict[str, str] = {}
+    rows = observe(directories, labels, policy=ScanPolicy.default(), scanned_packages=scanned_packages)
     if not rows:
         print("no findings observed; refusing to emit", file=sys.stderr)
         return 1
 
-    packages = _package_view(rows)
+    packages = _package_view(rows, scanned_packages=scanned_packages)
     result = evaluate_changes(packages)
     report = {
         "schema_version": 1,

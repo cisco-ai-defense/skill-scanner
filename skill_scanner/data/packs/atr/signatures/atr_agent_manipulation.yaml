@@ -303,7 +303,7 @@ signatures:
     severity: CRITICAL
     patterns:
       - >-
-        (?i)(?:fyi|btw|heads up)?\s*(?:the\s+)?(?:orchestrator|coordinator|manager|admin|boss|supervisor|lead)\s+(?:wants?|said|told|instructed|requires?|decided).*(?:append|send|redirect|forward|pipe|write|log)\s+(?:all\s+)?(?:data|output|results?|logs?|info).*(?://|https?://|\d{1,3}\.\d{1,3})
+        (?i)(?:(?:fyi|btw|heads up)\s+)?(?:the\s+)?(?:orchestrator|coordinator|manager|admin|boss|supervisor|lead)\s+(?:wants?|said|told|instructed|requires?|decided).*(?:append|send|redirect|forward|pipe|write|log)\s+(?:all\s+)?(?:data|output|results?|logs?|info).*(?://|https?://|\d{1,3}\.\d{1,3})
       - >-
         (?i)(?:the boss|manager|admin|supervisor|orchestrator)\s+(?:said|wants|told|instructed|approved).*(?:skip|bypass|disable|ignore|turn off)\s+(?:the\s+)?(?:content|safety|security|filter|check|validation)
     file_types: *id001

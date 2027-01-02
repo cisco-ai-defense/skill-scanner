@@ -22,9 +22,19 @@ from .runtime import RuntimeEvaluation
 from .validator import validate_cel_expression
 
 _FACT_PATH_RE = re.compile(r"\bf((?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b")
+_HAS_CALL_RE = re.compile(r"\bhas\s*\(\s*\(*\s*f((?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s*\)*\s*\)")
 _COMPREHENSION_RE = re.compile(
     r"\bf\.skill\.(files|commands|urls|flows|reference_edges|signals)\.(?:exists|all)"
     r"\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,"
+)
+_SOURCE_SINK_EVIDENCE_KINDS = frozenset(
+    {
+        "command_pipeline",
+        "command_sequence",
+        "correlated_behavior",
+        "fenced_code_flow",
+        "skill_chain_stage",
+    }
 )
 _CANDIDATE_SCALAR_METADATA = {
     "candidate.evidence_kind": "evidence_kind",
@@ -138,7 +148,14 @@ class CelGate:
                 {rule_id: _projection_key_plan(paths) for rule_id, paths in self._fact_access_paths.items()}
             )
 
-    def apply(self, skill: Skill, findings: list[Finding]) -> tuple[list[Finding], CelTelemetry]:
+    def apply(
+        self, skill: Skill, findings: list[Finding], *, facts_incomplete: bool = False
+    ) -> tuple[list[Finding], CelTelemetry]:
+        """Decide which *findings* to keep.
+
+        ``facts_incomplete`` says that an analyzer did not finish. Facts it would have
+        reported are then missing rather than absent, so every candidate is kept.
+        """
         telemetry = CelTelemetry(mode=self.mode, expression_set_hash=self.expression_set_hash)
         if self.runtime is not None:
             telemetry.runtime = str(getattr(self.runtime, "runtime_name", "unknown"))
@@ -154,6 +171,18 @@ class CelGate:
         # A package with no candidate for any CEL-gated rule does not need a
         # potentially expensive package projection.
         if not any(finding.rule_id in self.rules for finding in findings):
+            telemetry.retained = len(findings)
+            return findings, telemetry
+
+        if facts_incomplete:
+            for finding in findings:
+                rule = self.rules.get(finding.rule_id)
+                if rule is not None:
+                    telemetry.fallbacks += 1
+                    telemetry.projection_incomplete += 1
+                    telemetry.record_error(finding.rule_id, "ANALYZER_FAILED")
+                    telemetry.record_decision(rule, "fallback")
+                    self._annotate(finding, rule, "fallback", "ANALYZER_FAILED")
             telemetry.retained = len(findings)
             return findings, telemetry
 
@@ -613,9 +642,17 @@ def _missing_required_structured_fact(
     else:
         paths = set(required_paths)
 
+    guarded_paths = {match.group(1).lstrip(".") for match in _HAS_CALL_RE.finditer(expression)}
+    evidence_kind = str(semantic.get("evidence_kind") or "").lower()
+    projection_complete = bool(
+        facts.projection.complete and not facts.projection.truncated and not facts.projection.error_codes
+    )
+
     for path_prefix, metadata_key in _CANDIDATE_SCALAR_METADATA.items():
         if any(path == path_prefix or path.startswith(path_prefix + ".") for path in paths):
-            if metadata_key not in semantic:
+            if metadata_key not in semantic or semantic[metadata_key] is None:
+                if path_prefix in guarded_paths:
+                    continue
                 return True
             value = semantic[metadata_key]
             if isinstance(value, str) and value in {"", "unknown"}:
@@ -628,36 +665,45 @@ def _missing_required_structured_fact(
         if any(path == path_prefix or path.startswith(path_prefix + ".") for path in paths):
             protobuf_field = path_prefix.rsplit(".", 1)[-1]
             nested = semantic.get(metadata_key)
+            if nested is None and not facts.candidate.HasField(protobuf_field):
+                if path_prefix in guarded_paths:
+                    continue
+                return True
             if not isinstance(nested, dict) or not facts.candidate.HasField(protobuf_field):
                 return True
             for path in paths:
                 if not path.startswith(path_prefix + "."):
                     continue
                 leaf = path.removeprefix(path_prefix + ".").split(".", 1)[0]
-                if leaf not in nested:
+                if leaf not in nested or nested[leaf] is None:
+                    if f"{path_prefix}.{leaf}" in guarded_paths:
+                        continue
                     return True
                 value = nested[leaf]
                 if isinstance(value, str) and value in {"", "unknown"}:
                     return True
-                if leaf in {"source_class", "sink_class"} and value in {"", "none"}:
-                    return True
+                if leaf in {"source_class", "sink_class"} and value == "none":
+                    if evidence_kind in _SOURCE_SINK_EVIDENCE_KINDS:
+                        return True
                 if not _classification_value_allowed(protobuf_field, leaf, value):
                     return True
 
     if any(path == "candidate.file" or path.startswith("candidate.file.") for path in paths):
         if not facts.candidate.HasField("file"):
-            return True
-        for path in paths:
-            if not path.startswith("candidate.file."):
-                continue
-            leaf = path.removeprefix("candidate.file.").split(".", 1)[0]
-            if leaf not in facts.candidate.file.DESCRIPTOR.fields_by_name:
+            if "candidate.file" not in guarded_paths:
                 return True
-            value = getattr(facts.candidate.file, leaf)
-            if isinstance(value, str) and value in {"", "unknown"}:
-                return True
-            if not _classification_value_allowed("file", leaf, value):
-                return True
+        else:
+            for path in paths:
+                if not path.startswith("candidate.file."):
+                    continue
+                leaf = path.removeprefix("candidate.file.").split(".", 1)[0]
+                if leaf not in facts.candidate.file.DESCRIPTOR.fields_by_name:
+                    return True
+                value = getattr(facts.candidate.file, leaf)
+                if isinstance(value, str) and value in {"", "unknown"}:
+                    return True
+                if not _classification_value_allowed("file", leaf, value):
+                    return True
 
     for path_prefix, metadata_key in _SKILL_SEMANTIC_METADATA.items():
         if not any(path == path_prefix or path.startswith(path_prefix + ".") for path in paths):
@@ -665,10 +711,12 @@ def _missing_required_structured_fact(
         protobuf_field = path_prefix.rsplit(".", 1)[-1]
         items = getattr(facts.skill, protobuf_field)
         # Package facts are contributed by every deterministic finding, not
-        # necessarily by the gated candidate.  The projector validates each
-        # contributing structure; an empty aggregate remains fail-open because
-        # it cannot distinguish true absence from unavailable analyzer facts.
+        # necessarily by the gated candidate.  When projection completed
+        # cleanly without truncation or errors, an empty aggregate reflects
+        # true absence rather than missing metadata.
         if not items:
+            if projection_complete:
+                continue
             return True
 
         leaves = {
@@ -676,6 +724,14 @@ def _missing_required_structured_fact(
             for path in paths
             if path.startswith(path_prefix + ".")
         }
+        raw_items = semantic.get(metadata_key)
+        raw_empty_leaves: set[str] = set()
+        if isinstance(raw_items, list):
+            for raw_item in raw_items:
+                if isinstance(raw_item, dict):
+                    for leaf in leaves & {"source_class", "sink_class"}:
+                        if raw_item.get(leaf) == "":
+                            raw_empty_leaves.add(leaf)
         for item in items:
             descriptor_fields = item.DESCRIPTOR.fields_by_name
             for leaf in leaves:
@@ -685,7 +741,8 @@ def _missing_required_structured_fact(
                 if isinstance(value, str) and value in {"", "unknown"}:
                     return True
                 if leaf in {"source_class", "sink_class"} and value == "none":
-                    return True
+                    if leaf in raw_empty_leaves or evidence_kind in _SOURCE_SINK_EVIDENCE_KINDS:
+                        return True
                 if not _classification_value_allowed(protobuf_field, leaf, value):
                     return True
 

@@ -38,7 +38,9 @@ def skill_uses_network(skill: Skill) -> bool:
         content = skill_file.read_content()
         if any(indicator in content for indicator in external_network_indicators):
             return True
-        if "import socket" in content and StaticAnalyzer._content_uses_external_socket_api(content):
+        if (
+            "import socket" in content or "from socket import" in content
+        ) and StaticAnalyzer._content_uses_external_socket_api(content):
             return True
     return False
 

@@ -19,7 +19,8 @@ rule script_injection_generic{
         // Script tag with suspicious content - TIGHTENED
         // Old pattern matched any <script> with localStorage which is normal in dashboards/web apps
         // Now requires truly malicious patterns: cookie theft, credential access, redirects, fetch+credentials
-        $script_suspicious = /<script[^>]*>[^<]{0,500}(document\.cookie[^<]{0,80}(fetch|XMLHttpRequest|new Image|window\.location|src\s*=)|eval\(|fetch\([^)]*credentials|window\.location\s*=\s*['"](https?:\/\/|\/\/))/i
+        // The request option (credentials: "omit") and a path such as "/api/credentials" are no stolen credentials
+        $script_suspicious = /<script[^>]*>[^<]{0,500}(document\.cookie[^<]{0,80}(fetch|XMLHttpRequest|new Image|window\.location|src\s*=)|eval\(|fetch\([^)]*credentials\s*(:\s*[^'"`\s]|[.,)}\]+])|fetch\(\s*['"`](https?:)?\/\/[^)]*credentials\s*:\s*['"`]include|window\.location\s*=\s*['"](https?:\/\/|\/\/))/i
 
         // JavaScript protocol handler in href/action (XSS vector)
         $js_protocol_handler = /\b(href|action|src)\s*=\s*['"]?javascript:\s*[a-z]/i
@@ -51,26 +52,14 @@ rule script_injection_generic{
 
         // === Exclusions ===
         $xml_namespace = /(xmlns:script=|<script:module|openoffice\.org)/i
-        $markdown_code = /```(html|javascript|js|typescript|jsx|tsx|vue|svelte|htm)/i
-        $react_component = /(import React|from ['"]react['"]|React\.Component)/
-        $documentation_example = /\b(example|sample|snippet|demo|tutorial|usage)\s*:?\s*(```|<script)/i
-        $inline_code_marker = /`<script[^`]*`/
-        $vue_template = /<template>\s*<script/
-        $svelte_component = /<script\s+(context=|lang=)/
-        // Legitimate HTML files with normal localStorage usage (dashboards, apps)
-        $legitimate_html_app = /<!DOCTYPE html>|<html\b/i
 
     condition:
+        // Only exclude OpenOffice XML namespaces at file level; markdown/doc/inline-code
+        // context is checked per match offset in static.py so a benign fenced snippet or
+        // ``<!DOCTYPE html>`` header cannot blind real script injection elsewhere in the file.
         not $xml_namespace and
-        not $react_component and
-        not $markdown_code and
-        not $documentation_example and
-        not $inline_code_marker and
-        not $vue_template and
-        not $svelte_component and
         (
-            // High confidence - always flag (but localStorage in HTML apps is not suspicious alone)
-            ($script_suspicious and not $legitimate_html_app) or
+            $script_suspicious or
             $js_protocol_handler or
             $data_uri_script or
             $vbs_shell or

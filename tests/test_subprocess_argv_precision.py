@@ -179,7 +179,9 @@ def test_nested_call_keeps_regex_evidence_when_ast_parse_fails(command_rule):
 
 
 def test_non_ascii_same_line_offsets_are_built_once(command_rule, monkeypatch):
-    source = 'import subprocess\nlabel = "é"; ' + "; ".join(['subprocess.run(["ls"])'] * 200) + "\n"
+    source = (
+        'import subprocess\nlabel = "é"; ' + "; ".join(['subprocess.run(["gh", "api", f"repos/{repo}"])'] * 200) + "\n"
+    )
     offsets_built = 0
     original = rule_patterns._utf8_byte_offsets
 

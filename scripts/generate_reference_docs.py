@@ -63,6 +63,7 @@ def _render_cli_reference() -> str:
         HelpBlock("scan", ["-m", "skill_scanner.cli.cli", "scan", "--help"]),
         HelpBlock("scan-all", ["-m", "skill_scanner.cli.cli", "scan-all", "--help"]),
         HelpBlock("scan-repo", ["-m", "skill_scanner.cli.cli", "scan-repo", "--help"]),
+        HelpBlock("diff", ["-m", "skill_scanner.cli.cli", "diff", "--help"]),
         HelpBlock("validate-rules", ["-m", "skill_scanner.cli.cli", "validate-rules", "--help"]),
         HelpBlock("generate-policy", ["-m", "skill_scanner.cli.cli", "generate-policy", "--help"]),
         HelpBlock("configure-policy", ["-m", "skill_scanner.cli.cli", "configure-policy", "--help"]),
@@ -82,6 +83,7 @@ def _render_cli_reference() -> str:
         "| `skill-scanner scan` | Scan a single skill package | `skill-scanner scan ./my-skill` |",
         "| `skill-scanner scan-all` | Scan multiple skill packages | `skill-scanner scan-all ./skills/ -r` |",
         "| `skill-scanner scan-repo` | Clone and scan a GitHub repo (owner/repo or full URL) | `skill-scanner scan-repo owner/repo` |",
+        "| `skill-scanner diff` | Compare two saved JSON results and gate on new findings | `skill-scanner diff old.json new.json --fail-on-severity high` |",
         "| `skill-scanner list-analyzers` | Show available analyzers | `skill-scanner list-analyzers` |",
         "| `skill-scanner validate-rules` | Validate selected schema-v2 packs and compile/type-check CEL | `skill-scanner validate-rules` |",
         "| `skill-scanner generate-policy` | Generate a policy YAML file | `skill-scanner generate-policy --preset strict` |",
@@ -111,8 +113,8 @@ def _render_cli_reference() -> str:
         "| `--system-one-endpoint URL` | off | Optional System One screening endpoint speaking `POST /v1/systemone`. **Advisory only**: it can never change a finding, a severity or the verdict. `https`, or `http` on loopback. |",
         "| `--system-one-model NAME` | none | Model name for the System One endpoint. Required with `--system-one-endpoint`, and rejected without it. |",
         "| `--enable-meta` | off | Enable the meta (cross-correlation) analyzer. Measured to cost recall; leave it off unless you have measured it on your skills |",
-        "| `--fail-on-findings` | off | Exit non-zero if critical or high findings are reported; equivalent to `--fail-on-severity high` (CI gate) |",
-        "| `--fail-on-severity LEVEL` | off | Exit non-zero if findings at or above LEVEL exist (critical, high, medium, low, info) |",
+        "| `--fail-on-findings` | off | Exit non-zero if critical or high findings are reported or the scan is incomplete (`scan_complete: false`, an analyzer failed); equivalent to `--fail-on-severity high` (CI gate) |",
+        "| `--fail-on-severity LEVEL` | off | Exit non-zero if findings at or above LEVEL exist (critical, high, medium, low, info) or the scan is incomplete (`scan_complete: false`) |",
         "| `--lenient` | off | Tolerate malformed YAML / missing fields: coerce bad fields, fill defaults, and continue instead of failing. Binary and non-UTF-8 files always fail. |",
         "| `--detailed` | off | Include full evidence in output |",
         "| `--compact` | off | Minimize output (JSON: no pretty-print) |",
@@ -772,7 +774,7 @@ def _render_configuration_reference() -> str:
             "The OSV analyzer queries [OSV.dev](https://osv.dev) for known-vulnerable pinned "
             "dependencies. It is an external service that requires **no API key**, only outbound "
             "network access to `api.osv.dev`. Enable it with `--use-osv` (or `use_osv` on the API). "
-            "Skip it in air-gapped environments — with no network it fails open and reports nothing.",
+            "Leave it off in air-gapped environments: with no network the scan is reported as incomplete.",
             "",
         ]
     )

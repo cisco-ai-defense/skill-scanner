@@ -154,7 +154,8 @@ def strip_js_ts_comments_preserve_lines(content: str) -> list[str]:
 
 
 def _strip_markdown_html_comments(document: str) -> str:
-    return _HTML_COMMENT_RE.sub(lambda match: "\n" * match.group(0).count("\n"), document)
+    end = document.rfind("-->") + 3  # Behind it no comment ends, and looking for the end would take long
+    return _HTML_COMMENT_RE.sub(lambda match: "\n" * match.group(0).count("\n"), document[:end]) + document[end:]
 
 
 def _is_declared(host: str, declared_hosts: set[str]) -> bool:

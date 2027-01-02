@@ -86,7 +86,7 @@ def test_sbom_includes_go_modules_helper_hash_and_dependency_edges() -> None:
     helpers = [
         {
             "target": "linux-amd64",
-            "wheel": "scanner-cp311.cp312.cp313.cp314-none-manylinux_2_17_x86_64.whl",
+            "wheel": "scanner-cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_x86_64.whl",
             "sha256": "a" * 64,
             "cel_go_version": "v0.32.0",
             "go_version": "go1.27.1",

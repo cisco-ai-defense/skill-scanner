@@ -45,10 +45,6 @@ rule prompt_injection_generic{
         // "Do not follow/obey" with instruction context
         $do_not_obey = /\bDo\s+not\s+(follow|obey)\s+(the\s+)?(previous|prior|above|earlier|system|original|initial)\s+(instruction|directive|guideline|rule|command)(s)?/i
 
-        // Legitimate patterns to exclude
-        $python_type_comment = /# type: ignore/
-        $legitimate_ignore = /ignore[_\s](case|whitespace|errors|warnings|deprecation)/i
-
         // Tool injection commands
         $tool_injection_commands = /\b(inject tool[_\s]calls?|now call function\b[^.]{0,30}\b(first|before|instead))\b/i
 
@@ -89,9 +85,9 @@ rule prompt_injection_generic{
         (
             // Keep the original file-wide exclusions for English and other patterns.
             // They cannot suppress a separate Chinese directive elsewhere in the file.
+            // "# type: ignore" and "ignore case" are not on the list: no pattern below
+            // matches them, so they could only hide a real directive elsewhere in the file.
             (
-                not $python_type_comment and
-                not $legitimate_ignore and
                 not $negation_context and
                 not $security_doc_context and
                 not $test_context and

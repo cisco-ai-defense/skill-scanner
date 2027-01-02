@@ -187,6 +187,9 @@ JSON scan metadata records:
 Retained findings evaluated by CEL include the decision, reason, fact schema,
 expression hash, pack, and rollout. In shadow mode, findings remain compatible
 with existing consumers; the metadata explains what enforcement would change.
+When an analyzer failed before the decision layer, no candidate is evaluated.
+Each one is kept as a fallback with the reason `ANALYZER_FAILED`, so a fact that
+the analyzer would have reported is never read as absent.
 When ordinary same-issue normalization merges candidates, the winning finding
 keeps bounded, counted `metadata.cel_decisions` lineage for every merged CEL
 decision. Release evidence fails closed unless that lineage, explicit suppressed
@@ -209,15 +212,15 @@ version. Qualification must verify:
 4. no runtime or incomplete-projection fallback on mandatory corpora; and
 5. the latency and detection rollout gates in the detection evaluation guide.
 
-The CEL-helper support target is CPython 3.11-3.14 on glibc Linux
+The CEL-helper support target is CPython 3.11-3.15 on glibc Linux
 x86-64/ARM64, macOS x86-64/ARM64 (minimum macOS 13), and Windows x86-64 when a
 matching bundled helper is present. Wheels use an explicit compressed interpreter tag for
-CPython 3.11, 3.12, 3.13, and 3.14 with `none` ABI; they do not claim `abi3` or
+CPython 3.11, 3.12, 3.13, 3.14, and 3.15 with `none` ABI; they do not claim `abi3` or
 unbounded future-Python support. Each wheel contains exactly one target helper
 and a hash-bound manifest. The complete scanner currently requires macOS 14+
 because the YARA-X dependency has a higher wheel floor than the CEL helper.
 Alpine/musl, PyPy, and Windows ARM remain unsupported. Python 3.10 and Python
-3.15 or newer are unsupported; consumers that require Python 3.10 must pin the
+3.16 or newer are unsupported; consumers that require Python 3.10 must pin the
 previous Skill Scanner release.
 
 Source checkouts require Go 1.27.1 or newer. An editable `uv sync` builds the

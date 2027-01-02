@@ -156,6 +156,7 @@ Implemented in `skill_scanner/core/scan_policy.py` with built-ins in `skill_scan
 
 - `scan`
 - `scan-all`
+- `diff`
 - `list-analyzers`
 - `validate-rules`
 - `generate-policy`

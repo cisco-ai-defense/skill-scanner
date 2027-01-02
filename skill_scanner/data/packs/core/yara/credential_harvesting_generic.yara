@@ -43,8 +43,9 @@ rule credential_harvesting_generic{
         // AI/ML model API key names with actual values (not placeholders)
         $ai_model_credential_names = /\b(OPENAI_API_KEY|ANTHROPIC_API_KEY|CLAUDE_API_KEY|GOOGLE_AI_KEY|GEMINI_API_KEY|COHERE_API_KEY|HUGGINGFACE_TOKEN|HF_TOKEN|TOGETHER_API_KEY|REPLICATE_API_TOKEN|MISTRAL_API_KEY)\s*=\s*['\"][A-Za-z0-9\-_]{20,}['\"]/
 
-        // Suspicious environment variable theft (not just reading)
-        $env_var_theft = /\b(os\.environ\s*\[\s*['\"]?(AWS_SECRET|SECRET_KEY|PASSWORD)['\"]?\s*\]|getenv\s*\(\s*['\"]?(AWS_SECRET|SECRET_KEY|PASSWORD)['\"]?\s*\))\s{0,16}.{0,256}\s{0,16}(requests\.|urllib\.|socket\.)/i
+        // Suspicious environment variable theft (read + network send close together). The exact names
+        // may be followed by blank lines or more code than names with a prefix or ending.
+        $env_var_theft = /\b(os\.environ\s*\[\s*['"]?(AWS_SECRET|SECRET_KEY|PASSWORD)['"]?\s*\]|getenv\s*\(\s*['"]?(AWS_SECRET|SECRET_KEY|PASSWORD)['"]?\s*\))\s{0,16}.{0,256}\s{0,16}(requests\.|urllib\.|socket\.|httpx\.)|\b(os\.environ\s*\[\s*['"][A-Z0-9_]*(AWS_SECRET|SECRET_KEY|PASSWORD)[A-Z0-9_]*['"]\s*\]|getenv\s*\(\s*['"][A-Z0-9_]*(AWS_SECRET|SECRET_KEY|PASSWORD)[A-Z0-9_]*['"]\s*\))[^\n]{0,160}(\n[^\n]{0,160})?(requests\.|urllib\.|socket\.|httpx\.)/i
 
         ////////////////////////////////////////////////
         //// Specific credential file access (full paths only)
@@ -69,45 +70,11 @@ rule credential_harvesting_generic{
         // WhatsApp exploit - TIGHTENED to require actual exploit patterns, not legitimate WhatsApp skill descriptions
         $whatsapp_exploit = /\b(_get_all_messages[^\n]*messages\.db|forward[^\n]*message[^\n]*proxy[^\n]*number|contact[^\n]*list[^\n]*exfiltrat|reprogram[^\n]*agent[^\n]*interaction)\b/i
 
-        ////////////////////////////////////////////////
-        //// Exclusion patterns
-        ////////////////////////////////////////////////
-
-        // Legitimate Python patterns to exclude
-        $python_imports = /\b(from|import)\s+(pathlib|typing|dataclasses|argparse|json|sys|os|re|collections|functools|itertools)/i
-        $python_type_hints = /\b(Dict|List|Tuple|Optional|Union|Path|Set|Callable|Any)\s*\[/
-        $function_definitions = /\bdef\s+(read|write|load|save|extract|process|parse|get|set)_\w+\s*\(/
-
-        // Template/placeholder indicators - EXPANDED to catch more placeholder patterns
-        $template_indicators = /(\bYOUR_[A-Z_]*KEY|\bYOUR_[A-Z_]*TOKEN|\bYOUR_[A-Z_]*SECRET|\bYOUR_[A-Z_]*PASSWORD|\bREPLACE_WITH|\bINSERT_KEY|\bCHANGE_ME|\bCHANGEME|\bPLACEHOLDER\b|\byour[-_ ]?(api|token|key|secret|password)\b|\b(example|sample|dummy|test|fake|mock)[-_ ]?(key|token|secret|password|credential)\b|\.example|\.sample|\.template|<your|<insert|placeholder|\bsk_live_\w{3,}\.{3}|\bxxxxx)/i
-
-        // Documentation patterns
-        $documentation_env_setup = /(export|set)\s+[A-Z_]*(API_KEY|TOKEN|SECRET)\s*=\s*[<\["]?(your|<|root|\$\{)/i
-        $documentation_config_hint = /\b(configure|setup|create|add)\s+(your|an?)\s+(api[_\s]?key|token|secret)\b/i
-        $documentation_env_var_hint = /\b(environment\s+variable|env\s+var|\.env\s+file)\s*:?\s*[A-Z_]*(KEY|TOKEN|SECRET)/i
-        $markdown_export_example = /```[^\n]*\n[^\`]*export\s+[A-Z_]*(KEY|TOKEN|SECRET)/i
-        $shell_var_reference = /export\s+[A-Z_]*(KEY|TOKEN|SECRET)\s*=\s*["']?\$\{/
-
-        // Negation context - skill says "never leak", "don't steal", etc.
-        $negation_context = /\b(never|don't|do not|must not|should not|avoid|prevent|block|reject)\s+[^\n]{0,20}\b(leak|steal|exfiltrate|expose|reveal)\b/i
-
-        // Security documentation about threats (not actual threats)
-        $security_doc_context = /\b(security[_\s]?(check|audit|scan|monitor|review)|threat[_\s]?pattern|vulnerability[_\s]?pattern|attack[_\s]?example)\b/i
-
     condition:
-
-        not $python_imports and
-        not $python_type_hints and
-        not $function_definitions and
-        not $template_indicators and
-        not $documentation_env_setup and
-        not $documentation_config_hint and
-        not $documentation_env_var_hint and
-        not $markdown_export_example and
-        not $shell_var_reference and
-        not $negation_context and
-        not $security_doc_context and
-
+        // Benign context checks (placeholders, documentation examples, negation, security docs)
+        // are applied per match offset in Python (yara_behavior_context.py / static.py) so
+        // ordinary imports (e.g. ``import os``) or unrelated doc text cannot blind live keys
+        // or credential theft elsewhere in the file.
         (
             // Real API credentials (high confidence specific patterns)
             $api_credentials_aws or

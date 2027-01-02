@@ -19,6 +19,8 @@ Tests for file content type detection (Magika-powered + legacy fallback).
 """
 
 import importlib.util
+import json
+import time
 from pathlib import Path
 
 import pytest
@@ -227,6 +229,7 @@ class TestDetectMagicFromBytes:
             (b"\xef\r\r\n", "3.13 dev build"),
             (b"\xf3\r\r\n", "3.13"),
             (b"+\x0e\r\n", "3.14"),
+            (b"R\x0e\r\n", "3.15"),
         ],
     )
     def test_from_bytes_python_bytecode_header(self, magic_number, version):
@@ -891,6 +894,8 @@ class TestMagikaSessionIsBounded:
     def test_default_session_uses_one_thread(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import skill_scanner.core.file_magic as fm
 
+        if fm._magika_major_version() >= 2:
+            pytest.skip("Magika 2 has no ONNX session")
         monkeypatch.delenv("SKILL_SCANNER_MAGIKA_THREADS", raising=False)
         magika = fm._bounded_magika()
         options = magika._onnx_session.get_session_options()
@@ -912,6 +917,261 @@ class TestMagikaSessionIsBounded:
         path.write_text("# Title\n\nSome markdown with a [link](https://example.org).\n" * 5)
         match = fm._bounded_magika().identify_path(path)
         assert match.output.label == "markdown"
+
+    @pytest.mark.parametrize(("threads", "warns"), [(None, False), ("4", True)])
+    def test_magika_2_is_used_without_a_session(
+        self,
+        threads: str | None,
+        warns: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import magika
+
+        import skill_scanner.core.file_magic as fm
+
+        monkeypatch.setattr(fm, "_magika_major_version", lambda: 2)
+        if threads is None:
+            monkeypatch.delenv("SKILL_SCANNER_MAGIKA_THREADS", raising=False)
+        else:
+            monkeypatch.setenv("SKILL_SCANNER_MAGIKA_THREADS", threads)
+        with caplog.at_level("WARNING", logger=fm.logger.name):
+            instance = fm._bounded_magika()
+        assert type(instance) is magika.Magika
+        assert ("SKILL_SCANNER_MAGIKA_THREADS has no effect" in caplog.text) is warns
+
+
+_POINTS = [(-122.1 + i / 97, 37.2 + i / 89) for i in range(40)]
+_XML = '<?xml version="1.0" encoding="UTF-8"?>\n'
+_GLTF = {
+    "asset": {"version": "2.0", "generator": "Khronos glTF Blender I/O v3.6.5"},
+    "scene": 0,
+    "scenes": [{"name": "Scene", "nodes": [0]}],
+    "nodes": [{"mesh": 0, "name": "Cube"}],
+    "meshes": [{"name": "Cube", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 24, "type": "VEC3"}],
+    "bufferViews": [{"buffer": 0, "byteLength": 288, "byteOffset": 0}],
+    "buffers": [{"byteLength": 840, "uri": "Cube.bin"}],
+}
+_GLB = b"glTF\x02\x00\x00\x00\x40\x00\x00\x00\x2c\x00\x00\x00JSON" + b'{"asset":{"version":"2.0"}}'.ljust(44)
+
+# (file name, Magika 2 content type, content). Each file is valid for its extension.
+_MAGIKA_2_VALID_FILES = [
+    (
+        "places.json",
+        "application/geojson",
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {"type": "Feature", "geometry": {"type": "Point", "coordinates": p}, "properties": {"id": i}}
+                    for i, p in enumerate(_POINTS)
+                ],
+            }
+        ),
+    ),
+    ("scene.json", "image/gltf", json.dumps(_GLTF, indent=2)),
+    (
+        "model.json",
+        "application/tensorflowjs",
+        json.dumps(
+            {
+                "format": "layers-model",
+                "generatedBy": "keras v2.4.0",
+                "convertedBy": "TensorFlow.js Converter v3.6.0",
+                "modelTopology": {"keras_version": "2.4.0", "backend": "tensorflow", "model_config": {}},
+                "weightsManifest": [{"paths": ["group1-shard1of1.bin"], "weights": []}],
+            }
+        ),
+    ),
+    (
+        "schema.xml",
+        "code/xsd",
+        _XML
+        + '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" elementFormDefault="qualified">\n'
+        + "".join(f'  <xs:element name="item{i}" type="xs:string"/>\n' for i in range(20))
+        + "</xs:schema>\n",
+    ),
+    (
+        "track.xml",
+        "application/gpx",
+        _XML
+        + '<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>\n'
+        + "".join(f'  <trkpt lat="{lat:.5f}" lon="{lon:.5f}"><ele>30</ele></trkpt>\n' for lon, lat in _POINTS)
+        + "</trkseg></trk></gpx>\n",
+    ),
+    (
+        "places.xml",
+        "application/kml",
+        _XML
+        + '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>\n'
+        + "".join(
+            f"<Placemark><Point><coordinates>{lon:.5f},{lat:.5f},0</coordinates></Point></Placemark>\n"
+            for lon, lat in _POINTS
+        )
+        + "</Document></kml>\n",
+    ),
+    (
+        "roads.xml",
+        "application/gml",
+        _XML
+        + '<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" xmlns:gml="http://www.opengis.net/gml">\n'
+        + "".join(
+            f'<gml:featureMember><gml:Point srsName="EPSG:4326"><gml:pos>{lat:.5f} {lon:.5f}</gml:pos></gml:Point>'
+            "</gml:featureMember>\n"
+            for lon, lat in _POINTS
+        )
+        + "</wfs:FeatureCollection>\n",
+    ),
+    (
+        "map.xml",
+        "application/osm",
+        _XML
+        + '<osm version="0.6" generator="Overpass API">\n'
+        + "".join(
+            f'  <node id="{i}" lat="{lat:.5f}" lon="{lon:.5f}" version="1"/>\n'
+            for i, (lon, lat) in enumerate(_POINTS, 1)
+        )
+        + "</osm>\n",
+    ),
+    (
+        "cube.xml",
+        "image/collada",
+        _XML
+        + '<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">\n'
+        + "<asset><created>2026-01-01T00:00:00</created><up_axis>Z_UP</up_axis></asset>\n"
+        + '<library_geometries><geometry id="Cube-mesh" name="Cube"/></library_geometries>\n</COLLADA>\n',
+    ),
+    (
+        "model.xml",
+        "application/openvino_ir",
+        '<?xml version="1.0"?>\n<net name="Model0" version="11">\n\t<layers>\n'
+        + "".join(f'\t\t<layer id="{i}" name="conv{i}" type="Convolution" version="opset1"/>\n' for i in range(10))
+        + '\t</layers>\n\t<edges><edge from-layer="0" from-port="0" to-layer="1" to-port="0"/></edges>\n</net>\n',
+    ),
+    (
+        "device.xml",
+        "code/svd",
+        _XML
+        + '<device schemaVersion="1.3" xmlns:xs="http://www.w3.org/2001/XMLSchema-instance">\n'
+        + "<vendor>ARM</vendor><name>STM32F103</name><addressUnitBits>8</addressUnitBits><width>32</width>\n"
+        + "<peripherals>"
+        + "".join(
+            f"<peripheral><name>GPIO{i}</name><baseAddress>0x4001{i:04x}</baseAddress></peripheral>\n"
+            for i in range(10)
+        )
+        + "</peripherals></device>\n",
+    ),
+    (
+        "contacts.txt",
+        "application/vcard",
+        "".join(
+            f"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Doe{i}\r\nEMAIL:jane{i}@example.org\r\nEND:VCARD\r\n"
+            for i in range(5)
+        ),
+    ),
+    (
+        "shape.txt",
+        "application/wkt",
+        "".join(f"POINT ({lon:.5f} {lat:.5f})\n" for lon, lat in _POINTS),
+    ),
+    (
+        "proteins.txt",
+        "application/fasta",
+        "".join(f">sp|P0000{i}|TEST_HUMAN Test protein\n" + "MKTAYIAKQRQISFVKSHFSRQLEERLG\n" * 5 for i in range(5)),
+    ),
+    (
+        "reads.txt",
+        "application/fastq",
+        "".join(f"@SEQ_{i}\n" + "GATTACAGATTACA" * 4 + "\n+\n" + "IIIIHHHHGGGGFF" * 4 + "\n" for i in range(10)),
+    ),
+    (
+        "page.html",
+        "image/svg",
+        '<!DOCTYPE html>\n<html lang="en"><head><title>Docs</title></head><body>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 12h18"/></svg>\n'
+        + "<p>Some text for the page.</p>\n" * 20
+        + "</body></html>\n",
+    ),
+    (
+        "partial.html",
+        "code/xml",
+        '<section id="intro">\n<h1>Intro</h1>\n' + "<p>Some text for the page.</p>\n" * 20 + "</section>\n",
+    ),
+    (
+        "README.md",
+        "code/xml",
+        '<div align="center">\n  <img src="logo.png" alt="logo">\n</div>\n\n# Project\n\n' + "Some text.\n\n" * 20,
+    ),
+]
+_MAGIKA_2_MISMATCHES = [
+    # The binary form of glTF is not valid in a text file.
+    ("model.json", "image/gltf", _GLB),
+    ("model.txt", "image/gltf", _GLB),
+    # A label is only accepted for the extensions it belongs to.
+    ("places.py", "application/geojson", b'{"type": "FeatureCollection", "features": []}'),
+    ("track.json", "application/gpx", b'<?xml version="1.0"?><gpx version="1.1"></gpx>'),
+    # An SVG or XML document is not an HTML page.
+    ("image.html", "image/svg", b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+    ("data.html", "code/xml", b'<?xml version="1.0"?>\n<project><name>x</name></project>'),
+    # These formats can start a program.
+    ("page.html", "code/hta", b"<html><head><HTA:APPLICATION ID='a'></head></html>"),
+    ("app.xml", "code/jnlp", b'<?xml version="1.0"?><jnlp spec="1.0+"></jnlp>'),
+]
+
+
+class TestMagika2TextLabels:
+    """Magika 2 has its own labels for formats that Magika 1 calls plain JSON, XML or text."""
+
+    @staticmethod
+    def _check(path: Path, content_type: str, monkeypatch: pytest.MonkeyPatch, major: int):
+        import skill_scanner.core.file_magic as fm
+
+        monkeypatch.setattr(fm, "_magika_major_version", lambda: major)
+        magic = MagicMatch(content_type, content_type.split("/")[0], content_type, 1.0)
+        return check_extension_mismatch(path, precomputed_magic=magic, has_precomputed_magic=True)
+
+    @pytest.mark.parametrize(("name", "content_type", "content"), _MAGIKA_2_VALID_FILES)
+    def test_valid_file_is_not_a_mismatch(
+        self, name: str, content_type: str, content: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8", newline="")
+        assert self._check(path, content_type, monkeypatch, 2) is None
+        # The labels must not change results with Magika 1.
+        assert self._check(path, content_type, monkeypatch, 1) is not None
+
+    @pytest.mark.parametrize(("name", "content_type", "content"), _MAGIKA_2_MISMATCHES)
+    def test_other_file_stays_a_mismatch(
+        self, name: str, content_type: str, content: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / name
+        path.write_bytes(content)
+        result = self._check(path, content_type, monkeypatch, 2)
+        assert result is not None and result[0] == "MEDIUM"
+
+    @pytest.mark.parametrize(("name", "content_type", "content"), _MAGIKA_2_VALID_FILES)
+    def test_installed_magika_reports_no_mismatch(
+        self, name: str, content_type: str, content: str, tmp_path: Path
+    ) -> None:
+        """Run the real model, so a label change in a new Magika release fails here."""
+        import skill_scanner.core.file_magic as fm
+
+        if fm._magika_major_version() < 2:
+            pytest.skip("needs Magika 2")
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8", newline="")
+        magic = detect_magic(path)
+        assert magic is not None and magic.content_type == content_type
+        assert check_extension_mismatch(path) is None
+
+    def test_many_comments_do_not_slow_down_the_html_check(self) -> None:
+        import skill_scanner.core.file_magic as fm
+
+        start = time.process_time()
+        assert fm._HTML_START.match(b"<!---->" * 600 + b"<svg>") is None
+        assert fm._HTML_START.match(b"<!-- a --> <!-- b -->\n<div>") is not None
+        assert time.process_time() - start < 1
 
 
 def test_low_text_label_mismatch_satisfies_the_pack_contract_end_to_end(

@@ -137,7 +137,8 @@ class _PackagedHelperExpectation:
     helper_version: str
     sha256: str
     size: int
-    stat_identity: tuple[int, int, int, int]
+    stat_identity: tuple[int, int, int, int, int]
+    manifest_stat_identity: tuple[int, int, int, int, int] | None = None
 
 
 @dataclass
@@ -154,11 +155,11 @@ _DISCOVERY_CONTEXTS: dict[str, _DiscoveryContext] = {}
 _DISCOVERY_CONTEXTS_LOCK = threading.Lock()
 
 _PACKAGED_TARGETS: dict[tuple[str, str], tuple[str, str, str | None]] = {
-    ("linux", "amd64"): ("elf", "cp311.cp312.cp313.cp314-none-manylinux_2_17_x86_64", None),
-    ("linux", "arm64"): ("elf", "cp311.cp312.cp313.cp314-none-manylinux_2_17_aarch64", None),
-    ("darwin", "amd64"): ("macho", "cp311.cp312.cp313.cp314-none-macosx_13_0_x86_64", "13.0"),
-    ("darwin", "arm64"): ("macho", "cp311.cp312.cp313.cp314-none-macosx_13_0_arm64", "13.0"),
-    ("windows", "amd64"): ("pe", "cp311.cp312.cp313.cp314-none-win_amd64", None),
+    ("linux", "amd64"): ("elf", "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_x86_64", None),
+    ("linux", "arm64"): ("elf", "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_aarch64", None),
+    ("darwin", "amd64"): ("macho", "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_x86_64", "13.0"),
+    ("darwin", "arm64"): ("macho", "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_arm64", "13.0"),
+    ("windows", "amd64"): ("pe", "cp311.cp312.cp313.cp314.cp315-none-win_amd64", None),
 }
 _PACKAGED_HELPER_FIELDS = frozenset(
     {
@@ -319,10 +320,34 @@ def _revalidate_discovery_context(
     goos: str,
     goarch: str,
 ) -> Path:
-    """Re-hash a cached packaged helper before returning it for execution."""
+    """Revalidate a cached packaged helper, avoiding redundant full-file hashing when unchanged."""
 
     filename = context.binary_path.name
     try:
+        binary_stat = context.binary_path.stat()
+        manifest_stat = context.manifest_path.stat()
+        current_bin_id = (
+            binary_stat.st_dev,
+            binary_stat.st_ino,
+            binary_stat.st_size,
+            binary_stat.st_mtime_ns,
+            binary_stat.st_ctime_ns,
+        )
+        current_manifest_id = (
+            manifest_stat.st_dev,
+            manifest_stat.st_ino,
+            manifest_stat.st_size,
+            manifest_stat.st_mtime_ns,
+            manifest_stat.st_ctime_ns,
+        )
+        if (
+            context.expectation.stat_identity == current_bin_id
+            and context.expectation.manifest_stat_identity == current_manifest_id
+        ):
+            if goos != "windows" and not os.access(context.binary_path, os.X_OK):
+                raise ValueError("packaged cel-go helper is not executable")
+            return context.binary_path
+
         expectation = _verify_packaged_helper(
             context.manifest_path,
             context.binary_path,
@@ -424,11 +449,25 @@ def _verify_packaged_helper(
         minimum = tuple(int(part) for part in MINIMUM_GO_VERSION.split("."))
         if actual < minimum:
             raise ValueError(f"packaged CEL helper {field} is older than Go {MINIMUM_GO_VERSION}")
+    manifest_stat = manifest_path.stat()
     return _PackagedHelperExpectation(
         helper_version=helper_version,
         sha256=actual_hash,
         size=declared_size,
-        stat_identity=(binary_stat.st_dev, binary_stat.st_ino, binary_stat.st_size, binary_stat.st_mtime_ns),
+        stat_identity=(
+            binary_stat.st_dev,
+            binary_stat.st_ino,
+            binary_stat.st_size,
+            binary_stat.st_mtime_ns,
+            binary_stat.st_ctime_ns,
+        ),
+        manifest_stat_identity=(
+            manifest_stat.st_dev,
+            manifest_stat.st_ino,
+            manifest_stat.st_size,
+            manifest_stat.st_mtime_ns,
+            manifest_stat.st_ctime_ns,
+        ),
     )
 
 
@@ -462,7 +501,9 @@ def validate_cel_go_generation(
     if not rules:
         return CEL_GO_VERSION
     helper = discover_cel_go_helper(binary_path)
-    key = (os.getpid(), expression_set_hash(rules), _file_sha256(helper))
+    packaged = _packaged_helper_expectation(helper)
+    helper_digest = packaged.sha256 if packaged is not None else _file_sha256(helper)
+    key = (os.getpid(), expression_set_hash(rules), helper_digest)
     with _VALIDATION_CACHE_LOCK:
         if key in _VALIDATION_CACHE:
             _VALIDATION_CACHE.move_to_end(key)
@@ -627,6 +668,7 @@ class CelGoRuntime:
         self.slow_ms = slow_ms
         self.failure_limit = failure_limit
         self.circuit_cooldown_s = circuit_cooldown_s
+        self.eval_timeout_ms = eval_timeout_ms
         self.response_timeout_s = response_timeout_s
         self.initialize_timeout_s = initialize_timeout_s
         self._expression_set_hash = expression_set_hash(rules)
@@ -924,15 +966,11 @@ class CelGoRuntime:
         empty_frame_size = self._batch_frame_size([])
         current_frame_size = empty_frame_size
         for item in eligible:
-            wire_item = {"rule_id": item[1], "facts_b64": item[2]}
-            item_size = len(
-                json.dumps(
-                    wire_item,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    allow_nan=False,
-                ).encode("utf-8")
-            )
+            # Conservative exact-or-tight upper bound for {"rule_id":"...","facts_b64":"..."}
+            # avoids serializing every item to JSON twice (once for sizing, once for frame).
+            # Base64 is pure ASCII; json.dumps on rule_id alone handles any rare escaping.
+            rule_id_json_len = len(json.dumps(item[1], ensure_ascii=False))
+            item_size = 26 + rule_id_json_len + len(item[2])
             candidate_frame_size = current_frame_size + item_size + (1 if current else 0)
             would_exceed = (
                 current_facts_bytes + item[3] > MAX_BATCH_FACT_BYTES or candidate_frame_size > MAX_FRAME_BYTES
@@ -959,6 +997,12 @@ class CelGoRuntime:
             completed: list[tuple[tuple[int, str, str, int, _CircuitState], dict[str, Any], float]] = []
             for chunk in chunks:
                 chunk_started = time.perf_counter()
+                # Scale batch timeout with chunk cardinality so large batches of slow
+                # candidates cannot trip the single-item deadline and poison the helper.
+                batch_timeout = max(
+                    self.response_timeout_s,
+                    min(10.0, self.response_timeout_s + (len(chunk) - 1) * (self.eval_timeout_ms / 1_000.0)),
+                )
                 batch_response = self._request(
                     {
                         "type": "evaluate_batch",
@@ -968,7 +1012,7 @@ class CelGoRuntime:
                             for _index, rule_id, facts_b64, _facts_size, _state in chunk
                         ],
                     },
-                    timeout=self.response_timeout_s,
+                    timeout=batch_timeout,
                 )
                 chunk_elapsed_ms = (time.perf_counter() - chunk_started) * 1_000
                 if batch_response.get("expression_set_hash") != self._expression_set_hash:

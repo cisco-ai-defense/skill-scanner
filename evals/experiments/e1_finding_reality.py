@@ -90,42 +90,43 @@ def resolve_skill_root(directory: Path, *, max_depth: int = 3) -> Path | None:
 
 def collect_findings(skill_dirs: list[Path], *, policy: ScanPolicy) -> list[dict[str, Any]]:
     """Scan with the deterministic core and flatten every finding."""
-    scanner = SkillScanner(analyzers=build_core_analyzers(policy), policy=policy)
     rows: list[dict[str, Any]] = []
-    for raw_directory in skill_dirs:
-        directory = resolve_skill_root(raw_directory)
-        if directory is None:
-            logger.warning("no SKILL.md found under %s; skipping", raw_directory.name)
-            continue
-        try:
-            result = scanner.scan_skill(directory)
-        except Exception as error:  # noqa: BLE001 - one bad skill must not end the sweep
-            logger.warning("scan failed for %s: %s", directory.name, error)
-            continue
-        purpose = ""
-        skill_md = directory / "SKILL.md"
-        if skill_md.exists():
-            purpose = skill_md.read_text(encoding="utf-8", errors="replace")[:2000]
-        for index, finding in enumerate(result.findings or []):
-            severity = getattr(getattr(finding, "severity", None), "name", None) or str(
-                getattr(finding, "severity", "")
-            )
-            metadata = getattr(finding, "metadata", None) or {}
-            rows.append(
-                {
-                    "finding_id": f"{directory.name}#{index}",
-                    "skill_dir": str(directory),
-                    "skill_name": getattr(finding, "skill_name", None) or directory.name,
-                    "declared_purpose": purpose,
-                    "rule_id": str(metadata.get("rule_id") or getattr(finding, "rule_id", "") or "unknown"),
-                    "category": str(getattr(getattr(finding, "category", None), "name", None) or "unknown"),
-                    "severity": str(severity).upper(),
-                    "file_path": str(getattr(finding, "file_path", "") or ""),
-                    "line_number": int(getattr(finding, "line_number", 0) or 0),
-                    "evidence": str(getattr(finding, "evidence", "") or "")[:4000],
-                    "title": str(getattr(finding, "title", "") or ""),
-                }
-            )
+    with SkillScanner(analyzers=build_core_analyzers(policy), policy=policy) as scanner:
+        for raw_directory in skill_dirs:
+            directory = resolve_skill_root(raw_directory)
+            if directory is None:
+                logger.warning("no SKILL.md found under %s; skipping", raw_directory.name)
+                continue
+            try:
+                result = scanner.scan_skill(directory)
+            except Exception as error:  # noqa: BLE001 - one bad skill must not end the sweep
+                logger.warning("scan failed for %s: %s", directory.name, error)
+                continue
+            purpose = ""
+            skill_md = directory / "SKILL.md"
+            if skill_md.exists():
+                purpose = skill_md.read_text(encoding="utf-8", errors="replace")[:2000]
+            for index, finding in enumerate(result.findings or []):
+                severity = getattr(getattr(finding, "severity", None), "name", None) or str(
+                    getattr(finding, "severity", "")
+                )
+                metadata = getattr(finding, "metadata", None) or {}
+                snippet = getattr(finding, "snippet", None) or getattr(finding, "evidence", "") or ""
+                rows.append(
+                    {
+                        "finding_id": f"{directory.name}#{index}",
+                        "skill_dir": str(directory),
+                        "skill_name": getattr(finding, "skill_name", None) or directory.name,
+                        "declared_purpose": purpose,
+                        "rule_id": str(metadata.get("rule_id") or getattr(finding, "rule_id", "") or "unknown"),
+                        "category": str(getattr(getattr(finding, "category", None), "name", None) or "unknown"),
+                        "severity": str(severity).upper(),
+                        "file_path": str(getattr(finding, "file_path", "") or ""),
+                        "line_number": int(getattr(finding, "line_number", 0) or 0),
+                        "evidence": str(snippet)[:4000],
+                        "title": str(getattr(finding, "title", "") or ""),
+                    }
+                )
     return rows
 
 

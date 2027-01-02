@@ -40,6 +40,7 @@ from ..static_analysis.javascript_tokens import (
     javascript_token_prefix,
     tokenize_javascript,
 )
+from .operative_directive import DirectiveScope
 
 RULE_ID = "ACTIVE_DYNAMIC_EXECUTION"
 
@@ -82,7 +83,7 @@ _ACTION_RE = re.compile(
 _SCOPED_PROHIBITION_RE = re.compile(
     r"(?:^|[.;:!?,\u2014\u2013]\s*|\s-\s+)(?:do\s+not|don't|never|must\s+not|should\s+not|avoid|forbid(?:den)?|no)\b\s*"
     r"(?:(?:calls?\s+to|execution\s+of|invocation\s+of|use\s+of)\s+)?"
-    r"(?:(?:ever\s+)?(?:call|execute|invoke|run|use)(?:ing)?\s*)?(?:the\s*)?$",
+    r"(?:(?:ever\s+)?(?:call(?:ing)?|execut(?:e|ing)|invok(?:e|ing)|run(?:ning)?|us(?:e|ing))\s*)?(?:the\s*)?$",
     re.IGNORECASE,
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]{1,4096})`(?!`)")
@@ -124,13 +125,13 @@ _PROHIBITION_ACTIONS = frozenset(
         "call",
         "calling",
         "execute",
-        "executeing",
+        "executing",
         "invoke",
-        "invokeing",
+        "invoking",
         "run",
-        "runing",
+        "running",
         "use",
-        "useing",
+        "using",
     }
 )
 _CALL_PLACEHOLDER = "\0"
@@ -448,6 +449,7 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
     fence_start = 0
     fence_section: Literal["active", "example", "negative"] = "active"
     fence_lines: list[str] = []
+    scope = DirectiveScope(lines)
 
     def finish_block() -> None:
         nonlocal fence_lines
@@ -496,7 +498,7 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
             bold_kind = _section_kind(bold_heading.group("title"))
             if bold_kind != "active":
                 current_section = bold_kind
-            instructions.append(_InstructionLine(line, line_number, current_section))
+            instructions.append(_InstructionLine(line, line_number, scope.resolve(current_section, line_number)))
             continue
 
         if fence_match is not None:
@@ -510,11 +512,11 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
                 fence_length = len(marker)
                 fence_language = _normalise_fence_language(tail)
                 fence_start = line_number
-                fence_section = current_section
+                fence_section = scope.resolve(current_section, line_number)
                 fence_lines = []
                 continue
 
-        instructions.append(_InstructionLine(line, line_number, current_section))
+        instructions.append(_InstructionLine(line, line_number, scope.resolve(current_section, line_number)))
 
     # CommonMark permits an unclosed fenced block through end-of-document.
     if fence_character is not None:
@@ -525,11 +527,14 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
 def _ast_within_budget(source: str) -> ast.AST | None:
     try:
         tree = ast.parse(textwrap.dedent(source))
-    except (SyntaxError, ValueError, MemoryError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
-    for count, _node in enumerate(ast.walk(tree), start=1):
-        if count > MAX_AST_NODES:
-            return None
+    try:
+        for count, _node in enumerate(ast.walk(tree), start=1):
+            if count > MAX_AST_NODES:
+                return None
+    except RecursionError:
+        return None
     return tree
 
 
@@ -620,9 +625,16 @@ def _python_execution_calls(source: str, *, require_arguments: bool = False) -> 
     if tree is None:
         return []
     scopes = _PythonScopeBuilder()
-    scopes.visit(tree)
+    try:
+        scopes.visit(tree)
+    except RecursionError:
+        return []
     calls: list[tuple[str, int]] = []
-    for node in ast.walk(tree):
+    try:
+        nodes = list(ast.walk(tree))
+    except RecursionError:
+        return []
+    for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         # In code, ``eval()`` with nothing to run executes nothing. Prose is different: "then
@@ -630,9 +642,12 @@ def _python_execution_calls(source: str, *, require_arguments: bool = False) -> 
         # path keeps empty calls.
         if require_arguments and not node.args and not node.keywords:
             continue
+        scope = scopes.call_scopes.get(node)
+        if scope is None:
+            continue
         api_class = _python_api_class(
             node.func,
-            scopes.call_scopes[node],
+            scope,
             (max(1, node.lineno), max(0, node.col_offset)),
         )
         if api_class is not None:

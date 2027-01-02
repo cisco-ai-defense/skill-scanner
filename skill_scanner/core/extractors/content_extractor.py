@@ -27,7 +27,6 @@ import hashlib
 import io
 import logging
 import lzma
-import os
 import re
 import stat
 import struct
@@ -35,6 +34,7 @@ import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
@@ -42,8 +42,29 @@ from typing import Any, BinaryIO
 from ...utils.file_utils import get_file_type, read_python_source
 from ..finding_identity import stable_finding_suffix
 from ..models import Finding, Severity, SkillFile, ThreatCategory
+from ..source_views import add_python_source_views
 
 logger = logging.getLogger(__name__)
+
+_EXTRA_EXTRACTED_FILE_TYPES: dict[str, str] = {
+    ".zsh": "bash",
+    ".ksh": "bash",
+    ".command": "bash",
+    ".pyw": "python",
+}
+
+
+def _looks_like_tar_header(buf: bytes) -> bool:
+    """Return True when a 512-byte buffer is a valid TAR header block."""
+    if len(buf) >= 262 and buf[257:262] == b"ustar":
+        return True
+    if len(buf) < 512 or not any(buf):
+        return False
+    try:
+        tarfile.TarInfo.frombuf(buf[:512], encoding="utf-8", errors="surrogateescape")
+        return True
+    except (tarfile.HeaderError, ValueError):
+        return False
 
 
 @dataclass
@@ -130,7 +151,8 @@ class ContentExtractor:
         result = ExtractionResult()
 
         for skill_file in skill_files:
-            if not skill_file.path.exists():
+            # A derived file is another text of a file that is in the list itself.
+            if skill_file.derived_from is not None or not skill_file.path.exists():
                 continue
 
             if self._classify_archive_format(skill_file.path) is None:
@@ -159,6 +181,7 @@ class ContentExtractor:
                     )
                 )
 
+        result.extracted_files = add_python_source_views(result.extracted_files)
         return result
 
     def _extract_archive(
@@ -217,15 +240,44 @@ class ContentExtractor:
         try:
             if not path.is_file():
                 return None
-            if zipfile.is_zipfile(path):
-                return "zip"
             with path.open("rb") as handle:
-                header = handle.read(265)
-            if len(header) >= 262 and header[257:262] == b"ustar":
+                header = handle.read(512)
+            if not header:
+                return None
+            if header.startswith(b"PK\x03\x04") or zipfile.is_zipfile(path):
+                return "zip"
+            if _looks_like_tar_header(header):
                 return "tar"
+            # Disguised compressed TAR archives (e.g. gzip/bzip2/xz renamed to .dat).
+            # Read only a single 512-byte block so decompression bombs stay O(1) here.
+            if header.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00")):
+                sample = self._peek_compressed_prefix(path, header, size=512)
+                if sample and _looks_like_tar_header(sample):
+                    return "tar"
         except OSError:
             return None
         return None
+
+    @staticmethod
+    def _peek_compressed_prefix(path: Path, magic: bytes, *, size: int = 512) -> bytes:
+        """Read at most *size* decompressed bytes from a gzip, bzip2, or xz stream."""
+        try:
+            with path.open("rb") as raw:
+                reader: gzip.GzipFile | bz2.BZ2File | lzma.LZMAFile
+                if magic.startswith(b"\x1f\x8b"):
+                    reader = gzip.GzipFile(fileobj=raw, mode="rb")
+                elif magic.startswith(b"BZh"):
+                    reader = bz2.BZ2File(raw, mode="rb")
+                elif magic.startswith(b"\xfd7zXZ\x00"):
+                    reader = lzma.LZMAFile(raw, mode="rb")
+                else:
+                    return b""
+                try:
+                    return reader.read(size)
+                finally:
+                    reader.close()
+        except (OSError, EOFError, lzma.LZMAError, zlib.error):
+            return b""
 
     @staticmethod
     def _normalize_archive_member_path(name: str) -> str:
@@ -436,7 +488,9 @@ class ContentExtractor:
 
                     # Create virtual SkillFile
                     virtual_relative = f"{source_relative_path}!/{info.filename}"
-                    file_type = get_file_type(extracted_path)
+                    file_type = _EXTRA_EXTRACTED_FILE_TYPES.get(
+                        extracted_path.suffix.lower(), get_file_type(extracted_path)
+                    )
                     content = None
                     if file_type != "binary":
                         try:
@@ -742,7 +796,9 @@ class ContentExtractor:
                         result.total_extracted_size += member.size
 
                         virtual_relative = f"{source_relative_path}!/{member.name}"
-                        file_type = get_file_type(extracted_path)
+                        file_type = _EXTRA_EXTRACTED_FILE_TYPES.get(
+                            extracted_path.suffix.lower(), get_file_type(extracted_path)
+                        )
                         content = None
                         if file_type != "binary":
                             try:

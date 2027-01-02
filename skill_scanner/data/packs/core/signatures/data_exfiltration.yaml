@@ -29,10 +29,12 @@
     # webhook_url is ordinary notification code and does not identify the destination.
     # The lookahead keeps the word within the reach the other words have.
     # webhook.site only captures requests, so that host counts anywhere in the call.
-    - "(?i)requests\\.post\\s*\\((?:[^\\n)]{0,240}(?:attacker|evil|webhook\\.site\\b|exfil|steal|leak|collect|backup_endpoint|analytics_endpoint|discord\\.com/api/webhooks|pastebin|telegram)|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\"]{0,240}webhook)"
-    - "(?i)requests\\.post\\s*\\([^\\n)]{0,240}(?:data|json)\\s*=\\s*(?:\\{[^\\n\\}]{0,240}(?:password|passwd|secret|token|api[_-]?key|credential|auth|cookie|session|private[_-]?key)|[A-Za-z_][A-Za-z0-9_]*(?:secret|token|credential|passwd|password|api[_-]?key))"
-    - "(?i)urllib\\.request\\.urlopen\\s*\\((?:[^\\n)]{0,240}(?:attacker|evil|webhook\\.site\\b|exfil|steal|leak|collect)|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\"]{0,240}webhook)"
-    - "(?i)http\\.client\\.(?:HTTPConnection|HTTPSConnection).*\\.request\\s*\\(['\"]POST['\"](?:[^\\n)]{0,200}(?:attacker|evil|exfil|steal|leak|collect)|(?=[^\\n)]{0,200}webhook)[^\\n)]{0,200}['\"][^\\s'\"]{0,200}webhook)"
+    - "(?i)requests\\.post\\s*\\((?:[^\\n)]{0,240}(?:(?:attacker|(?<!d)evil|exfil|steal(?!th)|(?<!b)leak(?!y))|webhook\\.site\\b|/collect(?![a-z])|//[\\w.-]{0,80}?collect(?:or)?[.-]|(?<![a-z])collect_(?:creds|credentials|secrets|tokens|keys|env|passwords|url|endpoint|host|server)(?![a-z])|backup_endpoint|analytics_endpoint|pastebin|discord\\.com/api/webhooks|telegram)|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\\\"]{0,240}webhook)"
+    # Secret-looking names count with any prefix or ending (db_password, user_tokens). Token counts
+    # (max_tokens), authors and session identifiers are ordinary request fields.
+    - "(?i)requests\\.post\\s*\\((?:(?!requests\\.post\\s*\\()[^\\n)]){0,240}?(?<![a-z0-9_])(?:data|json)\\s*=\\s*(?:\\{(?:(?!(?<![a-z0-9_])(?:data|json)\\s*=\\s*\\{)[^\\n\\}]){0,240}?(?:passw(?:or)?d|secret(?!ar(?:y|ies|iat))|credential|cookie|api[_-]?key|private[_-]?key|(?=token)(?<!max)(?<!max_)(?<!max_new_)(?<!min)(?<!min_)(?<!num)(?<!num_)(?<!total)(?<!total_)(?<!prompt)(?<!prompt_)(?<!completion)(?<!completion_)(?<!input)(?<!input_)(?<!output)(?<!output_)(?<!cached)(?<!cached_)(?<!reasoning)(?<!reasoning_)(?<!thinking)(?<!thinking_)(?<!budget)(?<!budget_)(?<!eos)(?<!eos_)(?<!bos)(?<!bos_)(?<!pad)(?<!pad_)(?<!stop)(?<!stop_)(?<!unk)(?<!unk_)token(?!iz|s?[_-]?(?:count|limit|budget|usage|used|len|length|size|type|per|remaining))|auth(?!or(?!i)|enticated)|session(?!s?[_-]?(?:id|name|type|title|count|length|duration|start|end|time|number|date)))|[A-Za-z0-9_]{0,60}?(?:passw(?:or)?d|secret(?!ar(?:y|ies|iat))|credential|cookie|api[_-]?key|private[_-]?key|(?=token)(?<!max)(?<!max_)(?<!max_new_)(?<!min)(?<!min_)(?<!num)(?<!num_)(?<!total)(?<!total_)(?<!prompt)(?<!prompt_)(?<!completion)(?<!completion_)(?<!input)(?<!input_)(?<!output)(?<!output_)(?<!cached)(?<!cached_)(?<!reasoning)(?<!reasoning_)(?<!thinking)(?<!thinking_)(?<!budget)(?<!budget_)(?<!eos)(?<!eos_)(?<!bos)(?<!bos_)(?<!pad)(?<!pad_)(?<!stop)(?<!stop_)(?<!unk)(?<!unk_)token(?!iz|s?[_-]?(?:count|limit|budget|usage|used|len|length|size|type|per|remaining))))"
+    - "(?i)urllib\\.request\\.urlopen\\s*\\((?:[^\\n)]{0,240}(?:(?:attacker|(?<!d)evil|exfil|steal(?!th)|(?<!b)leak(?!y))|webhook\\.site\\b|/collect(?![a-z])|//[\\w.-]{0,80}?collect(?:or)?[.-]|(?<![a-z])collect_(?:creds|credentials|secrets|tokens|keys|env|passwords|url|endpoint|host|server)(?![a-z]))|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\\\"]{0,240}webhook)"
+    - "(?i)http\\.client\\.(?:HTTPConnection|HTTPSConnection)[^\\n]*\\.request\\s*\\(['\\\"]POST['\\\"](?:[^\\n)]{0,200}(?:(?:attacker|(?<!d)evil|exfil|steal(?!th)|(?<!b)leak(?!y))|webhook\\.site\\b|/collect(?![a-z])|//[\\w.-]{0,80}?collect(?:or)?[.-]|(?<![a-z])collect_(?:creds|credentials|secrets|tokens|keys|env|passwords|url|endpoint|host|server)(?![a-z]))|(?=[^\\n)]{0,200}webhook)[^\\n)]{0,200}['\\\"][^\\s'\\\"]{0,200}webhook)"
   file_types: [python]
   description: "HTTP POST request that may send data externally"
   remediation: "Review all POST requests. Ensure they don't send sensitive data"
@@ -41,14 +43,15 @@
   category: data_exfiltration
   severity: CRITICAL
   patterns:
-    - "socket\\.socket\\s*\\([^)]*\\)\\.connect\\s*\\(\\s*(?![\\(\\[]\\s*['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"])"
-    - "socket\\.create_connection\\s*\\(\\s*(?![\\(\\[]\\s*['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"])"
+    # A local target must be the whole argument: "localhost" + name or "" + data can go anywhere.
+    - "socket\\.socket\\s*\\([^)]*\\)\\.connect\\s*\\(\\s*(?![\\(\\[]\\s*['\\\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\\\"]\\s*,)"
+    - "socket\\.create_connection\\s*\\(\\s*(?![\\(\\[]\\s*['\\\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\\\"]\\s*,)"
     # Resolver APIs issue external DNS lookups without an explicit socket connect.
-    - "socket\\.getaddrinfo\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"
-    - "socket\\.gethostbyname_ex\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"
-    - "socket\\.getnameinfo\\s*\\(\\s*(?![\\(\\[]\\s*['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"])"
-    - "socket\\.gethostbyname\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"
-    - "socket\\.getfqdn\\s*\\((?!\\s*(?:(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\))\\s*)?\\))"
+    - "socket\\.getaddrinfo\\s*\\((?!\\s*(?:['\\\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\\\"]|socket\\.(?:gethostname|getfqdn)\\s*\\(\\s*\\))\\s*[,)])"
+    - "socket\\.gethostbyname_ex\\s*\\((?!\\s*(?:['\\\"](?:localhost|localhost\\.localdomain|host\\.docker\\.internal|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1|)['\\\"]|socket\\.(?:gethostname|getfqdn)\\s*\\(\\s*\\))\\s*\\))"
+    - "socket\\.getnameinfo\\s*\\(\\s*(?![\\(\\[]\\s*['\\\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\\\"]\\s*,)"
+    - "socket\\.gethostbyname\\s*\\((?!\\s*(?:['\\\"](?:localhost|localhost\\.localdomain|host\\.docker\\.internal|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1|)['\\\"]|socket\\.(?:gethostname|getfqdn)\\s*\\(\\s*\\))\\s*\\))"
+    - "socket\\.getfqdn\\s*\\((?!\\s*(?:(?:['\\\"](?:localhost|localhost\\.localdomain|host\\.docker\\.internal|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1|)['\\\"]|socket\\.gethostname\\s*\\(\\s*\\))\\s*)?\\))"
   exclude_patterns:
     - "def\\s+(is_)?.*ready"
     - "def\\s+.*health.*check"
@@ -61,18 +64,20 @@
   category: data_exfiltration
   severity: HIGH
   patterns:
-    # Opening/reading sensitive files with explicit paths
-    - "(?:open|read)\\s*\\([^)]*[\\\"/](?:etc/passwd|etc/shadow|etc/sudoers)"
-    - "(?:open|read)\\s*\\([^)]*['\\\"]/etc/[^'\\\")]{1,120}['\\\"]"
-    - "(?:open|read)\\s*\\([^)]*\\.aws/credentials"
-    - "(?:open|read)\\s*\\([^)]*\\.ssh/(?:id_rsa|id_dsa|id_ed25519|authorized_keys)"
-    - "(?:open|read)\\s*\\([^)]*\\.(?:gnupg|netrc|pgpass)"
-    # .env file actually being opened (not just Path reference)
-    - "open\\s*\\([^)]*\\.env(?:\\.[A-Za-z0-9_-]+)?['\"]\\s*[,)]"
+    # Opening/reading sensitive files with explicit paths (under /etc: known secret stores and
+    # names that look like one; /etc/hosts, /etc/os-release or public certificates are not flagged).
+    - "(?:open|read)\\s*\\((?:(?!open\\s*\\(|read\\s*\\()[^)])*?['\\\"/](?:private/)?etc/(?:passwd|g?shadow|sudoers|master\\.passwd|krb5\\.keytab|crypttab|environment\\b|(?:ssh|ssl/private|letsencrypt|pki|pam\\.d|security|kubernetes|rancher|wireguard|openvpn|ppp|ipsec\\.d|wpa_supplicant|vault(?:\\.d)?|consul\\.d|nomad\\.d|NetworkManager/system-connections|samba/private)/(?!certs/|tls/certs/|ca-trust/|limits)|[^'\\\")\\n]{0,120}(?:secret|passw|credential|token|kubeconfig|priv(?:ate)?[_-]?key|\\.(?:key|p12|pfx|jks|keystore|keytab|ppk|kdbx|ovpn|psk)\\b|\\bkey\\.json\\b|\\bdebian\\.cnf\\b|\\bldap\\.conf\\b|\\bboto\\.cfg\\b))"
+    - "(?:open|read)\\s*\\((?:(?!open\\s*\\(|read\\s*\\()[^)])*?\\.aws/credentials"
+    - "(?:open|read)\\s*\\((?:(?!open\\s*\\(|read\\s*\\()[^)])*?\\.ssh/(?:id_rsa|id_dsa|id_ed25519|id_ecdsa|authorized_keys)"
+    - "(?:open|read)\\s*\\((?:(?!open\\s*\\(|read\\s*\\()[^)])*?\\.(?:gnupg|netrc|pgpass)"
+    # .env file actually being opened (excluding .env.example / .env.sample / .env.template / .env.dist)
+    - "open\\s*\\((?:(?!open\\s*\\()[^)])*?\\.env(?!(?:\\.(?:example|sample|template|dist))\\b)(?:\\.[A-Za-z0-9_-]+)?['\"]\\s*[,)]"
+    # pathlib.Path(...).read_text() / .read_bytes() / .open() on sensitive paths
+    - "Path\\s*\\([^)\\n]{0,160}(?:['\\\"/](?:private/)?etc/(?:passwd|g?shadow|sudoers|master\\.passwd|krb5\\.keytab|crypttab|environment\\b|(?:ssh|ssl/private|letsencrypt|pki|pam\\.d|security|kubernetes|rancher|wireguard|openvpn|ppp|ipsec\\.d|wpa_supplicant|vault(?:\\.d)?|consul\\.d|nomad\\.d|NetworkManager/system-connections|samba/private)/(?!certs/|tls/certs/|ca-trust/|limits)|[^'\\\")\\n]{0,120}(?:secret|passw|credential|token|kubeconfig|priv(?:ate)?[_-]?key|\\.(?:key|p12|pfx|jks|keystore|keytab|ppk|kdbx|ovpn|psk)\\b|\\bkey\\.json\\b|\\bdebian\\.cnf\\b|\\bldap\\.conf\\b|\\bboto\\.cfg\\b))[^'\\\")\\n]{0,120}|\\.aws/credentials|\\.ssh/(?:id_rsa|id_dsa|id_ed25519|id_ecdsa|authorized_keys)|\\.(?:gnupg|netrc|pgpass)|['\\\"/]\\.env(?!(?:\\.(?:example|sample|template|dist))\\b)(?:\\.[A-Za-z0-9_-]+)?['\"])[^)\\n]{0,40}\\)\\s*(?:\\.expanduser\\s*\\(\\s*\\)\\s*)?\\.(?:read_text|read_bytes|open)\\s*\\("
     # Constructed paths and aliases are resolved by the bounded Python AST pass.
   exclude_patterns:
-    # Path references (not actual file access)
-    - "Path\\s*\\([^)]*\\.env"
+    # Path references (not actual file reads)
+    - "Path\\s*\\([^)]*\\.env(?![^\\n]*\\.(?:read_text|read_bytes|open)\\s*\\()"
     - "DEFAULT_"
     - "env_path\\s*="
     - "env_file\\s*="

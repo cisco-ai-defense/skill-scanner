@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -41,6 +42,7 @@ from ..core.reporters.json_reporter import JSONReporter
 from ..core.reporters.markdown_reporter import MarkdownReporter
 from ..core.reporters.sarif_reporter import SARIFReporter
 from ..core.reporters.table_reporter import TableReporter
+from ..core.scan_diff import ScanDiff, ScanDiffError, diff_scans, load_scan
 from ..core.scan_policy import ScanPolicy
 from ..core.scanner import SkillScanner
 from ..llm_reasoning import LLM_REASONING_EFFORT_VALUES, ReasoningConfigurationError
@@ -60,11 +62,13 @@ except (ImportError, ModuleNotFoundError):
 MetaAnalyzer: type | None
 apply_meta_analysis_to_results: Callable[..., list] | None
 merge_meta_analyzer_usage: Callable[..., None] | None
+partition_meta_false_positives: Callable[..., list] | None
 try:
     from ..core.analyzers.meta_analyzer import (
         MetaAnalyzer,
         apply_meta_analysis_to_results,
         merge_meta_analyzer_usage,
+        partition_meta_false_positives,
     )
 
     META_AVAILABLE = True
@@ -73,6 +77,7 @@ except (ImportError, ModuleNotFoundError):
     MetaAnalyzer = None
     apply_meta_analysis_to_results = None
     merge_meta_analyzer_usage = None
+    partition_meta_false_positives = None
 
 logger = logging.getLogger("skill_scanner.cli")
 
@@ -689,14 +694,20 @@ def scan_command(args: argparse.Namespace) -> int:
                 _record_meta_failure(result, e)
                 logger.warning("Meta-analysis failed: %s", _redact_status_message(str(e)))
 
-        # Strip false positives from output unless --verbose
-        if not getattr(args, "verbose", False):
+        # Record and strip false positives from output unless --verbose
+        if partition_meta_false_positives is not None:
+            partition_meta_false_positives(result, strip=not getattr(args, "verbose", False))
+        elif not getattr(args, "verbose", False):
             result.findings = [f for f in result.findings if not f.metadata.get("meta_false_positive", False)]
         refresh_taxonomy_scan_metadata(result)
 
         args._result_or_report = result
         _write_output(args, _format_output(args, result))
 
+        if (result.scan_metadata or {}).get("analysis_completeness", {}).get("crashed_analyzers"):
+            # An unexpected error, unlike a service that did not answer, fails the
+            # command even without a gate flag.
+            return 1
         fail_severity = _resolve_fail_severity(args)
         if fail_severity and _result_fails_gate(result, fail_severity):
             return 1
@@ -819,10 +830,14 @@ def scan_all_command(args: argparse.Namespace) -> int:
                 parts.append(f"{total_new} new threats detected")
             status(f"Meta-analysis complete: {', '.join(parts)}")
 
-        # Strip false positives from output unless --verbose
-        if not getattr(args, "verbose", False):
-            for result in report.scan_results:
+        # Record and strip false positives from output unless --verbose
+        strip_fp = not getattr(args, "verbose", False)
+        for result in report.scan_results:
+            if partition_meta_false_positives is not None:
+                partition_meta_false_positives(result, strip=strip_fp)
+            elif strip_fp:
                 result.findings = [f for f in result.findings if not f.metadata.get("meta_false_positive", False)]
+        if strip_fp:
             report.cross_skill_findings = [
                 f for f in report.cross_skill_findings if not f.metadata.get("meta_false_positive", False)
             ]
@@ -1005,6 +1020,44 @@ def scan_repo_command(args: argparse.Namespace) -> int:
     except RepoFetchError as e:
         _print_cli_error("Error cloning repository: ", e)
         return 1
+
+
+def diff_command(args: argparse.Namespace) -> int:
+    """Handle the ``diff`` command: compare two saved JSON scan results."""
+    try:
+        diff = diff_scans(load_scan(args.old), load_scan(args.new))
+    except ScanDiffError as e:
+        _print_cli_error("Error comparing scans: ", e)
+        return EXIT_CONFIGURATION_ERROR
+
+    fail_severity = _resolve_fail_severity(args)
+    reasons = _diff_gate_failures(diff, fail_severity) if fail_severity else []
+    if args.format == "json":
+        report = {**diff.to_dict(), "gate": {"fail_on_severity": fail_severity, "failures": reasons}}
+        output = json.dumps(report, indent=None if args.compact else 2)
+    else:
+        output = _generate_diff_summary(diff, fail_severity, reasons)
+    try:
+        _write_output(args, output)
+    except OSError as e:
+        _print_cli_error("Error writing the comparison: ", e)
+        return 1
+    return 1 if reasons else 0
+
+
+def _diff_gate_failures(diff: ScanDiff, threshold: str) -> list[str]:
+    """Return why *diff* should fail a severity gate, or an empty list.
+
+    Accepted findings do not fail the gate. An incomplete NEW scan does, because
+    it can hide a new finding.
+    """
+    reasons = []
+    failing = [finding for finding in diff.regressions if _has_findings_at_or_above([finding], threshold)]
+    if failing:
+        reasons.append(f"{len(failing)} new or raised finding(s) at or above {threshold}")
+    if not diff.new.complete:
+        reasons.append("the NEW scan is incomplete")
+    return reasons
 
 
 def list_analyzers_command(_args: argparse.Namespace) -> int:
@@ -1235,6 +1288,53 @@ def _generate_multi_skill_summary(report) -> str:
     return "\n".join(lines)
 
 
+def _generate_diff_summary(diff: ScanDiff, fail_severity: str | None, gate_failures: list[str]) -> str:
+    """Describe *diff* as text. Saved results are untrusted, so every value from them is escaped."""
+    safe = _redact_status_message
+
+    def finding_line(finding, severity: str) -> str:
+        location = (finding.file_path or "-") + (f":{finding.line}" if finding.line else "")
+        title = str(finding.data.get("title") or "")
+        return safe(f"  [{severity}] {finding.skill_label} {location} - {finding.data['rule_id']}: {title}")
+
+    def section(title: str, rows: list[str]) -> list[str]:
+        return ["", f"{title} ({len(rows)}):", *rows] if rows else []
+
+    raised = [change for change in diff.severity_changes if change.raised]
+    lowered = [change for change in diff.severity_changes if not change.raised]
+    lines = [
+        "=" * 60,
+        "Scan Comparison",
+        "=" * 60,
+        safe(f"OLD: {diff.old.source} (skills: {len(diff.old.skills)}, findings: {diff.old.findings_count})"),
+        safe(f"NEW: {diff.new.source} (skills: {len(diff.new.skills)}, findings: {diff.new.findings_count})"),
+        f"Status: {diff.status}",
+        "",
+        f"        New: {len(diff.new_findings)}",
+        f"     Raised: {len(raised)}",
+        f"    Lowered: {len(lowered)}",
+        f"   Resolved: {len(diff.resolved_findings)}",
+        f"  Unchanged: {len(diff.unchanged_findings)}",
+    ]
+    lines += section("Warnings", [safe(f"  [WARNING] {warning}") for warning in diff.warnings])
+    for side, scan in (("OLD", diff.old), ("NEW", diff.new)):
+        lines += section(f"Problems in the {side} scan", [safe(f"  {skill}: {why}") for skill, why in scan.problems])
+    lines += section("New findings", [finding_line(f, f.severity.value) for f in diff.new_findings])
+    for title, changes in (("Severity raised", raised), ("Severity lowered", lowered)):
+        rows = [finding_line(c.new, f"{c.old.severity.value} -> {c.new.severity.value}") for c in changes]
+        lines += section(title, rows)
+    lines += section("Resolved findings", [finding_line(f, f.severity.value) for f in diff.resolved_findings])
+    for title, skills in (
+        ("Added skills", diff.added_skills),
+        ("Removed skills, whose findings count as resolved", diff.removed_skills),
+    ):
+        lines += section(title, [safe(f"  {skill.label} (findings: {len(skill.findings)})") for skill in skills])
+    lines += section("Moved skills", [safe(f"  {old.label} -> {new.label}") for old, new in diff.moved_skills])
+    if fail_severity:
+        lines += ["", f"Gate ({fail_severity}): " + (f"[FAIL] {'; '.join(gate_failures)}" if gate_failures else "[OK]")]
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Shared argparse helpers
 # ---------------------------------------------------------------------------
@@ -1458,6 +1558,7 @@ Examples:
   skill-scanner scan /path/to/skill --policy strict
   skill-scanner scan /path/to/skill --format markdown --format sarif --output-sarif report.sarif
   skill-scanner scan-all /path/to/skills --recursive
+  skill-scanner diff old.json new.json --fail-on-severity high
   skill-scanner generate-policy -o my_policy.yaml
   skill-scanner configure-policy
   skill-scanner list-analyzers
@@ -1492,6 +1593,42 @@ Examples:
         "--check-overlap", action="store_true", help="Enable cross-skill description overlap check"
     )
     _add_common_scan_flags(scan_repo_p)
+
+    # -- diff --------------------------------------------------------------
+    diff_p = subparsers.add_parser(
+        "diff",
+        help="Compare two saved JSON scan results",
+        description=(
+            "Compare two results saved with 'scan --format json' or 'scan-all --format json'. "
+            "Reports new, resolved and unchanged findings, and findings whose severity changed."
+        ),
+        epilog=(
+            "Exit codes: 0 when no gate option is set or the gate passes, 1 when the gate fails "
+            "or the output cannot be written, 2 when a file is not a usable scan result."
+        ),
+    )
+    diff_p.add_argument("old", metavar="OLD.json", help="Saved result with the accepted findings")
+    diff_p.add_argument("new", metavar="NEW.json", help="Saved result to check")
+    diff_p.add_argument(
+        "--format", choices=["summary", "json"], default="summary", help="Output format (default: summary)"
+    )
+    diff_p.add_argument("--output", "-o", help="Output file path")
+    diff_p.add_argument("--compact", action="store_true", help="Compact JSON output")
+    diff_p.add_argument(
+        "--fail-on-findings",
+        action="store_true",
+        help="Exit with error if a critical/high finding is new or raised, or if the NEW scan is incomplete",
+    )
+    diff_p.add_argument(
+        "--fail-on-severity",
+        choices=_SEVERITY_ORDER,
+        default=None,
+        metavar="LEVEL",
+        help=(
+            "Exit with error if a finding at or above LEVEL is new or raised (critical, high, medium, low, info), "
+            "or if the NEW scan is incomplete"
+        ),
+    )
 
     # -- list-analyzers ----------------------------------------------------
     subparsers.add_parser("list-analyzers", help="List available analyzers")
@@ -1548,6 +1685,7 @@ def main() -> int:
         "scan": scan_command,
         "scan-all": scan_all_command,
         "scan-repo": scan_repo_command,
+        "diff": diff_command,
         "list-analyzers": list_analyzers_command,
         "validate-rules": validate_rules_command,
         "generate-policy": generate_policy_command,

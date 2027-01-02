@@ -22,6 +22,7 @@ applications.  All parameters and behaviour mirror the standalone server for
 full CLI/API parity.
 """
 
+import concurrent.futures
 import logging
 import os
 import shutil
@@ -105,11 +106,13 @@ except (ImportError, ModuleNotFoundError):
 MetaAnalyzer: type | None
 apply_meta_analysis_to_results: Callable[..., list] | None
 merge_meta_analyzer_usage: Callable[..., None] | None
+partition_meta_false_positives: Callable[..., list] | None
 try:
     from ..core.analyzers.meta_analyzer import (
         MetaAnalyzer,
         apply_meta_analysis_to_results,
         merge_meta_analyzer_usage,
+        partition_meta_false_positives,
     )
 
     META_AVAILABLE = True
@@ -118,6 +121,7 @@ except (ImportError, ModuleNotFoundError):
     MetaAnalyzer = None
     apply_meta_analysis_to_results = None
     merge_meta_analyzer_usage = None
+    partition_meta_false_positives = None
 
 router = APIRouter()
 
@@ -162,6 +166,10 @@ class _BoundedCache(OrderedDict[str, dict]):
 
 
 scan_results_cache = _BoundedCache()
+_SCAN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(4, min(32, (os.cpu_count() or 4) * 2)),
+    thread_name_prefix="skill_scanner_api",
+)
 
 
 class _RulePackStartupConfigurationError(RuntimeError):
@@ -325,6 +333,10 @@ class ScanResponse(BaseModel):
     scan_duration_seconds: float
     timestamp: str
     findings: list[dict]
+    suppressed_findings: list[dict] = Field(
+        default_factory=list,
+        description="Findings suppressed by policy or meta-analysis, retained for auditability",
+    )
     analyzers_failed: list[dict[str, str]] = Field(
         default_factory=list,
         description="Analyzers that failed, each with the reason",
@@ -597,7 +609,6 @@ async def scan_skill(
 ):
     """Scan a single skill package."""
     import asyncio
-    import concurrent.futures
 
     skill_dir = _validate_path(
         request.skill_directory,
@@ -665,8 +676,7 @@ async def scan_skill(
 
     try:
         loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            scanner, result = await loop.run_in_executor(executor, run_scan)
+        scanner, result = await loop.run_in_executor(_SCAN_EXECUTOR, run_scan)
 
         # Meta-analysis
         if meta_analyzer is not None and apply_meta_analysis_to_results is not None and len(result.findings) > 0:
@@ -693,6 +703,12 @@ async def scan_skill(
                         skill=skill,
                     )
                     result.findings = filtered_findings
+                    if partition_meta_false_positives is not None:
+                        partition_meta_false_positives(result, strip=True)
+                    else:
+                        result.findings = [
+                            f for f in result.findings if not f.metadata.get("meta_false_positive", False)
+                        ]
                     refresh_taxonomy_scan_metadata(result)
                     result.analyzers_used.append("meta_analyzer")
                     if merge_meta_analyzer_usage is not None:
@@ -716,6 +732,7 @@ async def scan_skill(
             scan_duration_seconds=result.scan_duration_seconds,
             timestamp=result.timestamp.isoformat(),
             findings=[f.to_dict() for f in result.findings],
+            suppressed_findings=[f.to_dict() for f in result.suppressed_findings],
             scan_metadata=result.scan_metadata or {},
             llm_usage=result.llm_usage,
         )
@@ -910,7 +927,7 @@ async def scan_batch(
     aidefense_api_key: str | None = Header(None, alias="X-AIDefense-Key"),
 ):
     """Scan multiple skills in a directory (batch scan)."""
-    skills_dir = _validate_path(
+    _validate_path(
         request.skills_directory,
         label="skills_directory",
         must_exist=True,
@@ -1002,14 +1019,15 @@ def _run_batch_scan(
             llm_reasoning_effort=request.llm_reasoning_effort,
         )
 
+        skills_dir = _validate_path(
+            request.skills_directory,
+            label="skills_directory",
+            must_exist=True,
+            expected_kind="directory",
+        )
         scanner = _create_api_scanner(analyzers, policy)
         report = scanner.scan_directory(
-            _validate_path(
-                request.skills_directory,
-                label="skills_directory",
-                must_exist=True,
-                expected_kind="directory",
-            ),
+            skills_dir,
             recursive=request.recursive,
             check_overlap=request.check_overlap,
         )
@@ -1026,6 +1044,9 @@ def _run_batch_scan(
                 llm_provider=request.llm_provider,
                 llm_reasoning_effort=request.llm_reasoning_effort,
             )
+            apply_meta_fn = apply_meta_analysis_to_results
+            if apply_meta_fn is None:  # the builder above already rejects this
+                raise AnalyzerConfigurationError("enable_meta needs the LLM dependencies: pip install litellm")
 
             async def _run_batch_meta(scanner_ref, report_ref, policy_ref):
                 for result in report_ref.scan_results:
@@ -1046,12 +1067,18 @@ def _run_batch_scan(
                                     {"analyzer": "meta_analyzer", "error": warning["code"]}
                                     for warning in meta_result.failed_calls
                                 )
-                                filtered_findings = apply_meta_analysis_to_results(
+                                filtered_findings = apply_meta_fn(
                                     original_findings=result.findings,
                                     meta_result=meta_result,
                                     skill=skill,
                                 )
                                 result.findings = filtered_findings
+                                if partition_meta_false_positives is not None:
+                                    partition_meta_false_positives(result, strip=True)
+                                else:
+                                    result.findings = [
+                                        f for f in result.findings if not f.metadata.get("meta_false_positive", False)
+                                    ]
                                 refresh_taxonomy_scan_metadata(result)
                                 result.analyzers_used.append("meta_analyzer")
                                 if merge_meta_analyzer_usage is not None:

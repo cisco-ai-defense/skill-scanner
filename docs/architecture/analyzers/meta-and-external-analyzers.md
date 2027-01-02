@@ -102,13 +102,13 @@ See [Behavioral Analyzer deep dive](behavioral-analyzer.md) for detection patter
 
 ### OSV Analyzer
 
-Best for: skills that declare pinned Python or JavaScript dependencies you want checked against known CVEs/advisories. Only exact pins are queryable, and only direct dependencies are seen -- transitive ones are not resolved. Queries the free, open [OSV.dev](https://osv.dev) database — no API key required.
+Best for: skills that declare pinned Python or JavaScript dependencies you want checked against known CVEs/advisories. Only exact pins are queryable. Transitive dependencies are seen when the skill ships a lockfile. Queries the free, open [OSV.dev](https://osv.dev) database — no API key required.
 
 ```bash
 skill-scanner scan ./my-skill --use-osv
 ```
 
-Skip when: scanning air-gapped/offline (it requires network access), or the skill declares no exactly pinned dependencies. It fails open — a network error logs a warning and yields no findings.
+Skip when: scanning air-gapped/offline (it requires network access), or the skill declares no exactly pinned dependencies. A network error, an unreadable manifest or more than 1000 dependencies make the scan incomplete (`scan_complete: false`), so a gate does not pass.
 
 See [OSV Analyzer deep dive](osv-analyzer.md) for details.
 

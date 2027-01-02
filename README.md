@@ -1,7 +1,7 @@
 # Skill Scanner
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![CPython 3.11–3.14](https://img.shields.io/badge/CPython-3.11--3.14-blue.svg)](https://www.python.org/downloads/)
+[![CPython 3.11–3.15](https://img.shields.io/badge/CPython-3.11--3.15-blue.svg)](https://www.python.org/downloads/)
 [![PyPI version](https://img.shields.io/pypi/v/cisco-ai-skill-scanner.svg)](https://pypi.org/project/cisco-ai-skill-scanner/)
 [![CI](https://github.com/cisco-ai-defense/skill-scanner/actions/workflows/python-tests.yml/badge.svg)](https://github.com/cisco-ai-defense/skill-scanner/actions/workflows/python-tests.yml)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Us-7289da?logo=discord&logoColor=white)](https://discord.com/invite/nKWtDcXxtx)
@@ -85,7 +85,7 @@ Deep-dive pages live in [`docs/`](docs/README.md).
 
 ## Installation
 
-**Prerequisites:** CPython 3.11–3.14 and [uv](https://docs.astral.sh/uv/) (recommended) or pip.
+**Prerequisites:** CPython 3.11–3.15 and [uv](https://docs.astral.sh/uv/) (recommended) or pip.
 
 Wheels include the CEL helper for glibc Linux x86-64/ARM64, macOS 14+ x86-64/ARM64 and Windows
 x86-64. Other platforms build from the source distribution, which needs Go 1.27.1+. See
@@ -364,6 +364,7 @@ if not result.is_safe:
 | `scan` | Scan a single skill directory |
 | `scan-all` | Scan multiple skills (with `--recursive`, `--check-overlap`) |
 | `scan-repo` | Clone a GitHub repository (`owner/repo` or URL) and scan its skills |
+| `diff` | Compare two saved JSON results; fail CI only on new findings with `--fail-on-severity` |
 | `generate-policy` | Generate a scan policy YAML for customisation |
 | `configure-policy` | Interactive TUI to build/edit a custom scan policy (`--input` supported) |
 | `list-analyzers` | Show available analyzers |

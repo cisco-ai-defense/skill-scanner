@@ -48,7 +48,66 @@ _MAX_C_INT = (1 << 31) - 1
 
 _READ_ONLY_MODES = frozenset({"r", "rb", "br", "rt", "tr"})
 _OPEN_KEYWORDS = frozenset({"buffering", "closefd", "encoding", "errors", "file", "mode", "newline", "opener"})
+_TEXT_CODEC_RE = re.compile(
+    r"(?:utf[-_]?8(?:[-_]sig)?|us-ascii|ascii|latin[-_]?1|iso[-_]?8859[-_]1|cp1252|windows-1252|utf[-_]?16(?:[-_]?[lb]e)?)",
+    re.IGNORECASE,
+)
+_TEXT_ERROR_HANDLERS = frozenset({"strict", "ignore", "replace", "surrogateescape", "backslashreplace"})
+# Standard-library imports that can rewire ``open`` or the import system, or that are modelled by name elsewhere.
+_UNTRUSTED_IMPORTS = frozenset(
+    """builtins os posixpath ntpath json sys importlib runpy pkgutil zipimport site gc inspect io codecs encodings
+    ctypes trace profile cProfile unittest doctest pdb bdb code codeop pydoc antigravity this""".split()
+)
+# Modules removed in 3.12 and 3.13 still count, so a result does not depend on the scanner's own Python version.
+_STDLIB_MODULES = sys.stdlib_module_names | frozenset(
+    """aifc asynchat asyncore audioop cgi cgitb chunk crypt distutils imghdr mailcap msilib nis nntplib ossaudiodev
+    pipes smtpd sndhdr spwd sunau telnetlib uu xdrlib""".split()
+)
+_TRACKED_BINDINGS = frozenset("open os json builtins __builtins__ patch globals locals vars".split())
 _ENV_FILE_RE = re.compile(r"^\.env(?:\.[A-Za-z0-9_-]+)?$")
+# Keep these in step with DATA_EXFIL_SENSITIVE_FILES in data_exfiltration.yaml.
+_SENSITIVE_ETC_EXACT = frozenset(
+    {
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/shadow-",
+        "/etc/gshadow",
+        "/etc/gshadow-",
+        "/etc/sudoers",
+        "/etc/master.passwd",
+        "/etc/security/passwd",
+        "/etc/krb5.keytab",
+        "/etc/crypttab",
+        "/etc/environment",
+    }
+)
+_SENSITIVE_ETC_PREFIXES = (
+    "/etc/NetworkManager/system-connections/",
+    "/etc/consul.d/",
+    "/etc/ipsec.d/",
+    "/etc/kubernetes/",
+    "/etc/letsencrypt/",
+    "/etc/nomad.d/",
+    "/etc/openvpn/",
+    "/etc/pam.d/",
+    "/etc/pki/",
+    "/etc/ppp/",
+    "/etc/rancher/",
+    "/etc/samba/private/",
+    "/etc/ssh/",
+    "/etc/ssl/private/",
+    "/etc/sudoers.d/",
+    "/etc/vault.d/",
+    "/etc/vault/",
+    "/etc/wireguard/",
+    "/etc/wpa_supplicant/",
+)
+# Certificates are public. Their private keys live in other folders.
+_PUBLIC_ETC_PREFIXES = ("/etc/pki/ca-trust/", "/etc/pki/tls/certs/", "/etc/ssl/certs/")
+_SENSITIVE_ETC_NAME_RE = re.compile(
+    r"secret|passw|credential|token|kubeconfig|priv(?:ate)?[_-]?key|\.(?:key|p12|pfx|jks|keystore|keytab|ppk|kdbx|ovpn|psk)$"
+    r"|/key\.json$|/debian\.cnf$|/ldap\.conf$|/boto\.cfg$"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +165,8 @@ def find_constructed_sensitive_file_reads(
     """Find bounded, positively resolved sensitive-path reads in Python source."""
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_PATH_SOURCE_BYTES:
+        return ()
+    if "open" not in source and "builtins" not in source and "getattr" not in source and "Path" not in source:
         return ()
     try:
         if len(source.encode("utf-8")) > MAX_PYTHON_PATH_SOURCE_BYTES:
@@ -785,7 +846,14 @@ def _is_sensitive_path(value: str) -> bool:
     if "\x00" in value:
         return False
     path = _normalize_path(value)
-    if path.startswith("/etc/") and len(path) > len("/etc/"):
+    etc_path = path[len("/private") :] if path.startswith("/private/etc/") else path
+    if etc_path.startswith(_PUBLIC_ETC_PREFIXES):
+        return False
+    if (
+        etc_path in _SENSITIVE_ETC_EXACT
+        or etc_path.startswith(_SENSITIVE_ETC_PREFIXES)
+        or (etc_path.startswith("/etc/") and _SENSITIVE_ETC_NAME_RE.search(etc_path))
+    ):
         return True
 
     parts = tuple(part for part in path.split("/") if part not in {"", "."})
@@ -1811,16 +1879,38 @@ def _is_reviewed_patch_import(node: ast.AST) -> bool:
     )
 
 
+def _is_trusted_stdlib_import(node: ast.AST) -> bool:
+    """Recognize a plain standard-library import that cannot plausibly replace ``open``."""
+
+    if isinstance(node, ast.Import):
+        modules = [imported.name for imported in node.names]
+    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        modules = [node.module]
+    else:
+        return False
+    return all(
+        (top := module.split(".", 1)[0]) in _STDLIB_MODULES and top not in _UNTRUSTED_IMPORTS for module in modules
+    ) and not any(
+        imported.name == "*" or (imported.asname or imported.name.split(".", 1)[0]) in _TRACKED_BINDINGS
+        for imported in node.names
+    )
+
+
 def _is_reviewed_static_import(node: ast.AST) -> bool:
     """Recognize imports whose identities are explicitly modeled here."""
 
     return (
-        _is_reviewed_patch_import(node)
+        _is_trusted_stdlib_import(node)
+        or _is_reviewed_patch_import(node)
         or (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "__future__")
         or (
             isinstance(node, ast.Import)
             and bool(node.names)
-            and all(imported.name in {"builtins", "json", "os", "os.path"} for imported in node.names)
+            and all(
+                imported.name in {"builtins", "json", "os", "os.path"}
+                or _is_trusted_stdlib_import(ast.Import(names=[imported]))
+                for imported in node.names
+            )
         )
     )
 
@@ -3372,6 +3462,8 @@ class _StraightLineSensitiveReadScanner:
                     return False
                 pending.extend(current.elts)
                 continue
+            if self._literal_int(current) is not None:
+                continue
             if self._exact_string(current, bindings, os_available) is not None:
                 continue
             return False
@@ -4389,42 +4481,30 @@ class _StraightLineSensitiveReadScanner:
     ) -> str | None:
         """Resolve a call whose arguments cannot dispatch user code."""
 
-        if not open_available or len(call.args) > 2 or any(isinstance(argument, ast.Starred) for argument in call.args):
+        if not open_available or any(isinstance(argument, ast.Starred) for argument in call.args):
             return None
-        if any(keyword.arg is None or keyword.arg not in _OPEN_KEYWORDS for keyword in call.keywords):
+        if any(keyword.arg not in _OPEN_KEYWORDS or keyword.arg == "opener" for keyword in call.keywords):
             return None
-        keyword_names = [keyword.arg for keyword in call.keywords]
-        if len(keyword_names) != len(set(keyword_names)):
+        positional = ("file", "mode", "buffering", "encoding", "errors", "newline", "closefd")
+        keyword_names = [*positional[: len(call.args)], *(keyword.arg for keyword in call.keywords)]
+        if len(call.args) > len(positional) or len(keyword_names) != len(set(keyword_names)):
             return None
-        if any(keyword.arg == "opener" for keyword in call.keywords):
+        values = [*call.args, *(keyword.value for keyword in call.keywords)]
+        if any(not self._expression_is_inert(value, bindings, os_available) for value in values):
             return None
-        file_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "file"]
-        mode_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "mode"]
-        closefd_keywords = [keyword.value for keyword in call.keywords if keyword.arg == "closefd"]
-        if closefd_keywords and not (
-            isinstance(closefd_keywords[0], ast.Constant) and closefd_keywords[0].value is True
-        ):
-            return None
-        if (call.args and file_keywords) or (len(call.args) >= 2 and mode_keywords):
-            return None
-        if any(not self._expression_is_inert(argument, bindings, os_available) for argument in call.args):
-            return None
-        if any(not self._expression_is_inert(keyword.value, bindings, os_available) for keyword in call.keywords):
+        keyword_values = dict(zip(keyword_names, values, strict=True))
+        closefd_node = keyword_values.get("closefd")
+        if closefd_node is not None and not (isinstance(closefd_node, ast.Constant) and closefd_node.value is True):
             return None
 
-        path_node = call.args[0] if call.args else (file_keywords[0] if file_keywords else None)
-        mode_node = call.args[1] if len(call.args) >= 2 else (mode_keywords[0] if mode_keywords else None)
-        path = self._exact_string(path_node, bindings, os_available)
+        path = self._exact_string(keyword_values.get("file"), bindings, os_available)
         if path is None or "\x00" in path:
             return None
-        if mode_node is not None:
-            mode = self._exact_string(mode_node, bindings, os_available)
-            if mode not in _READ_ONLY_MODES:
-                return None
-        else:
-            mode = "r"
+        mode_node = keyword_values.get("mode")
+        mode = "r" if mode_node is None else self._exact_string(mode_node, bindings, os_available)
+        if mode not in _READ_ONLY_MODES:
+            return None
 
-        keyword_values = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None}
         buffering_node = keyword_values.get("buffering")
         if buffering_node is not None:
             buffering = self._literal_int(buffering_node)
@@ -4434,7 +4514,14 @@ class _StraightLineSensitiveReadScanner:
                 return None
         for keyword_name in ("encoding", "errors"):
             value_node = keyword_values.get(keyword_name)
-            if value_node is not None and not (isinstance(value_node, ast.Constant) and value_node.value is None):
+            if value_node is None or (isinstance(value_node, ast.Constant) and value_node.value is None):
+                continue
+            text = value_node.value if isinstance(value_node, ast.Constant) else None
+            if not isinstance(text, str):
+                return None
+            if keyword_name == "encoding" and not _TEXT_CODEC_RE.fullmatch(text):
+                return None
+            if keyword_name == "errors" and text not in _TEXT_ERROR_HANDLERS:
                 return None
         newline_node = keyword_values.get("newline")
         if newline_node is not None and not (

@@ -28,10 +28,12 @@
   # Python AST analysis proves one of the reviewed gh API/lsof argv shapes.
   # Unparseable, ambiguous, and over-budget source keeps these regex findings.
   patterns:
-    - "os\\.system\\s*\\([^)]*[f\"'].*\\{.*\\}"
-    - "subprocess\\.(?:call|run|Popen)\\s*\\([^)]*[f\"'].*\\{.*\\}"
-    - "subprocess\\.(?:call|run|Popen)\\s*\\((?=[^)]*\\n)[^)]*[f\"'].*\\{.*\\}"
-    - "os\\.popen\\s*\\([^)]*[f\"'].*\\{.*\\}"
+    # A string with a {placeholder} somewhere in the arguments. Strings and nested calls are
+    # read whole, so a ")" in the command text or in {get_url()} does not end the call.
+    - "os\\.system\\s*\\((?:(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*\\(){0,6}(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*(?:\"(?:[^\"\\\\{\\n]|\\\\.)*+|'(?:[^'\\\\{\\n]|\\\\.)*+)\\{[^}\\n]{0,400}\\}"
+    - "subprocess\\.(?:call|run|Popen)\\s*\\((?:(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*\\(){0,6}(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*(?:\"(?:[^\"\\\\{\\n]|\\\\.)*+|'(?:[^'\\\\{\\n]|\\\\.)*+)\\{[^}\\n]{0,400}\\}"
+    - "subprocess\\.(?:call|run|Popen)\\s*\\((?:(?:(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*\\(){0,6}(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*\\n(?:(?:[^\"'()]++|(?:\\\"{3}(?:[^\"\\\\]|\\\\.|\"(?!\"\"))*+\\\"{3}|'{3}(?:[^'\\\\]|\\\\.|'(?!''))*+'{3})|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()]++|(?:\\\"{3}(?:[^\"\\\\]|\\\\.|\"(?!\"\"))*+\\\"{3}|'{3}(?:[^'\\\\]|\\\\.|'(?!''))*+'{3})|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()]++|(?:\\\"{3}(?:[^\"\\\\]|\\\\.|\"(?!\"\"))*+\\\"{3}|'{3}(?:[^'\\\\]|\\\\.|'(?!''))*+'{3})|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*\\(){0,6}(?:[^\"'()]++|(?:\\\"{3}(?:[^\"\\\\]|\\\\.|\"(?!\"\"))*+\\\"{3}|'{3}(?:[^'\\\\]|\\\\.|'(?!''))*+'{3})|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()]++|(?:\\\"{3}(?:[^\"\\\\]|\\\\.|\"(?!\"\"))*+\\\"{3}|'{3}(?:[^'\\\\]|\\\\.|'(?!''))*+'{3})|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()]++|(?:\\\"{3}(?:[^\"\\\\]|\\\\.|\"(?!\"\"))*+\\\"{3}|'{3}(?:[^'\\\\]|\\\\.|'(?!''))*+'{3})|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*(?:(?:\\\"{3}(?:[^\"\\\\{]|\\\\.|\"(?!\"\"))*+|'{3}(?:[^'\\\\{]|\\\\.|'(?!''))*+)\\{[^}\\n]{0,400}\\}|(?:\"(?:[^\"\\\\{\\n]|\\\\.)*+|'(?:[^'\\\\{\\n]|\\\\.)*+)\\{[^}\\n]{0,400}\\})|(?:(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*\\(){0,6}(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*(?:\\\"{3}(?:[^\"\\\\{]|\\\\.|\"(?!\"\"))*+|'{3}(?:[^'\\\\{]|\\\\.|'(?!''))*+)\\{[^}\\n]{0,400}\\})"
+    - "os\\.popen\\s*\\((?:(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*\\(){0,6}(?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')|\\((?:[^\"'()\\n]++|(?:\"(?:[^\"\\\\\\n]|\\\\.)*+\"|'(?:[^'\\\\\\n]|\\\\.)*+')){0,40}+\\)){0,40}+\\))*(?:\"(?:[^\"\\\\{\\n]|\\\\.)*+|'(?:[^'\\\\{\\n]|\\\\.)*+)\\{[^}\\n]{0,400}\\}"
   file_types: [python]
   description: "Shell command execution with string formatting (potential injection)"
   remediation: "Use subprocess with argument lists, not shell strings. Never use user input in shell commands"
@@ -40,8 +42,8 @@
   category: command_injection
   severity: HIGH
   patterns:
-    - "subprocess\\.(?:call|run|Popen)\\s*\\([^)]*shell\\s*=\\s*True"
-    - "subprocess\\.(?:call|run|Popen)\\s*\\((?=[^)]*\\n)[^)]*shell\\s*=\\s*True"
+    - "subprocess\\.(?:call|run|Popen|check_call|check_output)\\s*\\([^)]*shell\\s*=\\s*True"
+    - "subprocess\\.(?:call|run|Popen|check_call|check_output)\\s*\\((?=[^)]*\\n)[^)]*shell\\s*=\\s*True"
     - "\\bos\\.system\\s*\\("
   file_types: [python]
   description: "Shell command execution with shell=True enabled"
@@ -61,9 +63,6 @@
     # Testing/example context
     - "example"
     - "test"
-    # Anchored at the first '#' so a long run of '#' stays linear (an
-    # unanchored "#.*eval" is quadratic on a single long line).
-    - "^[^#]*#.*eval"
   file_types: [bash]
   description: "eval with user-controlled input - command injection risk"
   remediation: "Never use eval with user input. Use safer alternatives like case statements or parameter validation"
@@ -110,7 +109,6 @@
     # LIMIT/OFFSET clauses (usually safe integers)
     - "LIMIT\\s+\\{"
     # Comments showing examples
-    - "^\\s*#"
     - "^\\s*--"
     - "example:"
   file_types: [python]
@@ -121,9 +119,9 @@
   category: command_injection
   severity: CRITICAL
   patterns:
-    - "<script[^>]*>[^<]*</script>"
-    - "\\bon\\w+\\s*=\\s*[\"'][^\"']*[\"']"
-    - "javascript\\s*:"
+    - "(?i)<script\\b"
+    - "(?i)(?<![\\w:.-])on[a-z]{3,40}\\s*=\\s*[\"']"
+    - "(?i)javascript\\s*:"
   file_types: [other]
   description: "SVG file contains embedded script tags or event handlers that can execute JavaScript"
   remediation: "Remove all <script> tags, event handlers (onclick, onload, etc.), and javascript: URIs from SVG files"
@@ -157,10 +155,11 @@
   category: command_injection
   severity: HIGH
   patterns:
-    # Exclude safe -exec targets: file, stat, grep, ls, basename, dirname, readlink, wc, cat, head
-    - "find\\s+[^|;]*-exec\\s+(?!file\\b|stat\\b|grep\\b|ls\\b|basename\\b|dirname\\b|readlink\\b|wc\\b|cat\\b|head\\b|shellcheck\\b|echo\\b|test\\b|du\\b|md5\\b|md5sum\\b|sha1sum\\b|sha256sum\\b|sed\\b)"
-    - "find\\s+[^|;]*-execdir\\s+(?!file\\b|stat\\b|grep\\b|ls\\b|basename\\b|dirname\\b|readlink\\b|wc\\b|cat\\b|head\\b|shellcheck\\b|echo\\b|test\\b|du\\b|md5\\b|md5sum\\b|sha1sum\\b|sha256sum\\b|sed\\b)"
-    - "find\\s+[^|;]*\\|\\s*xargs\\s+(?:bash|sh|zsh|eval|exec)"
+    # Not for tools that only read and print. ``rg --pre`` runs a program on each file. The patterns do not cross a second "find",
+    # which keeps them linear on a line that repeats the word.
+    - "find\\s+(?:(?!find\\s)[^|;])*-exec\\s+(?!(?:/usr)?(?:/bin/)?(?:file|stat|grep|egrep|fgrep|rg(?!\\s[^|;\\n]{0,200}--(?:pre|hostname-bin)\\b)|ls|basename|dirname|readlink|realpath|wc|cat|head|tail|shellcheck|echo|printf|test|\\[|du|cksum|md5|md5sum|sha1sum|sha256sum|sha512sum|shasum|sed)(?=\\s))"
+    - "find\\s+(?:(?!find\\s)[^|;])*-execdir\\s+(?!(?:/usr)?(?:/bin/)?(?:file|stat|grep|egrep|fgrep|rg(?!\\s[^|;\\n]{0,200}--(?:pre|hostname-bin)\\b)|ls|basename|dirname|readlink|realpath|wc|cat|head|tail|shellcheck|echo|printf|test|\\[|du|cksum|md5|md5sum|sha1sum|sha256sum|sha512sum|shasum|sed)(?=\\s))"
+    - "find\\s+(?:(?!find\\s)[^|;])*\\|\\s*xargs\\s+(?:bash|sh|zsh|eval|exec)"
   exclude_patterns:
     # Common repository cleanup patterns (low-risk maintenance usage)
     - "find\\s+[^\\n]*-name\\s+[\"']?(?:__pycache__|\\.pytest_cache|\\.mypy_cache|\\.ruff_cache|\\.tox|node_modules|dist|build|\\.cache|\\.next|\\.nuxt|\\.egg-info|\\*\\.egg-info)[\"']?[^\\n]*-exec\\s+rm\\b"
@@ -169,6 +168,8 @@
     # session-cleanup preamble, was 4,035 of this rule's flags on 1.88M real skills (the judge
     # cleared 87%).
     - "find\\s+[^\\n]*-(?:mtime|mmin|atime|amin|ctime|cmin)\\s+\\+[0-9]+[^\\n]*-exec\\s+rm\\b"
+    # One cleanup name under a project folder, and nothing else on the line.
+    - "^\\s*find\\s+(?!-)(?:\\./)?(?:\\.(?=\\s)|(?!\\.\\.?(?:/|\\s))[\\w.@+-]+)(?:/(?!\\.\\.)[\\w.@+-]+)*/?\\s+(?:-(?:type|maxdepth|mindepth)\\s+\\w+\\s+)*-i?name\\s+[\"']?(?:\\*\\.(?:py[co]|tmp|temp|log|swp|o|class|egg-info)|__pycache__|\\.pytest_cache|\\.mypy_cache|\\.ruff_cache|\\.tox|\\.cache|\\.next|\\.nuxt|\\.eggs|node_modules|dist|build|coverage|htmlcov)[\"']?\\s+(?:-(?:type|maxdepth|mindepth)\\s+\\w+\\s+|-prune\\s+)*-exec\\s+rm\\s+(?:-[rRfv]+\\s+)*\\{\\}\\s*(?:\\\\;|';'|\\+)\\s*(?:2>\\s*/dev/null\\s*)?(?:\\|\\|\\s*true\\s*)?$"
   file_types: [bash, markdown]
   description: "find command with -exec flag can execute arbitrary commands on discovered files"
   remediation: "Avoid find -exec with untrusted directories. Use explicit file lists instead"
@@ -179,13 +180,13 @@
   patterns:
     - "require\\s*\\(\\s*['\"](?:node:)?child_process['\"]\\s*\\)"
     - "from\\s+['\"](?:node:)?child_process['\"]"
+    - "(?<![.\\w])(?:execFile|execFileSync|spawn|spawnSync|fork)\\s*\\(\\s*['\"](?:ba|z|da)?sh['\"]"
     - "child_process\\.(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\\s*\\("
     - "\\bexecSync\\s*\\("
     - "\\bspawnSync\\s*\\("
   exclude_patterns:
     - "(?i)never\\s+use\\s+child_process"
     - "(?i)avoid\\s+child_process"
-    - "^\\s*//"
   file_types: [javascript, typescript]
   description: "Node.js child_process module usage for shell command execution"
   remediation: "Avoid child_process. If required, use execFile with explicit arguments instead of exec with shell strings"

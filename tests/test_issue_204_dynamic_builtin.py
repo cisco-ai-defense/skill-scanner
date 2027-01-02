@@ -158,7 +158,10 @@ def test_ast_dynamic_exec_is_not_suppressed_by_legacy_line_exclusion(make_skill)
 
 
 def test_legacy_line_exclusion_still_suppresses_nonsemantic_regex_match(make_skill) -> None:
-    assert _eval_findings(make_skill, "exec(payload)  # use of exec(\n") == []
+    # A non-comment literal mentioning "use of exec(" is still excluded, while a
+    # trailing comment cannot hide an active exec(payload) call.
+    assert _eval_findings(make_skill, 'msg = "use of exec() is disallowed"\n') == []
+    assert len(_eval_findings(make_skill, "exec(payload)  # use of exec(\n")) == 1
 
 
 @pytest.mark.parametrize(

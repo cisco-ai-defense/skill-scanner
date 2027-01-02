@@ -115,7 +115,7 @@ def test_supported_python_versions_are_exercised_in_ci() -> None:
     match = re.search(r"python-version:\s*\[([^]]+)]", workflow)
     assert match is not None
     configured = set(re.findall(r'"(3\.\d+)"', match.group(1)))
-    assert configured == {"3.11", "3.12", "3.13", "3.14"}
+    assert configured == {"3.11", "3.12", "3.13", "3.14", "3.15"}
     assert '"3.10"' not in workflow
 
 
@@ -444,3 +444,34 @@ def test_homebrew_pull_request_gets_the_required_unit_tests() -> None:
     assert 'gh workflow run python-tests.yml --ref "$branch"' in run
     tests = yaml.safe_load(_workflow("python-tests.yml"))
     assert "workflow_dispatch" in tests.get("on", tests.get(True))
+
+
+@pytest.mark.parametrize("workflow_name", ["python-tests.yml", "codeql.yml"])
+def test_required_workflows_run_for_every_pull_request(workflow_name: str) -> None:
+    # A required check that a path filter skips stays pending and blocks the PR.
+    triggers = yaml.safe_load(_workflow(workflow_name))[True]
+
+    assert "pull_request" in triggers
+    for trigger in ("pull_request", "push"):
+        assert not {"paths", "paths-ignore"} & set(triggers[trigger] or {}), (workflow_name, trigger)
+
+
+def test_dependency_audit_covers_every_optional_dependency() -> None:
+    steps = yaml.safe_load(_workflow("python-tests.yml"))["jobs"]["security"]["steps"]
+    commands = [step["run"] for step in steps if "run" in step]
+
+    sync = next(index for index, command in enumerate(commands) if command.startswith("uv sync"))
+    audit = next(index for index, command in enumerate(commands) if "pip-audit" in command)
+    assert "--all-extras" in commands[sync]
+    assert sync < audit
+
+
+@pytest.mark.parametrize("workflow_name", _RELEASE_CHAIN_WORKFLOWS)
+def test_release_chain_builds_without_shared_caches(workflow_name: str) -> None:
+    # A release must not depend on packages that another workflow run left behind.
+    assert "enable-cache: true" not in _workflow(workflow_name)
+
+
+def test_detection_impact_keeps_no_copy_of_the_raw_datasets() -> None:
+    # The raw files contain the sealed test records; the job deletes them after use.
+    assert "uses: actions/cache" not in _workflow("detection-impact.yml")

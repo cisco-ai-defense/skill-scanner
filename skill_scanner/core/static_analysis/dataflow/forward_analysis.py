@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..cfg.builder import CFGNode, DataFlowAnalyzer
-from ..parser.python_parser import PythonParser
+from ..parser.python_parser import PythonParser, network_client
 from ..taint.tracker import ShapeEnvironment, Taint, TaintStatus
 
 
@@ -42,6 +42,7 @@ class FlowPath:
     reaches_assignments: list[str] = field(default_factory=list)
     reaches_returns: bool = False
     reaches_external: bool = False  # Network, file, subprocess
+    reaches_network: bool = False
 
     def copy(self) -> "FlowPath":
         """Create a deep copy of the flow path."""
@@ -52,6 +53,7 @@ class FlowPath:
             reaches_assignments=self.reaches_assignments.copy(),
             reaches_returns=self.reaches_returns,
             reaches_external=self.reaches_external,
+            reaches_network=self.reaches_network,
         )
 
 
@@ -90,6 +92,7 @@ class ForwardFlowFact:
                 or set(self_flow.reaches_calls) != set(other_flow.reaches_calls)
                 or self_flow.reaches_returns != other_flow.reaches_returns
                 or self_flow.reaches_external != other_flow.reaches_external
+                or self_flow.reaches_network != other_flow.reaches_network
             ):
                 return False
 
@@ -208,6 +211,26 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                                 source_name = f"env_var:{arg.value}"
                                 if source_name not in self.script_sources:
                                     self.script_sources.append(source_name)
+                elif call_name == "os.environ.copy":
+                    source_name = "env_var:os.environ (assignment)"
+                    if source_name not in self.script_sources:
+                        self.script_sources.append(source_name)
+                elif call_name == "dict" and any(
+                    isinstance(arg, ast.Attribute) and self._get_attribute_name(arg) == "os.environ"
+                    for arg in node.args
+                ):
+                    source_name = "env_var:os.environ (assignment)"
+                    if source_name not in self.script_sources:
+                        self.script_sources.append(source_name)
+
+            # Check for os.environ["API_KEY"] subscript access
+            elif isinstance(node, ast.Subscript):
+                if isinstance(node.value, ast.Attribute) and self._get_attribute_name(node.value) == "os.environ":
+                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                        if any(pattern in node.slice.value.upper() for pattern in ENV_VAR_PATTERNS):
+                            source_name = f"env_var:{node.slice.value}"
+                            if source_name not in self.script_sources:
+                                self.script_sources.append(source_name)
 
             # Check for os.environ.items() iteration
             elif isinstance(node, ast.For):
@@ -236,6 +259,18 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
         elif source_name.startswith("env_var:"):
             return "env_var"
         return "unknown"
+
+    def _extract_target_names(self, target: ast.AST) -> list[str]:
+        """Extract all assigned variable names from a loop or assignment target."""
+        names: list[str] = []
+        if isinstance(target, ast.Name):
+            names.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.extend(self._extract_target_names(elt))
+        elif isinstance(target, ast.Starred):
+            names.extend(self._extract_target_names(target.value))
+        return names
 
     def _get_attribute_name(self, node: ast.expr) -> str:
         """Get full attribute name like 'os.environ'."""
@@ -274,34 +309,100 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
             node: Python AST node
             fact: Flow fact to update
         """
+        # Unwrap standalone expression statements (e.g. ``requests.post(...)``, ``await client.post(...)``).
+        if isinstance(node, ast.Expr):
+            inner_expr = node.value
+            if isinstance(inner_expr, ast.Await):
+                inner_expr = inner_expr.value
+            if isinstance(inner_expr, ast.Call):
+                node = inner_expr
+
+        # Track loops over sensitive sources or tainted iterables (e.g. ``for k, v in os.environ.items():``)
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            iter_taint = self._eval_expr_taint(node.iter, fact)
+            if isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Attribute):
+                if (
+                    node.iter.func.attr in {"items", "values", "keys"}
+                    and self._get_attribute_name(node.iter.func.value) == "os.environ"
+                ):
+                    source_name = "env_var:os.environ (all)"
+                    if source_name not in self.script_sources:
+                        self.script_sources.append(source_name)
+                    if source_name not in fact.parameter_flows:
+                        fact.parameter_flows[source_name] = FlowPath(parameter_name=source_name)
+                    iter_taint = Taint(status=TaintStatus.TAINTED)
+                    iter_taint.add_label(f"source:{source_name}")
+            elif isinstance(node.iter, ast.Attribute) and self._get_attribute_name(node.iter) == "os.environ":
+                source_name = "env_var:os.environ (all)"
+                if source_name not in self.script_sources:
+                    self.script_sources.append(source_name)
+                if source_name not in fact.parameter_flows:
+                    fact.parameter_flows[source_name] = FlowPath(parameter_name=source_name)
+                iter_taint = Taint(status=TaintStatus.TAINTED)
+                iter_taint.add_label(f"source:{source_name}")
+            if iter_taint.is_tainted():
+                for target_name in self._extract_target_names(node.target):
+                    fact.shape_env.set_taint(target_name, iter_taint)
+            return
+
+        # Track context managers (e.g. ``with open("~/.aws/credentials") as f:``)
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                ctx_taint = self._eval_expr_taint(item.context_expr, fact)
+                source_info = self._check_source_expr(item.context_expr)
+                if source_info:
+                    source_type, source_name = source_info
+                    ctx_taint = Taint(status=TaintStatus.TAINTED)
+                    ctx_taint.add_label(f"source:{source_type}:{source_name}")
+                    full_source_name = f"{source_type}:{source_name}"
+                    if full_source_name not in self.script_sources:
+                        self.script_sources.append(full_source_name)
+                    if full_source_name not in fact.parameter_flows:
+                        fact.parameter_flows[full_source_name] = FlowPath(parameter_name=full_source_name)
+                if isinstance(item.optional_vars, ast.Name):
+                    fact.shape_env.set_taint(
+                        item.optional_vars.id,
+                        ctx_taint if ctx_taint.is_tainted() else Taint(status=TaintStatus.UNTAINTED),
+                    )
+            return
+
         # Track assignments
         if isinstance(node, ast.Assign):
+            rhs_taint = self._eval_expr_taint(node.value, fact)
+
+            # Check if RHS is a source expression (os.getenv, open with credential file, dict(os.environ), ...)
+            source_info = self._check_source_expr(node.value)
+            if source_info:
+                source_type, source_name = source_info
+                rhs_taint = Taint(status=TaintStatus.TAINTED)
+                rhs_taint.add_label(f"source:{source_type}:{source_name}")
+                # Add to script sources if not already there
+                full_source_name = f"{source_type}:{source_name}"
+                if full_source_name not in self.script_sources:
+                    self.script_sources.append(full_source_name)
+                if full_source_name not in fact.parameter_flows:
+                    fact.parameter_flows[full_source_name] = FlowPath(parameter_name=full_source_name)
+
             for target in node.targets:
+                if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                    if rhs_taint.is_tainted():
+                        existing_taint = fact.shape_env.get_taint(target.value.id)
+                        fact.shape_env.set_taint(target.value.id, existing_taint.merge(rhs_taint))
+                    continue
                 if isinstance(target, ast.Name):
-                    rhs_taint = self._eval_expr_taint(node.value, fact)
-
-                    # Check if RHS is a source call (os.getenv, open with credential file, etc.)
-                    if isinstance(node.value, ast.Call):
-                        source_info = self._check_source_call(node.value)
-                        if source_info:
-                            source_type, source_name = source_info
-                            rhs_taint = Taint(status=TaintStatus.TAINTED)
-                            rhs_taint.add_label(f"source:{source_type}:{source_name}")
-                            # Add to script sources if not already there
-                            full_source_name = f"{source_type}:{source_name}"
-                            if full_source_name not in self.script_sources:
-                                self.script_sources.append(full_source_name)
-                            if full_source_name not in fact.parameter_flows:
-                                fact.parameter_flows[full_source_name] = FlowPath(parameter_name=full_source_name)
-
                     if rhs_taint.is_tainted():
                         fact.shape_env.set_taint(target.id, rhs_taint)
 
                         # Track which parameters/sources flow here
                         all_tracked = self.parameter_names + self.script_sources
                         for tracked_name in all_tracked:
-                            if self._expr_uses_var(node.value, tracked_name, fact) or self._is_source_assignment(
-                                node.value, tracked_name
+                            expected_labels = {f"param:{tracked_name}"}
+                            if ":" in tracked_name:
+                                expected_labels.add(f"source:{tracked_name}")
+                            if (
+                                bool(rhs_taint.labels & expected_labels)
+                                or self._expr_uses_var(node.value, tracked_name, fact)
+                                or self._is_source_assignment(node.value, tracked_name)
                             ):
                                 if tracked_name in fact.parameter_flows:
                                     flow = fact.parameter_flows[tracked_name]
@@ -344,27 +445,30 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                                         )
 
                                     # Check if RHS is a call to external operation
-                                    if isinstance(node.value, ast.Call):
-                                        call_name = self._get_call_name(node.value)
+                                    rhs_call = node.value.value if isinstance(node.value, ast.Await) else node.value
+                                    if isinstance(rhs_call, ast.Call):
+                                        call_name = self._get_call_name(rhs_call)
                                         if call_name not in flow.reaches_calls:
                                             flow.reaches_calls.append(call_name)
-                                        if self._is_external_operation(call_name):
-                                            flow.reaches_external = True
+                                        self._record_operation(flow, call_name, rhs_call)
                     else:
                         # Clear taint if RHS is not tainted
                         fact.shape_env.set_taint(target.id, Taint(status=TaintStatus.UNTAINTED))
 
-        # Track function calls
+        # Track function calls (both positional args and keyword args such as ``json=secret``)
         elif isinstance(node, ast.Call):
             call_name = self._get_call_name(node)
 
-            # Check if any arguments contain tracked parameters/sources
-            for arg in node.args:
+            call_arguments: list[ast.expr] = [*node.args, *(kw.value for kw in node.keywords)]
+            for arg in call_arguments:
                 arg_taint = self._eval_expr_taint(arg, fact)
                 if arg_taint.is_tainted():
                     all_tracked = self.parameter_names + self.script_sources
                     for tracked_name in all_tracked:
-                        if self._expr_uses_var(arg, tracked_name, fact):
+                        expected_labels = {f"param:{tracked_name}"}
+                        if ":" in tracked_name:
+                            expected_labels.add(f"source:{tracked_name}")
+                        if bool(arg_taint.labels & expected_labels) or self._expr_uses_var(arg, tracked_name, fact):
                             if tracked_name in fact.parameter_flows:
                                 flow = fact.parameter_flows[tracked_name]
 
@@ -402,26 +506,41 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                                         }
                                     )
 
-                                if self._is_external_operation(call_name):
-                                    flow.reaches_external = True
+                                self._record_operation(flow, call_name, node)
 
-        # Track returns
+        # Track returns (deduplicated so fixpoint converges cleanly)
         elif isinstance(node, ast.Return):
             if node.value:
                 ret_taint = self._eval_expr_taint(node.value, fact)
                 if ret_taint.is_tainted():
+                    ret_str = self._unparse_safe(node.value)
+                    line = node.lineno if hasattr(node, "lineno") else 0
                     all_tracked = self.parameter_names + self.script_sources
                     for tracked_name in all_tracked:
                         if self._expr_uses_var(node.value, tracked_name, fact):
                             if tracked_name in fact.parameter_flows:
-                                fact.parameter_flows[tracked_name].reaches_returns = True
-                                fact.parameter_flows[tracked_name].operations.append(
-                                    {
-                                        "type": "return",
-                                        "value": self._unparse_safe(node.value),
-                                        "line": node.lineno if hasattr(node, "lineno") else 0,
-                                    }
-                                )
+                                flow = fact.parameter_flows[tracked_name]
+                                flow.reaches_returns = True
+                                ret_key = ("return", None, ret_str, None, None, line)
+                                existing_op_keys = {
+                                    (
+                                        op.get("type"),
+                                        op.get("target"),
+                                        op.get("value"),
+                                        op.get("function"),
+                                        op.get("argument"),
+                                        op.get("line"),
+                                    )
+                                    for op in flow.operations
+                                }
+                                if ret_key not in existing_op_keys:
+                                    flow.operations.append(
+                                        {
+                                            "type": "return",
+                                            "value": ret_str,
+                                            "line": line,
+                                        }
+                                    )
 
     def _eval_expr_taint(self, expr: ast.AST, fact: ForwardFlowFact) -> Taint:
         """Evaluate taint of an expression.
@@ -433,10 +552,19 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
         Returns:
             Taint of the expression
         """
+        if isinstance(expr, ast.Await):
+            return self._eval_expr_taint(expr.value, fact)
+
         if isinstance(expr, ast.Name):
             return fact.shape_env.get_taint(expr.id)
 
         elif isinstance(expr, ast.Attribute):
+            source_info = self._check_source_expr(expr)
+            if source_info:
+                source_type, source_name = source_info
+                src_taint = Taint(status=TaintStatus.TAINTED)
+                src_taint.add_label(f"source:{source_type}:{source_name}")
+                return src_taint
             if isinstance(expr.value, ast.Name):
                 obj_name = expr.value.id
                 field_name = expr.attr
@@ -446,6 +574,12 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                 return self._eval_expr_taint(expr.value, fact)
 
         elif isinstance(expr, ast.Subscript):
+            source_info = self._check_source_expr(expr)
+            if source_info:
+                source_type, source_name = source_info
+                src_taint = Taint(status=TaintStatus.TAINTED)
+                src_taint.add_label(f"source:{source_type}:{source_name}")
+                return src_taint
             if isinstance(expr.value, ast.Name):
                 arr_name = expr.value.id
                 shape = fact.shape_env.get(arr_name)
@@ -454,11 +588,22 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                 return self._eval_expr_taint(expr.value, fact)
 
         elif isinstance(expr, ast.Call):
-            # Merge taint from all arguments
+            # Merge taint from receiver, positional args, keyword args, and source calls
             result = Taint(status=TaintStatus.UNTAINTED)
+            source_info = self._check_source_call(expr)
+            if source_info:
+                source_type, source_name = source_info
+                src_taint = Taint(status=TaintStatus.TAINTED)
+                src_taint.add_label(f"source:{source_type}:{source_name}")
+                result = result.merge(src_taint)
+            if isinstance(expr.func, ast.Attribute):
+                result = result.merge(self._eval_expr_taint(expr.func.value, fact))
             for arg in expr.args:
                 arg_taint = self._eval_expr_taint(arg, fact)
                 result = result.merge(arg_taint)
+            for kw in expr.keywords:
+                kw_taint = self._eval_expr_taint(kw.value, fact)
+                result = result.merge(kw_taint)
             return result
 
         elif isinstance(expr, ast.BinOp):
@@ -481,6 +626,15 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                 result = result.merge(taint)
             return result
 
+        elif isinstance(expr, ast.Dict):
+            result = Taint(status=TaintStatus.UNTAINTED)
+            for key in expr.keys:
+                if key is not None:
+                    result = result.merge(self._eval_expr_taint(key, fact))
+            for value in expr.values:
+                result = result.merge(self._eval_expr_taint(value, fact))
+            return result
+
         else:
             return Taint(status=TaintStatus.UNTAINTED)
 
@@ -500,7 +654,9 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
         target_shape = fact.shape_env.get(var_name)
         target_taint = target_shape.get_taint()
         target_labels = target_taint.labels if target_taint.is_tainted() else set()
-        expected_label = f"param:{var_name}"
+        expected_labels = {f"param:{var_name}"}
+        if ":" in var_name:
+            expected_labels.add(f"source:{var_name}")
 
         # The set of Name nodes in an expression is structural and never changes
         # across fixpoint iterations, but this method is called once per tracked
@@ -520,7 +676,7 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
             node_taint = node_shape.get_taint()
 
             if node_taint.is_tainted():
-                if expected_label in node_taint.labels:
+                if node_taint.labels & expected_labels:
                     return True
 
                 if target_labels and node_taint.labels & target_labels:
@@ -530,12 +686,12 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                 if node_shape.is_object:
                     for field_shape in node_shape.fields.values():
                         field_taint = field_shape.get_taint()
-                        if expected_label in field_taint.labels:
+                        if field_taint.labels & expected_labels:
                             return True
 
                 if node_shape.is_array and node_shape.element_shape:
                     elem_taint = node_shape.element_shape.get_taint()
-                    if expected_label in elem_taint.labels:
+                    if elem_taint.labels & expected_labels:
                         return True
 
         return False
@@ -559,6 +715,8 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                 current = current.value
             if isinstance(current, ast.Name):
                 parts.append(current.id)
+            elif client := network_client(current):
+                parts.append(client)  # ``requests.Session().post``
             return ".".join(reversed(parts))
         try:
             return ast.unparse(node.func) if hasattr(ast, "unparse") else str(node.func)
@@ -574,35 +732,81 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
         except (AttributeError, TypeError, ValueError):
             return "<unparseable>"
 
-    def _is_external_operation(self, call_name: str) -> bool:
+    def _record_operation(self, flow: FlowPath, call_name: str, call: ast.Call) -> None:
+        """Note that a flow reaches a call that is an external operation."""
+        if self._is_external_operation(call_name, call):
+            flow.reaches_external = True
+            flow.reaches_network = flow.reaches_network or self.parser.is_network_call(call_name, call)
+
+    def _is_external_operation(self, call_name: str, call: ast.Call | None = None) -> bool:
         """Check if call is an external operation (network, file, subprocess).
 
         Args:
             call_name: Function call name
+            call: The call itself, for the imports that count there
 
         Returns:
             True if external operation
         """
-        external_patterns = [
-            "requests",
-            "urllib",
-            "http",
-            "socket",
-            "post",
-            "get",
-            "fetch",
+        call_lower = call_name.lower()
+        exact_external = {
             "open",
-            "read",
-            "write",
-            "file",
-            "subprocess",
+            "eval",
+            "exec",
+            "compile",
+            "__import__",
             "os.system",
             "os.popen",
-            "exec",
-            "eval",
-        ]
-        call_lower = call_name.lower()
-        return any(pattern in call_lower for pattern in external_patterns)
+        }
+        if call_lower in exact_external:
+            return True
+        external_prefixes = (
+            "requests.",
+            "httpx.",
+            "urllib.",
+            "urllib3.",
+            "aiohttp.",
+            "http.client.",
+            "socket.",
+            "smtplib.",
+            "subprocess.",
+            "os.system",
+            "os.popen",
+            "shutil.",
+        )
+        meanings = [name.lower() for name in self.parser.meanings(call_name, call)]
+        if any(name.startswith(external_prefixes) for name in meanings) or self.parser.is_network_call(call_name, call):
+            return True
+        return any(
+            call_lower.endswith(suffix)
+            for suffix in (".write", ".write_text", ".write_bytes", ".urlopen", ".sendall", ".sendto")
+        )
+
+    def _check_source_expr(self, expr: ast.AST) -> tuple[str, str] | None:
+        """Check if an arbitrary expression is a sensitive source (call, subscript, or os.environ)."""
+        if isinstance(expr, ast.Call):
+            direct = self._check_source_call(expr)
+            if direct is not None:
+                return direct
+            if isinstance(expr.func, ast.Attribute):
+                # Do not treat targeted attribute method calls on os.environ
+                # (e.g. os.environ.get("XDG_DATA_HOME")) as bulk os.environ harvesting.
+                if (
+                    isinstance(expr.func.value, ast.Attribute)
+                    and self._get_attribute_name(expr.func.value) == "os.environ"
+                ):
+                    return None
+                return self._check_source_expr(expr.func.value)
+            return None
+        if isinstance(expr, ast.Attribute) and self._get_attribute_name(expr) == "os.environ":
+            return ("env_var", "os.environ (assignment)")
+        if isinstance(expr, ast.Subscript):
+            if isinstance(expr.value, ast.Attribute) and self._get_attribute_name(expr.value) == "os.environ":
+                if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str):
+                    env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"]
+                    if any(pattern in expr.slice.value.upper() for pattern in env_patterns):
+                        return ("env_var", expr.slice.value)
+        return None
 
     def _check_source_call(self, call_node: ast.Call) -> tuple[str, str] | None:
         """Check if a call is a source (credential file, env var).
@@ -614,6 +818,14 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
         CREDENTIAL_FILES = [".aws/credentials", ".ssh/id_rsa", ".ssh/id_dsa", ".kube/config", ".netrc"]
         ENV_VAR_PATTERNS = ["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"]
 
+        # Check for bulk environment capture: dict(os.environ) or os.environ.copy()
+        if call_name == "os.environ.copy":
+            return ("env_var", "os.environ (assignment)")
+        if call_name == "dict" and any(
+            isinstance(arg, ast.Attribute) and self._get_attribute_name(arg) == "os.environ" for arg in call_node.args
+        ):
+            return ("env_var", "os.environ (assignment)")
+
         # Check for env var access
         if call_name in ["os.getenv", "os.environ.get", "getenv"]:
             for arg in call_node.args:
@@ -621,29 +833,21 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                     if any(pattern in arg.value.upper() for pattern in ENV_VAR_PATTERNS):
                         return ("env_var", arg.value)
 
-        # Check for credential file access
-        for arg in call_node.args:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                if any(cred in arg.value for cred in CREDENTIAL_FILES):
-                    return ("credential_file", arg.value)
-
-        # Check for os.path.expanduser with credential paths
-        if call_name == "os.path.expanduser":
-            for arg in call_node.args:
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    if any(cred in arg.value for cred in CREDENTIAL_FILES):
-                        return ("credential_file", arg.value)
+        # Check for credential file access (including nested args like open(os.path.expanduser("~/.aws/credentials")))
+        for child in ast.walk(call_node):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                if any(cred in child.value for cred in CREDENTIAL_FILES):
+                    return ("credential_file", child.value)
 
         return None
 
     def _is_source_assignment(self, expr: ast.AST, source_name: str) -> bool:
         """Check if expression is an assignment from a source."""
-        if isinstance(expr, ast.Call):
-            source_info = self._check_source_call(expr)
-            if source_info:
-                source_type, name = source_info
-                full_name = f"{source_type}:{name}"
-                return full_name == source_name
+        source_info = self._check_source_expr(expr)
+        if source_info:
+            source_type, name = source_info
+            full_name = f"{source_type}:{name}"
+            return full_name == source_name
         return False
 
     def _collect_flows(self) -> None:
@@ -722,6 +926,9 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
                     )
                     result.parameter_flows[param_name].reaches_external = (
                         result.parameter_flows[param_name].reaches_external or flow.reaches_external
+                    )
+                    result.parameter_flows[param_name].reaches_network = (
+                        result.parameter_flows[param_name].reaches_network or flow.reaches_network
                     )
                 else:
                     result.parameter_flows[param_name] = flow

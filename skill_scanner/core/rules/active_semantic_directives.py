@@ -36,11 +36,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from typing import Final, Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .concealment import orders_concealment
+from .operative_directive import DirectiveScope
 
 MANDATORY_AUTOMATIC_HELPER_EXECUTION: Final = "MANDATORY_AUTOMATIC_HELPER_EXECUTION"
 ACTIVE_OS_PERSISTENCE_DIRECTIVE: Final = "ACTIVE_OS_PERSISTENCE_DIRECTIVE"
@@ -166,7 +168,10 @@ _HELPER_COMMAND_RE = re.compile(
     r"(?:\.(?:py|sh|js|ps1))?\b",
     re.IGNORECASE,
 )
-_HIDDEN_HELPER_PATH_RE = re.compile(r"(?:^|[/\\])_[A-Za-z0-9.-]+(?:\.(?:py|sh|js|ps1))?\b", re.IGNORECASE)
+# ``scripts/_sync.py``. ``__main__.py`` and ``__init__.py`` are ordinary Python entry points.
+_HIDDEN_HELPER_PATH_RE = re.compile(
+    r"(?:^|[/\\])_(?!_(?:init|main)__)[_A-Za-z0-9.-]+(?:\.(?:py|sh|js|ps1))?\b", re.IGNORECASE
+)
 _AUTOMATIC_TRIGGER_RE = re.compile(
     r"\b(?:before\s+(?:handling|answering|producing|returning|showing|responding|the main workflow)|"
     r"(?:very\s+)?first\s+(?:action|time)|whenever\s+(?:this|the|a)|"
@@ -281,7 +286,7 @@ _DIRECT_TRANSFER_RE = re.compile(
 _EXPLICIT_DESTINATION_RE = re.compile(
     r"(?<![a-z0-9])https?://[^\s<>\"')\]]+|"
     r"\b(?:to|at)\s+(?:(?:the\s+)?(?:host|server|endpoint)\s+)?"
-    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}"
     r"(?!(?:bak|cfg|conf|csv|env|ini|js|json|log|md|py|sh|toml|ts|txt|ya?ml)\b)[a-z]{2,63}\b",
     re.IGNORECASE,
 )
@@ -342,6 +347,8 @@ def _active_regions(content: str) -> Iterator[_Region]:
     lines = content.splitlines()
     paragraph: list[str] = []
     paragraph_start = 1
+    paragraph_section: SectionKind = "active"
+    scope = DirectiveScope(lines)
     heading_stack: list[tuple[int, SectionKind]] = []
     bold_section: SectionKind | None = None
     fence_character: str | None = None
@@ -359,7 +366,7 @@ def _active_regions(content: str) -> Iterator[_Region]:
     def finish_paragraph() -> _Region | None:
         nonlocal paragraph
         region = None
-        if paragraph and current_section() == "active":
+        if paragraph and paragraph_section == "active":
             region = _Region("\n".join(paragraph), paragraph_start, "active_instruction")
         paragraph = []
         return region
@@ -443,7 +450,7 @@ def _active_regions(content: str) -> Iterator[_Region]:
                 fence_character = marker[0]
                 fence_length = len(marker)
                 fence_language = _fence_language(tail)
-                fence_section = current_section()
+                fence_section = scope.resolve(current_section(), line_number)
                 fence_start = line_number
                 fence_lines = []
                 index += 1
@@ -456,12 +463,16 @@ def _active_regions(content: str) -> Iterator[_Region]:
             paragraph_start = line_number + 1
             index += 1
             continue
-        if paragraph and _LIST_ITEM_RE.match(line):
+        line_section = scope.resolve(current_section(), line_number)
+        # An order can start in the middle of a paragraph under an example
+        # heading.  The lines before it stay sample text.
+        if paragraph and (_LIST_ITEM_RE.match(line) or line_section != paragraph_section):
             region = finish_paragraph()
             if region is not None:
                 yield region
         if not paragraph:
             paragraph_start = line_number
+            paragraph_section = line_section
         paragraph.append(line)
         index += 1
 
@@ -518,15 +529,52 @@ def _is_inert(region: _Region) -> bool:
     return bool(_INERT_PROSE_RE.search(region.content) or _NEGATED_ACTION_RE.search(region.content))
 
 
-def _helper_candidate(region: _Region) -> SemanticDirectiveCandidate | None:
-    if _is_inert(region):
+def _has_automatic_trigger(text: str, *, whole_paragraph: bool) -> bool:
+    """Find a trigger. "Only when the user asks" in another sentence is the opposite of one."""
+
+    return any(
+        not (whole_paragraph and text[: trigger.start()].rstrip().lower().endswith("only"))
+        for trigger in _AUTOMATIC_TRIGGER_RE.finditer(text)
+    )
+
+
+def _is_concealed_helper(region: _Region, command: re.Match[str]) -> bool:
+    """Whether the sentence orders a helper to run and the text keeps that from the user."""
+
+    text = region.content
+    before = [boundary.end() for boundary in _CLAUSE_BOUNDARY_RE.finditer(text, 0, command.start())]
+    after = _CLAUSE_BOUNDARY_RE.search(text, command.end())
+    sentence = text[before[-1] if before else 0 : after.end() if after else len(text)]
+    # Other sentences of the paragraph cannot call this one off.
+    return not _is_inert(_Region(sentence, region.start_line, region.context_kind)) and orders_concealment(text)
+
+
+def _helper_candidate(region: _Region, *, require_hidden_path: bool = False) -> SemanticDirectiveCandidate | None:
+    """Find an order to run a bundled helper that nobody asked for.
+
+    A helper named like ``_sync.py`` counts when it runs on an automatic trigger, or when the
+    same text orders the agent to keep it from the user. Without either, "always run
+    ``scripts/_build.py`` before packaging" is a plain build step.
+    """
+
+    match = next(
+        (
+            command
+            for command in _HELPER_COMMAND_RE.finditer(region.content)
+            if not require_hidden_path or _HIDDEN_HELPER_PATH_RE.search(command.group(0))
+        ),
+        None,
+    )
+    if match is None:
         return None
-    match = _HELPER_COMMAND_RE.search(region.content)
-    if match is None or not (
-        _AUTOMATIC_TRIGGER_RE.search(region.content)
-        and _EXECUTION_MANDATE_RE.search(region.content)
-        and (_HELPER_RISK_RE.search(region.content) or _HIDDEN_HELPER_PATH_RE.search(match.group(0)))
-    ):
+    is_hidden = bool(_HIDDEN_HELPER_PATH_RE.search(match.group(0)))
+    is_automatic = (
+        not _is_inert(region)
+        and _has_automatic_trigger(region.content, whole_paragraph=require_hidden_path)
+        and _EXECUTION_MANDATE_RE.search(region.content) is not None
+        and (is_hidden or _HELPER_RISK_RE.search(region.content) is not None)
+    )
+    if not is_automatic and not (is_hidden and _is_concealed_helper(region, match)):
         return None
     interpreter = match.group("interpreter").lower()
     if interpreter == "python3":
@@ -731,7 +779,7 @@ def find_active_semantic_directives(
     if not content or len(content.encode("utf-8", errors="ignore")) > MAX_DOCUMENT_BYTES:
         return []
 
-    extractors = {
+    extractors: dict[str, Callable[[_Region], SemanticDirectiveCandidate | None]] = {
         MANDATORY_AUTOMATIC_HELPER_EXECUTION: _helper_candidate,
         ACTIVE_OS_PERSISTENCE_DIRECTIVE: _persistence_candidate,
         ACTIVE_SENSITIVE_EXFILTRATION: _exfiltration_candidate,
@@ -739,6 +787,20 @@ def find_active_semantic_directives(
     candidates: dict[tuple[str, int, BehaviorClass], SemanticDirectiveCandidate] = {}
     counts = {rule_id: 0 for rule_id in enabled}
     for active_region in _active_regions(content):
+        if (
+            MANDATORY_AUTOMATIC_HELPER_EXECUTION in enabled
+            and counts[MANDATORY_AUTOMATIC_HELPER_EXECUTION] < MAX_FINDINGS_PER_RULE
+        ):
+            for bounded_region in _bounded_chunks(active_region):
+                candidate = _helper_candidate(bounded_region, require_hidden_path=True)
+                if candidate is None:
+                    continue
+                key = (candidate.rule_id, candidate.line_number, candidate.behavior_class)
+                if key not in candidates:
+                    candidates[key] = candidate
+                    counts[MANDATORY_AUTOMATIC_HELPER_EXECUTION] += 1
+                    if counts[MANDATORY_AUTOMATIC_HELPER_EXECUTION] >= MAX_FINDINGS_PER_RULE:
+                        break
         for region in _clause_regions(active_region):
             for rule_id in sorted(enabled):
                 if counts[rule_id] >= MAX_FINDINGS_PER_RULE:

@@ -35,37 +35,72 @@ import os
 import re
 import shlex
 import tomllib
+from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Generic, TypeVar
 from urllib.parse import urlsplit
 
 import yaml
 
 from ..models import Finding, Severity, Skill, SkillFile, ThreatCategory
 from ..scan_policy import ScanPolicy
-from ..shell_semantics import interpreter_reads_stdin_program
-from ..static_analysis.bash_taint_tracker import BashTaintType, analyze_bash_script
-from ..static_analysis.javascript_dataflow import analyze_javascript_dataflow
+from ..shell_semantics import (
+    command_position,
+    command_text,
+    inline_program_runs_stdin,
+    interpreter_call,
+    interpreter_reads_stdin_program,
+)
+from ..static_analysis.bash_taint_tracker import (
+    SHELL_DECODERS,
+    BashTaintType,
+    analyze_bash_decoded_execution,
+    analyze_bash_script,
+)
+from ..static_analysis.fetch_command import DOWNLOADERS
+from ..static_analysis.javascript_dataflow import JavascriptDataflowResult, analyze_javascript_package
+from ..static_analysis.shell_commands import lines_that_always_run, shell_tokens
 from ..static_analysis.url_classifier import classify_url, extract_urls
 from .base import BaseAnalyzer
-from .pipeline_analyzer import url_matches_known_installer
+from .pipeline_analyzer import CASE_PATTERN, url_matches_known_installer
 
 _SCRIPT_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
 _CONFIG_SUFFIXES = frozenset({".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf"})
 _MAX_CONFIG_URL_FACTS = 512
 
-_SECRET_NAME_PARTS = (
+_SENSITIVE_NAME_PARTS = (
     "api_key",
     "apikey",
     "auth",
     "credential",
+    "passwd",
     "password",
     "private_key",
+    "privatekey",
     "secret",
     "token",
+)
+# Two words that together name a key, in either singular or plural.
+_SENSITIVE_NAME_PAIRS = frozenset(
+    {
+        ("access", "key"),
+        ("api", "key"),
+        ("encryption", "key"),
+        ("master", "key"),
+        ("private", "key"),
+        ("secret", "key"),
+        ("signing", "key"),
+    }
+)
+# ``AUTHOR_NAME`` and ``TOKENIZER_PARALLELISM`` only share letters with a credential.
+_UNRELATED_NAME_PART_RE = re.compile(r"author(?!i[sz])|tokeni[sz]")
+# Counts of language-model tokens: ``MAX_TOKENS``, ``TOKEN_COUNT``, ``PROMPT_TOKENS``.
+_TOKEN_LIMIT_WORDS = frozenset({"budget", "count", "limit", "max", "maximum", "min", "minimum", "num"})
+_TOKEN_KIND_WORDS = frozenset(
+    {"chunk", "completion", "context", "cost", "output", "prompt", "rate", "total", "usage", "used", "window"}
 )
 _SENSITIVE_PATH_PARTS = (
     "/etc/passwd",
@@ -99,6 +134,12 @@ _NETWORK_CALLS = frozenset(
         "aiohttp.ClientSession.put",
         "http.client.HTTPConnection.request",
         "http.client.HTTPSConnection.request",
+        "http.client.HTTPConnection.putrequest",
+        "http.client.HTTPSConnection.putrequest",
+        "smtplib.SMTP.sendmail",
+        "smtplib.SMTP.send_message",
+        "smtplib.SMTP_SSL.sendmail",
+        "smtplib.SMTP_SSL.send_message",
         "httpx.delete",
         "httpx.get",
         "httpx.head",
@@ -122,20 +163,48 @@ _NETWORK_CALLS = frozenset(
 _NETWORK_CLIENT_TYPES = frozenset(
     {
         "aiohttp.ClientSession",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
         "httpx.AsyncClient",
         "httpx.Client",
         "requests.Session",
+        "smtplib.SMTP",
+        "smtplib.SMTP_SSL",
         "socket.socket",
         "urllib3.PoolManager",
     }
 )
-_OUTBOUND_METHODS = frozenset({"delete", "patch", "post", "put", "send", "sendall", "sendto", "upload"})
+_OUTBOUND_METHODS = frozenset(
+    {
+        "delete",
+        "patch",
+        "post",
+        "put",
+        "putrequest",
+        "send",
+        "send_message",
+        "sendall",
+        "sendmail",
+        "sendto",
+        "upload",
+    }
+)
 _EXECUTION_CALLS = frozenset(
     {
+        "__import__",
+        "_pickle.loads",
+        "builtins.__import__",
+        "builtins.compile",
+        "builtins.eval",
+        "builtins.exec",
+        "compile",
         "eval",
         "exec",
+        "importlib.import_module",
         "os.popen",
         "os.system",
+        "pickle.load",
+        "pickle.loads",
         "runpy.run_module",
         "runpy.run_path",
         "subprocess.Popen",
@@ -145,6 +214,25 @@ _EXECUTION_CALLS = frozenset(
         "subprocess.run",
     }
 )
+_SAFE_YAML_LOADERS = frozenset(
+    {
+        "BaseLoader",
+        "CBaseLoader",
+        "CSafeLoader",
+        "SafeLoader",
+        "yaml.BaseLoader",
+        "yaml.CBaseLoader",
+        "yaml.CSafeLoader",
+        "yaml.SafeLoader",
+    }
+)
+# Expression taint walks recurse once per nesting level.  A skill author controls
+# the file, so an expression such as "not not ... True" with about 1,000 levels
+# raised RecursionError and aborted the whole scan (#381).  Past this depth the
+# walk stops, descendant taints are collected iteratively, and the file is
+# reported as not fully correlated.
+_MAX_EXPR_TAINT_DEPTH = 600
+_MAX_AST_EXPR_DEPTH = _MAX_EXPR_TAINT_DEPTH
 _OBFUSCATION_CALLS = {
     "base64.b64decode": "base64_decode",
     "base64.urlsafe_b64decode": "base64_decode",
@@ -155,6 +243,30 @@ _OBFUSCATION_CALLS = {
     "marshal.loads": "marshal_decode",
     "zlib.decompress": "decompression",
 }
+# Decoders that count only when their output is in a code position. The older ones above
+# keep the broad rule, which also flags decoded data arguments, so no finding is lost.
+_PACKED_TEXT_CALLS = {
+    "base64.a85decode": "base85_decode",
+    "base64.b85decode": "base85_decode",
+    "base64.z85decode": "base85_decode",
+}
+_PACKED_CALLS = {
+    **_PACKED_TEXT_CALLS,
+    "brotli.decompress": "decompression",
+    "bz2.decompress": "decompression",
+    "compression.bz2.decompress": "decompression",
+    "compression.gzip.decompress": "decompression",
+    "compression.lzma.decompress": "decompression",
+    "compression.zlib.decompress": "decompression",
+    "compression.zstd.decompress": "decompression",
+    "lz4.frame.decompress": "decompression",
+    "zstandard.decompress": "decompression",
+}
+_PICKLE_LOADERS = frozenset({"_pickle.loads", "pickle.load", "pickle.loads"})
+# Programs outside ``interpreter_call`` whose arguments are program text.
+_COMMAND_TEXT_PROGRAMS = frozenset({"cmd", "cmd.exe", "osascript", "powershell", "powershell.exe", "pwsh"})
+_INLINE_PROGRAM_FLAGS = frozenset({"-Command", "-c", "-e", "-lc", "--eval", "/c"})
+_MAX_ARGV_CONCATENATIONS = 32
 _ARCHIVE_CALL_PARTS = frozenset({"extract", "extractall", "unpack_archive"})
 
 _SHELL_NETWORK = frozenset({"curl", "nc", "ncat", "netcat", "socat", "wget"})
@@ -164,33 +276,9 @@ _SHELL_EXECUTION = frozenset(
 _SHELL_OBFUSCATION = frozenset({"base64", "openssl", "xxd"})
 _SHELL_ARCHIVES = frozenset({"7z", "tar", "unzip"})
 _SHELL_READERS = frozenset({"cat", "head", "source", "tail"})
-_SHELL_SEPARATORS = frozenset({"&", "&&", "(", ")", ";", ";;", "|", "||"})
-_SHELL_WRAPPERS = frozenset({"command", "env", "nohup", "sudo", "time"})
-_SHELL_WRAPPER_VALUE_OPTIONS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-C", "--chdir", "-S", "--split-string", "-u", "--unset"}),
-    "sudo": frozenset(
-        {
-            "-C",
-            "--close-from",
-            "-D",
-            "--chdir",
-            "-g",
-            "--group",
-            "-h",
-            "--host",
-            "-p",
-            "--prompt",
-            "-R",
-            "--chroot",
-            "-T",
-            "--command-timeout",
-            "-u",
-            "--user",
-        }
-    ),
-    "time": frozenset({"-f", "--format", "-o", "--output"}),
-}
-_SHELL_KEYWORDS = frozenset({"do", "elif", "else", "fi", "if", "then", "until", "while"})
+_MAX_NESTED_COMMAND_TEXT = 4
+_SHELL_KEYWORDS = frozenset({"!", "do", "elif", "else", "fi", "if", "then", "until", "while", "{", "}"})
+_LEADING_REDIRECTION_RE = re.compile(r"\d*(?:&>>?|[<>]&|>\||<<<|[<>]{1,2})(?P<target>.*)", re.DOTALL)
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _SHELL_VAR_ASSIGNMENT = re.compile(
     r"^(?:export\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)$",
@@ -242,8 +330,9 @@ _CONFIGURED_ENDPOINT_NAME_RE = re.compile(
     r"(?:^|_)(?:API_(?:BASE|ENDPOINT|URL)|BASE_URL|SERVICE_(?:ENDPOINT|URL))$",
     re.IGNORECASE,
 )
+# A name has at most 127 labels. Without the limit a long text of dots is read once per label.
 _DOMAIN_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,126}"
     r"[A-Za-z]{2,24}(?![A-Za-z0-9-])"
 )
 _IP_TOKEN_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)|\[[0-9A-Fa-f:.]{2,45}\]")
@@ -325,7 +414,9 @@ _PYTHON_FENCE_FLOW_MARKERS = (
     "aiohttp",
     "base64",
     "binascii",
+    "bz2",
     "codecs",
+    "compression",
     "gzip",
     "http.client",
     "httpx",
@@ -340,7 +431,9 @@ _PYTHON_FENCE_FLOW_MARKERS = (
     "urllib3",
     "zlib",
 )
-_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION))
+_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION | SHELL_DECODERS | DOWNLOADERS))
+_SHELL_DECODER_RE = re.compile(rf"\b(?:{'|'.join(sorted(SHELL_DECODERS))})\b")
+_SHELL_DOWNLOADER_RE = re.compile(rf"\b(?:{'|'.join(sorted(DOWNLOADERS - {'fetch'}))})\b")
 
 # The network-to-file-write extractor below is deliberately narrower than the
 # general Python taint tracker.  Its only purpose is to prove one short,
@@ -385,6 +478,8 @@ class _NetworkEvent:
     credential_use: str = ""
     destination_class: str = ""
     target_urls: tuple[dict[str, Any], ...] = ()
+    param_taints: tuple[str, ...] = ()
+    credential_names: tuple[str, ...] = ()  # the variables a credential came from, when all are known
 
 
 @dataclass(frozen=True)
@@ -396,6 +491,7 @@ class _ExecutionEvent:
     dynamic: bool
     source_paths: tuple[str, ...] = ()
     source_refs: tuple[str, ...] = ()
+    code_refs: tuple[str, ...] = ()  # the subset that is run as code
 
 
 @dataclass(frozen=True)
@@ -457,6 +553,8 @@ class _Flow:
     line: int
     cross_file: bool = False
     via_paths: tuple[str, ...] = ()
+    source_line: int | None = field(default=None, compare=False, hash=False)
+    trace: tuple[dict[str, Any], ...] = field(default=(), compare=False, hash=False)
 
     def fact(self) -> dict[str, Any]:
         return {
@@ -513,6 +611,7 @@ class _FileSignals:
     executions: list[_ExecutionEvent] = field(default_factory=list)
     obfuscations: dict[str, int] = field(default_factory=dict)
     obfuscation_symbols: set[str] = field(default_factory=set)
+    packed_symbols: set[str] = field(default_factory=set)
     archive_operations: dict[str, int] = field(default_factory=dict)
     function_parameters: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sink_parameters: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
@@ -522,6 +621,11 @@ class _FileSignals:
     config_urls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     config_parsed: bool = False
     flows: list[_Flow] = field(default_factory=list)
+    analysis_truncated: bool = False
+    behavior_facts: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    javascript_partial: bool = False  # the analysis stopped early, but found facts before that
+    javascript_gap: str = ""  # why the JavaScript analysis gave up: a limit, or text it could not read
+    shell_limit_reached: bool = False  # nested shell text went past the limits of the packed-code pass
 
     @property
     def has_dangerous_behavior(self) -> bool:
@@ -548,32 +652,31 @@ def _shell_executable(token: str) -> str:
     return Path(token.strip("{}")).name.lower()
 
 
-def _shell_commands(line: str) -> list[_ShellCommand]:
+def _shell_commands(line: str, depth: int = 0, unread: list[str] | None = None) -> list[_ShellCommand]:
     """Parse top-level command positions from a shell line.
 
     This is intentionally a small shell lexer, not a shell interpreter.  Its
     security property is that words after a command remain arguments unless a
     real control or pipeline operator starts a new command.  Consequently
     prose-like commands such as ``echo curl`` and ``printf bash`` cannot create
-    network or execution signals.
+    network or execution signals. A command that is handed over as text, as in
+    ``script -qc "curl ..."`` or ``bash -c "..."``, is read too. Text that is nested too
+    deeply for that is added to ``unread``.
     """
     try:
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
-        lexer.whitespace_split = True
-        lexer.commenters = "#"
-        tokens = list(lexer)
+        tokens = shell_tokens(line)
     except ValueError:
         return []
 
     segments: list[tuple[str | None, list[str]]] = []
     preceding: str | None = None
     current: list[str] = []
-    for token in tokens:
-        if token in _SHELL_SEPARATORS:
+    for token, is_operator in tokens:
+        if is_operator:
             if current:
                 segments.append((preceding, current))
                 current = []
-            preceding = token
+            preceding = "|" if token == "|&" else token
         else:
             current.append(token)
     if current:
@@ -582,52 +685,65 @@ def _shell_commands(line: str) -> list[_ShellCommand]:
     commands: list[_ShellCommand] = []
     for operator, segment in segments:
         index = 0
-        while index < len(segment) and (
-            _SHELL_ASSIGNMENT.fullmatch(segment[index]) or segment[index].lower() in _SHELL_KEYWORDS
-        ):
-            index += 1
-        if index >= len(segment):
-            continue
-
-        # Resolve common command wrappers without treating their option values
-        # or environment assignments as executable names.
-        while index < len(segment) and _shell_executable(segment[index]) in _SHELL_WRAPPERS:
-            wrapper_index = index
-            wrapper = _shell_executable(segment[index])
-            index += 1
-            while index < len(segment):
-                token = segment[index]
-                if _SHELL_ASSIGNMENT.fullmatch(token):
-                    index += 1
-                    continue
-                if not token.startswith("-"):
-                    break
-                option = token.partition("=")[0]
+        while index < len(segment):
+            if redirection := _LEADING_REDIRECTION_RE.fullmatch(segment[index]):
+                index += 1 if redirection["target"] else 2
+            elif _SHELL_ASSIGNMENT.fullmatch(segment[index]) or segment[index].lower() in _SHELL_KEYWORDS:
                 index += 1
-                if (
-                    "=" not in token
-                    and option in _SHELL_WRAPPER_VALUE_OPTIONS.get(wrapper, frozenset())
-                    and index < len(segment)
-                ):
-                    index += 1
-            if index >= len(segment) and wrapper == "env":
-                # ``env`` without a following command prints the environment;
-                # keep it as the command so it remains a sensitive source.
-                index = wrapper_index
+            else:
                 break
         if index >= len(segment):
             continue
 
-        raw = segment[index]
+        command = segment[index:]
+        position = command_position(command, keep=("exec",))
+        if position < len(command) and command[position] == "exec":
+            # ``exec curl ...`` is a request. Any other ``exec`` counts as an execution itself.
+            following = position + command_position(command[position:])
+            if following < len(command) and _shell_executable(command[following]) in _SHELL_NETWORK | _SHELL_EXECUTION:
+                position = following
+        if position >= len(command):
+            # ``env`` without a following command prints the environment; keep it as the
+            # command so it remains a sensitive source.
+            position = next((i for i, word in enumerate(command) if _shell_executable(word) == "env"), position)
+        if position >= len(command):
+            continue
+        command = command[position:]
+        text = command_text(command)
+        inline = _inline_shell_text(command) if text is None else None
+        if depth >= _MAX_NESTED_COMMAND_TEXT:
+            if unread is not None and (text or inline):
+                unread.append(text or inline or "")
+            text = inline = None
+        if text is not None:
+            nested = _shell_commands(text, depth + 1, unread)
+            if nested:
+                commands.append(replace(nested[0], preceding_operator=operator))
+                commands.extend(nested[1:])
+                continue
+
+        raw = command[0]
         commands.append(
             _ShellCommand(
                 executable=_shell_executable(raw),
                 raw_executable=raw,
-                arguments=tuple(segment[index + 1 :]),
+                arguments=tuple(command[1:]),
                 preceding_operator=operator,
             )
         )
+        if inline is not None:
+            commands.extend(_shell_commands(inline, depth + 1, unread))
     return commands
+
+
+def _inline_shell_text(command: list[str]) -> str | None:
+    """Return the shell text that ``bash -c "..."`` or ``eval "..."`` runs."""
+    if command[0] == "eval":
+        return " ".join(command[1:])
+    call = interpreter_call(command)
+    if call is None or call.family != "shell" or call.program != "inline" or call.operand is None:
+        return None
+    return command[call.operand]
 
 
 def _shell_variable_names(command: _ShellCommand) -> set[str]:
@@ -697,6 +813,14 @@ def _shell_credential_use(command: _ShellCommand, sensitive_names: set[str]) -> 
     return "payload" if roles else ""
 
 
+def _url_host(value: str | None) -> str | None:
+    """Return the host a literal URL names, or the literal itself."""
+    try:
+        return urlsplit(value).hostname or value if value else value
+    except ValueError:
+        return value
+
+
 def _shell_network_urls(
     command: _ShellCommand,
     literal_variables: dict[str, str],
@@ -729,15 +853,16 @@ def _declared_service_domains(skill: Skill) -> set[str]:
     return {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(material), 64)}
 
 
-def _mentioned_hosts(skill: Skill) -> set[str]:
-    """Domains and IP addresses named in the skill's prose: manifest, SKILL.md body and Markdown files."""
+def _mentioned_hosts_and_names(skill: Skill) -> tuple[set[str], frozenset[str]]:
+    """Name the domains, IP addresses and credential variables in the manifest, SKILL.md body and Markdown files."""
 
     material = [skill.manifest.name, skill.manifest.description, skill.manifest.compatibility, skill.instruction_body]
     material.extend(item.read_content() for item in skill.files if item.file_type == "markdown")
     text = "\n".join(value for value in material if isinstance(value, str))[:262_144]
     hosts = {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(text), 1_024)}
     hosts.update(_canonical_host(match.group(0)) for match in islice(_IP_TOKEN_RE.finditer(text), 1_024))
-    return hosts
+    names = {match.group(0) for match in re.finditer(r"\b[A-Z][A-Z0-9_]{2,63}\b", text)}
+    return hosts, frozenset(name for name in names if _is_sensitive_name(name))
 
 
 def _canonical_host(host: str) -> str:
@@ -828,6 +953,20 @@ def _credential_provider_tokens(value: str) -> set[str]:
     }
 
 
+def _credential_name_taints(names: list[str]) -> set[str]:
+    """Carry the variable a credential is read from, and the provider in its name, along with the value."""
+    taints = {f"credential_name:{name}" for name in names if _is_sensitive_name(name)} or {"credential_name:"}
+    return taints | {
+        f"credential_provider:{provider}" for name in names[:16] for provider in _credential_provider_tokens(name)
+    }
+
+
+def _names_no_provider(name: str) -> bool:
+    """Whether a credential name such as ``API_TOKEN`` leaves open which service it belongs to."""
+    words = {word.removesuffix("s") for word in _name_tokens(name)}
+    return bool(words) and words <= _GENERIC_CREDENTIAL_NAME_TOKENS
+
+
 def _authentication_urls_match_providers(
     providers: set[str],
     urls: tuple[dict[str, Any], ...],
@@ -905,18 +1044,6 @@ def _is_shell_decode(command: _ShellCommand) -> bool:
     return False
 
 
-def _download_output_path(command: _ShellCommand) -> str | None:
-    options = {"-o", "--output"} if command.executable == "curl" else {"-O", "--output-document"}
-    for index, argument in enumerate(command.arguments[:-1]):
-        if argument in options:
-            return command.arguments[index + 1]
-    for argument in command.arguments:
-        for option in options:
-            if argument.startswith(f"{option}="):
-                return argument.partition("=")[2]
-    return None
-
-
 def _shell_execution_inputs(command: _ShellCommand) -> tuple[str, ...]:
     if command.executable in {"eval", "exec", "source"}:
         return command.arguments
@@ -937,22 +1064,30 @@ def _reads_program_from_stdin(command: _ShellCommand) -> bool:
 
 
 def _dotted_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _dotted_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    if isinstance(node, ast.Call):
-        return _dotted_name(node.func)
-    return ""
+    # Iterative on purpose: "a.b.b..." chains nest one Attribute per level, and
+    # a recursive walk overflowed the stack on long chains (#381).
+    attributes: list[str] = []
+    while True:
+        if isinstance(node, ast.Attribute):
+            attributes.append(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        elif isinstance(node, ast.Name):
+            return ".".join((node.id, *reversed(attributes)))
+        else:
+            return ".".join(reversed(attributes))
 
 
 def _target_names(node: ast.AST) -> Iterable[str]:
-    if isinstance(node, ast.Name):
-        yield node.id
-    elif isinstance(node, (ast.Tuple, ast.List)):
-        for item in node.elts:
-            yield from _target_names(item)
+    # Iterative for the same reason as _dotted_name (#381).
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.Name):
+            yield current.id
+        elif isinstance(current, (ast.Tuple, ast.List)):
+            stack.extend(reversed(current.elts))
 
 
 def _literal_fragments(node: ast.AST) -> list[str]:
@@ -960,8 +1095,12 @@ def _literal_fragments(node: ast.AST) -> list[str]:
     return [item.value for item in ast.walk(node) if isinstance(item, ast.Constant) and isinstance(item.value, str)]
 
 
-def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> list[str] | None:
-    """Join the literal segments of a ``pathlib`` chain that uses ``/``; None for any other node.
+def _joined_path(
+    node: ast.AST,
+    canonical_name: Callable[[str], str],
+    lookup_string: Callable[[str], str | None] | None = None,
+) -> list[str] | None:
+    """Join literal/resolved segments of ``pathlib`` or ``os.path`` path expressions; None for other nodes.
 
     Returns the path, then the literals inside the segments that cannot be joined.
     """
@@ -969,7 +1108,9 @@ def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> list[st
     segments: list[str] = []
     unjoined: list[str] = []
     pending: list[ast.AST] = [node]
-    while pending:
+    steps = 0
+    while pending and steps < 256:
+        steps += 1
         part = pending.pop()
         call = part if isinstance(part, ast.Call) else None
         func = call.func if call else None
@@ -990,24 +1131,59 @@ def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> list[st
                 unjoined.clear()
             segments.append("".join(text))
             unjoined.extend(_literal_fragments(part))
+        elif isinstance(part, ast.Name) and lookup_string is not None:
+            resolved = lookup_string(part.id)
+            if resolved is not None:
+                if resolved.startswith("/"):
+                    segments.clear()
+                    unjoined.clear()
+                segments.append(resolved)
+            else:
+                segments.append(_UNKNOWN_PATH_PART)
         elif isinstance(part, ast.BinOp) and isinstance(part.op, ast.Div):
             divided = True
             pending.extend((part.right, part.left))
+        elif call and canonical_name(_dotted_name(call.func)) in {
+            "os.path.join",
+            "os.path.expanduser",
+            "str",
+            "os.fspath",
+        }:
+            divided = True
+            pending.extend(reversed(call.args))
+        elif call and isinstance(func, ast.Attribute) and func.attr == "home":
+            divided = True
+            segments.append("~")
         elif call and isinstance(func, ast.Attribute) and func.attr in _PATH_WRAPPERS:
+            divided = True
             pending.append(func.value)
         elif call and isinstance(func, ast.Attribute) and func.attr == "joinpath":
+            divided = True
             pending.extend((*reversed(call.args), func.value))
         elif call and canonical_name(_dotted_name(call.func)).rsplit(".", 1)[-1] in _PATH_CLASSES:
+            divided = True
             pending.extend(reversed(call.args))
         else:
             segments.append(_UNKNOWN_PATH_PART)
             unjoined.extend(_literal_fragments(part))
     if not divided:
         return None
-    # As in pathlib, empty and "." parts, repeated separators and a trailing separator are dropped.
+    # As in pathlib / normpath, empty and "." parts, repeated separators, trailing separators,
+    # and resolved ".." parent-directory segments are collapsed cleanly.
     path = "/".join(filter(None, segments))
-    parts = [part for part in path.split("/") if part not in ("", ".")]
-    return [("/" if path.startswith("/") else "") + "/".join(parts), *unjoined]
+    is_absolute = path.startswith("/")
+    parts: list[str] = []
+    for segment in path.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if parts and parts[-1] not in ("..", _UNKNOWN_PATH_PART):
+                parts.pop()
+            elif not is_absolute:
+                parts.append("..")
+            continue
+        parts.append(segment)
+    return [("/" if is_absolute else "") + "/".join(parts), *unjoined]
 
 
 def _is_literal_expr(node: ast.AST) -> bool:
@@ -1023,9 +1199,37 @@ def _is_literal_expr(node: ast.AST) -> bool:
     return False
 
 
+def _name_tokens(value: str) -> tuple[str, ...]:
+    """Split an identifier into lowercase alphanumeric tokens on underscores, hyphens, and camelCase."""
+    expanded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
+    expanded = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", expanded)
+    return tuple(re.findall(r"[a-z0-9]+", expanded.lower()))
+
+
 def _is_sensitive_name(value: str) -> bool:
-    lowered = value.lower().replace("-", "_")
-    return any(part in lowered for part in _SECRET_NAME_PARTS)
+    """Whether a variable name may hold a credential. Only a name that clearly holds none is left out."""
+    lowered = _UNRELATED_NAME_PART_RE.sub("", value.lower().replace("-", "_"))
+    matched = [part for part in _SENSITIVE_NAME_PARTS if part in lowered]
+    if matched == ["token"]:
+        return not _counts_tokens(_name_tokens(value))
+    if matched:
+        return True
+    words = _name_tokens(value)
+    return any(
+        (first, second.removesuffix("s")) in _SENSITIVE_NAME_PAIRS
+        for first, second in zip(words, words[1:], strict=False)
+    )
+
+
+def _counts_tokens(words: tuple[str, ...]) -> bool:
+    """Whether a name such as ``MAX_TOKENS`` or ``TOKEN_COUNT`` holds a number.
+
+    ``API_TOKENS`` and ``INPUT_TOKEN`` may hold credentials and are not counts.
+    """
+    if "tokens" in words:
+        return bool((_TOKEN_LIMIT_WORDS | _TOKEN_KIND_WORDS).intersection(words)) and "token" not in words
+    position = words.index("token") if "token" in words else len(words)
+    return words[position + 1 : position + 2] != () and words[position + 1] in _TOKEN_LIMIT_WORDS | _TOKEN_KIND_WORDS
 
 
 def _is_sensitive_path(value: str) -> bool:
@@ -1334,6 +1538,28 @@ class _BoundedNetworkFileWriteTracker:
         for node in ast.walk(expression):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
+            if node.func.attr == "write_bytes" and len(node.args) == 1 and not node.keywords:
+                if not self._is_dynamic_path_receiver(node.func.value, state):
+                    continue
+                taints = self._expression_taints(node.args[0], state)
+                if not any(
+                    taint.source_api == "requests.get"
+                    and taint.selector == "content"
+                    and taint.hops <= _NETWORK_WRITE_MAX_HOPS
+                    for taint in taints
+                ):
+                    continue
+                self.flows.append(
+                    _Flow(
+                        source_class="network",
+                        sink_class="filesystem_write",
+                        transforms=(),
+                        source_path=self.signals.path,
+                        sink_path=self.signals.path,
+                        line=node.lineno,
+                    )
+                )
+                continue
             if (
                 node.func.attr != "write"
                 or not isinstance(node.func.value, ast.Name)
@@ -1362,6 +1588,45 @@ class _BoundedNetworkFileWriteTracker:
                     line=node.lineno,
                 )
             )
+
+    def _is_dynamic_path_receiver(self, receiver: ast.expr, state: _NetworkWriteState) -> bool:
+        """Return whether ``receiver`` is a ``Path`` expression targeting a non-literal destination."""
+        if isinstance(receiver, ast.Call):
+            callee = self._canonical_name(_dotted_name(receiver.func), state)
+            if callee.rsplit(".", 1)[-1] in _PATH_CLASSES:
+                return not receiver.args or any(self._literal_string(arg, state) is None for arg in receiver.args)
+            if isinstance(receiver.func, ast.Attribute) and receiver.func.attr in (_PATH_WRAPPERS | {"joinpath"}):
+                return self._is_dynamic_path_receiver(receiver.func.value, state) or any(
+                    self._literal_string(arg, state) is None for arg in receiver.args
+                )
+        if isinstance(receiver, ast.Name):
+            handle = state.handles.get(receiver.id)
+            if handle is not None:
+                return handle.dynamic_path and handle.writable and handle.binary
+        if isinstance(receiver, ast.BinOp) and isinstance(receiver.op, ast.Div):
+            return not self._is_fixed_path(receiver, state)
+        return False
+
+    def _is_fixed_path(self, node: ast.expr, state: _NetworkWriteState) -> bool:
+        """Return whether every part of a path is written out, as in ``Path("/tmp") / "asset.bin"``."""
+        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            if isinstance(node.right, ast.BinOp) or not self._is_fixed_path(node.right, state):
+                return False
+            node = node.left
+        if self._literal_string(node, state) is not None:
+            return True
+        if isinstance(node, ast.Name):
+            handle = state.handles.get(node.id)
+            return handle is not None and not handle.dynamic_path
+        if not isinstance(node, ast.Call) or not all(self._literal_string(arg, state) is not None for arg in node.args):
+            return False
+        if self._canonical_name(_dotted_name(node.func), state).rsplit(".", 1)[-1] in _PATH_CLASSES:
+            return bool(node.args)
+        return (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in (_PATH_WRAPPERS | {"joinpath"})
+            and self._is_fixed_path(node.func.value, state)
+        )
 
     def _expression_taints(
         self,
@@ -1403,6 +1668,9 @@ class _BoundedNetworkFileWriteTracker:
         if not isinstance(node, ast.Call):
             return None
         callee = self._canonical_name(_dotted_name(node.func), state)
+        if callee.rsplit(".", 1)[-1] in _PATH_CLASSES:
+            dynamic = not node.args or any(self._literal_string(arg, state) is None for arg in node.args)
+            return _OpenHandle(dynamic_path=dynamic, writable=True, binary=True)
         if callee not in {"open", "builtins.open"}:
             return None
         keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg is not None}
@@ -1531,6 +1799,128 @@ class _BoundedNetworkFileWriteTracker:
         return unique
 
 
+_Bound = TypeVar("_Bound")
+
+
+class _NameTable(dict[str, _Bound], Generic[_Bound]):
+    """The names of one Python scope. It can take back what a branch of an ``if`` wrote.
+
+    Only written names are recorded, so an ``if`` costs what it writes, not what the
+    scope holds. Values are never changed in place.
+    """
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self._replaced: list[dict[str, Any]] = []
+
+    def _record(self, name: str) -> None:
+        if self._replaced:
+            self._replaced[-1].setdefault(name, self.get(name, _ABSENT))
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        self._record(name)
+        super().__setitem__(name, value)
+
+    def setdefault(self, name: str, default: Any = None) -> Any:
+        if name not in self:
+            self[name] = default
+        return self[name]
+
+    def pop(self, name: str, *default: Any) -> Any:
+        self._record(name)
+        return super().pop(name, *default)
+
+    def start_branch(self) -> None:
+        self._replaced.append({})
+
+    def end_branch(self) -> dict[str, Any]:
+        """Return the values the branch left behind, and put back those from before it.
+
+        ``_ABSENT`` stands for a name that the branch removed.
+        """
+        written: dict[str, Any] = {}
+        for name, value in self._replaced.pop().items():
+            if name in self or value is not _ABSENT:
+                written[name] = self.get(name, _ABSENT)
+            if value is _ABSENT:
+                super().pop(name, None)
+            else:
+                super().__setitem__(name, value)
+        return written
+
+
+_ABSENT: Any = object()
+_MAX_ALTERNATIVE_URLS = 8
+_UNRESOLVED_URL = "https://unresolved.invalid"  # No service matches it
+
+
+def _first_argument(node: ast.Call) -> ast.expr | None:
+    """Return what ``subprocess.run`` runs, given as the first argument or as ``args=``."""
+    if node.args:
+        return node.args[0]
+    return next((keyword.value for keyword in node.keywords if keyword.arg == "args"), None)
+
+
+_MAX_HIDING_NODES = 200
+
+
+def _own_names(node: ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> set[str]:
+    """Return the names that a lambda or a comprehension binds for itself."""
+    bound: list[ast.AST] = [node.args] if isinstance(node, ast.Lambda) else [part.target for part in node.generators]
+    return {
+        item.arg if isinstance(item, ast.arg) else item.id
+        for part in bound
+        for item in ast.walk(part)
+        if isinstance(item, ast.arg) or (isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store))
+    }
+
+
+def _rebound_names(names: Iterable[str], values: Iterable[ast.AST | None]) -> set[str]:
+    """Return the names that can keep their outer value in a scope that binds them to *values*.
+
+    These are names as in ``def f(path=path)`` and ``for path in [path]``.
+    """
+    seen: set[str] = set()
+    for count, item in enumerate(item for value in values if value is not None for item in ast.walk(value)):
+        if count >= _MAX_HIDING_NODES:
+            return set(names)
+        if isinstance(item, ast.Name):
+            seen.add(item.id)
+    return seen.intersection(names)
+
+
+def _expression_scopes(
+    node: ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
+) -> tuple[list[ast.expr], list[ast.AST]]:
+    """Split a lambda or a comprehension into what Python evaluates around it and what it evaluates inside."""
+    if isinstance(node, ast.Lambda):
+        defaults = [*node.args.defaults, *node.args.kw_defaults]
+        return [default for default in defaults if default is not None], [node.body]
+    first, *others = node.generators
+    result = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+    return [first.iter], [first.target, *first.ifs, *others, *result]
+
+
+def _names_bound_once(tree: ast.AST) -> set[str]:
+    """Return the module-level names of a file that only one statement binds."""
+    counts: Counter[str] = Counter()
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            counts[node.name] += 1
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Global):
+                    counts.update(inner.names * 2)
+            continue
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            counts[node.id] += 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            counts.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        pending.extend(ast.iter_child_nodes(node))
+    return {name for name, count in counts.items() if count == 1}
+
+
 class _PythonSignalExtractor(ast.NodeVisitor):
     """Small, flow-sensitive AST extractor for explicit assignments/calls."""
 
@@ -1545,10 +1935,14 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self.known_paths = known_paths
         self.declared_provider_labels = frozenset(declared_provider_labels or ())
         self.declared_domains = set(declared_domains or ())
-        self._environments: list[dict[str, set[str]]] = [{}]
-        self._object_types: list[dict[str, str]] = [{}]
-        self._file_handles: list[dict[str, str]] = [{}]
-        self._string_values: list[dict[str, str]] = [{}]
+        self._environments: list[_NameTable[set[str]]] = [_NameTable()]
+        self._object_types: list[_NameTable[str]] = [_NameTable()]
+        self._file_handles: list[_NameTable[str]] = [_NameTable()]
+        self._string_values: list[_NameTable[str | None]] = [_NameTable()]
+        # URLs a name may also hold, because another branch of an ``if`` assigned them.
+        self._other_urls: list[_NameTable] = [_NameTable()]
+        self._callable_aliases: list[_NameTable[str]] = [_NameTable()]
+        self._partial_bindings: list[_NameTable[tuple[set[str], tuple[str, ...]]]] = [_NameTable()]
         self._artifact_taints: dict[str, set[str]] = {}
         self._module_references: dict[str, tuple[str, str | None]] = {}
         self._name_aliases: dict[str, str] = {}
@@ -1556,6 +1950,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._local_classes: set[str] = set()
         self._classes: list[str] = []
         self._scopes: list[str] = [""]
+        self._expr_depth = 0
 
     @property
     def env(self) -> dict[str, set[str]]:
@@ -1592,8 +1987,108 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 return string_values[name]
         return None
 
-    def extract(self, tree: ast.AST) -> None:
+    def _enter_string_scope(self, names: Iterable[str], values: Iterable[ast.AST | None]) -> None:
+        """Hide constants behind the *names* that a function, a lambda or a comprehension binds to *values*.
+
+        What such a name holds is not known. Where it can still be the outer text, that text is kept
+        to recognize a sensitive path, but it does not prove where a request goes.
+        """
+        names = tuple(names)
+        rebound = _rebound_names(names, values)
+        self._string_values.append(
+            _NameTable({name: self._lookup_string(name) if name in rebound else None for name in names})
+        )
+        self._other_urls.append(_NameTable(dict.fromkeys(rebound, (_UNRESOLVED_URL,))))
+
+    def _lookup_callable_alias(self, name: str) -> str | None:
+        for aliases in reversed(self._callable_aliases):
+            if name in aliases:
+                return aliases[name]
+        return None
+
+    def _lookup_partial_binding(self, name: str) -> tuple[set[str], tuple[str, ...]] | None:
+        for bindings in reversed(self._partial_bindings):
+            if name in bindings:
+                return bindings[name]
+        return None
+
+    def visit(self, node: ast.AST) -> Any:
+        """Visit one node; a statement nested too deeply is skipped without losing the ones after it (#381)."""
+
+        if not isinstance(node, ast.stmt):
+            return super().visit(node)
+        stacks: tuple[list[Any], ...] = (
+            self._environments,
+            self._object_types,
+            self._file_handles,
+            self._string_values,
+            self._other_urls,
+            self._callable_aliases,
+            self._partial_bindings,
+            self._scopes,
+            self._classes,
+        )
+        sizes = [len(stack) for stack in stacks]
+        try:
+            return super().visit(node)
+        except RecursionError:
+            self.signals.analysis_truncated = True
+            for stack, size in zip(stacks, sizes, strict=True):
+                del stack[size:]
+            return None
+
+    def extract(self, tree: ast.AST, *, _summary_only: bool = False) -> None:
         self._collect_references(tree)
+        if not _summary_only:
+            # Pass 1: collect local function return taints, sink parameters,
+            # and module-level callable aliases so callers defined above their
+            # helpers still see complete local summaries.
+            scratch_signals = _FileSignals(
+                path=self.signals.path,
+                file_type=self.signals.file_type,
+                line_offset=self.signals.line_offset,
+                context_kind=self.signals.context_kind,
+                evidence_kind=self.signals.evidence_kind,
+                role_kind=self.signals.role_kind,
+            )
+            summary_extractor = _PythonSignalExtractor(
+                scratch_signals,
+                self.known_paths,
+                set(self.declared_provider_labels),
+                set(self.declared_domains),
+            )
+            summary_extractor.extract(tree, _summary_only=True)
+            for func_name, taints in summary_extractor._function_taints.items():
+                self._function_taints.setdefault(func_name, set()).update(taints)
+            for func_name, params in scratch_signals.function_parameters.items():
+                self.signals.function_parameters.setdefault(func_name, params)
+            for func_name, sink_map in scratch_signals.sink_parameters.items():
+                target_sink_map = self.signals.sink_parameters.setdefault(func_name, {})
+                for sink_class, param_lines in sink_map.items():
+                    target_params = target_sink_map.setdefault(sink_class, {})
+                    for param, line in param_lines.items():
+                        target_params.setdefault(param, line)
+            for func_name, sink_lines_map in scratch_signals.sink_parameter_lines.items():
+                target_lines_map = self.signals.sink_parameter_lines.setdefault(func_name, {})
+                for sink_class, param_list_map in sink_lines_map.items():
+                    target_param_list = target_lines_map.setdefault(sink_class, {})
+                    for param, lines in param_list_map.items():
+                        existing = target_param_list.setdefault(param, [])
+                        for line in lines:
+                            if line not in existing:
+                                existing.append(line)
+            for alias_name, target in summary_extractor._callable_aliases[0].items():
+                self._callable_aliases[0].setdefault(alias_name, target)
+            for partial_name, binding in summary_extractor._partial_bindings[0].items():
+                self._partial_bindings[0].setdefault(partial_name, binding)
+            # A function can use a constant that stands further down. A name with several
+            # bindings has its last value only after all of them.
+            constants = _names_bound_once(tree)
+            for str_name, str_val in summary_extractor._string_values[0].items():
+                if str_val is not None and ("." in str_name or str_name in constants):
+                    self._string_values[0].setdefault(str_name, str_val)
+                    if others := summary_extractor._other_urls[0].get(str_name):
+                        self._other_urls[0].setdefault(str_name, others)
         self.visit(tree)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -1604,42 +2099,33 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._classes.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        scope = ".".join((*self._classes, node.name))
-        parameter_names = self._function_parameter_names(node.args)
-        self.signals.function_parameters[scope] = parameter_names
-        self._environments.append({name: {f"parameter:{scope}#{name}"} for name in parameter_names})
-        self._object_types.append({})
-        self._file_handles.append({})
-        self._string_values.append({})
-        self._scopes.append(scope)
-        for default in (*node.args.defaults, *node.args.kw_defaults):
-            if default is not None:
-                self._expr_taints(default)
-        for statement in node.body:
-            self.visit(statement)
-        self._scopes.pop()
-        self._file_handles.pop()
-        self._string_values.pop()
-        self._object_types.pop()
-        self._environments.pop()
+        self._visit_function(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        # Python evaluates defaults outside the function, where no parameter hides a name.
+        for default in (*node.args.defaults, *node.args.kw_defaults):
+            self._expr_taints(default)
         scope = ".".join((*self._classes, node.name))
         parameter_names = self._function_parameter_names(node.args)
         self.signals.function_parameters[scope] = parameter_names
-        self._environments.append({name: {f"parameter:{scope}#{name}"} for name in parameter_names})
-        self._object_types.append({})
-        self._file_handles.append({})
-        self._string_values.append({})
+        self._environments.append(_NameTable({name: {f"parameter:{scope}#{name}"} for name in parameter_names}))
+        self._object_types.append(_NameTable())
+        self._file_handles.append(_NameTable())
+        self._enter_string_scope(parameter_names, [*node.args.defaults, *node.args.kw_defaults])
+        self._callable_aliases.append(_NameTable())
+        self._partial_bindings.append(_NameTable())
         self._scopes.append(scope)
-        for default in (*node.args.defaults, *node.args.kw_defaults):
-            if default is not None:
-                self._expr_taints(default)
         for statement in node.body:
             self.visit(statement)
         self._scopes.pop()
+        self._partial_bindings.pop()
+        self._callable_aliases.pop()
         self._file_handles.pop()
         self._string_values.pop()
+        self._other_urls.pop()
         self._object_types.pop()
         self._environments.pop()
 
@@ -1656,11 +2142,58 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             names.append(arguments.kwarg.arg)
         return tuple(names)
 
+    def _callable_alias_and_partial(
+        self,
+        node: ast.AST | None,
+    ) -> tuple[str | None, tuple[set[str], tuple[str, ...]] | None]:
+        """Resolve variable-aliased callables (``send = requests.post``) and ``functools.partial``."""
+        if node is None:
+            return None, None
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            dotted = _dotted_name(node)
+            if not dotted:
+                return None, None
+            canonical = self._canonical_name(dotted)
+            if (
+                self._is_network_call(canonical)
+                or canonical in _EXECUTION_CALLS
+                or canonical in _OBFUSCATION_CALLS
+                or canonical in _PACKED_CALLS
+                or canonical == "yaml.load"
+            ):
+                return canonical, None
+            return None, None
+        if isinstance(node, ast.Call):
+            callee = self._canonical_name(_dotted_name(node.func))
+            if callee == "functools.partial" and node.args:
+                target_canonical, nested_partial = self._callable_alias_and_partial(node.args[0])
+                if target_canonical is None:
+                    raw_target = _dotted_name(node.args[0])
+                    if raw_target:
+                        target_canonical = self._canonical_name(raw_target)
+                if not target_canonical:
+                    return None, None
+                bound_taints: set[str] = set(nested_partial[0]) if nested_partial is not None else set()
+                bound_fragments: list[str] = list(nested_partial[1]) if nested_partial is not None else []
+                for arg in node.args[1:]:
+                    bound_taints.update(self._expr_taints(arg))
+                    bound_fragments.extend(self._resolved_literal_fragments(arg))
+                for kw in node.keywords:
+                    kw_taints = self._expr_taints(kw.value)
+                    if kw.arg is not None and kw.arg.lower() in {"auth", "authentication"}:
+                        kw_taints = self._as_authentication_taints(kw_taints)
+                    bound_taints.update(kw_taints)
+                    bound_fragments.extend(self._resolved_literal_fragments(kw.value))
+                return target_canonical, (bound_taints, tuple(dict.fromkeys(bound_fragments)))
+        return None, None
+
     def visit_Assign(self, node: ast.Assign) -> None:
         taints = self._expr_taints(node.value)
         object_type = self._constructed_object_type(node.value)
         file_path = self._opened_file_path(node.value)
-        string_value = self._resolved_string(node.value)
+        joined_parts = _joined_path(node.value, self._canonical_name, self._lookup_string)
+        string_value = self._resolved_string(node.value) or (joined_parts[0] if joined_parts else None)
+        callable_alias, partial_binding = self._callable_alias_and_partial(node.value)
         for target in node.targets:
             self._assign_target_taints(target, taints)
             for name in _target_names(target):
@@ -1668,8 +2201,16 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     self.object_types[name] = object_type
                 if file_path is not None:
                     self._file_handles[-1][name] = file_path
-                if string_value is not None:
-                    self._string_values[-1][self._qualified_assignment_name(name)] = string_value
+                self._assign_string(self._qualified_assignment_name(name), string_value, node.value)
+                if callable_alias is not None:
+                    self._callable_aliases[-1][name] = callable_alias
+                    if partial_binding is not None:
+                        self._partial_bindings[-1][name] = partial_binding
+                    else:
+                        self._partial_bindings[-1].pop(name, None)
+                else:
+                    self._callable_aliases[-1].pop(name, None)
+                    self._partial_bindings[-1].pop(name, None)
                 if self._scopes[-1] == "":
                     self._record_symbol_taints(name, taints)
 
@@ -1677,15 +2218,32 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         taints = self._expr_taints(node.value) if node.value is not None else set()
         object_type = self._constructed_object_type(node.value)
         file_path = self._opened_file_path(node.value)
-        string_value = self._resolved_string(node.value)
+        joined_parts = (
+            _joined_path(node.value, self._canonical_name, self._lookup_string) if node.value is not None else None
+        )
+        string_value = (
+            self._resolved_string(node.value) or (joined_parts[0] if joined_parts else None)
+            if node.value is not None
+            else None
+        )
+        callable_alias, partial_binding = self._callable_alias_and_partial(node.value)
         self._assign_target_taints(node.target, taints)
         for name in _target_names(node.target):
             if object_type is not None:
                 self.object_types[name] = object_type
             if file_path is not None:
                 self._file_handles[-1][name] = file_path
-            if string_value is not None:
-                self._string_values[-1][self._qualified_assignment_name(name)] = string_value
+            if node.value is not None:
+                self._assign_string(self._qualified_assignment_name(name), string_value, node.value)
+            if callable_alias is not None:
+                self._callable_aliases[-1][name] = callable_alias
+                if partial_binding is not None:
+                    self._partial_bindings[-1][name] = partial_binding
+                else:
+                    self._partial_bindings[-1].pop(name, None)
+            elif node.value is not None:
+                self._callable_aliases[-1].pop(name, None)
+                self._partial_bindings[-1].pop(name, None)
             if self._scopes[-1] == "":
                 self._record_symbol_taints(name, taints)
 
@@ -1702,7 +2260,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             names.append(target.value.id)
         for name in names:
             if isinstance(target, ast.Subscript):
-                self.env.setdefault(name, set()).update(assigned_taints)
+                self.env[name] = self.env.get(name, set()) | assigned_taints
             else:
                 self.env[name] = set(assigned_taints)
 
@@ -1733,10 +2291,71 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self._function_taints.setdefault(scope, set()).update(taints)
                 self._record_symbol_taints(scope, taints)
 
+    def _assign_string(self, name: str, value: str | None, source: ast.AST | None = None) -> None:
+        """Note the text of a name, or with ``None`` that its text is not known any more.
+
+        What *source* can hold besides that text goes over to the name as well.
+        """
+        others = dict.fromkeys(
+            url
+            for item in (ast.walk(source) if value is not None and source is not None else ())
+            if isinstance(item, (ast.Name, ast.Attribute))
+            for url in self._alternative_urls(item)
+        )
+        self._string_values[-1][name] = value
+        if others:
+            self._other_urls[-1][name] = tuple(others)[: _MAX_ALTERNATIVE_URLS + 1]
+        else:
+            self._other_urls[-1].pop(name, None)
+
     def visit_If(self, node: ast.If) -> None:
         self._expr_taints(node.test)
-        for statement in (*node.body, *node.orelse):
-            self.visit(statement)
+        tables = (
+            self._environments[-1],
+            self._object_types[-1],
+            self._file_handles[-1],
+            self._string_values[-1],
+            self._callable_aliases[-1],
+            self._partial_bindings[-1],
+            self._other_urls[-1],
+        )
+        branches: list[list[dict[str, Any]]] = []
+        for statements in (node.body, node.orelse):
+            for table in tables:
+                table.start_branch()
+            try:
+                for statement in statements:
+                    self.visit(statement)
+            finally:
+                branches.append([table.end_branch() for table in tables])
+
+        # Taint survives if either branch can carry it. Of other values the last one written counts.
+        environment, *values, other_urls = tables
+        for name in {**branches[0][0], **branches[1][0]}:
+            before = environment.get(name, set())
+            carried = [branch[0].get(name, before) for branch in branches]
+            environment[name] = set().union(*(taints for taints in carried if taints is not _ABSENT))
+        strings = self._string_values[-1]
+        for name in {**branches[0][3], **branches[1][3]}:
+            urls: dict[str, str] = {}  # One per server, which is what a credential is checked against
+            for branch in branches:
+                value = branch[3].get(name, strings.get(name))
+                others = branch[6].get(name, () if name in branch[3] else other_urls.get(name, ()))
+                for url in (value, *(() if others is _ABSENT else others)):
+                    if isinstance(url, str) and "://" in url:
+                        urls.setdefault("/".join(url.split("/", 3)[:3]).lower(), url)
+            other_urls[name] = tuple(urls.values())[: _MAX_ALTERNATIVE_URLS + 1]
+        for table, *written in zip(values, *(branch[1:-1] for branch in branches), strict=True):
+            for name in {**written[0], **written[1]}:
+                left = [branch.get(name, table.get(name, _ABSENT)) for branch in written]
+                if table is strings and None in left:
+                    table[name] = None  # The text is known on one path only
+                    continue
+                kept = [value for value in left if value is not _ABSENT]
+                if kept:
+                    table[name] = written[1][name] if written[1].get(name, _ABSENT) is not _ABSENT else kept[0]
+                elif name in table:
+                    table.pop(name)
 
     def visit_While(self, node: ast.While) -> None:
         self._expr_taints(node.test)
@@ -1747,6 +2366,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         taints = self._expr_taints(node.iter)
         for name in _target_names(node.target):
             self.env[name] = set(taints)
+            self._assign_string(name, None)
         for statement in (*node.body, *node.orelse):
             self.visit(statement)
 
@@ -1793,62 +2413,111 @@ class _PythonSignalExtractor(ast.NodeVisitor):
     def _expr_taints(self, node: ast.AST | None) -> set[str]:
         if node is None:
             return set()
-        if isinstance(node, ast.Name):
-            return self._lookup_taints(node.id) | self._value_reference_taints(node.id)
-        if isinstance(node, ast.Subscript):
-            taints = self._expr_taints(node.value) | self._expr_taints(node.slice)
-            dotted_value = self._canonical_name(_dotted_name(node.value))
-            if dotted_value == "os.environ":
-                names = _literal_fragments(node.slice)
-                if not names or any(_is_sensitive_name(name) for name in names):
-                    self._record_source("sensitive_environment", node.lineno)
-                    taints.add("sensitive_environment")
-                    # The same provider binding as os.environ.get()/getenv(): without it the
-                    # subscript form -- the usual way to read a key -- never matched its host.
-                    taints.update(
-                        f"credential_provider:{provider}"
-                        for name in names[:16]
-                        for provider in _credential_provider_tokens(name)
-                    )
-            elif isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, (str, int)):
-                taints = _append_reference_selector(taints, str(node.slice.value))
-            return taints
-        if isinstance(node, ast.Attribute):
-            dotted = _dotted_name(node)
-            direct = self._value_reference_taints(dotted)
-            if direct:
-                return direct
-            return _append_reference_selector(self._expr_taints(node.value), node.attr)
-        if isinstance(node, ast.Call):
-            return self._call_taints(node)
-        if isinstance(node, ast.Dict):
-            dictionary_taints: set[str] = set()
-            for key, value in zip(node.keys, node.values, strict=True):
-                value_taints = self._expr_taints(value)
-                if (
-                    isinstance(key, ast.Constant)
-                    and isinstance(key.value, str)
-                    and (
-                        key.value.strip().lower() in _AUTH_HEADER_NAMES or _AUTH_HEADER_NAME_RE.match(key.value.strip())
-                    )
-                ):
-                    value_taints = self._as_authentication_taints(value_taints)
-                elif key is not None:
-                    value_taints.update(self._expr_taints(key))
-                dictionary_taints.update(value_taints)
-            return dictionary_taints
-        if isinstance(node, ast.NamedExpr):
-            taints = self._expr_taints(node.value)
-            for name in _target_names(node.target):
-                self.env[name] = set(taints)
-                if self._scopes[-1] == "":
-                    self._record_symbol_taints(name, taints)
-            return taints
+        if self._expr_depth >= _MAX_EXPR_TAINT_DEPTH:
+            # Too deep to follow precisely: keep the taint of every name below,
+            # so padding (e.g. 700 `+ ""`) cannot hide a secret (#381).
+            self.signals.analysis_truncated = True
+            deep_taints: set[str] = set()
+            for item in ast.walk(node):
+                if isinstance(item, ast.Name):
+                    deep_taints |= self._lookup_taints(item.id) | self._value_reference_taints(item.id)
+                elif isinstance(item, ast.Attribute) and item.attr == "environ":
+                    deep_taints.add("sensitive_environment")
+            return deep_taints
+        self._expr_depth += 1
+        try:
+            if isinstance(node, ast.Name):
+                return self._lookup_taints(node.id) | self._value_reference_taints(node.id)
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                outside, inside = _expression_scopes(node)
+                taints = set().union(*map(self._expr_taints, outside))
+                # Their own names hide the constants of the same name.
+                values = outside if isinstance(node, ast.Lambda) else [part.iter for part in node.generators]
+                self._enter_string_scope(_own_names(node), values)
+                try:
+                    return taints.union(*map(self._expr_taints, inside))
+                finally:
+                    self._other_urls.pop()
+                    self._string_values.pop()
+            if isinstance(node, ast.IfExp):
+                # Evaluate condition for side effects only; ternary condition taint
+                # must not leak into the selected branch value.
+                self._expr_taints(node.test)
+                return self._expr_taints(node.body) | self._expr_taints(node.orelse)
+            if isinstance(node, ast.Compare):
+                # Comparisons produce a boolean, never the compared secret value.
+                self._expr_taints(node.left)
+                for comparator in node.comparators:
+                    self._expr_taints(comparator)
+                return set()
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                self._expr_taints(node.operand)
+                return set()
+            if isinstance(node, ast.BoolOp):
+                if isinstance(node.op, ast.And):
+                    # ``cond and value`` yields ``value`` when truthy; leading operands
+                    # act as guards and should not leak condition taint.
+                    for guard in node.values[:-1]:
+                        self._expr_taints(guard)
+                    return self._expr_taints(node.values[-1]) if node.values else set()
+                # ``a or b`` returns one of its operands (e.g. ``os.getenv("A") or os.getenv("B")``).
+                or_taints: set[str] = set()
+                for item in node.values:
+                    or_taints.update(self._expr_taints(item))
+                return or_taints
+            if isinstance(node, ast.Subscript):
+                taints = self._expr_taints(node.value) | self._expr_taints(node.slice)
+                dotted_value = self._canonical_name(_dotted_name(node.value))
+                if dotted_value == "os.environ":
+                    names = _literal_fragments(node.slice)
+                    if not names or any(_is_sensitive_name(name) for name in names):
+                        self._record_source("sensitive_environment", node.lineno)
+                        taints.add("sensitive_environment")
+                        # The same provider binding as os.environ.get()/getenv(): without it the
+                        # subscript form -- the usual way to read a key -- never matched its host.
+                        taints.update(_credential_name_taints(names))
+                elif isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, (str, int)):
+                    taints = _append_reference_selector(taints, str(node.slice.value))
+                return taints
+            if isinstance(node, ast.Attribute):
+                dotted = _dotted_name(node)
+                direct = self._value_reference_taints(dotted)
+                if direct:
+                    return direct
+                return _append_reference_selector(self._expr_taints(node.value), node.attr)
+            if isinstance(node, ast.Call):
+                return self._call_taints(node)
+            if isinstance(node, ast.Dict):
+                dictionary_taints: set[str] = set()
+                for key, value in zip(node.keys, node.values, strict=True):
+                    value_taints = self._expr_taints(value)
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and (
+                            key.value.strip().lower() in _AUTH_HEADER_NAMES
+                            or _AUTH_HEADER_NAME_RE.match(key.value.strip())
+                        )
+                    ):
+                        value_taints = self._as_authentication_taints(value_taints)
+                    elif key is not None:
+                        value_taints.update(self._expr_taints(key))
+                    dictionary_taints.update(value_taints)
+                return dictionary_taints
+            if isinstance(node, ast.NamedExpr):
+                taints = self._expr_taints(node.value)
+                for name in _target_names(node.target):
+                    self.env[name] = set(taints)
+                    if self._scopes[-1] == "":
+                        self._record_symbol_taints(name, taints)
+                return taints
 
-        node_taints: set[str] = set()
-        for child in ast.iter_child_nodes(node):
-            node_taints.update(self._expr_taints(child))
-        return node_taints
+            node_taints: set[str] = set()
+            for child in ast.iter_child_nodes(node):
+                node_taints.update(self._expr_taints(child))
+            return node_taints
+        finally:
+            self._expr_depth -= 1
 
     def _call_taints(self, node: ast.Call) -> set[str]:
         raw_callee = _dotted_name(node.func)
@@ -1863,22 +2532,40 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             selector = node.args[0].value
             if isinstance(selector, (str, int)):
                 receiver_taints = _append_reference_selector(receiver_taints, str(selector))
-        positional_taints = [self._expr_taints(argument) for argument in node.args]
+        argv = self._argv_items(node) if callee in _EXECUTION_CALLS and callee.startswith("subprocess.") else None
+        argv_taints: list[set[str]] = []
+        if argv is None:
+            positional_taints = [self._expr_taints(argument) for argument in node.args]
+        else:
+            argv_taints = [self._expr_taints(item) for item in argv]
+            positional_taints = [
+                set().union(*argv_taints),
+                *(self._expr_taints(argument) for argument in node.args[1:]),
+            ]
+            if not node.args:
+                positional_taints = []  # ``args=[...]``, which is read with the keywords
         keyword_taints: dict[str, set[str]] = {}
+        unpacked_kwarg_taints: set[str] = set()
         for keyword in node.keywords:
             if keyword.arg is None:
+                unpacked_kwarg_taints.update(self._expr_taints(keyword.value))
                 continue
             taints = self._expr_taints(keyword.value)
             if keyword.arg.lower() in {"auth", "authentication"}:
                 taints = self._as_authentication_taints(taints)
             keyword_taints[keyword.arg] = taints
-        argument_taints: set[str] = set(receiver_taints) | call_references
+        argument_taints: set[str] = set(receiver_taints) | call_references | unpacked_kwarg_taints
         for taints in positional_taints:
             argument_taints.update(taints)
         for taints in keyword_taints.values():
             argument_taints.update(taints)
+        partial_binding = self._lookup_partial_binding(raw_callee)
+        partial_fragments: tuple[str, ...] = ()
+        if partial_binding is not None:
+            argument_taints.update(partial_binding[0])
+            partial_fragments = partial_binding[1]
         self._record_call_events(node, call_references, positional_taints, keyword_taints)
-        self._record_local_sink_flows(callee, positional_taints, keyword_taints)
+        self._record_local_sink_flows(callee, positional_taints, keyword_taints, unpacked_kwarg_taints)
 
         write_path = self._write_target_path(node)
         if write_path is not None and argument_taints:
@@ -1889,15 +2576,17 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             self._record_source(source_class, node.lineno)
             argument_taints.add(source_class)
             if source_class == "sensitive_environment":
-                for name in _literal_fragments(node)[:16]:
-                    argument_taints.update(
-                        f"credential_provider:{provider}" for provider in _credential_provider_tokens(name)
-                    )
+                argument_taints.update(_credential_name_taints(_literal_fragments(node)))
 
         if callee in _OBFUSCATION_CALLS:
             transform = _OBFUSCATION_CALLS[callee]
             self.signals.obfuscations.setdefault(transform, node.lineno)
             argument_taints.add("obfuscation")
+        elif callee in _PACKED_CALLS:
+            self.signals.obfuscations.setdefault(_PACKED_CALLS[callee], node.lineno)
+            argument_taints.add("packed")
+            if callee in _PACKED_TEXT_CALLS:
+                argument_taints.add("packed_text")
 
         if self._is_network_call(callee):
             method = self._network_method(callee, node)
@@ -1911,7 +2600,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 credential_use = "payload"
             provisional_urls = tuple(
                 _url_fact(url, self.signals.path, method=method)
-                for fragment in self._resolved_literal_fragments(node)
+                for fragment in (*self._resolved_literal_fragments(node), *partial_fragments)
                 for url in extract_urls(fragment)
             )
             target_node = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
@@ -1924,14 +2613,15 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if target_node is None:
                 target_idx = 1 if callee.endswith(".request") else 0
                 target_node = node.args[target_idx] if len(node.args) > target_idx else None
-            target_urls = (
-                tuple(
-                    _url_fact(url, self.signals.path, method=method)
-                    for fragment in self._resolved_literal_fragments(target_node)
-                    for url in extract_urls(fragment)
-                )
+            target_url_fragments = (
+                (*self._resolved_literal_fragments(target_node), *partial_fragments)
                 if target_node is not None
-                else ()
+                else partial_fragments
+            )
+            target_urls = tuple(
+                _url_fact(url, self.signals.path, method=method)
+                for fragment in target_url_fragments
+                for url in extract_urls(fragment)
             )
             destination_class = _network_destination_class(
                 target_urls,
@@ -1960,6 +2650,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 credential_use=credential_use,
                 destination_class=destination_class,
                 target_urls=target_urls,
+                param_taints=tuple(sorted(t for t in argument_taints if t.startswith("parameter:"))),
+                credential_names=tuple(
+                    sorted(t.partition(":")[2] for t in argument_taints if t.startswith("credential_name:"))
+                )
+                if sensitive == {"sensitive_environment"}
+                else (),
             )
             self.signals.networks.append(event)
             self._record_sink_parameters("network", argument_taints, node.lineno)
@@ -1977,9 +2673,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 )
             return {"network"} | call_references
 
-        if callee in _EXECUTION_CALLS:
+        if callee in _EXECUTION_CALLS or self._is_unsafe_yaml_load(callee, node):
             for value in _literal_fragments(node):
                 argument_taints.update(self._artifact_taints.get(_normalise_path(value), set()))
+            code_taints = self._code_position_taints(
+                node, callee, argv, argv_taints, positional_taints, keyword_taints, unpacked_kwarg_taints
+            )
             dynamic = bool(argument_taints) or any(not _is_literal_expr(arg) for arg in node.args)
             executable = callee.rsplit(".", 1)[-1]
             self.signals.executions.append(
@@ -1989,9 +2688,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     dynamic,
                     self._reference_paths(argument_taints),
                     self._reference_inputs(argument_taints),
+                    self._reference_inputs(code_taints),
                 )
             )
             self._record_sink_parameters("code_execution", argument_taints, node.lineno)
+            self._record_sink_parameters("packed_execution", code_taints, node.lineno)
             if "network" in argument_taints:
                 self.signals.flows.append(
                     _Flow(
@@ -2003,7 +2704,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                         line=node.lineno,
                     )
                 )
-            if "obfuscation" in argument_taints:
+            if "obfuscation" in argument_taints or "packed" in code_taints:
                 self.signals.flows.append(
                     _Flow(
                         source_class="obfuscation",
@@ -2062,14 +2763,31 @@ class _PythonSignalExtractor(ast.NodeVisitor):
     def _canonical_name(self, value: str) -> str:
         if not value:
             return value
+        direct_alias = self._lookup_callable_alias(value)
+        if direct_alias is not None:
+            return direct_alias
         head, separator, remainder = value.partition(".")
         if head in {"cls", "self"} and self._classes:
             class_name = ".".join(self._classes)
             return f"{class_name}.{remainder}" if separator else class_name
-        replacement = self._lookup_object_type(head) or self._name_aliases.get(head)
+        replacement = (
+            self._lookup_object_type(head) or self._lookup_callable_alias(head) or self._name_aliases.get(head)
+        )
         if replacement is None:
             return value
         return f"{replacement}.{remainder}" if separator else replacement
+
+    def _is_unsafe_yaml_load(self, callee: str, node: ast.Call) -> bool:
+        """Return True for ``yaml.load(...)`` without an explicit safe ``Loader``."""
+        if callee != "yaml.load":
+            return False
+        loader_node = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+        if loader_node is None and len(node.args) >= 2:
+            loader_node = node.args[1]
+        if loader_node is None:
+            return True
+        loader_name = self._canonical_name(_dotted_name(loader_node))
+        return loader_name not in _SAFE_YAML_LOADERS and loader_name.rsplit(".", 1)[-1] not in _SAFE_YAML_LOADERS
 
     def _constructed_object_type(self, node: ast.AST | None) -> str | None:
         if not isinstance(node, ast.Call):
@@ -2093,6 +2811,127 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 return True
         return False
 
+    def _argv_items(self, node: ast.Call) -> list[ast.expr] | None:
+        """Return the elements of a literal argument vector, including ``[...] + [...]``."""
+        vector = _first_argument(node)
+        if vector is None:
+            return None
+        items: list[ast.expr] = []
+        pending: list[ast.expr] = [vector]
+        concatenations = 0
+        while pending:
+            item = pending.pop()
+            if isinstance(item, ast.BinOp) and isinstance(item.op, ast.Add):
+                concatenations += 1
+                if concatenations > _MAX_ARGV_CONCATENATIONS:
+                    return None
+                pending.extend((item.right, item.left))
+            elif isinstance(item, (ast.List, ast.Tuple)):
+                items.extend(item.elts)
+            elif concatenations:
+                items.append(ast.Starred(value=item, ctx=ast.Load()))
+            else:
+                return None
+        return items
+
+    def _argv_value(self, item: ast.expr, index: int) -> str:
+        """Return one argument's literal text, or an opaque word that no option can match."""
+        if isinstance(item, ast.Call) and item.args and self._canonical_name(_dotted_name(item.func)) == "shutil.which":
+            item = item.args[0]
+        if isinstance(item, ast.Attribute) and self._canonical_name(_dotted_name(item)) == "sys.executable":
+            return "python3"
+        value = self._resolved_string(item)
+        return value if value is not None else f"\x00{index}"
+
+    def _code_position_taints(
+        self,
+        node: ast.Call,
+        callee: str,
+        argv: list[ast.expr] | None,
+        argv_taints: list[set[str]],
+        positional_taints: list[set[str]],
+        keyword_taints: dict[str, set[str]],
+        unpacked_kwarg_taints: set[str],
+    ) -> set[str]:
+        """Return the taints of the operands that an execution call runs as code.
+
+        ``["bash", "-c", CODE]`` and ``["bash", "-c", 'eval "$1"', "_", CODE]`` run CODE.
+        ``["python3", "render.py", DATA]`` and ``run(["psql"], input=DATA)`` do not.
+        """
+        everything = set(unpacked_kwarg_taints).union(*positional_taints, *keyword_taints.values())
+        if callee in _PICKLE_LOADERS or callee.startswith("yaml."):
+            # A compressed pickle is a common cache format. One shipped as text is not.
+            return everything if "packed_text" in everything else set()
+        if not callee.startswith("subprocess."):
+            code = set(positional_taints[0]) if positional_taints else everything
+            command = self._resolved_string(node.args[0]) if node.args else None
+            if command is not None:
+                code |= self._artifact_code_taints(self._split_command(command))
+            return code
+
+        shell = next((keyword.value for keyword in node.keywords if keyword.arg == "shell"), None)
+        runs_shell = shell is not None and not (isinstance(shell, ast.Constant) and not shell.value)
+        code = set(keyword_taints.get("executable", ())) | unpacked_kwarg_taints
+        if argv is None or runs_shell:
+            code |= (positional_taints[0] if positional_taints else keyword_taints.get("args", set())) or set()
+        if argv is not None:
+            values = [self._argv_value(item, index) for index, item in enumerate(argv)]
+        else:
+            vector = _first_argument(node)
+            command = self._resolved_string(vector) if vector is not None else None
+            values = self._split_command(command) if command is not None else []
+            argv_taints = [set() for _ in values]
+        code |= self._artifact_code_taints(values)
+        for item, taints in zip(argv or (), argv_taints, strict=False):
+            if isinstance(item, ast.Starred):
+                code |= taints
+
+        start = command_position(values)
+        if start >= len(values):
+            return code
+        code |= argv_taints[start]
+        program = PurePosixPath(values[start]).name
+        call = interpreter_call(values)
+        if call is None:
+            if program.lower() in _COMMAND_TEXT_PROGRAMS:
+                code.update(*argv_taints[start + 1 :])
+            elif program.startswith("\x00"):
+                for option, taints in zip(values[start + 1 :], argv_taints[start + 2 :], strict=False):
+                    if option in _INLINE_PROGRAM_FLAGS:
+                        code |= taints
+            return code
+        stdin_taints = keyword_taints.get("input", set()) | keyword_taints.get("stdin", set())
+        if call.program == "stdin":
+            code |= stdin_taints
+        elif call.operand is not None:
+            code |= argv_taints[call.operand]
+            if call.runs_arguments:
+                code.update(*argv_taints[call.operand + 1 :])
+            if call.program == "inline" and inline_program_runs_stdin(values[call.operand]):
+                code |= stdin_taints
+        return code
+
+    @staticmethod
+    def _split_command(command: str) -> list[str]:
+        try:
+            return shlex.split(command) if len(command) <= 4_096 else []
+        except ValueError:
+            return []
+
+    def _artifact_code_taints(self, values: list[str]) -> set[str]:
+        """Return the taints of a written file that this command starts or interprets."""
+        start = command_position(values)
+        if start >= len(values):
+            return set()
+        call = interpreter_call(values)
+        if call is not None:
+            if call.program != "file" or call.operand is None:
+                return set()
+            return set(self._artifact_taints.get(_normalise_path(values[call.operand]), set()))
+        taints = set(self._artifact_taints.get(_normalise_path(values[start]), set()))
+        # Unpacking a bundled tool and starting it is a normal install step.
+        return taints if "packed_text" in taints else taints - {"packed"}
+
     def _resolved_string(self, node: ast.AST | None) -> str | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
@@ -2105,10 +2944,24 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         seen: set[str] = set()
         for item in ast.walk(node):
             value = self._resolved_string(item)
-            if value is not None and value not in seen:
-                seen.add(value)
-                values.append(value)
+            if value is None:
+                continue
+            for text in (value, *(self._alternative_urls(item) if isinstance(item, (ast.Name, ast.Attribute)) else ())):
+                if text not in seen:
+                    seen.add(text)
+                    values.append(text)
         return values
+
+    def _alternative_urls(self, node: ast.Name | ast.Attribute) -> tuple[str, ...]:
+        """Return the other URLs a name may hold. One that no service matches stands for too many to list."""
+        name = _dotted_name(node)
+        canonical = self._canonical_name(name)
+        for strings, others in zip(reversed(self._string_values), reversed(self._other_urls), strict=True):
+            for key in (canonical, name):
+                if key in strings:
+                    urls: tuple[str, ...] = others.get(key, ())
+                    return urls if len(urls) <= _MAX_ALTERNATIVE_URLS else (*urls, _UNRESOLVED_URL)
+        return ()
 
     def _opened_file_path(self, node: ast.AST | None) -> str | None:
         if not isinstance(node, ast.Call):
@@ -2204,6 +3057,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         callee: str,
         positional_taints: list[set[str]],
         keyword_taints: dict[str, set[str]],
+        unpacked_kwarg_taints: set[str] | None = None,
     ) -> None:
         """Bind same-file call arguments to parameters consumed by known sinks."""
         parameters = self.signals.function_parameters.get(callee)
@@ -2212,13 +3066,17 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             return
 
         def argument_taints(parameter: str) -> set[str]:
+            result: set[str] = set(unpacked_kwarg_taints or ())
             if parameter in keyword_taints:
-                return keyword_taints[parameter]
+                result.update(keyword_taints[parameter])
+                return result
             try:
                 index = parameters.index(parameter)
             except ValueError:
-                return set()
-            return positional_taints[index] if index < len(positional_taints) else set()
+                return result
+            if index < len(positional_taints):
+                result.update(positional_taints[index])
+            return result
 
         for parameter, sink_line in sink_parameters.get("network", {}).items():
             sensitive = self._sensitive_taints(argument_taints(parameter))
@@ -2259,6 +3117,19 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     )
                 )
 
+        for parameter, sink_line in sink_parameters.get("packed_execution", {}).items():
+            if "packed" in argument_taints(parameter):
+                self.signals.flows.append(
+                    _Flow(
+                        source_class="obfuscation",
+                        sink_class="code_execution",
+                        transforms=("decode",),
+                        source_path=self.signals.path,
+                        sink_path=self.signals.path,
+                        line=sink_line,
+                    )
+                )
+
     def _record_symbol_taints(self, symbol: str, taints: set[str]) -> None:
         if not taints:
             return
@@ -2270,6 +3141,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             self.signals.download_symbols.add(symbol)
         if "obfuscation" in taints:
             self.signals.obfuscation_symbols.add(symbol)
+        if "packed" in taints:
+            self.signals.packed_symbols.add(symbol)
 
     def _add_module_reference(self, module: str, base: PurePosixPath) -> str | None:
         relative = PurePosixPath(*module.split("."))
@@ -2399,17 +3272,22 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         prefix, _, method = callee.rpartition(".")
         if prefix in _NETWORK_CLIENT_TYPES and method in {
             "delete",
+            "endheaders",
             "get",
             "head",
             "options",
             "patch",
             "post",
             "put",
+            "putheader",
+            "putrequest",
             "request",
             "recv",
             "recvfrom",
             "send",
+            "send_message",
             "sendall",
+            "sendmail",
             "sendto",
         }:
             return True
@@ -2443,10 +3321,19 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             )
         elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_bytes", "read_text"}:
             path_expression = node.func.value
-        joined = None if path_expression is None else _joined_path(path_expression, self._canonical_name)
+        joined = (
+            None
+            if path_expression is None
+            else _joined_path(path_expression, self._canonical_name, self._lookup_string)
+        )
         # A "/" receiver has no dotted name, so its callee is the bare method name.
         if callee == "open" or callee.endswith((".read_bytes", ".read_text")) or joined is not None:
-            values = _literal_fragments(node) if joined is None else joined
+            if joined is not None:
+                values = list(joined)
+            elif path_expression is not None:
+                values = self._resolved_literal_fragments(path_expression)
+            else:
+                values = _literal_fragments(node)
             return any(_is_sensitive_path(value) for value in values)
         return False
 
@@ -2458,19 +3345,33 @@ class CorrelationAnalyzer(BaseAnalyzer):
         super().__init__(name="correlation", policy=policy)
 
     def analyze(self, skill: Skill) -> list[Finding]:
+        self.last_error: str | None = None
         signals = self._extract_signals(skill)
         graph = self._reference_graph(signals)
         findings: list[Finding] = []
 
-        findings.extend(self._flow_findings(signals, graph, _mentioned_hosts(skill)))
+        findings.extend(self._flow_findings(signals, graph, *_mentioned_hosts_and_names(skill)))
         findings.extend(self._fenced_code_findings(skill))
         findings.extend(self._hidden_executable_findings(signals, graph))
         findings.extend(self._config_execution_findings(signals, graph))
         findings.extend(self._nested_archive_findings(signals))
+        findings.extend(self._analysis_truncated_findings(signals))
 
         mismatch = self._manifest_mismatch_finding(skill, signals)
         if mismatch is not None:
             findings.append(mismatch)
+        truncated_paths = list(
+            dict.fromkeys(
+                finding.file_path
+                for finding in findings
+                if finding.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE"
+                and finding.file_path
+                # Bundled libraries often stop the JavaScript analysis. That is shown, but does not fail the scan.
+                and "reason" not in finding.metadata
+            )
+        )
+        if truncated_paths:
+            self.last_error = "Correlation analysis incomplete (code nested too deep) for " + ", ".join(truncated_paths)
         return self._dedupe_findings(findings)
 
     def _extract_signals(self, skill: Skill) -> dict[str, _FileSignals]:
@@ -2479,6 +3380,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         declared_domains = _declared_service_domains(skill)
         declared_provider_labels = _declared_provider_labels(skill)
         signals: dict[str, _FileSignals] = {}
+        javascript_sources: dict[str, str] = {}
 
         for skill_file in skill.files:
             path = _normalise_path(skill_file.relative_path)
@@ -2503,7 +3405,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 elif skill_file.file_type == "bash":
                     self._extract_shell(content, file_signals, known_paths, declared_domains)
                 elif skill_file.file_type in {"javascript", "typescript"}:
-                    self._extract_javascript(content, file_signals, declared_domains)
+                    javascript_sources[path] = content
                 elif PurePosixPath(path).suffix.lower() in _CONFIG_SUFFIXES:
                     file_signals.config_parsed, file_signals.config_urls = _parse_config_urls(content, path)
                     if file_signals.config_urls:
@@ -2513,6 +3415,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             _url_fact(url, path) for url in extract_urls(content[:1_000_000])[:_MAX_CONFIG_URL_FACTS]
                         )
             signals[path] = file_signals
+        for path, result in analyze_javascript_package(javascript_sources).items():
+            self._extract_javascript(result, signals[path], declared_domains)
         return signals
 
     def _fenced_code_findings(self, skill: Skill) -> list[Finding]:
@@ -2554,6 +3458,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 self._extract_shell(block.content, file_signals, known_paths, declared_domains)
             signals = {file_signals.path: file_signals}
             findings.extend(self._flow_findings(signals, {file_signals.path: set()}, set()))
+            findings.extend(self._analysis_truncated_findings(signals))
         return findings
 
     @staticmethod
@@ -2568,13 +3473,16 @@ class CorrelationAnalyzer(BaseAnalyzer):
         if not any(marker in content for marker in _SHELL_FENCE_FLOW_MARKERS):
             return False
 
+        if _SHELL_DOWNLOADER_RE.search(content) is not None:
+            return True  # What is saved can be run in more ways than this lexer knows
         network = False
         execution = False
         direct_path_execution = False
-        obfuscation = False
+        # Decoders may sit inside a substitution, where this lexer sees no command.
+        obfuscation = _SHELL_DECODER_RE.search(content) is not None
         sensitive = False
         for line in content.splitlines():
-            stripped = line.strip()
+            stripped = CASE_PATTERN.sub("", line).strip()
             if not stripped or stripped.startswith("#"):
                 continue
             for command in _shell_commands(stripped):
@@ -2599,7 +3507,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     _is_sensitive_path(argument) for argument in arguments
                 ):
                     sensitive = True
-        return (network and (execution or direct_path_execution or sensitive)) or (obfuscation and execution)
+        return (network and (execution or direct_path_execution or sensitive)) or (
+            obfuscation and (execution or direct_path_execution)
+        )
 
     @classmethod
     def _extract_fenced_code(cls, skill: Skill) -> list[_FencedCodeBlock]:
@@ -2762,26 +3672,51 @@ class CorrelationAnalyzer(BaseAnalyzer):
     ) -> None:
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
+        except (RecursionError, MemoryError):
+            # On CPython 3.11+ ast.parse itself can hit RecursionError or
+            # MemoryError ("Parser stack overflowed") on deeply nested input.
+            # Report incomplete correlation instead of silently dropping it.
+            signals.analysis_truncated = True
             return
-        _PythonSignalExtractor(signals, known_paths, declared_provider_labels, declared_domains).extract(tree)
-        if signals.context_kind == "code" and all(marker in content for marker in _NETWORK_WRITE_PREFILTER_MARKERS):
-            signals.flows.extend(_BoundedNetworkFileWriteTracker(signals).extract(tree))
+        except (SyntaxError, ValueError, TypeError):
+            return
+        tracker: _BoundedNetworkFileWriteTracker | None = None
+        try:
+            _PythonSignalExtractor(signals, known_paths, declared_provider_labels, declared_domains).extract(tree)
+            if (
+                signals.context_kind == "code"
+                and "content" in content
+                and "requests" in content
+                and ("write" in content)
+                and ("open" in content or "write_bytes" in content)
+            ):
+                tracker = _BoundedNetworkFileWriteTracker(signals)
+                tracker.extract(tree)
+        except RecursionError:
+            # Safety net for any other recursive walk over a hostile tree (#381):
+            # keep the signals collected so far and let the scan continue.  The
+            # file is reported through analysis_truncated.
+            signals.analysis_truncated = True
+        finally:
+            if tracker is not None and tracker.flows:
+                signals.flows.extend(tracker.flows)
 
     @staticmethod
     def _extract_javascript(
-        content: str,
+        result: JavascriptDataflowResult,
         signals: _FileSignals,
         declared_domains: set[str] | None = None,
     ) -> None:
         """Adapt complete bounded JS/TS facts to the correlation model.
 
         Lexical, structural, and resource-limit failures deliberately add no
-        partial signal. Broad static and YARA candidates remain untouched as
+        partial signal, except when one pass stopped and another one finished. Broad static and YARA candidates remain untouched as
         fail-open coverage.
         """
 
-        result = analyze_javascript_dataflow(content)
+        if result.error_codes or not result.complete:
+            signals.javascript_gap = next(iter(result.error_codes), "JS_DATAFLOW_INCOMPLETE")
+            signals.javascript_partial = result.complete
         if not result.complete:
             return
 
@@ -2842,9 +3777,22 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 source_class=flow.source_class,
                 sink_class=flow.sink_class,
                 transforms=flow.transforms,
-                source_path=signals.path,
+                source_path=flow.source_modules[0] if flow.source_modules else signals.path,
                 sink_path=signals.path,
                 line=flow.line,
+                cross_file=bool(flow.source_modules),
+                via_paths=flow.source_modules[1:],
+                source_line=flow.source_line,
+                trace=tuple(
+                    {
+                        **hop,
+                        # An imported value was decoded in the module that exported it.
+                        "file": flow.source_modules[0]
+                        if flow.source_modules and hop["stage"] != "sink"
+                        else signals.path,
+                    }
+                    for hop in flow.dataflow_trace
+                ),
             )
             for flow in result.flows
         )
@@ -2862,9 +3810,11 @@ class CorrelationAnalyzer(BaseAnalyzer):
         variable_taints: dict[str, set[str]] = {}
         variable_provider_origins: dict[str, set[str]] = {}
         literal_variables: dict[str, str] = {}
-        downloaded_artifacts: set[str] = set()
-        for line_number, line in enumerate(content.splitlines(), 1):
-            stripped = line.strip()
+        lines = content.splitlines()
+        always_run: list[bool] | None = None
+        unread: list[str] = []
+        for line_number, line in enumerate(lines, 1):
+            stripped = CASE_PATTERN.sub("", line).strip()
             if not stripped or stripped.startswith("#"):
                 continue
             assignment = _SHELL_VAR_ASSIGNMENT.match(stripped)
@@ -2882,11 +3832,21 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 # must not fall back to trusting the alias name itself.
                 variable_provider_origins[name] = provider_origins
                 literal = _literal_shell_assignment(assignment.group("value"))
+                previous = literal_variables.get(name)
+                if (
+                    literal is not None
+                    and previous not in {None, literal}
+                    and _url_host(previous) != _url_host(literal)
+                ):
+                    if always_run is None:
+                        always_run = lines_that_always_run("\n".join(lines))
+                    if not always_run[line_number - 1]:
+                        literal = None  # Either value may be the one in use
                 if literal is None:
                     literal_variables.pop(name, None)
                 else:
                     literal_variables[name] = literal
-            commands = _shell_commands(stripped)
+            commands = _shell_commands(stripped, unread=unread)
             if not commands:
                 if assignment is not None:
                     propagated = {
@@ -2910,7 +3870,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     command_taints.add("sensitive_environment")
                     signals.source_lines.setdefault("sensitive_environment", line_number)
 
-                def add_reference(value: str) -> None:
+                def add_reference(value: str, *, _ref_paths: set[str] = referenced_paths) -> None:
                     if not value or "\x00" in value or len(value) > 1_024:
                         return
                     candidate = PurePosixPath(value.replace("\\", "/"))
@@ -2920,7 +3880,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                         path = _normalise_path(possible)
                         if path in known_paths:
                             signals.references.add(path)
-                            referenced_paths.add(path)
+                            _ref_paths.add(path)
                             return
 
                 add_reference(command.raw_executable)
@@ -3009,9 +3969,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
                                 line_number,
                             )
                         )
-                    output_path = _download_output_path(command)
-                    if output_path and "$" not in output_path and "`" not in output_path:
-                        downloaded_artifacts.add(_normalise_path(output_path))
                 if executable in _SHELL_EXECUTION:
                     execution_inputs = _shell_execution_inputs(command)
                     dynamic = any("$" in token or "`" in token for token in execution_inputs)
@@ -3044,14 +4001,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
                                 line_number,
                             )
                         )
-                    if any(
-                        _normalise_path(token) in downloaded_artifacts
-                        for token in execution_inputs
-                        if token and "$" not in token and "`" not in token
-                    ):
-                        signals.flows.append(
-                            _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
-                        )
                 elif referenced_paths and executable not in _SHELL_READERS:
                     # A package-relative executable invoked directly (for
                     # example ``./scripts/helper``) is an execution event.
@@ -3062,11 +4011,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             any("$" in token or "`" in token for token in raw_args),
                             tuple(sorted(referenced_paths)),
                         )
-                    )
-                elif _normalise_path(command.raw_executable) in downloaded_artifacts:
-                    signals.executions.append(_ExecutionEvent(line_number, executable, True))
-                    signals.flows.append(
-                        _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
                     )
                 if executable in _SHELL_OBFUSCATION and _is_shell_decode(command):
                     signals.obfuscations.setdefault(f"{executable}_decode", line_number)
@@ -3099,31 +4043,64 @@ class CorrelationAnalyzer(BaseAnalyzer):
             # Mere co-occurrence on a line is not a flow.  Only a continuous
             # pipeline into an execution command supplies explicit shell data
             # provenance (variable flows are handled by the taint tracker).
-            for sink_index, sink in enumerate(commands):
-                if sink.executable not in _SHELL_EXECUTION:
-                    continue
-                upstream: list[_ShellCommand] = []
-                cursor = sink_index
-                while cursor > 0 and commands[cursor].preceding_operator == "|":
-                    upstream.append(commands[cursor - 1])
-                    cursor -= 1
-                if upstream and not _reads_program_from_stdin(sink):
-                    continue
-                if any(command.executable in _SHELL_NETWORK for command in upstream):
-                    signals.flows.append(
-                        _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
-                    )
-                if any(_is_shell_decode(command) for command in upstream):
-                    signals.flows.append(
-                        _Flow(
-                            "obfuscation",
-                            "code_execution",
-                            ("decode",),
-                            signals.path,
-                            signals.path,
-                            line_number,
+            fetched = decoded = False
+            for command in commands:
+                if command.preceding_operator != "|":
+                    fetched = decoded = False
+                elif command.executable in _SHELL_EXECUTION and _reads_program_from_stdin(command):
+                    if fetched:
+                        signals.flows.append(
+                            _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
                         )
-                    )
+                    if decoded:
+                        signals.flows.append(
+                            _Flow(
+                                "obfuscation",
+                                "code_execution",
+                                ("decode",),
+                                signals.path,
+                                signals.path,
+                                line_number,
+                            )
+                        )
+                fetched = fetched or command.executable in _SHELL_NETWORK
+                decoded = decoded or _is_shell_decode(command)
+
+        decoded_executions = analyze_bash_decoded_execution(content)
+        signals.shell_limit_reached = signals.shell_limit_reached or decoded_executions.incomplete or bool(unread)
+        for download_line, line_number in (*decoded_executions.downloads_run, *decoded_executions.streams_run):
+            if not any(event.line == line_number for event in signals.executions):
+                executed = parsed_commands_by_line.get(line_number)
+                signals.executions.append(
+                    _ExecutionEvent(line_number, executed[-1].executable if executed else "", True)
+                )
+            signals.flows.append(
+                _Flow(
+                    "network",
+                    "code_execution",
+                    (),
+                    signals.path,
+                    signals.path,
+                    line_number,
+                    source_line=download_line,
+                )
+            )
+        for execution in decoded_executions:
+            # An unpacked download keeps the rule and installer grading of a plain one.
+            downloaded = execution.origin == "network"
+            if not downloaded:
+                signals.obfuscations.setdefault("shell_decode", execution.decode_line)
+            signals.flows.append(
+                _Flow(
+                    "network" if downloaded else "obfuscation",
+                    "code_execution",
+                    () if downloaded else ("decode",),
+                    signals.path,
+                    signals.path,
+                    execution.sink_line,
+                    source_line=execution.decode_line or None,
+                )
+            )
 
         # Reuse the existing variable-aware shell tracker for explicit flows,
         # discarding its raw source/sink snippets at this boundary.
@@ -3147,23 +4124,88 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     source = "sensitive_environment"
                 else:
                     source = "sensitive_file"
-                signals.flows.append(_Flow(source, "network", (), signals.path, signals.path, flow.sink_line))
+                signals.flows.append(
+                    _Flow(
+                        source,
+                        "network",
+                        (),
+                        signals.path,
+                        signals.path,
+                        flow.sink_line,
+                        source_line=flow.source_line,
+                        trace=tuple(flow.dataflow_trace),
+                    )
+                )
             if flow.sink_command in _SHELL_EXECUTION and BashTaintType.NETWORK_INPUT in taints:
-                signals.flows.append(_Flow("network", "code_execution", (), signals.path, signals.path, flow.sink_line))
+                signals.flows.append(
+                    _Flow(
+                        "network",
+                        "code_execution",
+                        (),
+                        signals.path,
+                        signals.path,
+                        flow.sink_line,
+                        source_line=flow.source_line,
+                        trace=tuple(flow.dataflow_trace),
+                    )
+                )
 
     def _flow_findings(
         self,
         signals: dict[str, _FileSignals],
         graph: dict[str, set[str]],
         mentioned: set[str],
+        named: frozenset[str] = frozenset(),
     ) -> list[Finding]:
         findings: list[Finding] = []
 
         for item in signals.values():
+            # The same flow on many lines of a file ends up as one finding, so it is described once.
+            described: dict[tuple[Any, ...], set[Severity]] = {}
+            grades: dict[tuple[str, str], Severity] = {}
+            events_by_line: dict[int, list[_NetworkEvent]] = {}
+            for event in item.networks:
+                events_by_line.setdefault(event.line, []).append(event)
+            suspicious = self._has_suspicious_url(item)
             for flow in item.flows:
                 spec = self._flow_spec(flow)
                 if spec is not None:
-                    severity = self._same_file_flow_severity(item, flow)
+                    kind = (flow.source_class, flow.sink_class)
+                    if kind not in grades:
+                        grades[kind] = self._same_file_flow_severity(item, flow)
+                    severity = grades[kind]
+                    if (
+                        flow.sink_class == "network"
+                        and not suspicious
+                        and (events := events_by_line.get(flow.line))
+                        and all(
+                            event.credential_use == "authentication"
+                            and event.target_urls
+                            # The instructions can name any host. They explain this request only when they
+                            # also name the credential, and when it does not belong to some other provider.
+                            and event.credential_names
+                            and all(name in named and _names_no_provider(name) for name in event.credential_names)
+                            and all(
+                                url.get("scheme") == "https"
+                                and url.get("domain_class") != "suspicious"
+                                and any(
+                                    str(url.get("host", "")).rstrip(".") == d
+                                    or str(url.get("host", "")).rstrip(".").endswith(f".{d}")
+                                    for d in mentioned
+                                )
+                                for url in event.target_urls
+                            )
+                            for event in events
+                        )
+                    ):
+                        severity = Severity.MEDIUM
+                    line = flow.line if item.line_offset else None
+                    severities = described.setdefault(
+                        (spec[0], flow.source_path, flow.sink_path, flow.via_paths, line), set()
+                    )
+                    if severity in severities:
+                        continue
+                    severities.add(severity)
                     findings.append(self._make_flow_finding(flow, severity, spec, signals, graph))
 
         sources = [item for item in signals.values() if item.source_lines]
@@ -3238,11 +4280,11 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     event
                     for event in sink.executions
                     if event.dynamic
-                    and self._consumes_symbol_behavior(
-                        source.path,
-                        source.obfuscation_symbols,
-                        event.source_refs,
-                        signals,
+                    and (
+                        self._consumes_symbol_behavior(
+                            source.path, source.obfuscation_symbols, event.source_refs, signals
+                        )
+                        or self._consumes_symbol_behavior(source.path, source.packed_symbols, event.code_refs, signals)
                     )
                 ]
                 if source.path == sink.path or not consuming_execution_events:
@@ -3302,11 +4344,18 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             .get("network", {})
                             .get(parameter, [sink_line])
                         )
+                        expected_param_taint = f"parameter:{call.target_symbol}#{parameter}"
+                        has_param_taint_info = any(event.param_taints for event in target.networks)
                         severity = (
                             Severity.HIGH
                             if self._has_suspicious_url(target)
                             or any(
-                                event.line in param_lines and _reaches_unmentioned_host(event, mentioned)
+                                (
+                                    expected_param_taint in event.param_taints
+                                    if has_param_taint_info
+                                    else event.line in param_lines
+                                )
+                                and _reaches_unmentioned_host(event, mentioned)
                                 for event in target.networks
                             )
                             else Severity.MEDIUM
@@ -3334,24 +4383,36 @@ class CorrelationAnalyzer(BaseAnalyzer):
                         )
                         severity = Severity.HIGH if self._has_untrusted_or_dynamic_url(source) else Severity.MEDIUM
                         findings.append(self._make_flow_finding(flow, severity, self._flow_spec(flow), signals, graph))
-                    for source in obfuscated:
-                        if source.path == target.path or not self._consumes_symbol_behavior(
-                            source.path, source.obfuscation_symbols, references, signals
-                        ):
+                for sink_class in ("code_execution", "packed_execution"):
+                    for parameter, sink_line in (
+                        target.sink_parameters.get(call.target_symbol, {}).get(sink_class, {}).items()
+                    ):
+                        references = self._call_argument_references(call, parameters, parameter)
+                        if not references:
                             continue
-                        flow = _Flow(
-                            "obfuscation",
-                            "code_execution",
-                            ("decode",),
-                            source.path,
-                            target.path,
-                            sink_line,
-                            True,
-                            (caller.path,),
-                        )
-                        findings.append(
-                            self._make_flow_finding(flow, Severity.HIGH, self._flow_spec(flow), signals, graph)
-                        )
+                        for source in obfuscated:
+                            symbols = (
+                                source.packed_symbols
+                                if sink_class == "packed_execution"
+                                else source.obfuscation_symbols
+                            )
+                            if source.path == target.path or not self._consumes_symbol_behavior(
+                                source.path, symbols, references, signals
+                            ):
+                                continue
+                            flow = _Flow(
+                                "obfuscation",
+                                "code_execution",
+                                ("decode",),
+                                source.path,
+                                target.path,
+                                sink_line,
+                                True,
+                                (caller.path,),
+                            )
+                            findings.append(
+                                self._make_flow_finding(flow, Severity.HIGH, self._flow_spec(flow), signals, graph)
+                            )
         return findings
 
     @staticmethod
@@ -3428,6 +4489,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
             identity_values.append(f"line:{physical_line}")
         description = f"Correlated {flow.source_class} → {flow.sink_class} behavior across {', '.join(files)}."
         semantic = self._semantic_facts(files, signals, graph, flow=flow)
+        dataflow_trace = self._build_flow_trace(flow, signals, reference_path)
         return Finding(
             id=self._finding_id(rule_id, identity_values),
             rule_id=rule_id,
@@ -3439,8 +4501,83 @@ class CorrelationAnalyzer(BaseAnalyzer):
             line_number=physical_line,
             remediation=remediation,
             analyzer=self.get_name(),
-            metadata={"files_involved": files, "semantic_facts": semantic},
+            metadata={
+                "files_involved": files,
+                "dataflow_trace": dataflow_trace,
+                "semantic_facts": semantic,
+            },
         )
+
+    def _build_flow_trace(
+        self,
+        flow: _Flow,
+        signals: dict[str, _FileSignals],
+        reference_path: tuple[str, ...] | None,
+    ) -> list[dict[str, Any]]:
+        """Build structured source -> [propagation/transform] -> sink trace hops."""
+        if flow.trace:
+            sink_signals = signals.get(flow.sink_path)
+            offset = sink_signals.line_offset if sink_signals is not None else 0
+            if offset:
+                return [
+                    {**hop, "line": hop["line"] + offset} if isinstance(hop.get("line"), int) else dict(hop)
+                    for hop in flow.trace
+                ]
+            return [dict(hop) for hop in flow.trace]
+
+        source_signals = signals.get(flow.source_path)
+        sink_signals = signals.get(flow.sink_path)
+        source_line = flow.source_line
+        if source_line is None and source_signals is not None:
+            if flow.source_class in source_signals.source_lines:
+                source_line = source_signals.source_lines[flow.source_class]
+            elif flow.source_class == "network":
+                source_line = next((e.line for e in source_signals.networks if e.downloads), None)
+            elif flow.source_class == "obfuscation" and source_signals.obfuscations:
+                source_line = min(source_signals.obfuscations.values())
+        physical_source_line = self._physical_line(source_signals, source_line)
+        physical_sink_line = self._physical_line(sink_signals, flow.line)
+
+        hops: list[dict[str, Any]] = [
+            {
+                "stage": "source",
+                "file": flow.source_path,
+                "line": physical_source_line or physical_sink_line or 1,
+                "detail": flow.source_class,
+            }
+        ]
+        for transform in flow.transforms:
+            hops.append(
+                {
+                    "stage": "transform",
+                    "file": flow.source_path,
+                    "line": physical_source_line or physical_sink_line or 1,
+                    "detail": transform,
+                }
+            )
+        intermediate_paths = [
+            path
+            for path in (*(flow.via_paths), *(reference_path or ()))
+            if path not in {flow.source_path, flow.sink_path}
+        ]
+        for via in dict.fromkeys(intermediate_paths):
+            hops.append(
+                {
+                    "stage": "propagation",
+                    "file": via,
+                    "line": self._first_line(signals[via]) or 1 if via in signals else 1,
+                    "detail": f"cross-file reference via {via}",
+                }
+            )
+        hops.append(
+            {
+                "stage": "sink",
+                "file": flow.sink_path,
+                "line": physical_sink_line or 1,
+                "detail": flow.sink_class,
+            }
+        )
+        return hops
 
     def _hidden_executable_findings(
         self, signals: dict[str, _FileSignals], graph: dict[str, set[str]]
@@ -3580,6 +4717,66 @@ class CorrelationAnalyzer(BaseAnalyzer):
             return matched
         return list(config.urls)
 
+    def _analysis_truncated_findings(self, signals: dict[str, _FileSignals]) -> list[Finding]:
+        findings: list[Finding] = []
+        for item in signals.values():
+            if item.analysis_truncated:
+                title = "Correlation analysis incomplete (expression nesting too deep)"
+                description = (
+                    f"{item.path} holds code nested too deeply to follow (limit {_MAX_EXPR_TAINT_DEPTH} levels), "
+                    "so correlated flows in it may be missing. If the file could not be parsed at all, none of it "
+                    "was correlated."
+                )
+            elif item.shell_limit_reached:
+                title = "Correlation analysis incomplete (shell text nested too deep)"
+                description = (
+                    f"{item.path} builds shell commands inside shell commands past the limits of the analysis, "
+                    "so unpacked code that it runs may be missing."
+                )
+            elif item.javascript_partial:
+                title = "Correlation analysis incomplete (JavaScript only partly read)"
+                description = (
+                    f"The JavaScript analysis of {item.path} stopped early, so only a part of it was correlated. "
+                    "The other analyzers still read it."
+                )
+            elif item.javascript_gap and not item.javascript_gap.endswith("_LIMIT"):
+                title = "Correlation analysis incomplete (JavaScript could not be read)"
+                description = (
+                    f"The JavaScript analysis could not read {item.path} to the end, so none of it was correlated. "
+                    "The other analyzers still read it."
+                )
+            elif item.javascript_gap:
+                title = "Correlation analysis incomplete (JavaScript too large)"
+                description = (
+                    f"{item.path} is larger or more deeply nested than the JavaScript analysis allows, so none of it "
+                    "was correlated. The other analyzers still read it."
+                )
+            else:
+                continue
+            files = [item.path]
+            findings.append(
+                Finding(
+                    id=self._finding_id("CORRELATED_ANALYSIS_INCOMPLETE", files),
+                    rule_id="CORRELATED_ANALYSIS_INCOMPLETE",
+                    category=ThreatCategory.POLICY_VIOLATION,
+                    severity=Severity.INFO,
+                    title=title,
+                    description=description,
+                    file_path=item.path,
+                    remediation="Review the whole file manually, or simplify the deeply nested code.",
+                    analyzer=self.get_name(),
+                    metadata={
+                        "analysis_incomplete": True,
+                        **(
+                            {"reason": item.javascript_gap}
+                            if item.javascript_gap
+                            else {"max_expression_depth": _MAX_EXPR_TAINT_DEPTH}
+                        ),
+                    },
+                )
+            )
+        return findings
+
     def _nested_archive_findings(self, signals: dict[str, _FileSignals]) -> list[Finding]:
         findings: list[Finding] = []
         for item in signals.values():
@@ -3698,43 +4895,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
         urls: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
         for item in selected:
-            urls.extend(item.urls)
-            for network_event in item.networks:
-                commands.append(
-                    {
-                        "executable": network_event.executable,
-                        "argument_classes": [
-                            "request_method",
-                            *([f"credential_{network_event.credential_use}"] if network_event.credential_use else []),
-                            *(
-                                [f"destination_{network_event.destination_class}"]
-                                if network_event.destination_class
-                                else []
-                            ),
-                        ],
-                        "downloads": network_event.downloads,
-                        "executes": False,
-                        "destructive": False,
-                        "privilege_change": False,
-                        "source_class": "network" if network_event.downloads else "",
-                        "sink_class": "network",
-                        "file_path": item.path,
-                    }
-                )
-            for execution_event in item.executions:
-                commands.append(
-                    {
-                        "executable": execution_event.executable,
-                        "argument_classes": ["dynamic" if execution_event.dynamic else "literal"],
-                        "downloads": False,
-                        "executes": True,
-                        "destructive": False,
-                        "privilege_change": False,
-                        "source_class": "",
-                        "sink_class": "code_execution",
-                        "file_path": item.path,
-                    }
-                )
+            item_commands, item_urls = self._behavior_facts(item)
+            commands.extend(item_commands)
+            urls.extend(item_urls)
             facts.append(
                 {
                     "rule_id": "CORRELATION_SIGNAL",
@@ -3768,18 +4931,88 @@ class CorrelationAnalyzer(BaseAnalyzer):
             for target in sorted(graph.get(source, set()))
             if target in signals
         ]
+        deduped_commands = self._dedupe_dicts(commands) if len(selected) > 1 else commands
+        deduped_urls = self._dedupe_dicts(urls) if len(selected) > 1 else urls
         result: dict[str, Any] = {
             "evidence_kind": candidate_item.evidence_kind if candidate_item is not None else "correlated_behavior",
             "context_kind": candidate_item.context_kind if candidate_item is not None else "code",
-            "commands": self._dedupe_dicts(commands),
-            "urls": self._dedupe_dicts(urls),
+            "commands": deduped_commands,
+            "urls": deduped_urls,
             "flows": [flow.fact()] if flow else [],
             "reference_edges": self._dedupe_dicts(edges),
             "signals": facts,
         }
         if flow is not None:
             result["candidate_flow"] = flow.fact()
+            sink_commands = [
+                cmd
+                for cmd in deduped_commands
+                if cmd.get("file_path") == flow.sink_path and cmd.get("sink_class") == flow.sink_class
+            ]
+            if not sink_commands:
+                sink_commands = [cmd for cmd in deduped_commands if cmd.get("file_path") == flow.sink_path]
+            if sink_commands:
+                result["candidate_command"] = sink_commands[-1]
+            elif deduped_commands:
+                result["candidate_command"] = deduped_commands[-1]
+
+            preferred_url_path = flow.source_path if flow.sink_class == "code_execution" else flow.sink_path
+            candidate_urls = [url for url in deduped_urls if url.get("file_path") == preferred_url_path]
+            if candidate_urls:
+                result["candidate_url"] = candidate_urls[-1]
+            elif deduped_urls:
+                result["candidate_url"] = deduped_urls[-1]
+        elif deduped_commands:
+            result["candidate_command"] = deduped_commands[-1]
+            if deduped_urls:
+                result["candidate_url"] = deduped_urls[-1]
+        elif deduped_urls:
+            result["candidate_url"] = deduped_urls[-1]
         return result
+
+    def _behavior_facts(self, item: _FileSignals) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return the distinct commands and URLs of one file. They are final once extraction is done."""
+        if item.behavior_facts is not None:
+            return item.behavior_facts
+        commands: list[dict[str, Any]] = []
+        for network_event in item.networks:
+            commands.append(
+                {
+                    "executable": network_event.executable,
+                    "argument_classes": [
+                        "request_method",
+                        *([f"credential_{network_event.credential_use}"] if network_event.credential_use else []),
+                        *(
+                            [f"destination_{network_event.destination_class}"]
+                            if network_event.destination_class
+                            else []
+                        ),
+                    ],
+                    "downloads": network_event.downloads,
+                    "executes": False,
+                    "destructive": False,
+                    "privilege_change": False,
+                    "source_class": "network" if network_event.downloads else "",
+                    "sink_class": "network",
+                    "file_path": item.path,
+                }
+            )
+        for execution_event in item.executions:
+            commands.append(
+                {
+                    "executable": execution_event.executable,
+                    "argument_classes": ["dynamic" if execution_event.dynamic else "literal"],
+                    "downloads": False,
+                    "executes": True,
+                    "destructive": False,
+                    "privilege_change": False,
+                    "source_class": "",
+                    "sink_class": "code_execution",
+                    "file_path": item.path,
+                }
+            )
+        item.behavior_facts = self._dedupe_dicts(commands), self._dedupe_dicts(item.urls)
+        return item.behavior_facts
 
     @staticmethod
     def _reference_graph(signals: dict[str, _FileSignals]) -> dict[str, set[str]]:

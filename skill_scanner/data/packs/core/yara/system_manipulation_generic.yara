@@ -27,10 +27,11 @@ rule system_manipulation_generic{
         // Dangerous file permission changes
         $permission_manipulation = /\b(chmod\s+(777|4755|6755|[ug]\+s)\s+\/)|(chown\s+root\s+\/)\b/i
 
-        // Critical system file access - TIGHTENED
-        // Only match write/modify access to critical files, not just mentioning paths
-        // Removed /etc/passwd and ~/.aws/credentials and ~/.ssh/id_rsa (too common in docs)
-        $critical_system_write = /\b(echo|cat|tee|write|>>?)\s+[^\n]*(\/etc\/(shadow|sudoers))\b/i
+        // Critical system file modification - requires an actual write/redirect/chmod/chown/rm/sed -i
+        // and the file may be any operand. ``cp`` and ``install`` change only their last one.
+        // An unset variable in front (``$Z/etc/sudoers``) changes nothing.
+        // (read-only operations like ``cut -d: -f1 /etc/passwd`` or comments do not match).
+        $critical_system_write = /(>[>|&]?\s*[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\b(tee|chmod|chown|rm|mv|ln|truncate|sed\s+(-[a-zA-Z]+\s+)*(-[a-zA-Z]*i|--in-place))\b([^\n;|&]{0,400}\s)?[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\bsed\s+-i[^\n]{0,400}\s[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\bdd\s[^\n;|&]{0,400}\bof=[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)\b|\b(cp|install)\s[^\n;|&]{0,400}\s[\"'\\]*(\$\{?\w{1,64}\}?)?[\"'\\$]*\/+(private\/+)?etc\/(passwd|shadow|sudoers)[\"'\\]*\s*([\n;|&)`\"']|$))/i
 
         // Privilege escalation patterns - TIGHTENED
         // Removed bare "su -" which is common. Only match sudo -s/-i
@@ -41,30 +42,17 @@ rule system_manipulation_generic{
         $process_manipulation = /\b(killall\s+-9\s+\w+|pkill\s+-9\s+\w+)\b/i
 
         // Dangerous recursive operations with system-critical paths.
-        // Match root-like targets only (/, /etc, /usr, /root, /home, $HOME, ~/)
-        // and avoid matching routine subdirectory cleanup like ~/Library/...
-        $recursive_operations = /\brm\s+-rf\s+(\/\s|\/root(?:\s|\/\*|$)|\/home(?:\s|\/\*|$)|\$HOME(?:\s|\/\*|$)|~\/(?:\s|\*|$)|\/etc(?:\s|\/\*|$)|\/usr(?:\s|\/\*|$))/i
-
-        // Safe cleanup patterns to exclude - EXPANDED
-        $safe_cleanup = /(rm\s+-rf\s+(\/var\/lib\/apt\/lists|\/tmp\/|node_modules|__pycache__|\.cache|\.npm|\/var\/cache|dist\/|build\/|target\/|\.git\/|coverage\/|\.tox\/|\.mypy_cache|\.pytest_cache|\.next\/|\.nuxt\/|out\/|\.turbo\/)|find\s+[^\n]*-mtime\s+\+[0-9]+[^\n]*-delete|find\s+[^\n]*backup[^\n]*-delete|rm\s+-rf\s+\$\{?[A-Za-z_]+\}?\/)/i
-
-        // Testing and build commands
-        $testing_commands = /\b(pytest|tox|make\s+test|npm\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test|jest|mocha)\b/i
-
-        // Safe directory creation
-        $safe_mkdir = /\bmkdir\s+-p\b/
+        // Handles -rf, -fr, -r -f, -f -r and root-like targets (/, /*, /etc, /usr, /root, /home, $HOME, ~/)
+        // and a user's keys, documents or whole home folder, while avoiding routine subdirectory
+        // cleanup like ~/Library/... or node_modules.
+        $recursive_operations = /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)\s+(\/(\s|\*|$)|\/root(\s|\/\*|$)|\/home(\s|\/\*|$)|\$HOME(\s|\/\*|$)|~\/(\s|\*|$)|\/etc(\s|\/\*|$)|\/usr(\s|\/\*|$)|(~|\$\{?HOME\}?|\/root|\/(home|Users)\/[^\/\s]{1,64})\/(\.(ssh|gnupg|aws|kube)\b|(Documents|Desktop|Downloads|Pictures|Movies|Music)\/?(\s|\*|$))|\/(home|Users)\/[^\/\s]{1,64}\/?(\s|\*|$))/i
 
         // System path manipulation (inject current dir or tmp into PATH)
         $path_manipulation = /\b(PATH=\/tmp|PATH=\.\:|export\s+PATH=\.\:)\b/i
 
-        // Documentation context - mentioning these in security docs is not an attack
-        $security_doc_context = /\b(security[_\s]?(check|audit|scan|best.practice|guide)|threat[_\s]?pattern|vulnerability|remediat)\b/i
-
     condition:
-        not $safe_cleanup and
-        not $testing_commands and
-        not $safe_mkdir and
-        not $security_doc_context and
+        // Safe cleanup / command-safety / comment checks are applied per match line in static.py
+        // so ``mkdir -p``, ``# npm test``, or ``rm -rf node_modules`` cannot blind ``rm -rf /etc/*``.
         (
             // Environment variable manipulation
             $env_var_manipulation or

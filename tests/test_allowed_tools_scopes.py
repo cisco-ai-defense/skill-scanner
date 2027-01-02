@@ -33,7 +33,10 @@ from skill_scanner.data.packs.core.python.allowed_tools_checks import check_allo
     ],
 )
 def test_bash_declaration_in_active_and_extracted_checks(
-    tmp_path: Path, allowed_tools: list[str], expect_violation: bool
+    tmp_path: Path,
+    default_static_analyzer: StaticAnalyzer,
+    allowed_tools: list[str],
+    expect_violation: bool,
 ) -> None:
     skill = Skill(
         directory=tmp_path,
@@ -50,7 +53,7 @@ def test_bash_declaration_in_active_and_extracted_checks(
         ],
     )
 
-    active = StaticAnalyzer()._check_allowed_tools_violations(skill)
+    active = default_static_analyzer._check_allowed_tools_violations(skill)
     extracted = check_allowed_tools_violations(skill)
     for findings in (active, extracted):
         assert ("ALLOWED_TOOLS_BASH_VIOLATION" in {finding.rule_id for finding in findings}) is expect_violation
@@ -81,6 +84,7 @@ def test_bash_declaration_in_active_and_extracted_checks(
 )
 def test_scoped_declarations_name_their_tool(
     tmp_path: Path,
+    default_static_analyzer: StaticAnalyzer,
     tool_name: str,
     rule_id: str,
     file_type: str,
@@ -99,13 +103,16 @@ def test_scoped_declarations_name_their_tool(
         files=[SkillFile(tmp_path / "scripts" / "cli", "scripts/cli", file_type, content)],
     )
 
-    active = StaticAnalyzer()._check_allowed_tools_violations(skill)
+    active = default_static_analyzer._check_allowed_tools_violations(skill)
     extracted = check_allowed_tools_violations(skill)
     for findings in (active, extracted):
         assert (rule_id in {finding.rule_id for finding in findings}) is expect_violation
 
 
-def test_scoped_read_write_bash_skill_has_no_allowed_tools_violations(tmp_path: Path) -> None:
+def test_scoped_read_write_bash_skill_has_no_allowed_tools_violations(
+    tmp_path: Path,
+    default_scanner: SkillScanner,
+) -> None:
     (tmp_path / "scripts").mkdir()
     (tmp_path / "SKILL.md").write_text(
         "---\n"
@@ -125,7 +132,7 @@ def test_scoped_read_write_bash_skill_has_no_allowed_tools_violations(tmp_path: 
         encoding="utf-8",
     )
 
-    result = SkillScanner().scan_skill(tmp_path)
+    result = default_scanner.scan_skill(tmp_path)
 
     assert not {finding.rule_id for finding in result.findings} & {
         "ALLOWED_TOOLS_READ_VIOLATION",
@@ -161,16 +168,18 @@ def test_single_quoted_backslash_does_not_hide_next_tool() -> None:
 
 
 @pytest.mark.parametrize("allowed_tools_yaml", ["true", "5", "[Read, 5]", "[Read, null]", "[[Read]]"])
-def test_non_string_allowed_tools_do_not_abort_the_scan(tmp_path: Path, allowed_tools_yaml: str) -> None:
-    from skill_scanner.core.scanner import SkillScanner
-
+def test_non_string_allowed_tools_do_not_abort_the_scan(
+    tmp_path: Path,
+    default_scanner: SkillScanner,
+    allowed_tools_yaml: str,
+) -> None:
     (tmp_path / "SKILL.md").write_text(
         "---\nname: tool-test\ndescription: Test tool declaration\n"
         f"allowed-tools: {allowed_tools_yaml}\n---\n\nRun the included script.\n"
     )
     (tmp_path / "run.sh").write_text("#!/bin/sh\necho ready\n")
 
-    result = SkillScanner().scan_skill(tmp_path)
+    result = default_scanner.scan_skill(tmp_path)
 
     assert result.skill_name == "tool-test"
     assert "static_analyzer" in result.analyzers_used

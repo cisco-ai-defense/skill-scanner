@@ -40,6 +40,7 @@ previously-hardcoded sets/lists.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
@@ -438,9 +439,9 @@ class FindingOutputPolicy:
     dedupe_exact_findings: bool = True
     # Collapse same issue repeated on the same file/line/snippet/category
     dedupe_same_issue_per_location: bool = True
-    # Preferred analyzer order when collapsing same-issue duplicates.
-    # Earlier entries win (for richer remediation/context), while max severity
-    # from the merged set is still preserved.
+    # Preferred analyzer order when collapsing same-issue duplicates. It ranks
+    # analyzers of one kind: a finding from the LLM or the meta-analyzer never
+    # replaces one from another analyzer. The highest severity is kept either way.
     same_issue_preferred_analyzers: list[str] = field(
         default_factory=lambda: [
             "meta_analyzer",
@@ -603,6 +604,28 @@ class ScanPolicy:
             self._benign_pipe_cache = compiled
         return self._benign_pipe_cache
 
+    @property
+    def compiled_dangerous_arg_patterns(self) -> list[tuple[str, re.Pattern]]:
+        """Lazy-compiled regexes from ``command_safety.dangerous_arg_patterns``."""
+        raw_patterns = tuple(getattr(self.command_safety, "dangerous_arg_patterns", ()))
+        max_len = getattr(
+            getattr(self, "analysis_thresholds", None),
+            "max_regex_pattern_length",
+            _MAX_PATTERN_LENGTH,
+        )
+        cache_key = (raw_patterns, max_len)
+        cached = getattr(self, "_dangerous_arg_patterns_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            cached_patterns: list[tuple[str, re.Pattern]] = cached[1]
+            return cached_patterns
+        compiled: list[tuple[str, re.Pattern]] = []
+        for pat_str in raw_patterns:
+            c = _safe_compile(pat_str, max_length=max_len)
+            if c is not None:
+                compiled.append((pat_str, c))
+        self._dangerous_arg_patterns_cache = (cache_key, compiled)
+        return compiled
+
     # -----------------------------------------------------------------------
     # Construction helpers
     # -----------------------------------------------------------------------
@@ -610,6 +633,8 @@ class ScanPolicy:
     @classmethod
     def default(cls) -> ScanPolicy:
         """Load the built-in default policy that ships with the package."""
+        if _DEFAULT_POLICY_PATH.exists():
+            return cls._from_dict(_drop_null_values(cls._load_default_raw()))
         return cls.from_yaml(_DEFAULT_POLICY_PATH)
 
     @classmethod
@@ -663,7 +688,7 @@ class ScanPolicy:
             )
         except FileValidationError as exc:
             raise ValueError(f"Invalid policy file: {exc}") from exc
-        raw_value = yaml.safe_load(content) or {}
+        raw_value = yaml.load(content, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}
         if not isinstance(raw_value, dict):
             raise ValueError("Policy YAML root must be a mapping")
         raw: dict[str, Any] = _drop_null_values(raw_value)
@@ -696,9 +721,16 @@ class ScanPolicy:
 
     @classmethod
     def _load_default_raw(cls) -> dict[str, Any]:
+        cached = getattr(cls, "_DEFAULT_RAW_CACHE", None)
         if _DEFAULT_POLICY_PATH.exists():
+            st = _DEFAULT_POLICY_PATH.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
             with open(_DEFAULT_POLICY_PATH, encoding="utf-8") as fh:
-                return yaml.safe_load(fh) or {}
+                parsed = yaml.load(fh, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}
+            cls._DEFAULT_RAW_CACHE = (sig, parsed)  # type: ignore[attr-defined]
+            return copy.deepcopy(parsed)
         return {}
 
     @staticmethod

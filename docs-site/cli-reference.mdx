@@ -162,6 +162,71 @@ skill-scanner scan-repo https://github.com/owner/repo --use-osv --check-overlap
 
 ---
 
+### `skill-scanner diff`
+
+Compare two saved JSON results. It shows new, resolved and unchanged findings, and findings whose
+severity changed. Use it to fail CI only on new findings.
+
+```bash
+skill-scanner diff OLD.json NEW.json [OPTIONS]
+```
+
+Both files must come from `scan --format json` or `scan-all --format json`.
+
+| Flag | Description |
+|------|-------------|
+| `--format FORMAT` | `summary` (default) or `json` |
+| `-o, --output PATH` | Output file path |
+| `--compact` | Compact JSON output |
+| `--fail-on-severity LEVEL` | Exit with error if a finding at or above LEVEL is new or its severity went up to it, or if the new scan is incomplete |
+| `--fail-on-findings` | Same as `--fail-on-severity high` |
+
+```bash
+skill-scanner scan-all ./skills --recursive --format json --output old.json
+# change the skills, then scan again with the same options
+skill-scanner scan-all ./skills --recursive --format json --output new.json
+skill-scanner diff old.json new.json --fail-on-severity high
+```
+
+| Code | Meaning |
+|------|---------|
+| `0` | No gate option is set, or the gate passes |
+| `1` | A new or raised finding is at or above the gate level, or the new scan is incomplete. Also when the output file cannot be written |
+| `2` | A file is missing, or it is not a usable JSON scan result |
+
+Without a gate option, `diff` exits with code 0 even when there are new findings.
+
+#### How findings are matched
+
+Two findings match when all of these are the same:
+
+- the skill
+- the rule
+- the file
+- the flagged text and the description, without line numbers and counts
+
+So a finding still matches after its line moves. Matches are counted: a second copy of an accepted
+finding is new. Skills match by their path below the two scanned folders, so the checkouts can be in
+different places. A skill whose folder moved matches by its name, if only one skill has that name.
+
+Limits:
+
+- If the flagged line, the file name or the rule changes, the finding is new and the old one is
+  resolved.
+- LLM findings match on the text the model quotes. The model can quote other text, or pick another
+  category, in the next run. Expect some LLM findings to show as new and resolved with no change to
+  the skill.
+- Secrets are redacted in the results. If one secret replaces another of the same type on the same
+  line, the finding is unchanged.
+- "Resolved" means that the new scan does not report the finding. If the scans used different
+  analyzers or policies, it may not have been checked. `diff` warns about this.
+- The results do not record the scanner version, the LLM model or the extra rule packs. `diff` cannot
+  warn when those differ.
+
+See [GitHub Actions](/docs/skill-scanner/github-actions#fail-only-on-new-findings) for a CI example.
+
+---
+
 ### `skill-scanner generate-policy`
 
 Generate a scan policy YAML from a built-in preset for customization.

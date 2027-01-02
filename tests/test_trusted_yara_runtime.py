@@ -26,6 +26,7 @@ import yaml
 from skill_scanner.core.analyzer_factory import build_core_analyzers
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.models import Severity, ThreatCategory
+from skill_scanner.core.rules import yara_scanner
 from skill_scanner.core.rules.yara_scanner import YaraScanner
 from skill_scanner.core.scan_policy import ScanPolicy
 
@@ -206,6 +207,37 @@ def test_trusted_yara_manifest_category_and_severity_are_authoritative(tmp_path:
         ThreatCategory.DATA_EXFILTRATION,
         Severity.CRITICAL,
     )
+
+
+def test_trusted_pack_edits_are_not_hidden_by_the_rule_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Other tests can fill the cache, and a full cache drops its oldest entry.
+    monkeypatch.setattr(yara_scanner, "_YARA_RULES_CACHE", {})
+
+    def scanner_for(*packs: Path) -> YaraScanner:
+        analyzers = build_core_analyzers(ScanPolicy(), trusted_pack_dirs=list(packs))
+        return analyzers[0].yara_scanner
+
+    bundled = scanner_for()
+    pack = _write_trusted_yara_pack(tmp_path / "trusted", "trusted", "trusted_rule", "FIRST_MARKER")
+    first = scanner_for(pack)
+    initial = first.scan_content("FIRST_MARKER", raise_on_scan_error=True)
+    assert next(m for m in initial if m["rule_name"] == "trusted_rule")["meta"]["meta"]["severity"] == "HIGH"
+
+    _write_yara_rule(pack / "yara", "shared-name.yara", "trusted_rule", "SECOND_MARKER")
+    manifest = pack / "pack.yaml"
+    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    data["rules"]["YARA_trusted_rule"]["severity"] = "critical"
+    manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    second = scanner_for(pack)
+    assert second.scan_content("FIRST_MARKER", raise_on_scan_error=True) == []
+    matches = second.scan_content("SECOND_MARKER", raise_on_scan_error=True)
+    match = next(m for m in matches if m["rule_name"] == "trusted_rule")
+    assert match["meta"]["meta"]["severity"] == "CRITICAL"
+    assert match["meta"]["meta"]["category"] == "malware"
+    after = scanner_for()
+    assert after.rules is bundled.rules
+    assert after.scan_content("SECOND_MARKER", raise_on_scan_error=True) == []
 
 
 def test_duplicate_rule_identifier_across_trusted_packs_fails_startup(tmp_path: Path) -> None:

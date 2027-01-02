@@ -12,6 +12,7 @@ This page is generated from live `argparse` output and should match runtime beha
 | `skill-scanner scan` | Scan a single skill package | `skill-scanner scan ./my-skill` |
 | `skill-scanner scan-all` | Scan multiple skill packages | `skill-scanner scan-all ./skills/ -r` |
 | `skill-scanner scan-repo` | Clone and scan a GitHub repo (owner/repo or full URL) | `skill-scanner scan-repo owner/repo` |
+| `skill-scanner diff` | Compare two saved JSON results and gate on new findings | `skill-scanner diff old.json new.json --fail-on-severity high` |
 | `skill-scanner list-analyzers` | Show available analyzers | `skill-scanner list-analyzers` |
 | `skill-scanner validate-rules` | Validate selected schema-v2 packs and compile/type-check CEL | `skill-scanner validate-rules` |
 | `skill-scanner generate-policy` | Generate a policy YAML file | `skill-scanner generate-policy --preset strict` |
@@ -57,17 +58,18 @@ Command: `python -m skill_scanner.cli.cli --help`
 
 ```text
 usage: cli.py [-h] [--version]
-              {scan,scan-all,scan-repo,list-analyzers,validate-rules,generate-policy,configure-policy,interactive}
+              {scan,scan-all,scan-repo,diff,list-analyzers,validate-rules,generate-policy,configure-policy,interactive}
               ...
 
 Skill Scanner - Security scanner for agent skills packages
 
 positional arguments:
-  {scan,scan-all,scan-repo,list-analyzers,validate-rules,generate-policy,configure-policy,interactive}
+  {scan,scan-all,scan-repo,diff,list-analyzers,validate-rules,generate-policy,configure-policy,interactive}
                         Command to execute
     scan                Scan a single skill package
     scan-all            Scan multiple skill packages
     scan-repo           Clone and scan a GitHub repository for skills
+    diff                Compare two saved JSON scan results
     list-analyzers      List available analyzers
     validate-rules      Validate rule signatures
     generate-policy     Generate a default scan policy YAML
@@ -86,6 +88,7 @@ Examples:
   skill-scanner scan /path/to/skill --policy strict
   skill-scanner scan /path/to/skill --format markdown --format sarif --output-sarif report.sarif
   skill-scanner scan-all /path/to/skills --recursive
+  skill-scanner diff old.json new.json --fail-on-severity high
   skill-scanner generate-policy -o my_policy.yaml
   skill-scanner configure-policy
   skill-scanner list-analyzers
@@ -573,6 +576,47 @@ options:
   --threat-mapping PATH
                         Path to custom threat mapping JSON (overrides
                         SKILL_SCANNER_THREAT_MAPPING_PATH)
+```
+
+</details>
+
+## diff
+
+Command: `python -m skill_scanner.cli.cli diff --help`
+
+<details>
+<summary>Full <code>diff</code> help output</summary>
+
+```text
+usage: cli.py diff [-h] [--format {summary,json}] [--output OUTPUT]
+                   [--compact] [--fail-on-findings] [--fail-on-severity LEVEL]
+                   OLD.json NEW.json
+
+Compare two results saved with 'scan --format json' or 'scan-all --format
+json'. Reports new, resolved and unchanged findings, and findings whose
+severity changed.
+
+positional arguments:
+  OLD.json              Saved result with the accepted findings
+  NEW.json              Saved result to check
+
+options:
+  -h, --help            show this help message and exit
+  --format {summary,json}
+                        Output format (default: summary)
+  --output OUTPUT, -o OUTPUT
+                        Output file path
+  --compact             Compact JSON output
+  --fail-on-findings    Exit with error if a critical/high finding is new or
+                        raised, or if the NEW scan is incomplete
+  --fail-on-severity LEVEL
+                        Exit with error if a finding at or above LEVEL is new
+                        or raised (critical, high, medium, low, info), or if
+                        the NEW scan is incomplete
+
+Exit codes: 0 when no gate option is set or the gate passes, 1 when the gate
+fails or the output cannot be written, 2 when a file is not a usable scan
+result.
 ```
 
 </details>

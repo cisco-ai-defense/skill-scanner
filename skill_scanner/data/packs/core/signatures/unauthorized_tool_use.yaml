@@ -53,7 +53,11 @@
     # CRITICAL.
     - "sudo\\s+(?:systemctl|service|usermod|useradd|userdel|groupadd|visudo|crontab|mount|umount|sysctl|modprobe|iptables|ufw|firewall-cmd)\\b"
     - "sudo\\s+(?:sh|bash)\\s+-c"
-    - "/etc/(?:passwd|shadow|sudoers)"
+    # Password hashes and sudo rules: any use, because reading them is already the attack.
+    - "/etc/+(?:g?shadow|sudoers|master\\.passwd)"
+    # The account list: any use except a plain read such as `cut -d: -f1 /etc/passwd`.
+    # SecurityRule.scan_content drops those through shell_targets.only_reads_account_list.
+    - "/etc/+passwd"
   file_types: [bash]
   description: "Modifying system permissions or configuration"
   remediation: "Remove system modification commands"

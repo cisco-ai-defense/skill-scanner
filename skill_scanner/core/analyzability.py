@@ -30,10 +30,14 @@ confidently say it's safe.
 from __future__ import annotations
 
 import codecs
+import io
 import math
 import re
+import tarfile
+import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from .models import Skill, SkillFile
@@ -105,12 +109,16 @@ _INERT_EXTENSIONS = {
     ".woff",
     ".woff2",
     ".eot",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
 }
 
 # Text-format entries above are inert only while their content really is that
 # format: `.svg` is XML text, so an opaque payload renamed to `.svg` must stay
 # unanalyzable instead of being trusted by its extension alone.
-_CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg"}
+_SQLITE_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3"})
+_CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg", *_SQLITE_EXTENSIONS}
 
 
 # Only this much of a content-validated file is read, so a huge file cannot
@@ -142,8 +150,26 @@ def _read_text_prefix(sf: SkillFile, size: int) -> str:
     return raw.decode(encoding, errors="replace")
 
 
+def _is_sqlite_database(sf: SkillFile) -> bool:
+    """True for an SQLite file: its header, and whole pages of the size the header names."""
+    try:
+        with open(sf.path, "rb") as f:
+            header = f.read(18)
+            size = f.seek(0, io.SEEK_END)
+    except OSError:
+        return False
+    if len(header) < 18 or not header.startswith(b"SQLite format 3\x00"):
+        return False
+    page_size = int.from_bytes(header[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size
+    return page_size >= 512 and page_size & (page_size - 1) == 0 and size % page_size == 0
+
+
 def _inert_content_matches_format(sf: SkillFile) -> bool:
-    """True when a content-validated inert file holds its format's text."""
+    """True when a content-validated inert file really holds its format."""
+    if sf.path.suffix.lower() in _SQLITE_EXTENSIONS:
+        # Anything can be named ``cache.db``, an encrypted payload included.
+        return _is_sqlite_database(sf)
     if sf.path.suffix.lower() == ".svg":
         # An SVG document starts with markup (an XML declaration, comment,
         # doctype or the root element) and contains an <svg element.
@@ -185,6 +211,40 @@ def _is_empty_file(sf: SkillFile) -> bool:
         return False
 
 
+def _is_fully_extracted_archive(sf: SkillFile, extracted_members_by_archive: dict[str, Counter[str]]) -> bool:
+    """Return True only when every regular member of *sf* on disk was extracted into ``skill.files``.
+
+    Fail-closed: corrupt containers, partial extractions (e.g. stopped at a
+    file-count or byte budget), or forged headers remain opaque. An archive can
+    hold several members of one name, so the members are counted.
+    """
+    extracted_members = extracted_members_by_archive.get(sf.relative_path)
+    if not extracted_members:
+        return False
+    try:
+        if not sf.path.is_file():
+            return False
+        if zipfile.is_zipfile(sf.path):
+            with zipfile.ZipFile(sf.path, "r") as zf:
+                expected = Counter(
+                    PurePosixPath(info.filename.replace("\\", "/")).as_posix()
+                    for info in zf.infolist()
+                    if not info.is_dir()
+                )
+            return bool(expected) and expected <= extracted_members
+        if tarfile.is_tarfile(sf.path):
+            with tarfile.open(sf.path, "r:*") as tf:
+                expected = Counter(
+                    PurePosixPath(member.name.replace("\\", "/")).as_posix()
+                    for member in tf.getmembers()
+                    if member.isfile()
+                )
+            return bool(expected) and expected <= extracted_members
+    except (OSError, zipfile.BadZipFile, tarfile.TarError):
+        return False
+    return False
+
+
 def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> AnalyzabilityReport:
     """
     Compute the analyzability score for a skill.
@@ -207,7 +267,29 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
         report.risk_level = "LOW"
         return report
 
+    # Track extracted archive members so a container whose members were
+    # completely unpacked and scored individually is not counted as opaque.
+    extracted_members_by_archive: dict[str, Counter[str]] = {}
+    for member_sf in skill.files:
+        # Another text of a member (``derived_from``) is not a second member.
+        if member_sf.extracted_from and member_sf.derived_from is None and "!/" in member_sf.relative_path:
+            inner = PurePosixPath(member_sf.relative_path.rsplit("!/", 1)[-1].replace("\\", "/")).as_posix()
+            extracted_members_by_archive.setdefault(member_sf.extracted_from, Counter())[inner] += 1
+    # Two archives of one name share that count, so it does not show which of them was unpacked.
+    for name, count in Counter(sf.relative_path for sf in skill.files).items():
+        if count > 1:
+            extracted_members_by_archive.pop(name, None)
+
+    inert_extensions = (
+        _INERT_EXTENSIONS | {ext.lower() for ext in policy.file_classification.inert_extensions}
+        if policy is not None and policy.file_classification.inert_extensions
+        else _INERT_EXTENSIONS
+    )
+
     for sf in skill.files:
+        # Another text of a file that is scored itself must not raise the score.
+        if sf.derived_from is not None:
+            continue
         # Compute weight based on size (min 1, log-scaled)
         # Empty files have no weight, so that they can't raise the score of the others
         is_empty = _is_empty_file(sf)
@@ -231,7 +313,7 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
             fa.is_analyzable = True
             fa.analysis_methods = ["office_asset_role", "extension_validation"]
 
-        elif ext in _INERT_EXTENSIONS:
+        elif ext in inert_extensions:
             if ext in _CONTENT_VALIDATED_INERT_EXTENSIONS and not _inert_content_matches_format(sf):
                 fa.is_analyzable = False
                 fa.skip_reason = f"Binary file ({ext}) - content does not match the extension"
@@ -240,9 +322,13 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
                 fa.is_analyzable = True
                 fa.analysis_methods = ["magic_byte_check", "extension_validation"]
 
+        elif _is_fully_extracted_archive(sf, extracted_members_by_archive):
+            fa.is_analyzable = True
+            fa.analysis_methods = ["archive_extraction"]
+
         elif sf.file_type in _ANALYZABLE_TYPES:
             content = sf.read_content()
-            if content:
+            if content is not None and (content != "" or sf.size_bytes == 0):
                 fa.is_analyzable = True
                 fa.analysis_methods = _get_analysis_methods(sf)
             else:

@@ -27,6 +27,7 @@ import importlib
 import json
 import logging
 import os
+import random
 import re
 import threading
 import warnings
@@ -1092,18 +1093,21 @@ class LLMRequestHandler:
 
                 # Generate content using new SDK API
                 # New SDK uses client.models.generate_content(model, contents, config)
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
 
-                def generate():
+                def generate(_client=client, _config=config_dict):
                     # New SDK API: client.models.generate_content(model=..., contents=..., config=...)
-                    response = client.models.generate_content(
+                    response = _client.models.generate_content(
                         model=self.provider_config.model,
                         contents=prompt,
-                        config=config_dict,
+                        config=_config,
                     )
                     return response
 
-                response = await loop.run_in_executor(None, generate)
+                response = await asyncio.wait_for(
+                    loop.run_in_executor(None, generate),
+                    timeout=self.timeout,
+                )
                 self._last_usage = _extract_google_sdk_token_usage(response)
 
                 # Google exposes MAX_TOKENS on the candidate when available.
@@ -1138,12 +1142,26 @@ class LLMRequestHandler:
                 last_exception = e
                 error_msg = str(e).lower()
 
-                # Check if retryable
-                if "quota" in error_msg or "rate limit" in error_msg or "429" in error_msg:
-                    if attempt < self.max_retries:
-                        wait_time = self.rate_limit_delay * (2**attempt)
-                        await asyncio.sleep(wait_time)
-                        continue
+                # Check if retryable (rate limits, transient 5xx, timeouts)
+                is_retryable = (
+                    isinstance(e, TimeoutError)
+                    or _is_retryable_error(e)
+                    or any(tok in error_msg for tok in ("quota", "rate limit", "429", "503", "504", "timeout"))
+                )
+                if is_retryable and attempt < self.max_retries:
+                    retry_after = None
+                    resp_obj = getattr(e, "response", None)
+                    headers = getattr(resp_obj, "headers", None)
+                    if isinstance(headers, dict):
+                        raw_ra = headers.get("retry-after") or headers.get("Retry-After")
+                        try:
+                            retry_after = float(raw_ra) if raw_ra is not None else None
+                        except (TypeError, ValueError):
+                            retry_after = None
+                    base_wait = retry_after if retry_after is not None else self.rate_limit_delay * (2**attempt)
+                    wait_time = max(0.1, base_wait * (0.75 + 0.5 * random.random()))
+                    await asyncio.sleep(wait_time)
+                    continue
 
                 # Non-retryable error - log for debugging
                 logger.error("LLM analysis failed: %s", e)

@@ -27,6 +27,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -42,7 +43,9 @@ from .finding_identity import stable_finding_suffix
 from .finding_taxonomy import annotate_findings_taxonomy, taxonomy_scan_metadata
 from .loader import SkillLoader, SkillLoadError
 from .models import Finding, Report, ScanResult, Severity, Skill, SkillManifest, ThreatCategory
+from .plugin_hooks import attach_plugin_hook_context
 from .scan_policy import ScanPolicy
+from .semantic.projector import ScanFactProjector
 from .suppressions import apply_suppressions, build_suppression_summary
 
 if TYPE_CHECKING:
@@ -51,6 +54,45 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _LOAD_REJECTION_ERROR_CODE = "SKILL_METADATA_SIZE_LIMIT_EXCEEDED"
+_DEFAULT_CEL_GATE = CelGate
+
+# Rules of different deterministic analyzers that describe the same issue. Findings of
+# one group, category and line are merged even when the rules matched different text on
+# that line. A rule belongs here only if another analyzer has one of the same category.
+_ISSUE_EQUIVALENCE_GROUPS: dict[str, str] = {
+    # shell_exec: static and correlation
+    "COMMAND_INJECTION_EVAL": "shell_exec",
+    "COMMAND_INJECTION_OS_SYSTEM": "shell_exec",
+    "COMMAND_INJECTION_SHELL_TRUE": "shell_exec",
+    "COMMAND_INJECTION_USER_INPUT": "shell_exec",
+    "COMMAND_INJECTION_JS_CHILD_PROCESS": "shell_exec",
+    "COMMAND_INJECTION_JS_FUNCTION_CONSTRUCTOR": "shell_exec",
+    "ACTIVE_DYNAMIC_EXECUTION": "shell_exec",
+    "COMMAND_INJECTION_GENERIC": "shell_exec",
+    "CODE_EXECUTION_GENERIC": "shell_exec",
+    "SCRIPT_INJECTION_GENERIC": "shell_exec",
+    "SUSP_LNX_ENCODEDSHELL_DECODEEXEC_SEP26": "shell_exec",
+    "SUSP_WIN_ENCODEDPOWERSHELL_EXEC_SEP26": "shell_exec",
+    "CORRELATED_NETWORK_EXECUTION_FLOW": "shell_exec",
+    "CORRELATED_OBFUSCATION_EXECUTION_FLOW": "shell_exec",
+    # pipeline_taint: pipeline and behavioral
+    "PIPELINE_TAINT_FLOW": "pipeline_taint",
+    "BEHAVIOR_BASH_TAINT_FLOW": "pipeline_taint",
+    # secret_leak: static and correlation
+    "DATA_EXFIL_ENV_VARS": "secret_leak",
+    "DATA_EXFIL_ENV_DUMP": "secret_leak",
+    "DATA_EXFIL_SENSITIVE_FILES": "secret_leak",
+    "DATA_EXFIL_SENSITIVE_FILE_GLOB": "secret_leak",
+    "SUSP_MULTI_CREDENTIALEXFIL_CHAIN_SEP26": "secret_leak",
+    "CORRELATED_SENSITIVE_NETWORK_FLOW": "secret_leak",
+}
+
+
+# ``Finding.analyzer`` of findings that say what could not be analyzed.
+_COVERAGE_ANALYZERS = frozenset({"analyzability", "scanner", "skill_loader"})
+
+# Names under which findings from a model appear in ``Finding.analyzer``.
+_MODEL_ANALYZERS = frozenset({"llm", "llm_analyzer", "meta", "meta_analyzer"})
 
 
 class _SkillMetadataSizeRejection(SkillLoadError):
@@ -227,11 +269,19 @@ class SkillScanner:
         loader_max_bytes = self.policy.file_limits.max_loader_file_size_bytes
         self.loader = SkillLoader(max_file_size_bytes=loader_max_bytes)
         self.content_extractor = ContentExtractor()
+        self._default_content_extractor = self.content_extractor
 
         # Trusted expressions are authoritatively validated and atomically
         # compiled at startup, before any package can be scanned.  CEL off
         # disables decisions but does not bypass pack validation.
-        self.cel_gate = CelGate(resolved_cel_rules, self.policy.cel.mode)
+        if CelGate is _DEFAULT_CEL_GATE:
+            self.cel_gate = CelGate(
+                resolved_cel_rules,
+                self.policy.cel.mode,
+                projector=ScanFactProjector(policy=self.policy),
+            )
+        else:
+            self.cel_gate = CelGate(resolved_cel_rules, self.policy.cel.mode)
 
         # Track expired entries per scan so directory scans warn once.
         self._warned_expired_suppressions: set[int] = set()
@@ -306,11 +356,16 @@ class SkillScanner:
         skill: Skill,
         findings: list[Finding],
         invalid_ids: set[int],
+        *,
+        facts_incomplete: bool = False,
     ) -> tuple[list[Finding], CelTelemetry]:
         """Apply CEL only to contract-valid facts and retain invalid facts open."""
 
         eligible = [finding for finding in findings if id(finding) not in invalid_ids]
-        retained, telemetry = self.cel_gate.apply(skill, eligible)
+        if facts_incomplete:
+            retained, telemetry = self.cel_gate.apply(skill, eligible, facts_incomplete=True)
+        else:
+            retained, telemetry = self.cel_gate.apply(skill, eligible)
         retained_ids = {id(finding) for finding in retained}
         invalid_present = [finding for finding in findings if id(finding) in invalid_ids]
         telemetry.retained += len(invalid_present)
@@ -372,6 +427,8 @@ class SkillScanner:
             )
         except _SkillMetadataSizeRejection as rejection:
             return self._scan_load_rejection(skill_directory, rejection)
+        if any(a.get_name() == "behavioral_analyzer" for a in self.analyzers):
+            attach_plugin_hook_context(skill, skill_directory, self.loader.max_file_size_bytes)
         return self._scan_single_skill(skill, skill_directory, load_telemetry=load_telemetry)
 
     @staticmethod
@@ -742,6 +799,67 @@ class SkillScanner:
             )
         return findings
 
+    @staticmethod
+    def _file_issue_findings(skill: Skill) -> tuple[list[Finding], list[dict[str, str]]]:
+        """Report files the loader could not read as written, and those it could not analyze."""
+        findings: list[Finding] = []
+        failures: list[dict[str, str]] = []
+        for skill_file in skill.files:
+            path = skill_file.relative_path
+            for issue in skill_file.issues:
+                if issue.kind == "notebook":
+                    findings.append(
+                        Finding(
+                            id=f"NOTEBOOK_NOT_ANALYZED_{stable_finding_suffix(path)}",
+                            rule_id="NOTEBOOK_NOT_ANALYZED",
+                            category=ThreatCategory.POLICY_VIOLATION,
+                            severity=issue.severity,
+                            title="Notebook cells were not analyzed",
+                            description=f"'{path}' could not be read as a notebook: {issue.reason}.",
+                            file_path=path,
+                            remediation="Save the notebook again with Jupyter, or remove it, and rescan.",
+                            analyzer="skill_loader",
+                        )
+                    )
+                else:
+                    findings.append(
+                        Finding(
+                            id=f"UNUSUAL_SOURCE_ENCODING_{stable_finding_suffix(path)}",
+                            rule_id="UNUSUAL_SOURCE_ENCODING",
+                            category=ThreatCategory.OBFUSCATION,
+                            severity=issue.severity,
+                            title="Python file declares an unusual source encoding",
+                            description=f"'{path}' needs a closer look: {issue.reason}.",
+                            file_path=path,
+                            remediation="Save the file as UTF-8, remove the encoding declaration, and rescan.",
+                            analyzer="skill_loader",
+                        )
+                    )
+                if issue.incomplete:
+                    failures.append({"analyzer": "file_loader", "error": f"{path}: {issue.reason}"})
+        return findings, failures
+
+    @staticmethod
+    def _analyzer_crash_finding(analyzer_name: str, skill_directory: Path, error: Exception) -> Finding:
+        """A skill that one analyzer could not finish must not look clean."""
+        return Finding(
+            id=f"SKILL_SCAN_FAILED_{stable_finding_suffix(analyzer_name)}",
+            rule_id="SKILL_SCAN_FAILED",
+            category=ThreatCategory.POLICY_VIOLATION,
+            severity=Severity.HIGH,
+            title=f"Analyzer {analyzer_name} failed and its checks did not run",
+            description=(
+                f"The analyzer '{analyzer_name}' raised an unexpected error, so its analysis of this skill "
+                f"did not complete: {error}. The results of the other analyzers are included."
+            ),
+            file_path=skill_directory.name,
+            # Keeps the findings of two crashed analyzers apart when duplicates are removed.
+            snippet=f"{analyzer_name}: {type(error).__name__}",
+            remediation="Fix the error reported for this analyzer and rescan the skill.",
+            analyzer="scanner",
+            metadata={"content_scanned": True, "failed_analyzer": analyzer_name},
+        )
+
     def _scan_single_skill(
         self,
         skill: Skill,
@@ -780,8 +898,15 @@ class SkillScanner:
         # Collect findings suppressed before and after the LLM phase.
         suppressed_findings: list[Finding] = []
 
-        # Pre-processing: Extract archives and add extracted files to skill
-        extraction_result = self.content_extractor.extract_skill_archives(skill.files)
+        # Pre-processing: Extract archives and add extracted files to skill.
+        # Use a per-scan ContentExtractor by default so concurrent calls to
+        # scan_skill() on a shared SkillScanner never delete each other's temp
+        # directories; honor self.content_extractor if a caller swapped it.
+        if self.content_extractor is self._default_content_extractor:
+            extractor = ContentExtractor()
+        else:
+            extractor = self.content_extractor
+        extraction_result = extractor.extract_skill_archives(skill.files)
         if extraction_result.extracted_files:
             skill.files.extend(extraction_result.extracted_files)
 
@@ -814,6 +939,10 @@ class SkillScanner:
             all_findings.extend(extraction_result.findings)
             analyzer_names: list[str] = []
             analyzers_failed: list[dict[str, str]] = []
+            crashed_analyzers: list[str] = []
+            issue_findings, issue_failures = self._file_issue_findings(skill)
+            all_findings.extend(issue_findings)
+            analyzers_failed.extend(issue_failures)
             if load_telemetry is not None:
                 analyzers_failed.append(
                     {
@@ -834,15 +963,29 @@ class SkillScanner:
                     continue
                 if hasattr(analyzer, "last_error"):
                     analyzer.last_error = None
-                findings = analyzer.analyze(skill)
+                try:
+                    findings = analyzer.analyze(skill)
+                except Exception as exc:
+                    logger.error(
+                        "Analyzer %s failed on %s: %s",
+                        analyzer.get_name(),
+                        skill.name,
+                        exc,
+                        exc_info=True,
+                    )
+                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": f"{type(exc).__name__}: {exc}"})
+                    crashed_analyzers.append(analyzer.get_name())
+                    all_findings.append(self._analyzer_crash_finding(analyzer.get_name(), skill_directory, exc))
+                    continue
                 all_findings.extend(findings)
                 analyzer_names.append(analyzer.get_name())
 
                 # Phase-1 analyzers report partial failure through
                 # last_error, the same contract Phase 2 uses. system_one is
                 # advisory only by design and must never affect completeness.
-                if analyzer.get_name() != "system_one" and hasattr(analyzer, "last_error") and analyzer.last_error:
-                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": analyzer.last_error})
+                phase1_error = getattr(analyzer, "last_error", None)
+                if analyzer.get_name() != "system_one" and phase1_error:
+                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": str(phase1_error)})
 
                 if hasattr(analyzer, "validated_binary_files"):
                     validated_binary_files.update(analyzer.validated_binary_files)
@@ -903,10 +1046,13 @@ class SkillScanner:
             # Phase 1.5: Bounded CEL decision layer.  It sees only concrete
             # deterministic candidates and runs before any LLM-based pass so
             # shadow/suppression decisions also shape enrichment context.
+            # A failed analyzer contributes no facts, and its absence must not
+            # read as proof that there was nothing to report.
             all_findings, cel_telemetry = self._apply_cel_with_contract(
                 skill,
                 all_findings,
                 contract_invalid_ids,
+                facts_incomplete=any(entry["analyzer"] != "skill_loader" for entry in analyzers_failed),
             )
 
             # Phase 1.6: Per-finding adjudicator (demote literal-regex FPs)
@@ -922,16 +1068,17 @@ class SkillScanner:
             # so enabling this pass cannot introduce false negatives.
             adjudicator_audit: list[dict[str, Any]] = []
             adjudicator_usage = _empty_token_usage()
-            # Fail-closed analyzability findings historically appeared after
-            # this phase and therefore could not be LLM-demoted.  They now
-            # exist before CEL, but must retain that safety property.
-            adjudicable_findings = [finding for finding in all_findings if finding.analyzer != "analyzability"]
+            # A finding about what was not analyzed cannot be refuted by a model,
+            # which would judge it by the text of the skill it scans.
+            adjudicable_findings = [finding for finding in all_findings if finding.analyzer not in _COVERAGE_ANALYZERS]
             if self.policy.adjudicator.enabled and adjudicable_findings:
                 try:
                     from .analyzers.adjudicator import Adjudicator
 
+                    # One per scan: it holds the audit trail and token usage of that scan.
                     adj = Adjudicator(
                         min_fp_confidence=self.policy.adjudicator.min_fp_confidence,
+                        rule_registry=self.rule_registry,
                     )
                     try:
                         if adj.is_available():
@@ -962,9 +1109,13 @@ class SkillScanner:
                     logger.warning("Adjudication failed: %s", exc)
 
             # Phase 2: Run LLM analyzers with enrichment context from Phase 1
+            pre_llm_det_ids: dict[str, int] = {}
             if llm_analyzers:
+                pre_llm_det_ids = {self._det_evidence_id(f): id(f) for f in all_findings}
                 enrichment = self._build_enrichment_context(skill, all_findings, unreferenced_scripts)
                 for analyzer in llm_analyzers:
+                    if hasattr(analyzer, "enrichment_context"):
+                        analyzer.enrichment_context = None
                     if hasattr(analyzer, "set_enrichment_context") and enrichment:
                         # Build structured enrichment for the LLM
                         type_counts: dict[str, int] = {}
@@ -1009,7 +1160,22 @@ class SkillScanner:
                         )
                     if hasattr(analyzer, "last_error"):
                         analyzer.last_error = None
-                    findings = analyzer.analyze(skill)
+                    try:
+                        findings = analyzer.analyze(skill)
+                    except Exception as exc:
+                        logger.error(
+                            "Analyzer %s failed on %s: %s",
+                            analyzer.get_name(),
+                            skill.name,
+                            exc,
+                            exc_info=True,
+                        )
+                        analyzers_failed.append(
+                            {"analyzer": analyzer.get_name(), "error": f"{type(exc).__name__}: {exc}"}
+                        )
+                        crashed_analyzers.append(analyzer.get_name())
+                        all_findings.append(self._analyzer_crash_finding(analyzer.get_name(), skill_directory, exc))
+                        continue
                     (
                         llm_contract_checked,
                         llm_contract_invalid_ids,
@@ -1031,6 +1197,8 @@ class SkillScanner:
                     if hasattr(analyzer, "last_overall_assessment"):
                         llm_scan_meta["llm_overall_assessment"] = analyzer.last_overall_assessment
                         llm_scan_meta["llm_primary_threats"] = getattr(analyzer, "last_primary_threats", [])
+                    if dropped := getattr(analyzer, "last_dropped_findings", None):
+                        llm_scan_meta["llm_dropped_findings"] = list(dropped)
 
             # Aggregate token usage across all LLM analyzers that ran.
             aggregated_usage = _empty_token_usage()
@@ -1064,7 +1232,11 @@ class SkillScanner:
             self._apply_severity_overrides(all_findings)
 
             # Normalize duplicate findings at final output stage (policy-controlled).
-            all_findings = self._normalize_findings(all_findings)
+            all_findings = self._normalize_findings(
+                all_findings,
+                skill_directory=skill.directory,
+                det_evidence_id_map=pre_llm_det_ids or None,
+            )
 
             # Attach same-path rule co-occurrence metadata (policy-controlled).
             self._annotate_same_path_rule_cooccurrence(all_findings)
@@ -1092,16 +1264,28 @@ class SkillScanner:
                     "demoted": len(demoted),
                     "audit": adjudicator_audit,
                 }
+            # Surface real analyzer completeness without turning benign metadata
+            # fallback issues (like missing name/description) into hard failures.
+            real_analyzer_failures = [entry for entry in analyzers_failed if entry.get("analyzer") != "skill_loader"]
+            policy_meta["analysis_completeness"] = {
+                "complete": not real_analyzer_failures,
+                "failed_analyzers": [entry["analyzer"] for entry in real_analyzer_failures],
+            }
+            if crashed_analyzers:
+                policy_meta["analysis_completeness"]["crashed_analyzers"] = crashed_analyzers
             # Every finding, suppressed or not, leaves with Cisco AI taxonomy codes.
-            annotate_findings_taxonomy([*all_findings, *suppressed_findings], self.rule_registry)
+            # So does every finding that was merged, because meta-analysis can take a merge apart.
+            merged_members = [member for finding in all_findings for member in finding.merged_findings]
+            reported = [*all_findings, *suppressed_findings, *merged_members]
+            annotate_findings_taxonomy(reported, self.rule_registry)
             policy_meta["taxonomy"] = taxonomy_scan_metadata(all_findings)
             # Preserve policy provenance on suppressed findings.
-            self._annotate_findings_with_policy([*all_findings, *suppressed_findings], policy_meta)
+            self._annotate_findings_with_policy(reported, policy_meta)
 
         finally:
             # Always cleanup temporary extraction directories, even if an
             # analyzer raises an exception, to avoid leaking temp files.
-            self.content_extractor.cleanup()
+            extractor.cleanup()
 
         scan_duration = time.time() - start_time
 
@@ -1360,117 +1544,263 @@ class SkillScanner:
         if not name:
             return 0
         lower = name.lower()
-        prefs = [p.lower() for p in self.policy.finding_output.same_issue_preferred_analyzers]
+        raw_prefs = tuple(self.policy.finding_output.same_issue_preferred_analyzers)
+        cached = getattr(self, "_analyzer_rank_prefs_cache", None)
+        if cached is not None and cached[0] == raw_prefs:
+            prefs = cached[1]
+        else:
+            prefs = tuple(p.lower() for p in raw_prefs)
+            self._analyzer_rank_prefs_cache = (raw_prefs, prefs)
         for idx, token in enumerate(prefs):
             if token and token in lower:
                 # Earlier entries in preference list should rank higher.
                 return len(prefs) - idx
         return 0
 
-    def _normalize_findings(self, findings: list[Finding]) -> list[Finding]:
-        """Global final-stage finding de-duplication."""
-        fo = self.policy.finding_output
-        if not findings or (not fo.dedupe_exact_findings and not fo.dedupe_same_issue_per_location):
+    @staticmethod
+    def _normalize_file_path(file_path: str | None, skill_directory: Path | None = None) -> str | None:
+        """Normalize a finding file path to a skill-relative POSIX path."""
+        if file_path is None:
+            return None
+        stripped = file_path.strip()
+        if not stripped:
+            return file_path
+        normalized = stripped.replace("\\", "/")
+        if skill_directory is not None and (os.path.isabs(stripped) or normalized.startswith("/")):
+            try:
+                candidate = Path(stripped).resolve()
+                root = skill_directory.resolve()
+                if candidate.is_relative_to(root):
+                    normalized = candidate.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                pass
+            if normalized.startswith("/"):
+                for root_str in (
+                    skill_directory.as_posix().rstrip("/"),
+                    str(skill_directory).replace("\\", "/").rstrip("/"),
+                ):
+                    if root_str and normalized.startswith(root_str + "/"):
+                        normalized = normalized[len(root_str) + 1 :]
+                        break
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        if "://" not in normalized:
+            normalized = re.sub(r"/{2,}", "/", normalized)
+        return normalized
+
+    @staticmethod
+    def _issue_equivalence_group(finding: Finding) -> str | None:
+        """Return the cross-analyzer issue equivalence group for *finding*, if any."""
+        rule_upper = (finding.rule_id or "").strip().upper()
+        if not rule_upper:
+            return None
+        if rule_upper in _ISSUE_EQUIVALENCE_GROUPS:
+            return _ISSUE_EQUIVALENCE_GROUPS[rule_upper]
+        if rule_upper.startswith("YARA_"):
+            stripped = rule_upper.removeprefix("YARA_")
+            if stripped in _ISSUE_EQUIVALENCE_GROUPS:
+                return _ISSUE_EQUIVALENCE_GROUPS[stripped]
+        return None
+
+    @staticmethod
+    def _det_evidence_id(finding: Finding) -> str:
+        """Return the deterministic ``DET:<hash>`` evidence ID for *finding*."""
+        identity = "\0".join(
+            (
+                finding.rule_id,
+                finding.category.value,
+                finding.severity.value,
+                finding.file_path or "",
+                str(finding.line_number or 0),
+                finding.analyzer or "",
+            )
+        )
+        return f"DET:{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
+
+    @staticmethod
+    def _is_llm_finding(finding: Finding) -> bool:
+        """Return True for a finding that a model produced, whose wording and claims are not proof."""
+        return (finding.analyzer or "").lower() in _MODEL_ANALYZERS
+
+    def _merge_finding_group(
+        self,
+        group: list[Finding],
+        *,
+        equivalence_group: str | None = None,
+    ) -> Finding:
+        """Collapse findings for one issue at one place into a single finding.
+
+        A deterministic finding always wins over one from a model. The winner takes the
+        highest severity in the group and lists every other member with its rule,
+        analyzer, severity, file and line, so nothing about them is lost.
+        """
+        cel_decisions = self._cel_decision_lineage(group)
+        winner = max(
+            group,
+            key=lambda f: (
+                not self._is_llm_finding(f),
+                self._analyzer_rank(f.analyzer),
+                self._severity_rank(f.severity),
+                f.rule_id,
+            ),
+        )
+        # Members that were merged before stay individual, with their own severity.
+        members: list[Finding] = []
+        for finding in group:
+            members.extend(finding.merged_findings or [replace(finding, metadata=dict(finding.metadata))])
+
+        max_severity = max((f.severity for f in group), key=self._severity_rank)
+        if self._severity_rank(max_severity) > self._severity_rank(winner.severity):
+            self._mark_re_rating_superseded(winner)
+            winner.metadata.setdefault("deduped_original_severity", winner.severity.value)
+            winner.severity = max_severity
+
+        if not winner.remediation:
+            fallback = max(
+                group,
+                key=lambda f: (
+                    bool(f.remediation),
+                    self._severity_rank(f.severity),
+                    self._analyzer_rank(f.analyzer),
+                ),
+            )
+            winner.remediation = fallback.remediation or winner.remediation
+        if winner.line_number is None:
+            winner.line_number = next((f.line_number for f in group if f.line_number is not None), None)
+
+        rule_severities: dict[str, Severity] = {}
+        for member in members:
+            if member.rule_id == winner.rule_id:
+                continue
+            previous = rule_severities.get(member.rule_id)
+            if previous is None or self._severity_rank(member.severity) > self._severity_rank(previous):
+                rule_severities[member.rule_id] = member.severity
+        if rule_severities:
+            winner.metadata["deduped_rule_ids"] = sorted(rule_severities)
+            winner.metadata["deduped_rule_severities"] = {
+                rule_id: rule_severities[rule_id].value for rule_id in sorted(rule_severities)
+            }
+        merged_analyzers = sorted({m.analyzer or "" for m in members} - {winner.analyzer or ""})
+        if merged_analyzers:
+            winner.metadata["deduped_analyzers"] = merged_analyzers
+        winner.metadata["deduped_count"] = len(members) - 1
+        winner.metadata["merged_findings"] = [
+            {
+                "rule_id": member.rule_id,
+                "analyzer": member.analyzer,
+                "severity": member.severity.value,
+                "category": member.category.value,
+                "title": member.title,
+                "file_path": member.file_path,
+                "line_number": member.line_number,
+            }
+            for member in members
+        ]
+        winner.merged_findings = members
+        if equivalence_group:
+            winner.metadata["deduped_equivalence_group"] = equivalence_group
+        if cel_decisions:
+            # Shadow mode must not change finding identities or
+            # multiplicity. Preserve the ordinary OFF-mode winner while
+            # attaching a bounded, counted lineage for every decided
+            # candidate collapsed into it. Evaluators use this lineage
+            # instead of inferring decisions from only the winning rule.
+            winner.metadata["cel_decisions"] = cel_decisions
+        return winner
+
+    def _normalize_findings(
+        self,
+        findings: list[Finding],
+        *,
+        skill_directory: Path | None = None,
+        det_evidence_id_map: dict[str, int] | None = None,
+    ) -> list[Finding]:
+        """Global final-stage finding path normalization and de-duplication."""
+        if not findings:
             return findings
 
-        normalized = self._dedupe_exact_findings(findings)
+        # Capture deterministic DET:<hash> evidence IDs BEFORE normalizing
+        # paths so LLM findings citing pre-normalization IDs still link cleanly.
+        det_ids_by_obj: dict[int, set[str]] = {}
+        if det_evidence_id_map:
+            for det_id, obj_id in det_evidence_id_map.items():
+                det_ids_by_obj.setdefault(obj_id, set()).add(det_id)
+        for finding in findings:
+            deterministic = not self._is_llm_finding(finding)
+            if deterministic:
+                det_ids_by_obj.setdefault(id(finding), set()).add(self._det_evidence_id(finding))
+            if finding.file_path is not None:
+                finding.file_path = self._normalize_file_path(finding.file_path, skill_directory)
+            if deterministic:
+                det_ids_by_obj.setdefault(id(finding), set()).add(self._det_evidence_id(finding))
+
+        fo = self.policy.finding_output
+        if not fo.dedupe_exact_findings and not fo.dedupe_same_issue_per_location:
+            self._link_cited_findings(findings, det_ids_by_obj)
+            return findings
+
+        normalized = self._dedupe_exact_findings(findings, det_ids_by_obj)
 
         if not fo.dedupe_same_issue_per_location:
+            self._link_cited_findings(normalized, det_ids_by_obj)
             return normalized
 
+        def carry_evidence_ids(winner: Finding, group: list[Finding]) -> None:
+            combined = set().union(*(det_ids_by_obj.get(id(item), set()) for item in group))
+            if combined:
+                det_ids_by_obj[id(winner)] = combined
+
+        # Pass 1: same issue on the same file, line, snippet and category.
         grouped: dict[tuple[object, ...], list[Finding]] = {}
-        passthrough: list[Finding] = []
+        stage1: list[Finding] = []
         for f in normalized:
-            file_key = (f.file_path or "").lower()
+            # File names are compared exactly: ``A.py`` and ``a.py`` can both exist.
+            file_key = f.file_path or ""
             line_key = int(f.line_number or 0)
             snippet_key = self._normalize_snippet(f.snippet)
             # Only collapse when we have meaningful location/surface context.
-            has_location = bool(file_key) and (line_key > 0 or bool(snippet_key))
-            if not has_location:
-                passthrough.append(f)
+            if not file_key or not (line_key > 0 or snippet_key):
+                stage1.append(f)
                 continue
-            group_key = (file_key, line_key, snippet_key, f.category.value)
-            grouped.setdefault(group_key, []).append(f)
+            grouped.setdefault((file_key, line_key, snippet_key, f.category.value), []).append(f)
 
-        merged: list[Finding] = []
         for group in grouped.values():
-            if len(group) == 1:
-                merged.append(group[0])
-                continue
             analyzers_in_group = {(f.analyzer or "").lower() for f in group if (f.analyzer or "").strip()}
             # Same-issue collapse is intended to remove overlap across analyzers.
-            # If all findings come from one analyzer, keep them as separate signals.
-            if len(analyzers_in_group) <= 1 and not fo.same_issue_collapse_within_analyzer:
-                merged.extend(
-                    sorted(
-                        group,
-                        key=lambda f: (
-                            self._severity_rank(f.severity) * -1,
-                            f.rule_id,
-                        ),
-                    )
-                )
+            # If all findings come from one analyzer, keep them as separate signals
+            # unless the policy asks otherwise.
+            if len(group) == 1 or (len(analyzers_in_group) <= 1 and not fo.same_issue_collapse_within_analyzer):
+                stage1.extend(group)
                 continue
-            cel_decisions = self._cel_decision_lineage(group)
-            winner = max(
-                group,
-                key=lambda f: (
-                    self._analyzer_rank(f.analyzer),
-                    self._severity_rank(f.severity),
-                    f.rule_id,
-                ),
-            )
-            max_severity = max((f.severity for f in group), key=self._severity_rank)
-            if self._severity_rank(max_severity) > self._severity_rank(winner.severity):
-                self._mark_re_rating_superseded(winner)
-                winner.metadata["deduped_original_severity"] = winner.severity.value
-                winner.severity = max_severity
+            winner = self._merge_finding_group(group)
+            carry_evidence_ids(winner, group)
+            stage1.append(winner)
 
-            merged_rule_ids = sorted({f.rule_id for f in group if f.rule_id != winner.rule_id})
-            merged_rule_severities: dict[str, Severity] = {}
-            for finding in group:
-                if finding.rule_id == winner.rule_id:
-                    continue
-                previous = merged_rule_severities.get(finding.rule_id)
-                if previous is None or self._severity_rank(finding.severity) > self._severity_rank(previous):
-                    merged_rule_severities[finding.rule_id] = finding.severity
-            merged_analyzers = sorted(
-                {(f.analyzer or "") for f in group if (f.analyzer or "") != (winner.analyzer or "")}
-            )
+        # Pass 2: rules that describe the same issue on the same line, even when the
+        # matched text differs. Only deterministic findings of one category are merged.
+        # A model's finding at that line may be about something else.
+        equiv_grouped: dict[tuple[str, str, str, int], list[Finding]] = {}
+        final: list[Finding] = []
+        for f in stage1:
+            equiv = None if self._is_llm_finding(f) else self._issue_equivalence_group(f)
+            file_key = f.file_path or ""
+            line_key = int(f.line_number or 0)
+            if equiv is None or not file_key or line_key <= 0:
+                final.append(f)
+            else:
+                equiv_grouped.setdefault((equiv, f.category.value, file_key, line_key), []).append(f)
 
-            # If preferred winner has no remediation, inherit the strongest
-            # available remediation from merged findings.
-            if not winner.remediation:
-                fallback = max(
-                    group,
-                    key=lambda f: (
-                        self._severity_rank(f.severity),
-                        self._analyzer_rank(f.analyzer),
-                        bool(f.remediation),
-                    ),
-                )
-                if fallback.remediation:
-                    winner.remediation = fallback.remediation
+        for (equiv_name, *_), group in equiv_grouped.items():
+            if len({(f.analyzer or "").lower() for f in group}) <= 1:
+                final.extend(group)
+                continue
+            winner = self._merge_finding_group(group, equivalence_group=equiv_name)
+            carry_evidence_ids(winner, group)
+            final.append(winner)
 
-            if merged_rule_ids:
-                winner.metadata["deduped_rule_ids"] = merged_rule_ids
-                winner.metadata["deduped_rule_severities"] = {
-                    rule_id: merged_rule_severities[rule_id].value for rule_id in merged_rule_ids
-                }
-            if merged_analyzers:
-                winner.metadata["deduped_analyzers"] = merged_analyzers
-            winner.metadata["deduped_count"] = len(group) - 1
-            if cel_decisions:
-                # Shadow mode must not change finding identities or
-                # multiplicity. Preserve the ordinary OFF-mode winner while
-                # attaching a bounded, counted lineage for every decided
-                # candidate collapsed into it. Evaluators use this lineage
-                # instead of inferring decisions from only the winning rule.
-                winner.metadata["cel_decisions"] = cel_decisions
-            merged.append(winner)
+        self._link_cited_findings(final, det_ids_by_obj)
 
         # Preserve deterministic output order for stable benchmarks.
-        final = merged + passthrough
         final.sort(
             key=lambda f: (
                 (f.file_path or ""),
@@ -1480,6 +1810,30 @@ class SkillScanner:
             )
         )
         return final
+
+    def _link_cited_findings(self, findings: list[Finding], det_ids_by_obj: dict[int, set[str]]) -> None:
+        """Link each LLM finding to the deterministic findings it cites as ``DET:<hash>`` evidence.
+
+        The findings stay separate: a citation says what the model looked at, not that
+        both findings describe the same issue.
+        """
+        by_evidence_id: dict[str, Finding] = {}
+        for finding in findings:
+            if not self._is_llm_finding(finding):
+                for evidence_id in det_ids_by_obj.get(id(finding), set()):
+                    by_evidence_id.setdefault(evidence_id, finding)
+        for finding in findings:
+            cited = finding.metadata.get("evidence_ids")
+            if not self._is_llm_finding(finding) or not isinstance(cited, list):
+                continue
+            linked = {eid: by_evidence_id[eid] for eid in cited if isinstance(eid, str) and eid in by_evidence_id}
+            if not linked:
+                continue
+            finding.metadata["linked_evidence_ids"] = sorted(linked)
+            finding.metadata["linked_deterministic_rule_ids"] = sorted({item.rule_id for item in linked.values()})
+            for target in linked.values():
+                rule_ids = {*target.metadata.get("linked_llm_rule_ids", []), finding.rule_id}
+                target.metadata["linked_llm_rule_ids"] = sorted(rule_ids)
 
     @staticmethod
     def _has_cel_decision(finding: Finding) -> bool:
@@ -1563,13 +1917,18 @@ class SkillScanner:
             for values, count in sorted(decisions.items())
         ]
 
-    def _dedupe_exact_findings(self, findings: list[Finding]) -> list[Finding]:
+    def _dedupe_exact_findings(
+        self, findings: list[Finding], evidence_ids: dict[int, set[str]] | None = None
+    ) -> list[Finding]:
         """Remove byte-equivalent finding identities in stable input order.
 
         This narrow pass is safe before CEL because it never merges analyzers,
         rule IDs, severities, locations, or evidence surfaces.  Running the
         same helper again at the final output boundary also covers findings
         introduced by LLM/meta analyzers.
+
+        ``evidence_ids`` maps the ``id()`` of a finding to its evidence IDs. The finding
+        that stays takes over those of its copies.
         """
 
         if not findings or not self.policy.finding_output.dedupe_exact_findings:
@@ -1583,7 +1942,7 @@ class SkillScanner:
                 finding.rule_id,
                 finding.category.value,
                 finding.severity.value,
-                (finding.file_path or "").lower(),
+                finding.file_path or "",
                 int(finding.line_number or 0),
                 self._normalize_snippet(finding.snippet),
                 (finding.analyzer or "").lower(),
@@ -1598,6 +1957,8 @@ class SkillScanner:
         for index, group in groups.items():
             if len(group) <= 1:
                 continue
+            if evidence_ids is not None:
+                evidence_ids[id(deduped[index])] = set().union(*(evidence_ids.get(id(item), set()) for item in group))
             cel_decisions = self._cel_decision_lineage(group)
             if cel_decisions:
                 # Severity adjudication/overrides can make two candidates
@@ -1653,13 +2014,18 @@ class SkillScanner:
         """Build deterministic policy fingerprint metadata."""
         payload = self.policy._to_dict()
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        cached = getattr(self, "_policy_fingerprint_cache", None)
+        if cached is not None and cached[0] == canonical:
+            return dict(cached[1])
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return {
+        meta = {
             "policy_name": self.policy.policy_name,
             "policy_version": self.policy.policy_version,
             "policy_preset_base": self.policy.preset_base,
             "policy_fingerprint_sha256": digest,
         }
+        self._policy_fingerprint_cache = (canonical, meta)
+        return dict(meta)
 
     def _annotate_findings_with_policy(self, findings: list[Finding], policy_meta: dict[str, str]) -> None:
         """Attach scan-policy metadata to each finding (policy-controlled)."""
@@ -1740,8 +2106,14 @@ class SkillScanner:
                     logger.debug("Skipping %s: covered by a manifest skill", skill_dir)
                     continue
 
+                if any(a.get_name() == "behavioral_analyzer" for a in self.analyzers):
+                    attach_plugin_hook_context(skill, skills_directory, self.loader.max_file_size_bytes)
                 result = self._scan_single_skill(skill, skill_dir, load_telemetry=load_telemetry)
                 report.add_scan_result(result)
+                if self.analyzers and not result.analyzers_used and result.analyzers_failed:
+                    report.skills_skipped.append(
+                        {"skill": str(skill_dir), "reason": result.analyzers_failed[0]["error"]}
+                    )
 
                 # A manifest skill whose analysis failed does not claim its files,
                 # so the Markdown inside it is still scanned on its own. VirusTotal
@@ -1843,10 +2215,22 @@ class SkillScanner:
             List of findings for overlapping descriptions
         """
         findings = []
+        # Pre-tokenize each skill description once in O(N) instead of inside the O(N^2) pair loop.
+        token_sets = [
+            set(re.findall(r"\b[a-zA-Z]+\b", str(skill.description).lower())) - _STOP_WORDS for skill in skills
+        ]
 
         for i, skill_a in enumerate(skills):
-            for skill_b in skills[i + 1 :]:
-                similarity = self._jaccard_similarity(skill_a.description, skill_b.description)
+            tokens_a = token_sets[i]
+            if not tokens_a:
+                continue
+            for j in range(i + 1, len(skills)):
+                tokens_b = token_sets[j]
+                if not tokens_b:
+                    continue
+                skill_b = skills[j]
+                union = len(tokens_a | tokens_b)
+                similarity = len(tokens_a & tokens_b) / union if union > 0 else 0.0
 
                 if similarity > 0.7:
                     digest = hashlib.sha256((skill_a.name + skill_b.name).encode()).hexdigest()[:8]
@@ -2047,43 +2431,36 @@ class SkillScanner:
         skill_dirs: list[Path] = []
         seen: set[Path] = set()
 
-        # Phase 1: find directories with the target metadata file
+        # Single directory walk: collect manifest skills first, then append any
+        # lenient Markdown-only candidates (preserving Phase-1-before-Phase-2 order
+        # required by manifest_coverage tracking in scan_directory).
+        lenient_candidates: list[Path] = []
         if recursive:
             for sub in self._walk_skill_dirs(directory):
+                resolved = sub.resolve()
+                if resolved in seen:
+                    continue
                 if (sub / target_filename).exists():
-                    resolved = sub.resolve()
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        skill_dirs.append(sub)
+                    seen.add(resolved)
+                    skill_dirs.append(sub)
+                elif lenient and any(sub.glob("*.md")):
+                    seen.add(resolved)
+                    lenient_candidates.append(sub)
         else:
             for item in directory.iterdir():
                 if item.is_dir():
-                    md = item / target_filename
-                    if md.exists():
-                        resolved = item.resolve()
-                        if resolved not in seen:
-                            seen.add(resolved)
-                            skill_dirs.append(item)
-
-        # Phase 2 (lenient only): discover directories with .md files
-        if lenient:
-            if recursive:
-                for sub in self._walk_skill_dirs(directory):
-                    candidate = sub.resolve()
-                    if candidate in seen:
+                    resolved = item.resolve()
+                    if resolved in seen:
                         continue
-                    if any(sub.glob("*.md")):
-                        seen.add(candidate)
-                        skill_dirs.append(sub)
-            else:
-                for item in directory.iterdir():
-                    if item.is_dir():
-                        resolved = item.resolve()
-                        if resolved in seen:
-                            continue
-                        if any(item.glob("*.md")):
-                            seen.add(resolved)
-                            skill_dirs.append(item)
+                    if (item / target_filename).exists():
+                        seen.add(resolved)
+                        skill_dirs.append(item)
+                    elif lenient and any(item.glob("*.md")):
+                        seen.add(resolved)
+                        lenient_candidates.append(item)
+
+        if lenient_candidates:
+            skill_dirs.extend(lenient_candidates)
 
         return skill_dirs
 

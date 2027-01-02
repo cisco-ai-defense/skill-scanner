@@ -14,11 +14,14 @@ import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from google.protobuf.descriptor import FieldDescriptor
 
 from ..models import Finding, Skill, SkillFile
+
+if TYPE_CHECKING:
+    from ..scan_policy import ScanPolicy
 from . import scan_facts_pb2
 from .vocabulary import (
     ARGUMENT_CLASSES,
@@ -84,8 +87,9 @@ class PreparedScanFacts:
 class ScanFactProjector:
     """Create one bounded :class:`ScanFacts` activation per finding."""
 
-    def __init__(self, limits: FactLimits | None = None) -> None:
+    def __init__(self, limits: FactLimits | None = None, *, policy: ScanPolicy | None = None) -> None:
         self.limits = limits or FactLimits()
+        self.policy = policy
 
     def project(self, skill: Skill, candidate: Finding, findings: Iterable[Finding]) -> scan_facts_pb2.ScanFacts:
         prepared = self.prepare(skill, findings)
@@ -169,6 +173,16 @@ class ScanFactProjector:
         if include_skill("total_bytes"):
             facts.skill.total_bytes = min(sum(max(0, f.size_bytes) for f in skill.files), 2**64 - 1)
 
+        all_findings = list(findings)
+        candidate_paths_needed: set[str] | None = None
+        if reads_candidate_file and not include_skill("files"):
+            candidate_paths_needed = set()
+            for finding in all_findings:
+                if finding.file_path:
+                    norm = self._normalise_path(finding.file_path, set())
+                    if norm:
+                        candidate_paths_needed.add(norm)
+
         reference_errors: set[str] = set()
         referenced = {self._normalise_path(path, reference_errors) for path in skill.referenced_files}
         referenced.discard("")
@@ -179,6 +193,10 @@ class ScanFactProjector:
             if index >= self.limits.max_files:
                 skill_errors["files"].add("FILE_FACT_LIMIT")
                 break
+            if candidate_paths_needed is not None:
+                norm_candidate = self._normalise_path(skill_file.relative_path, set())
+                if norm_candidate not in candidate_paths_needed:
+                    continue
             file_errors: set[str] = set()
             file_fact = self._file_fact(skill_file, referenced, file_errors)
             if include_skill("files"):
@@ -198,7 +216,6 @@ class ScanFactProjector:
             edge.target_path = self._text(target, skill_errors["reference_edges"])
             edge.kind = "instruction_reference"
 
-        all_findings = list(findings)
         semantic_fields = (
             None
             if selected_skill_fields is None
@@ -796,7 +813,7 @@ class ScanFactProjector:
             path=self._text(path, errors),
             extension=self._text(suffix, errors),
             kind=self._text(skill_file.file_type or "unknown", errors),
-            role=self._text(self._file_role(path), errors),
+            role=self._text(self._file_role(path, policy=self.policy), errors),
             size_bytes=max(0, min(skill_file.size_bytes, 2**64 - 1)),
             hidden=skill_file.is_hidden,
             executable=executable,
@@ -1020,7 +1037,7 @@ class ScanFactProjector:
         return path.as_posix()
 
     @staticmethod
-    def _file_role(path: str) -> str:
+    def _file_role(path: str, policy: ScanPolicy | None = None) -> str:
         lowered = PurePosixPath(path.lower())
         parts = set(lowered.parts)
         if lowered.name == "skill.md":
@@ -1029,10 +1046,20 @@ class ScanFactProjector:
             return "test_or_example"
         if "scripts" in parts:
             return "code"
-        if parts & {"references", "docs", "documentation"}:
+        doc_dirs = {"references", "docs", "documentation"}
+        rule_scoping = getattr(policy, "rule_scoping", None) if policy is not None else None
+        if rule_scoping is not None:
+            raw_indicators = getattr(rule_scoping, "doc_path_indicators", None)
+            if raw_indicators:
+                doc_dirs = doc_dirs | {str(ind).lower() for ind in raw_indicators if ind}
+        if parts & doc_dirs:
             return "documentation"
         if "assets" in parts:
             return "asset"
+        # The policy compiles these within its own limit for the length of a pattern.
+        doc_filename_re = policy._compiled_doc_filename_re if policy is not None else None
+        if doc_filename_re is not None and doc_filename_re.search(lowered.name):
+            return "documentation"
         return "package"
 
     @staticmethod

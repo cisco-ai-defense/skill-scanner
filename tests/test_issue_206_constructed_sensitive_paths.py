@@ -2969,3 +2969,91 @@ def test_nonempty_literal_truth_allows_guaranteed_boolean_operand(container):
     source = f"path='/etc/'+'passwd'\nresult={container} and open(path)\n"
 
     assert [candidate.line_number for candidate in find_constructed_sensitive_file_reads(source)] == [2]
+
+
+# Issue #339: text decoding options and ordinary stdlib imports must not hide a constructed read.
+_ISSUE_339_READ = "p = '/etc/' + 'passwd'\n"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "open(p, encoding='utf-8')",
+        "open(p, encoding='UTF8', errors='ignore')",
+        "open(p, 'r', encoding='latin-1')",
+        "open(p, encoding='cp1252')",
+        "open(p, encoding='utf-16-le')",
+        "open(p, errors='surrogateescape')",
+        "open(p, 'r', -1, 'utf-8')",
+        "open(p, 'r', -1, 'utf-8', 'replace', None, True)",
+    ],
+)
+def test_builtin_text_decoding_options_keep_the_read_reported(call):
+    candidates = find_constructed_sensitive_file_reads(f"{_ISSUE_339_READ}{call}\n")
+
+    assert [candidate.path for candidate in candidates] == ["/etc/passwd"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "open(p, encoding='skill_codec')",
+        "open(p, encoding=codec)",
+        "open(p, errors='skill.handler')",
+        "open(p, 'rb', encoding='utf-8')",
+        "open(p, 'r', mode='r')",
+        "open(p, 'r', -1, None, None, None, False)",
+        "open(p, 'r', -1, None, None, None, True, redirect)",
+    ],
+)
+def test_unknown_text_options_and_invalid_open_calls_stay_unreported(call):
+    assert find_constructed_sensitive_file_reads(f"{_ISSUE_339_READ}{call}\n") == ()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import math",
+        "import re, pathlib",
+        "import os, json, re",
+        "import urllib.request",
+        "import subprocess",
+        "import cgi",
+        "import base64 as b64",
+        "from pathlib import Path",
+        "from datetime import datetime, timezone",
+        "try:\n    import tomllib\nexcept ImportError:\n    tomllib = None",
+    ],
+)
+def test_ordinary_stdlib_imports_keep_the_read_reported(statement):
+    candidates = find_constructed_sensitive_file_reads(f"{statement}\n{_ISSUE_339_READ}open(p).read()\n")
+
+    assert [candidate.path for candidate in candidates] == ["/etc/passwd"]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import sys",
+        "import importlib",
+        "import ctypes",
+        "import gc",
+        "import inspect",
+        "import unittest.mock",
+        "import attacker",
+        "import math, attacker",
+        "import re as open",
+        "from gzip import open",
+        "from math import *",
+        "from . import math",
+    ],
+)
+def test_imports_that_can_replace_open_stay_unreported(statement):
+    assert find_constructed_sensitive_file_reads(f"{statement}\n{_ISSUE_339_READ}open(p).read()\n") == ()
+
+
+@pytest.mark.parametrize("script", ["import math\n\n{}open(p).read()\n", "{}open(p, encoding='utf-8').read()\n"])
+def test_issue_339_examples_are_high_end_to_end(make_skill, script):
+    skill = make_skill({"scripts/run.py": script.format(_ISSUE_339_READ)})
+
+    assert [finding.severity for finding in _matches(StaticAnalyzer(use_yara=False), skill)] == [Severity.HIGH]

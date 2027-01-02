@@ -8,7 +8,7 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "8165bfbe8334cfea9d4600a6b77168ead09c2d2dfe35c385767b15fe61cda30c",
+    "implementation_sha256": "9c5ef993c8db0f869a068f3377b1636c1231683a573290fd55a634e83f7ba462",
     "added_phrase_branch": "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b",
     "excluded_inert_command_label_prefix": "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\(",
     "exclusion_population_hits": {
@@ -76,6 +76,38 @@
       {
         "change": "The two Korean patterns no longer match an order that is forbidden in its polite or completed form, such as '\ud574 \uc8fc\uc2dc\uba74 \uc548 \ub429\ub2c8\ub2e4'; no new exclude_patterns; English and Chinese patterns and exclusions unchanged",
         "reverified_on": "2027-01-01",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "in_page_raw_text_rule_hits": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "Persian override phrases for PROMPT_INJECTION_IGNORE_INSTRUCTIONS and Persian 'your system prompt' disclosure phrases for PROMPT_INJECTION_REVEAL_SYSTEM, limited to verb forms that give an order and skipping short quoted mentions; no new exclude_patterns; English and Chinese patterns and exclusions unchanged",
+        "reverified_on": "2026-12-29",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "in_page_raw_text_rule_hits": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "The English 'override' phrase no longer covers 'override the system prompt', which SDK documentation uses for a normal parameter; the disregard branch and the exclusions are unchanged",
+        "reverified_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "in_page_raw_text_rule_hits": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "The singular Persian override phrase of PROMPT_INJECTION_IGNORE_INSTRUCTIONS can also start with the noun \u0645\u0642\u0631\u0631\u0627\u062a, which the pattern listed but its first-letter check left out; no new exclude_patterns; patterns of the other languages unchanged",
+        "reverified_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "in_page_raw_text_rule_hits": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "The exclude_patterns of PROMPT_INJECTION_IGNORE_INSTRUCTIONS now apply to the matched text instead of the whole line, so a quoted mention no longer hides a second, direct order on that line; the command-label exclusion ends at its closing parenthesis; the rule can only report more than it did",
+        "reverified_on": "2027-01-02",
         "malicious_skill_bench_non_test": "not_rerun",
         "in_page_raw_text_rule_hits": "not_rerun",
         "notinject_rule_hits": "not_rerun",

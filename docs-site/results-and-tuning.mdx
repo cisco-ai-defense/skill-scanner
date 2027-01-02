@@ -23,7 +23,8 @@ losing detections elsewhere.
 Exit codes:
 
 - `0`: the scan ran and nothing reached the threshold.
-- `1`: at least one finding is at or above the `--fail-on-severity` level.
+- `1`: at least one finding is at or above the `--fail-on-severity` level, or a gate option is set and the
+  scan is incomplete. `scan` also exits with 1 when an analyzer crashes, with or without a gate option.
 - `2`: a policy or configuration error, including a requested analyzer (LLM judge, behavioral or
   meta) that cannot be built, for example without a key. In CI, treat it as a broken setup, not as
   findings. Over the REST API the same problem returns HTTP 400.
@@ -176,44 +177,16 @@ jq '[.results[] | select(.max_severity == "HIGH" or .max_severity == "CRITICAL")
 Judged runs vary between identical runs, so repeat a judged comparison before trusting a small
 difference.
 
-To see which findings a policy change loosened or tightened, diff the findings in those two files.
-Each line is `loosened` or `tightened`, then the skill name and path, rule, file and line, then the
-severity change (`gone` means the finding is no longer reported). The path keeps apart two skills
-that share a name, so pass the sample the same way in both runs. This works with `scan-all` output and with
-a single `scan`:
+To see which findings a policy change loosened or tightened, compare the two files:
 
 ```bash
-jq -r -s '
-def rank: {CRITICAL:5, HIGH:4, MEDIUM:3, LOW:2, INFO:1}[.] // 0;
-def findings:
-  [ (if has("results") then .results[] else . end) as $s
-    | ($s.findings // [])[]
-    | {k: [$s.skill_name, ($s.skill_path // "-"), .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ]
-  + [ (.cross_skill_findings // [])[]
-      | {k: ["(cross-skill)", .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ];
-def bag: findings | group_by(.k) | map({key: (.[0].k | tojson), value: (map(.sev) | sort_by(-rank))}) | from_entries;
-def without_matches($other):
-  reduce .[] as $s ({left: $other, rest: []};
-    (.left | index($s)) as $i
-    | if $i == null then .rest += [$s] else .left |= (.[0:$i] + .[$i+1:]) end);
-(.[0] | bag) as $old | (.[1] | bag) as $new
-| [ ([($old | keys_unsorted[]), ($new | keys_unsorted[])] | unique[]) as $key
-    | ($old[$key] // []) as $o | ($new[$key] // []) as $n
-    | ($o | without_matches($n)) as $d
-    | $d.rest as $o | $d.left as $n
-    | range(0; ([$o | length, $n | length] | max)) as $i
-    | $o[$i] as $a | $n[$i] as $b | ($key | fromjson | join(" | ")) as $finding
-    | if $b == null then ["loosened", $finding, "\($a) -> gone"]
-      elif $a == null then ["tightened", $finding, "new: \($b)"]
-      elif ($b | rank) < ($a | rank) then ["loosened", $finding, "\($a) -> \($b)"]
-      else ["tightened", $finding, "\($a) -> \($b)"]
-      end ]
-| if length == 0 then "no finding changes"
-  else sort_by([(.[0] != "loosened"), .[1]])[] | @tsv end
-' before.json after.json
+skill-scanner diff before.json after.json
 ```
 
-If nothing changed, it prints `no finding changes`.
+"Resolved" and "lowered" findings are the ones the new policy loosened. "New" and "raised" findings
+are the ones it tightened. `diff` warns that the policies differ, which is what you want here. See
+[`skill-scanner diff`](/docs/skill-scanner/cli-reference#skill-scanner-diff) for how findings are
+matched.
 
 ---
 

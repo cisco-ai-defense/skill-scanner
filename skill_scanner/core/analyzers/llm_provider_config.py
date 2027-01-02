@@ -29,6 +29,7 @@ from importlib import import_module
 from typing import Protocol, cast
 from urllib.parse import urlsplit
 
+from ...config.constants import DEFAULT_LLM_MODEL
 from .llm_request_options import (
     normalize_litellm_model_for_provider,
     resolve_llm_user,
@@ -36,6 +37,33 @@ from .llm_request_options import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Canonical provider -> default model mapping shared across primary LLM,
+# meta-analyzer, and adjudicator paths so `--llm-provider <p>` selects a
+# compatible model everywhere instead of falling back to Anthropic Claude.
+DEFAULT_MODELS_BY_PROVIDER: dict[str, str] = {
+    "openai": "gpt-5.6-sol",
+    "openai-compatible": "gpt-5.6-sol",
+    "custom-openai": "gpt-5.6-sol",
+    "anthropic": DEFAULT_LLM_MODEL,
+    "azure-openai": "azure/gpt-4o",
+    "azure-ai": "azure/gpt-4",
+    "aws-bedrock": "bedrock/us.anthropic.claude-sonnet-5-5",
+    "gcp-vertex": "vertex_ai/gemini-3.8-flash",
+    "ollama": "ollama/llama2",
+    "apple-fm": "apple-fm/system",
+    "openrouter": "openrouter/openai/gpt-5.6-sol",
+    "orcarouter": "orcarouter/anthropic/claude-sonnet-5",
+}
+
+
+def default_model_for_provider(provider: str | None) -> str:
+    """Return the default model for a normalized provider identifier."""
+    if not provider:
+        return DEFAULT_LLM_MODEL
+    normalized = provider.strip().lower().replace("_", "-")
+    return DEFAULT_MODELS_BY_PROVIDER.get(normalized, DEFAULT_LLM_MODEL)
+
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
@@ -198,9 +226,6 @@ class ProviderConfig:
             and not self.is_bedrock_mantle
             and ("bedrock/" in model or model_lower.startswith("bedrock/"))
         )
-        self.is_gemini = not self.is_openai_compatible and (
-            "gemini" in model_lower or model_lower.startswith("gemini/")
-        )
         self.is_azure = not self.is_openai_compatible and (model_lower.startswith("azure/") or "azure" in model_lower)
         self.is_vertex = not self.is_openai_compatible and (
             model_lower.startswith("vertex_ai/") or "vertex" in model_lower
@@ -221,6 +246,18 @@ class ProviderConfig:
         self.is_openrouter = not self.is_openai_compatible and model_lower.startswith("openrouter/")
         self.is_orcarouter = self.provider == "orcarouter" or (
             not self.is_openai_compatible and model_lower.startswith("orcarouter/")
+        )
+        self.is_gemini = (
+            not self.is_openai_compatible
+            and not self.is_openrouter
+            and not self.is_orcarouter
+            and not self.is_vertex
+            and not self.is_bedrock
+            and not self.is_bedrock_mantle
+            and not self.is_azure
+            and not self.is_ollama
+            and not self.is_apple_fm
+            and ("gemini" in model_lower or model_lower.startswith("gemini/"))
         )
         self.is_gpt5 = "gpt-5" in model_lower
 

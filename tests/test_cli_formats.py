@@ -481,6 +481,12 @@ class TestScopedSuppressions:
             '    reason: "Reviewed in ticket-1234"\n'
             "  - rule_id: COMMAND_INJECTION_EVAL\n"
             '    skills: ["data-exfiltrator"]\n'
+            '    reason: "Reviewed in ticket-1234"\n'
+            "  - rule_id: CORRELATED_SENSITIVE_NETWORK_FLOW\n"
+            '    skills: ["data-exfiltrator"]\n'
+            '    reason: "Reviewed in ticket-1234"\n'
+            "  - rule_id: YARA_credential_harvesting_generic\n"
+            '    skills: ["data-exfiltrator"]\n'
             '    reason: "Reviewed in ticket-1234"\n',
             encoding="utf-8",
         )
@@ -499,7 +505,7 @@ class TestScopedSuppressions:
         data = json.loads(stdout)
         assert all(f["rule_id"] != "DATA_EXFIL_HTTP_POST" for f in data["findings"])
         assert "DATA_EXFIL_HTTP_POST" in {f["rule_id"] for f in data["suppressed_findings"]}
-        assert data["scan_metadata"]["suppressions"]["suppressed"] == 2
+        assert data["scan_metadata"]["suppressions"]["suppressed"] == 4
 
     def test_timestamp_expiry_is_a_policy_error(self, safe_skill_dir, tmp_path):
         policy_file = tmp_path / "timestamp.yaml"
@@ -532,5 +538,10 @@ class TestScopedSuppressions:
         )
         results = json.loads(stdout)["runs"][0]["results"]
         suppressed = [r for r in results if "suppressions" in r]
-        assert {r["ruleId"] for r in suppressed} == {"DATA_EXFIL_HTTP_POST", "COMMAND_INJECTION_EVAL"}
+        assert {r["ruleId"] for r in suppressed} == {
+            "DATA_EXFIL_HTTP_POST",
+            "COMMAND_INJECTION_EVAL",
+            "CORRELATED_SENSITIVE_NETWORK_FLOW",
+            "YARA_credential_harvesting_generic",
+        }
         assert suppressed[0]["suppressions"][0]["justification"] == "Reviewed in ticket-1234"

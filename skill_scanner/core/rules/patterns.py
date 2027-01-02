@@ -19,11 +19,14 @@ Pattern matching utilities for security rules.
 """
 
 import ast
+import bisect
+import hashlib
 import logging
 import re
+import threading
 from array import array
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -32,8 +35,23 @@ from typing import Any, Literal
 import yaml
 
 from ...core.models import Severity, ThreatCategory
+from .code_comments import CommentLanguage, comment_language, find_comment_starts, strip_possible_comment
+from .pattern_prefilter import TextIndex, prefilter
+from .secret_values import is_made_up_token
+from .shell_targets import only_reads_account_list
 
 logger = logging.getLogger(__name__)
+
+_YAML_SAFE_LOADER: type[Any] = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+# Process-wide cache of compiled SecurityRule objects per resolved signature
+# file/directory keyed by (resolved_path, strict, file_fingerprints).
+_RULE_FILE_CACHE: dict[
+    tuple[str, bool, tuple[tuple[str, str], ...]],
+    tuple[tuple["SecurityRule", ...], frozenset[str]],
+] = {}
+_RULE_FILE_CACHE_LOCK = threading.Lock()
+_RULE_FILE_CACHE_MAX_ENTRIES = 64
 
 CategoryResolution = Literal["native", "legacy_mapped", "unknown_fallback"]
 
@@ -584,6 +602,8 @@ def _safe_subprocess_argv_calls(content: str) -> dict[tuple[int, int], tuple[int
             for keyword in node.keywords
         ):
             continue
+        if node.end_lineno is None or node.end_col_offset is None:
+            continue
         safe_spans[(node.lineno, node.col_offset)] = (node.end_lineno, node.end_col_offset)
     return safe_spans
 
@@ -614,6 +634,8 @@ def _subprocess_call_ends(content: str) -> dict[tuple[int, int], tuple[int, int]
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id == "subprocess"
             and node.func.attr in _SUBPROCESS_SAFE_KEYWORDS
+            and node.end_lineno is not None
+            and node.end_col_offset is not None
         ):
             spans[(node.lineno, node.col_offset)] = (node.end_lineno, node.end_col_offset)
     return spans
@@ -670,7 +692,7 @@ _NEGATIVE_EXAMPLE_RE = re.compile(
 )
 _SCOPED_PROHIBITION_PREFIX_RE = re.compile(
     r"\b(?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't|avoid|forbidden|prohibited)"
-    r"\s+(?:(?:ever\s+)?(?:use|call|invoke|run|execute|permit|allow)(?:ing)?\s+)?$",
+    r"\s+(?:(?:ever\s+)?(?:us(?:e|ing)|call(?:ing)?|invok(?:e|ing)|run(?:ning)?|execut(?:e|ing)|permit(?:ting)?|allow(?:ing)?)\s+)?$",
     re.IGNORECASE,
 )
 _SCOPED_NO_PREFIX_RE = re.compile(
@@ -717,7 +739,7 @@ _PURE_NEGATIVE_EXECUTION_LIST_RE = re.compile(
     (?:
         no\s+(?:(?:calls?\s+to|execution\s+of|invocation\s+of|use\s+of)\s+)?|
         (?:do\s+not|don't|never|must\s+not|should\s+not|cannot|can't|avoid|forbid(?:den)?)
-        \s+(?:(?:ever\s+)?(?:use|call|invoke|run|execute)(?:ing)?\s+)?
+        \s+(?:(?:ever\s+)?(?:us(?:e|ing)|call(?:ing)?|invok(?:e|ing)|run(?:ning)?|execut(?:e|ing))\s+)?
     )
     {_NEGATIVE_EXECUTION_PRIMITIVE}
     (?:
@@ -873,6 +895,20 @@ class SignatureScanContext:
 
     content: str = field(repr=False)
     lines: tuple[str, ...] = field(init=False, repr=False)
+    normalized: str = field(init=False, repr=False)
+    _words: TextIndex | None = field(default=None, init=False, repr=False, compare=False)
+    _line_starts: tuple[int, ...] | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _comment_starts: dict[CommentLanguage, dict[int, int]] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
     _line_contexts: tuple[tuple[bool, bool], ...] | None = field(
         default=None,
         init=False,
@@ -881,7 +917,37 @@ class SignatureScanContext:
     )
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "lines", _split_universal_newlines(self.content))
+        normalized = self.content.replace("\r\n", "\n").replace("\r", "\n") if "\r" in self.content else self.content
+        object.__setattr__(self, "normalized", normalized)
+        object.__setattr__(self, "lines", tuple(normalized.split("\n")))
+
+    def words(self) -> TextIndex:
+        """Return the cached text that patterns are checked against before they run."""
+        index = self._words
+        if index is None:
+            index = TextIndex(self.normalized)
+            object.__setattr__(self, "_words", index)
+        return index
+
+    def line_starts(self) -> tuple[int, ...]:
+        """Return cached 0-based character start offset of each normalized line."""
+        starts = self._line_starts
+        if starts is None:
+            offsets: list[int] = []
+            pos = 0
+            for line in self.lines:
+                offsets.append(pos)
+                pos += len(line) + 1
+            starts = tuple(offsets)
+            object.__setattr__(self, "_line_starts", starts)
+        return starts
+
+    def comment_starts(self, language: CommentLanguage) -> dict[int, int]:
+        """Return cached columns of the comments that are certain, by zero-based line."""
+        starts = self._comment_starts.get(language)
+        if starts is None:
+            starts = self._comment_starts[language] = find_comment_starts(self.lines, language)
+        return starts
 
     def line_context(self, zero_based_line: int) -> tuple[bool, bool]:
         """Return cached fence/section flags for one physical line."""
@@ -1360,6 +1426,70 @@ def _scan_env_dump_content(
     return results
 
 
+_CODE_RULE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
+
+
+_NEGATED_START = re.compile(r"((?:\(\?[a-z]+\))?)\(\?P<negated>")
+_GROUP_PART = re.compile(r"\\.|\[\^?\]?(?:[^\]\\]|\\.)*\]|[()]", re.DOTALL)
+
+
+def _first_pass(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """Leave out an optional group ``negated`` at the start: it is slow and decides nothing yet.
+
+    The rest matches somewhere in a text exactly when the whole pattern does.
+    """
+
+    start = _NEGATED_START.match(pattern.pattern)
+    if start is None:
+        return pattern
+    depth = 1
+    for part in _GROUP_PART.finditer(pattern.pattern, start.end()):
+        depth += {"(": 1, ")": -1}.get(part[0], 0)
+        if depth == 0:
+            rest = pattern.pattern[part.end() :]
+            # Without the ``?`` the group is no option, and ``??`` or ``?+`` are other rules.
+            return re.compile(start[1] + rest[1:]) if re.match(r"\?(?![?+])", rest) else pattern
+    return pattern
+
+
+def _without_negated(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """Yield matches that do not start with a negation.
+
+    A pattern marks one with the optional group ``negated``. The search goes on right after
+    the negated words, so a prohibition cannot cover an order that follows it.
+    """
+
+    position = 0
+    while (match := pattern.search(text, position)) is not None:
+        if match.group("negated") is None:
+            yield match
+            position = max(match.end(), match.start() + 1)
+        else:
+            word = re.compile(r"\s*\S+").match(text, match.end("negated"))
+            position = word.end() if word is not None else match.end()
+
+
+# What an exclusion of these rules finds is excused, and not everything else on its line:
+# ``sample_key = "sk-proj-..."``, or a quoted order with a live one behind it.
+_EXCLUDES_MATCHES = frozenset({"PROMPT_INJECTION_IGNORE_INSTRUCTIONS", "SECRET_PROVIDER_TOKEN"})
+
+
+def _merged_spans(patterns: Sequence[re.Pattern[str]], text: str) -> list[tuple[int, int]]:
+    """Return the places that any of the patterns matches, in order and without overlaps."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(match.span() for pattern in patterns for match in pattern.finditer(text)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _overlaps(spans: list[tuple[int, int]], wanted: tuple[int, int]) -> bool:
+    index = bisect.bisect_right(spans, (wanted[1], -1)) - 1
+    return index >= 0 and spans[index][1] > wanted[0]
+
+
 class SecurityRule:
     """Represents a security detection rule."""
 
@@ -1396,6 +1526,19 @@ class SecurityRule:
         self.file_types = rule_data.get("file_types", [])
         self.description = rule_data["description"]
         self.remediation = rule_data.get("remediation", "")
+        raw_match_mode = rule_data.get("match_mode", "any")
+        if raw_match_mode not in {"any", "all"}:
+            if strict:
+                raise ValueError(f"Rule {self.id} uses unknown match_mode {raw_match_mode!r}")
+            logger.warning("Rule %s uses unknown match_mode %r; falling back to 'any'", self.id, raw_match_mode)
+            raw_match_mode = "any"
+        self.match_mode: Literal["any", "all"] = raw_match_mode
+        self._is_code_rule: bool = (
+            bool(self.file_types)
+            and set(self.file_types) <= _CODE_RULE_FILE_TYPES
+            and self.category not in {ThreatCategory.PROMPT_INJECTION, ThreatCategory.HARDCODED_SECRETS}
+        )
+        self._targets_comments: bool = any("#" in p or "//" in p or "/*" in p for p in self.patterns)
 
         # Compile regex patterns
         self.compiled_patterns = []
@@ -1407,6 +1550,8 @@ class SecurityRule:
                     raise ValueError(f"Invalid regex {pattern!r} for rule {self.id}: {e}") from e
                 logger.warning("Failed to compile pattern '%s' for rule %s: %s", pattern, self.id, e)
 
+        self._first_pass = [_first_pass(pattern) for pattern in self.compiled_patterns]
+
         # Compile exclude patterns
         self.compiled_exclude_patterns = []
         for pattern in self.exclude_patterns:
@@ -1416,6 +1561,29 @@ class SecurityRule:
                 if strict:
                     raise ValueError(f"Invalid exclude regex {pattern!r} for rule {self.id}: {e}") from e
                 logger.warning("Failed to compile exclude pattern '%s' for rule %s: %s", pattern, self.id, e)
+
+        self._multiline_patterns: tuple[tuple[int, re.Pattern[str]], ...] = tuple(
+            (index, compiled)
+            for index, compiled in enumerate(self.compiled_patterns)
+            if "\\n" in _CHAR_CLASS_RE.sub("", compiled.pattern)
+        )
+
+    def _matching_lines(self, lines: Sequence[str], words: TextIndex) -> dict[int, list[int]]:
+        """Return the patterns that match each line, in line order.
+
+        Every pattern reads one line at a time. A search over the whole file is not
+        faster, lets a pattern run on into the next lines, and then reports the wrong
+        line or none. A pattern is left out when the file lacks a word it needs.
+        """
+
+        found: dict[int, list[int]] = {}
+        for pattern_index, pattern in enumerate(self._first_pass):
+            if not prefilter(pattern).may_match(words):
+                continue
+            search = pattern.search
+            for line_index in [index for index, line in enumerate(lines) if search(line)]:
+                found.setdefault(line_index, []).append(pattern_index)
+        return dict(sorted(found.items()))
 
     def matches_file_type(self, file_type: str) -> bool:
         """Check if this rule applies to the given file type."""
@@ -1461,7 +1629,9 @@ class SecurityRule:
             offsets = utf8_offset_cache[line_number]
             if offsets is False:
                 return position
-            return None if offsets is None else offsets[position]
+            if offsets is None or offsets is True:
+                return None
+            return int(offsets[position])
 
         def is_safe_subprocess_match(
             match: re.Match[str], line_number: int, start: int, end_line: int, end_column: int
@@ -1511,33 +1681,49 @@ class SecurityRule:
             call_start = bun_line_offsets[line_number - 1] + receiver.start()
             return _js_bun_prefix_is_inert(bun_source, call_start)
 
-        for line_num, line in enumerate(lines, start=1):
-            # Check exclude patterns first
-            excluded = False
-            for exclude_pattern in self.compiled_exclude_patterns:
-                if exclude_pattern.search(line):
-                    excluded = True
-                    break
-
-            if excluded:
-                continue
+        normalized = scan_context.normalized
+        language = comment_language(file_path, self.file_types)
+        skip_comments = self._is_code_rule and language is not None and not self._targets_comments
+        for zero_idx, pattern_indexes in self._matching_lines(lines, scan_context.words()).items():
+            line_num = zero_idx + 1
+            line = lines[zero_idx]
+            # Comment text neither triggers a code rule nor suppresses real code
+            # through exclude_patterns.
+            scan_line = exclusion_line = line
+            if language is not None:
+                comment_start = None
+                if ("//" if language == "javascript" else "#") in line:
+                    comment_start = scan_context.comment_starts(language).get(zero_idx)
+                    exclusion_line = (
+                        strip_possible_comment(line, language) if comment_start is None else line[:comment_start]
+                    )
+                if skip_comments and comment_start is not None:
+                    scan_line = line[:comment_start]
+                    if not scan_line.strip():
+                        continue
+            # Defer exclude_patterns check until a rule pattern actually matches
+            # this line (cached lazily per line).
+            line_excluded: bool | None = None
+            excluded_spans: list[tuple[int, int]] | None = None
 
             line_pattern_matches: tuple[tuple[re.Pattern[str], tuple[int, int]], ...] | None = None
             shared_line_context: tuple[str, str] | None = None
-            for pattern_index, pattern in enumerate(self.compiled_patterns):
+            for pattern_index in pattern_indexes:
+                pattern = self.compiled_patterns[pattern_index]
                 # When a safe argv call is skipped, continue looking for a
                 # second call on the same line that still merits a finding.
                 is_subprocess_pattern = self.id == "COMMAND_INJECTION_OS_SYSTEM" and pattern.pattern.startswith(
                     r"subprocess\."
                 )
+                candidate_matches: Iterator[re.Match[str]]
                 if is_subprocess_pattern:
-                    starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(line)]
-                    ends = starts[1:] + [len(line)] if starts else []
+                    call_starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(scan_line)]
+                    ends = call_starts[1:] + [len(scan_line)] if call_starts else []
                     bounded = []
                     unbounded_fallback = False
-                    for start, end in zip(starts, ends, strict=True):
-                        match = pattern.match(line, start, end)
-                        if match is None and end == len(line):
+                    for start, end in zip(call_starts, ends, strict=True):
+                        match = pattern.match(scan_line, start, end)
+                        if match is None and end == len(scan_line):
                             continue
                         if not subprocess_call_ends_known:
                             subprocess_call_ends = _subprocess_call_ends(content)
@@ -1570,7 +1756,7 @@ class SecurityRule:
                         # match the formatted-command signature.
                         if call_end is None or call_end <= (line_num, next_offset):
                             continue
-                        match = pattern.match(line, start)
+                        match = pattern.match(scan_line, start)
                         if match is None:
                             continue
                         match_end = utf8_byte_offset(line_num, match.end())
@@ -1584,19 +1770,51 @@ class SecurityRule:
                         # Parse failure keeps the original regex evidence.
                         # Scan it once, even for thousands of calls on a line.
                         bounded_starts = {match.start() for match in bounded}
-                        bounded.extend(match for match in pattern.finditer(line) if match.start() not in bounded_starts)
+                        bounded.extend(
+                            match for match in pattern.finditer(scan_line) if match.start() not in bounded_starts
+                        )
                         bounded.sort(key=lambda match: match.start())
                     candidate_matches = iter(bounded)
-                elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
-                    candidate_matches = pattern.finditer(line)
+                elif self.id in _EXCLUDES_MATCHES or (
+                    self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\("
+                ):
+                    candidate_matches = pattern.finditer(scan_line)
+                elif "negated" in pattern.groupindex:
+                    candidate_matches = _without_negated(pattern, scan_line)
                 else:
-                    candidate_matches = iter((pattern.search(line),))
-                for match in candidate_matches:
-                    if match is None:
+                    single_match = pattern.search(scan_line)
+                    if single_match is None:
                         continue
+                    candidate_matches = iter((single_match,))
+                for match in candidate_matches:
+                    if self.id in _EXCLUDES_MATCHES:
+                        line_excluded = False
+                        if excluded_spans is None:
+                            excluded_spans = _merged_spans(self.compiled_exclude_patterns, scan_line)
+                        if _overlaps(excluded_spans, match.span()):
+                            continue
+                    if line_excluded is None:
+                        line_excluded = any(
+                            exclude_pattern.search(
+                                line
+                                if ("#" in exclude_pattern.pattern or "//" in exclude_pattern.pattern)
+                                else exclusion_line
+                            )
+                            for exclude_pattern in self.compiled_exclude_patterns
+                        )
+                    if line_excluded:
+                        break
                     if is_safe_subprocess_match(
                         match, line_num, match.start(), line_num, match.end()
                     ) or is_safe_bun_match(match, line_num, line):
+                        continue
+                    if self.id == "SECRET_PROVIDER_TOKEN" and is_made_up_token(match.group(0)):
+                        continue
+                    if (
+                        self.id == "TOOL_ABUSE_SYSTEM_MODIFICATION"
+                        and re.fullmatch(r"/etc/+passwd", match.group(0))
+                        and only_reads_account_list(scan_line)
+                    ):
                         continue
                     stripped_line = line.strip()
                     leading_space = len(line) - len(line.lstrip())
@@ -1646,38 +1864,37 @@ class SecurityRule:
                     matches.append(result)
                     if not is_subprocess_pattern:
                         break
+                if line_excluded:
+                    break
 
         # Some rules intentionally span lines (for example "...\\n...open(...)").
         # The primary pass above is line-based for speed; this pass captures
         # multiline-only regexes and maps matches back to starting line number.
-        normalized = "\n".join(lines) if "\r" in content else content
-        for pattern_index, pattern in enumerate(self.compiled_patterns):
-            # Check for \\n *outside* character classes.  Patterns that use
-            # [^\\n] (negated newline inside a character class) are still
-            # single-line patterns — they must NOT enter the multiline pass
-            # or they will duplicate every match already found in pass 1.
-            stripped = _CHAR_CLASS_RE.sub("", pattern.pattern)
-            if "\\n" not in stripped:
+        for pattern_index, pattern in self._multiline_patterns:
+            if not prefilter(pattern).may_match(scan_context.words()) or not self._first_pass[pattern_index].search(
+                normalized
+            ):
                 continue
-            for match in pattern.finditer(normalized):
+            starts = scan_context.line_starts()
+            candidates = (
+                _without_negated(pattern, normalized)
+                if "negated" in pattern.groupindex
+                else pattern.finditer(normalized)
+            )
+            for match in candidates:
                 matched_text = match.group(0)
-                excluded = False
-                for exclude_pattern in self.compiled_exclude_patterns:
-                    if exclude_pattern.search(matched_text):
-                        excluded = True
-                        break
-                if excluded:
+                if any(exclude_pattern.search(matched_text) for exclude_pattern in self.compiled_exclude_patterns):
                     continue
-
-                start_line = normalized.count("\n", 0, match.start()) + 1
-                snippet = lines[start_line - 1].strip() if 0 <= start_line - 1 < len(lines) else ""
-                line_start = normalized.rfind("\n", 0, match.start()) + 1
+                start_line = bisect.bisect_right(starts, match.start())
+                end_line = bisect.bisect_right(starts, match.end())
+                line_start = starts[start_line - 1]
                 context_line = lines[start_line - 1]
+                snippet = context_line.strip()
                 leading_space = len(context_line) - len(context_line.lstrip())
                 source_start = match.start() - line_start
-                end_line = normalized.count("\n", 0, match.end()) + 1
-                end_line_start = normalized.rfind("\n", 0, match.end()) + 1
-                if is_safe_subprocess_match(match, start_line, source_start, end_line, match.end() - end_line_start):
+                if is_safe_subprocess_match(
+                    match, start_line, source_start, end_line, match.end() - starts[end_line - 1]
+                ):
                     continue
                 relative_start = max(0, source_start - leading_space)
                 relative_end = min(len(snippet), max(relative_start, match.end() - line_start - leading_space))
@@ -1702,6 +1919,16 @@ class SecurityRule:
                     "polarity": polarity,
                 }
                 matches.append(result)
+
+        if self.match_mode == "all":
+            # A pattern that did not compile is a condition that nothing can meet.
+            if not self.compiled_patterns or len(self.compiled_patterns) != len(self.patterns):
+                return []
+            matched_indices = {m["pattern_index"] for m in matches if m.get("pattern_index") is not None}
+            if len(matched_indices) < len(self.compiled_patterns):
+                return []
+            matches.sort(key=lambda m: (m["line_number"], m["pattern_index"] if m["pattern_index"] is not None else 0))
+            return [matches[0]]
 
         return matches
 
@@ -1744,6 +1971,7 @@ class RuleLoader:
         self.rules: list[SecurityRule] = []
         self.rules_by_id: dict[str, SecurityRule] = {}
         self.rules_by_category: dict[ThreatCategory, list[SecurityRule]] = {}
+        self._rules_by_file_type_cache: dict[str, list[SecurityRule]] = {}
         self.category_normalization_metrics = CategoryNormalizationMetrics()
         # IDs of the rules in the primary (core) rules source, as opposed to
         # opt-in packs from ``extra_rules_dirs`` or trusted packs.
@@ -1780,18 +2008,71 @@ class RuleLoader:
             for yaml_file in yaml_files:
                 try:
                     with open(yaml_file, encoding="utf-8") as f:
-                        data = yaml.safe_load(f)
+                        data = yaml.load(f, Loader=_YAML_SAFE_LOADER)
                 except Exception as e:
                     raise RuntimeError(f"Failed to load rules from {yaml_file}: {e}") from e
                 rules_data.extend(self._extract_rules_list(data, yaml_file))
         else:
             try:
                 with open(rules_path, encoding="utf-8") as f:
-                    data = yaml.safe_load(f)
+                    data = yaml.load(f, Loader=_YAML_SAFE_LOADER)
             except Exception as e:
                 raise RuntimeError(f"Failed to load rules from {rules_path}: {e}")
             rules_data.extend(self._extract_rules_list(data, rules_path))
         return rules_data
+
+    @staticmethod
+    def _fingerprint_rules_path(rules_path: Path) -> tuple[tuple[str, str], ...] | None:
+        """Hash the rule files. An update can keep the size and the modification time of a file."""
+        try:
+            resolved = rules_path.resolve()
+            if resolved.is_dir():
+                yaml_files = sorted(resolved.glob("*.yaml"))
+                if not yaml_files:
+                    return None
+            else:
+                yaml_files = [resolved]
+            return tuple((str(path), hashlib.sha256(path.read_bytes()).hexdigest()) for path in yaml_files)
+        except OSError:
+            return None
+
+    def _load_compiled_rules_from_path(self, rules_path: Path) -> tuple[list[SecurityRule], frozenset[str]]:
+        """Load and compile SecurityRule objects from a path with content-keyed process caching."""
+        fp = self._fingerprint_rules_path(rules_path)
+        cache_key = (str(rules_path.resolve()), self.strict, fp) if fp is not None else None
+        if cache_key is not None:
+            with _RULE_FILE_CACHE_LOCK:
+                cached = _RULE_FILE_CACHE.get(cache_key)
+            if cached is not None:
+                return list(cached[0]), cached[1]
+
+        rules_data = self._load_from_path(rules_path)
+        primary_ids = frozenset(
+            str(rule_data["id"]) for rule_data in rules_data if isinstance(rule_data, dict) and "id" in rule_data
+        )
+        compiled: list[SecurityRule] = []
+        seen_ids: set[str] = set()
+        for rule_data in rules_data:
+            if self.strict:
+                if not isinstance(rule_data, dict):
+                    raise ValueError("Every signature rule must be a mapping")
+                rule = SecurityRule(rule_data, strict=True)
+                if rule.id in seen_ids:
+                    raise ValueError(f"Duplicate signature rule ID: {rule.id}")
+                seen_ids.add(rule.id)
+                compiled.append(rule)
+            else:
+                try:
+                    compiled.append(SecurityRule(rule_data))
+                except Exception as e:
+                    logger.warning("Failed to load rule %s: %s", rule_data.get("id", "unknown"), e)
+
+        if cache_key is not None:
+            with _RULE_FILE_CACHE_LOCK:
+                if len(_RULE_FILE_CACHE) >= _RULE_FILE_CACHE_MAX_ENTRIES:
+                    _RULE_FILE_CACHE.pop(next(iter(_RULE_FILE_CACHE)))
+                _RULE_FILE_CACHE[cache_key] = (tuple(compiled), primary_ids)
+        return compiled, primary_ids
 
     def load_rules(self) -> list[SecurityRule]:
         """
@@ -1800,16 +2081,15 @@ class RuleLoader:
         Returns:
             List of SecurityRule objects
         """
-        rules_data = self._load_from_path(Path(self.rules_file))
-        self.primary_rule_ids = frozenset(
-            str(rule_data["id"]) for rule_data in rules_data if isinstance(rule_data, dict) and "id" in rule_data
-        )
+        primary_compiled, self.primary_rule_ids = self._load_compiled_rules_from_path(Path(self.rules_file))
+        all_compiled: list[SecurityRule] = list(primary_compiled)
 
         for extra_dir in self.extra_rules_dirs:
             extra_path = Path(extra_dir)
             if extra_path.is_dir():
                 try:
-                    rules_data.extend(self._load_from_path(extra_path))
+                    extra_compiled, _ = self._load_compiled_rules_from_path(extra_path)
+                    all_compiled.extend(extra_compiled)
                 except Exception as e:
                     if self.strict:
                         raise
@@ -1830,29 +2110,13 @@ class RuleLoader:
             elif rule.category_resolution == "unknown_fallback":
                 unknown_source_categories[source_category] += 1
 
-        for rule_data in rules_data:
-            if self.strict:
-                if not isinstance(rule_data, dict):
-                    raise ValueError("Every signature rule must be a mapping")
-                rule = SecurityRule(rule_data, strict=True)
-                if rule.id in loaded_by_id:
-                    raise ValueError(f"Duplicate signature rule ID: {rule.id}")
-                loaded_rules.append(rule)
-                loaded_by_id[rule.id] = rule
-                loaded_by_category.setdefault(rule.category, []).append(rule)
-                record_category_resolution(rule)
-                continue
-            try:
-                rule = SecurityRule(rule_data)
-                loaded_rules.append(rule)
-                loaded_by_id[rule.id] = rule
-
-                if rule.category not in loaded_by_category:
-                    loaded_by_category[rule.category] = []
-                loaded_by_category[rule.category].append(rule)
-                record_category_resolution(rule)
-            except Exception as e:
-                logger.warning("Failed to load rule %s: %s", rule_data.get("id", "unknown"), e)
+        for rule in all_compiled:
+            if self.strict and rule.id in loaded_by_id:
+                raise ValueError(f"Duplicate signature rule ID: {rule.id}")
+            loaded_rules.append(rule)
+            loaded_by_id[rule.id] = rule
+            loaded_by_category.setdefault(rule.category, []).append(rule)
+            record_category_resolution(rule)
 
         if self.trusted_pack_dirs:
             # Import lazily to avoid a module cycle: the registry validates
@@ -1892,6 +2156,7 @@ class RuleLoader:
         self.rules = loaded_rules
         self.rules_by_id = loaded_by_id
         self.rules_by_category = loaded_by_category
+        self._rules_by_file_type_cache = {}
         self.category_normalization_metrics = metrics
 
         return self.rules
@@ -1902,7 +2167,12 @@ class RuleLoader:
 
     def get_rules_for_file_type(self, file_type: str) -> list[SecurityRule]:
         """Get all rules that apply to a specific file type."""
-        return [rule for rule in self.rules if rule.matches_file_type(file_type)]
+        cached = self._rules_by_file_type_cache.get(file_type)
+        if cached is not None:
+            return cached
+        matched = [rule for rule in self.rules if rule.matches_file_type(file_type)]
+        self._rules_by_file_type_cache[file_type] = matched
+        return matched
 
     def get_rules_for_category(self, category: ThreatCategory) -> list[SecurityRule]:
         """Get all rules in a specific threat category."""

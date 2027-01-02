@@ -38,7 +38,7 @@ echo "================================"
 # Check if skill-scanner is installed
 if ! command -v skill-scanner &> /dev/null; then
     echo -e "${YELLOW}Warning: skill-scanner not found in PATH${NC}"
-    echo "Install with: pip install skill-scanner"
+    echo "Install with: pip install cisco-ai-skill-scanner"
     echo "Skipping security scan..."
     exit 0
 fi
@@ -68,7 +68,9 @@ SKILL_DIRS=$(
         [ -z "$file" ] && continue
 
         case "$file" in
-            "${SKILLS_BASE}/"*)
+            # The leading "(" is for bash 3.2 (macOS), which cannot parse the
+            # pattern inside $(...) without it.
+            ("${SKILLS_BASE}/"*)
                 relative="${file#${SKILLS_BASE}/}"
                 [ -z "$relative" ] && continue
 
@@ -80,25 +82,44 @@ SKILL_DIRS=$(
 )
 BLOCKED=0
 TOTAL_FINDINGS=0
+PYTHON=$(command -v python3 || command -v python || echo python3)
+COUNT_SEVERITIES='
+import json, sys
+found = [str(item["severity"]).upper() for item in json.load(sys.stdin)["findings"]]
+print(*(found.count(name) for name in ("CRITICAL", "HIGH", "MEDIUM", "LOW")))
+'
 
 for SKILL_DIR in $SKILL_DIRS; do
     if [ -f "${SKILL_DIR}/SKILL.md" ]; then
         echo ""
         echo "📦 Scanning: ${SKILL_DIR}"
 
-        # Run skill-scanner and capture output
-        OUTPUT=$(skill-scanner scan "${SKILL_DIR}" --format json 2>/dev/null || echo '{"error": true}')
+        # Run skill-scanner and capture output (fail closed on scanner error)
+        SCAN_EXIT=0
+        OUTPUT=$(skill-scanner scan "${SKILL_DIR}" --format json 2>/dev/null) || SCAN_EXIT=$?
+        if [ "$SCAN_EXIT" -ne 0 ] && [ -z "$OUTPUT" ]; then
+            echo -e "   ${RED}🚫 BLOCKED: skill-scanner exited with status ${SCAN_EXIT}${NC}"
+            BLOCKED=1
+            continue
+        fi
 
-        # Check for critical/high findings using grep
-        CRITICAL=$(echo "$OUTPUT" | grep -o '"severity": "critical"' | wc -l || echo "0")
-        HIGH=$(echo "$OUTPUT" | grep -o '"severity": "high"' | wc -l || echo "0")
-        MEDIUM=$(echo "$OUTPUT" | grep -o '"severity": "medium"' | wc -l || echo "0")
-        LOW=$(echo "$OUTPUT" | grep -o '"severity": "low"' | wc -l || echo "0")
+        # Count the findings that are still active. The report also holds the ones that the
+        # policy suppressed, and a severity can appear inside the details of a finding.
+        if ! COUNTS=$(printf '%s' "$OUTPUT" | "$PYTHON" -c "$COUNT_SEVERITIES"); then
+            echo -e "   ${RED}🚫 BLOCKED: the report of skill-scanner (exit ${SCAN_EXIT}) could not be read${NC}"
+            BLOCKED=1
+            continue
+        fi
+        read -r CRITICAL HIGH MEDIUM LOW <<< "$COUNTS"
 
         TOTAL=$((CRITICAL + HIGH + MEDIUM + LOW))
         TOTAL_FINDINGS=$((TOTAL_FINDINGS + TOTAL))
 
-        if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
+        if [ "$SCAN_EXIT" -ne 0 ] && [ "$((CRITICAL + HIGH))" -eq 0 ]; then
+            # Findings below the threshold do not explain a failed scan.
+            echo -e "   ${RED}🚫 BLOCKED: skill-scanner failed (exit ${SCAN_EXIT})${NC}"
+            BLOCKED=1
+        elif [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
             echo -e "   ${RED}🚫 BLOCKED: ${CRITICAL} critical, ${HIGH} high findings${NC}"
             BLOCKED=1
         elif [ "$TOTAL" -gt 0 ]; then

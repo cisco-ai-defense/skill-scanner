@@ -26,6 +26,7 @@ import hashlib
 import importlib.util
 import logging
 import marshal
+import re
 import struct
 import types
 from pathlib import Path
@@ -36,6 +37,41 @@ from ..scan_policy import ScanPolicy
 from .base import BaseAnalyzer
 
 logger = logging.getLogger(__name__)
+
+# Hard safety cap on bytecode payload size passed to marshal.load() so an
+# adversarial/corrupted multi-hundred-MB .pyc cannot OOM or stall the scanner.
+_MAX_PYC_BYTES = 10 * 1024 * 1024
+
+# Dangerous symbol names worth surfacing on source-less bytecode. All are shorter than 32
+# characters: ``_SUSPICIOUS_NAME_RE`` below relies on it.
+_SUSPICIOUS_BYTECODE_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "subprocess",
+        "Popen",
+        "system",
+        "popen",
+        "socket",
+        "urllib",
+        "requests",
+        "httpx",
+        "ctypes",
+        "pickle",
+        "marshal",
+        "base64",
+        "b64decode",
+    }
+)
+# A name as marshal writes it: a type byte for a short ASCII string (``z`` or ``Z``, with the
+# high bit set when the string is referred to again), the length, then the characters.
+_SUSPICIOUS_NAME_RE = re.compile(
+    b"[zZ\xfa\xda](?:"
+    + b"|".join(re.escape(bytes([len(name)]) + name.encode()) for name in sorted(_SUSPICIOUS_BYTECODE_NAMES))
+    + b")"
+)
 
 
 class BytecodeAnalyzer(BaseAnalyzer):
@@ -64,7 +100,7 @@ class BytecodeAnalyzer(BaseAnalyzer):
 
         for sf in skill.files:
             ext = sf.path.suffix.lower()
-            if ext == ".pyc":
+            if ext in (".pyc", ".pyo"):
                 pyc_files.append(sf)
             elif ext == ".py":
                 py_files_by_path[sf.relative_path] = sf
@@ -73,13 +109,14 @@ class BytecodeAnalyzer(BaseAnalyzer):
         if not pyc_files:
             return findings
 
-        # Having .pyc files at all is suspicious
+        # Having .pyc/.pyo files at all is suspicious
         for pyc_file in pyc_files:
             # Try to find matching .py source
             stem = pyc_file.path.stem
-            # Remove cpython-3XX suffix if present (e.g., "utils.cpython-312" -> "utils")
-            if ".cpython-" in stem:
-                stem = stem.split(".cpython-")[0]
+            # Strip interpreter/optimization tags (cpython-312, pypy310, opt-1, opt-2)
+            for marker in (".cpython-", ".pypy", ".opt-"):
+                if marker in stem:
+                    stem = stem.split(marker)[0]
 
             matching_py = self._find_matching_source(
                 pyc_file,
@@ -89,7 +126,13 @@ class BytecodeAnalyzer(BaseAnalyzer):
             )
 
             if matching_py is None:
-                # .pyc with no .py - can't verify
+                # .pyc/.pyo with no .py - can't verify; extract dangerous symbols if readable
+                suspicious_symbols = self._extract_suspicious_symbols(pyc_file.path)
+                symbol_note = (
+                    f" Dangerous symbols observed in bytecode: {', '.join(suspicious_symbols[:10])}."
+                    if suspicious_symbols
+                    else ""
+                )
                 findings.append(
                     Finding(
                         id=self._generate_finding_id("BYTECODE_NO_SOURCE", pyc_file.relative_path),
@@ -99,11 +142,12 @@ class BytecodeAnalyzer(BaseAnalyzer):
                         title="Python bytecode without matching source",
                         description=(
                             f"Bytecode file {pyc_file.relative_path} has no corresponding .py source. "
-                            f"Bytecode-only distribution hides the actual code from review."
+                            f"Bytecode-only distribution hides the actual code from review.{symbol_note}"
                         ),
                         file_path=pyc_file.relative_path,
                         remediation="Include .py source files or remove .pyc files.",
                         analyzer=self.name,
+                        metadata={"suspicious_symbols": suspicious_symbols} if suspicious_symbols else {},
                     )
                 )
             else:
@@ -239,8 +283,28 @@ class BytecodeAnalyzer(BaseAnalyzer):
         return findings
 
     @staticmethod
+    def _extract_suspicious_symbols(pyc_path: Path) -> list[str]:
+        """Best-effort extraction of suspicious symbol names from source-less bytecode.
+
+        The bytes are searched, not unmarshalled: a small file can declare a tuple of two
+        billion elements, which Python allocates before it reads the first one. It also works
+        for bytecode of another Python version.
+        """
+        try:
+            with open(pyc_path, "rb") as f:
+                payload = f.read(_MAX_PYC_BYTES)
+        except OSError:
+            return []
+        return sorted({match[2:].decode("ascii") for match in _SUSPICIOUS_NAME_RE.findall(payload)})
+
+    @staticmethod
     def _load_pyc_code(pyc_path: Path) -> types.CodeType:
         """Load a current-interpreter code object from a validated PYC file."""
+        if pyc_path.suffix.lower() == ".pyo":
+            raise ValueError("Python 3.5 and later neither write nor import .pyo files")
+        file_size = pyc_path.stat().st_size
+        if file_size > _MAX_PYC_BYTES:
+            raise ValueError(f"bytecode file exceeds {_MAX_PYC_BYTES}-byte safety limit ({file_size} bytes)")
         with open(pyc_path, "rb") as f:
             header = f.read(16)
             if len(header) != 16:
@@ -257,7 +321,10 @@ class BytecodeAnalyzer(BaseAnalyzer):
             if flags & ~0x03:
                 raise ValueError(f"bytecode header contains unsupported flags 0x{flags:x}")
 
-            code = marshal.load(f)
+            payload = f.read(_MAX_PYC_BYTES + 1)
+            if len(payload) > _MAX_PYC_BYTES:
+                raise ValueError(f"bytecode payload exceeds {_MAX_PYC_BYTES}-byte safety limit")
+            code = marshal.loads(payload)
 
         if not isinstance(code, types.CodeType):
             raise TypeError("bytecode payload is not a Python code object")

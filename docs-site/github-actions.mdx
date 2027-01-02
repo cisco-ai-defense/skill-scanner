@@ -78,7 +78,7 @@ This will:
 | `policy` | string | `balanced` | Preset (`balanced`, `low-noise`, `quiet`, `strict`, `permissive`) or path to custom YAML |
 | `scanner_version` | string | `""` (latest) | `cisco-ai-skill-scanner` release to install, e.g. `2.2.0`. Pin it to the same release as the workflow ref |
 | `fail_on_severity` | string | `high` | Fail if findings at/above this severity |
-| `python_version` | string | `3.12` | Numeric CPython version from 3.11 through 3.14 |
+| `python_version` | string | `3.12` | Numeric CPython version from 3.11 through 3.15 |
 | `upload_sarif` | boolean | `true` | Upload SARIF to Code Scanning |
 | `use_llm` | boolean | `false` | Enable LLM semantic analysis |
 | `llm_model` | string | `""` | LLM model, as `provider/model` (e.g., `anthropic/claude-sonnet-5-5`) |
@@ -294,6 +294,79 @@ jobs:
         with:
           sarif_file: results.sarif
 ```
+
+---
+
+### Fail Only on New Findings
+
+If your skills already have findings you accepted, compare the pull request with its base and fail only
+on what is new:
+
+```yaml
+name: New Skill Findings
+
+on:
+  pull_request:
+    paths: [".cursor/skills/**"]
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # the merge commit and the base commit
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install cisco-ai-skill-scanner
+
+      - name: Check out the base commit next to the pull request
+        run: git worktree add "$RUNNER_TEMP/base" HEAD^1
+
+      - name: Fail on new findings
+        run: |
+          if [ -z "$(find .cursor/skills \( -iname SKILL.md -o -type l -xtype d \) -print -quit 2>/dev/null)" ]; then
+            echo "The pull request leaves no skill to scan."
+            exit 0
+          fi
+          scan() { skill-scanner scan-all "$1" --recursive --policy balanced --format json --output "$2"; }
+          scan "$RUNNER_TEMP/base/.cursor/skills" old.json
+          scan .cursor/skills new.json
+          skill-scanner diff old.json new.json --fail-on-severity high
+```
+
+- `diff` needs a release after 2.3.4.
+- Use the same scanner version and the same options for both scans.
+- If you use a policy file, read it from the base commit for both scans. Otherwise a pull request can
+  loosen the policy that checks it.
+- The job fails if the new scan is incomplete.
+- If the skills folder holds links, add the folders they point to under `paths`. A change there does
+  not start the workflow otherwise.
+- `scan-all` exits with code 1 when it finds no skills. The first lines of the step cover a pull request
+  that removes the last one. When the base commit has no skills yet, use a plain `--fail-on-severity`
+  scan for the first pull request.
+
+You can also commit a reviewed result and compare against that:
+
+```bash
+# Once, after you have reviewed the findings
+skill-scanner scan-all ./skills --recursive --format json --output baseline.json
+
+# In CI
+skill-scanner scan-all ./skills --recursive --format json --output new.json
+skill-scanner diff baseline.json new.json --fail-on-severity high
+```
+
+Anyone who can edit `baseline.json` can accept a finding, so require a review for changes to it. The
+file contains the flagged lines of your skills.
+
+See [`skill-scanner diff`](/docs/skill-scanner/cli-reference#skill-scanner-diff) for how findings are
+matched.
 
 ---
 

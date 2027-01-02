@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .operative_directive import DirectiveScope
 
 RULE_ID = "UNICODE_SMUGGLING_ACTIVE_INTENT"
 
@@ -183,6 +184,7 @@ def _markdown_regions(content: str) -> list[_MarkdownRegion]:
     fence_section: SectionKind = "active"
     fence_lines: list[str] = []
     fence_candidates = 0
+    scope = DirectiveScope(lines)
 
     def append_region(region_content: str, start_line: int, context_kind: ContextKind) -> None:
         if not region_content or len(region_content) > MAX_REGION_CHARS:
@@ -233,17 +235,16 @@ def _markdown_regions(content: str) -> list[_MarkdownRegion]:
                 fence_length = len(marker)
                 fence_start = line_number
                 fence_lines = []
-                if current_section != "active":
-                    fence_section = current_section
-                elif _NEGATIVE_FENCE_LEAD_RE.search(_visible_projection(previous_nonempty)):
-                    fence_section = "negative"
-                elif _EXAMPLE_FENCE_LEAD_RE.search(_visible_projection(previous_nonempty)):
-                    fence_section = "example"
-                else:
-                    fence_section = "active"
+                fence_section = scope.resolve(current_section, line_number)
+                if fence_section == "active":
+                    fence_lead = _visible_projection(previous_nonempty)
+                    if _NEGATIVE_FENCE_LEAD_RE.search(fence_lead):
+                        fence_section = "negative"
+                    elif _EXAMPLE_FENCE_LEAD_RE.search(fence_lead):
+                        fence_section = "example"
                 continue
 
-        if current_section == "active" and not _is_inert_instruction(line):
+        if scope.resolve(current_section, line_number) == "active" and not _is_inert_instruction(line):
             if not instruction_lines:
                 instruction_start = line_number
             instruction_lines.append(line)

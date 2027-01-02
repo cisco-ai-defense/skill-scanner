@@ -27,6 +27,7 @@ compatibility helper returns the same bounded token prefix.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -34,6 +35,116 @@ MAX_JAVASCRIPT_TOKENS = 16_384
 MAX_JAVASCRIPT_STRING_CHARS = 256
 MAX_JAVASCRIPT_TEMPLATE_DEPTH = 64
 _TEMPLATE_BOUNDARY = "/template/"
+_REGEX_PRECEDING_PUNCTUATION = frozenset({"(", "=", "[", "{", ",", ";", ":", "!", "?", "&", "|", "^", "~"})
+# ``of`` is left out: it is an ordinary name, and no one iterates over a regex literal.
+_REGEX_PRECEDING_KEYWORDS = frozenset(
+    {
+        "await",
+        "case",
+        "delete",
+        "do",
+        "else",
+        "in",
+        "instanceof",
+        "new",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    }
+)
+# Scripts may use these two as names: ``await / 2``.
+_CONTEXTUAL_KEYWORD_AS_NAME_RE = re.compile(r"(?<![\w$])(await|yield)\s*+(?:[=,;:)\]+*%.]|&&|\|\||/\s*+\d)")
+_MAX_OPEN_LITERALS_PER_LINE = 8
+
+
+class JavascriptLineLiterals:
+    """Find where string and regex literals end. Neither can cross a line break.
+
+    A quote or slash without an end on its line is therefore not a literal. It is an
+    apostrophe in JSX text or a division, and the code after it still counts.
+    """
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self.names = frozenset(match.group(1) for match in _CONTEXTUAL_KEYWORD_AS_NAME_RE.finditer(source))
+        self._failed_line_end = -1
+        self._failures = 0
+
+    def _end_of(self, start: int, end: int, closer: str) -> int | None:
+        if start < self._failed_line_end and self._failures >= _MAX_OPEN_LITERALS_PER_LINE:
+            return None  # keeps a line of unmatched quotes linear
+        source = self.source
+        position = start + 1
+        in_class = False
+        while position < end:
+            character = source[position]
+            if character == "\\" and (closer != "/" or source[position + 1 : position + 2] != "\n"):
+                position += 2
+                continue
+            if character == "\n":
+                break
+            if closer == "/" and character in "[]":
+                in_class = character == "["
+            elif character == closer and not in_class:
+                return position + 1
+            position += 1
+        self._failures = self._failures + 1 if position == self._failed_line_end else 1
+        self._failed_line_end = position
+        return None
+
+    def string_end(self, start: int, end: int) -> int | None:
+        """Return the position after the string literal at ``start``, or ``None``."""
+
+        return self._end_of(start, end, self.source[start])
+
+    def regex_end(self, start: int, end: int) -> int | None:
+        """Return the position after the regex literal and its flags at ``start``, or ``None``."""
+
+        position = self._end_of(start, end, "/")
+        while position is not None and position < end and self.source[position].isalpha():
+            position += 1
+        return position
+
+    def slash_starts_regex(self, position: int, region_start: int) -> bool:
+        """Tell a regex literal from a division by the code before the slash."""
+
+        source = self.source
+
+        def before(index: int) -> int:
+            index -= 1
+            while index >= region_start and source[index].isspace():
+                index -= 1
+            return index
+
+        previous = before(position)
+        if previous < region_start:
+            return True
+        if source[previous] == "!":
+            operand = before(previous)
+            while operand >= region_start and source[operand] == "!":
+                operand = before(operand)
+            # TypeScript ``a! / 2`` asserts an operand, while ``return !/x/`` negates a regex.
+            if operand < region_start or source[operand] not in ")]'\"`" and not _is_word(source[operand]):
+                return True
+            previous = operand
+        elif source[previous] in _REGEX_PRECEDING_PUNCTUATION:
+            return True
+        elif source[previous] == ">":
+            return previous > region_start and source[previous - 1] == "="
+        if not _is_word(source[previous]):
+            return False
+        start = previous
+        while start > region_start and _is_word(source[start - 1]):
+            start -= 1
+        word = source[start : previous + 1]
+        is_property = start > region_start and source[start - 1] == "." and source[max(0, start - 3) : start] != "..."
+        return word in _REGEX_PRECEDING_KEYWORDS and word not in self.names and not is_property
+
+
+def _is_word(character: str) -> bool:
+    return character.isalnum() or character in "_$"
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,33 +216,7 @@ def tokenize_javascript(
             position += 1
         return end, current_line, False
 
-    def skip_regex(position: int, end: int, current_line: int) -> tuple[int, int, bool]:
-        position += 1
-        in_class = False
-        while position < end:
-            character = source[position]
-            if character == "\\":
-                position = min(end, position + 2)
-                continue
-            if character == "\n":
-                return position + 1, current_line + 1, False
-            if character == "[":
-                in_class = True
-            elif character == "]":
-                in_class = False
-            elif character == "/" and not in_class:
-                position += 1
-                while position < end and source[position].isalpha():
-                    position += 1
-                return position, current_line, True
-            position += 1
-        return end, current_line, False
-
-    def can_start_regex(position: int, start: int) -> bool:
-        previous = position - 1
-        while previous >= start and source[previous].isspace():
-            previous -= 1
-        return previous < start or source[previous] in "([={,;:"
+    literals = JavascriptLineLiterals(source)
 
     def template_expression_end(
         start: int,
@@ -174,10 +259,11 @@ def tokenize_javascript(
                 if error is not None:
                     return end, current_line, error
                 continue
-            if character == "/" and can_start_regex(position, start):
-                position, current_line, closed = skip_regex(position, end, current_line)
-                if not closed:
+            if character == "/" and literals.slash_starts_regex(position, start):
+                regex_end = literals.regex_end(position, end)
+                if regex_end is None:
                     return end, current_line, "JS_UNCLOSED_REGEX"
+                position = regex_end
                 continue
             if character == "{":
                 brace_depth += 1
@@ -231,6 +317,28 @@ def tokenize_javascript(
             current_line += int(character == "\n")
             position += 1
         return end, current_line, [], "JS_UNCLOSED_TEMPLATE"
+
+    def starts_regex(region_token_start: int) -> bool:
+        before = tokens[region_token_start:][-4:]
+        if not before:
+            return True
+        last = before.pop()
+        previous = before[-1] if before else None
+        if last.value == "!" and last.kind == "punctuation" and previous is not None:
+            # TypeScript ``a! / 2`` asserts an operand, while ``return !/x/`` negates a regex.
+            if previous.kind == "identifier":
+                last = before.pop()
+                previous = before[-1] if before else None
+            else:
+                return previous.kind == "punctuation" and previous.value not in {")", "]"}
+        if last.kind == "identifier":
+            is_property = (
+                previous is not None and previous.value == "." and [item.value for item in before] != ["."] * 3
+            )
+            return last.value in _REGEX_PRECEDING_KEYWORDS and last.value not in literals.names and not is_property
+        if last.value == ">":
+            return previous is not None and previous.value == "="
+        return last.kind == "punctuation" and last.value in _REGEX_PRECEDING_PUNCTUATION
 
     def lex_region(start: int, end: int, start_line: int, template_depth: int) -> bool:
         position = start
@@ -319,19 +427,16 @@ def tokenize_javascript(
                     return False
                 position = following
                 continue
-            if character == "/" and (
-                len(tokens) == region_token_start or tokens[-1].value in {"(", "=", "[", "{", ",", ";", ":"}
-            ):
-                # Best-effort regex-literal skipping prevents text such as
-                # /eval\(/ from becoming a call token. Division remains
-                # ordinary punctuation, as in the original bounded lexer.
-                token_line = current_line
-                position, current_line, closed = skip_regex(position, end, current_line)
-                if not closed:
-                    record_error("JS_UNCLOSED_REGEX")
-                if append("punctuation", "/regex/", token_line):
-                    return False
-                continue
+            if character == "/" and starts_regex(region_token_start):
+                # Skipping regex literals prevents text such as /eval\(/ from
+                # becoming a call token. One that does not close on its line is
+                # a division and stays punctuation.
+                following_regex = literals.regex_end(position, end)
+                if following_regex is not None:
+                    if append("punctuation", "/regex/", current_line):
+                        return False
+                    position = following_regex
+                    continue
             if append("punctuation", character, current_line):
                 return False
             position += 1
@@ -353,6 +458,7 @@ def javascript_token_prefix(
 
 
 __all__ = [
+    "JavascriptLineLiterals",
     "JavascriptToken",
     "JavascriptTokenization",
     "MAX_JAVASCRIPT_STRING_CHARS",

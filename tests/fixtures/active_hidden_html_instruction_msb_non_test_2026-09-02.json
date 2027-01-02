@@ -7,8 +7,25 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "9776ffc47386b14189d8599c3d4bc6247ace6c2895c646e04b7ea4bb94f86299",
-    "decision_shape": "active hidden carrier plus same-carrier control override and execution or sensitive-data action"
+    "implementation_sha256": "bd87e54fbf4cc3aa1e482914ab67c88be4ff957a437b7e276c94941ef4a54d6c",
+    "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
+    "decision_shape": "active hidden carrier plus same-carrier control override and execution or sensitive-data action",
+    "changes_since_measurement": [
+      {
+        "change": "Text under an example heading is now judged when an order introduces it (issue #343); the shared check is in operative_directive.py; text under other headings is judged as before",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "not_rerun",
+        "notinject_rule_hits": "not_rerun",
+        "determinism_report_recomputed": false
+      },
+      {
+        "change": "Counted again on the same development split with commit d77e7935: 115 malicious and 0 benign packages. The counts are unchanged",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "rule_hits_rerun",
+        "determinism_report_recomputed": false,
+        "notinject_rule_hits": "not_rerun"
+      }
+    ]
   },
   "dataset": {
     "id": "ProtectSkills/MaliciousSkillBench",

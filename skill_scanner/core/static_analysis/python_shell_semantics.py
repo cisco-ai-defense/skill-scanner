@@ -378,6 +378,25 @@ def find_python_shell_candidates(source: str) -> tuple[PythonShellCandidate, ...
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_SHELL_SOURCE_BYTES:
         return ()
+    if not any(
+        token in source
+        for token in (
+            "subprocess",
+            "system",
+            "popen",
+            "Popen",
+            "eval",
+            "exec",
+            "getattr",
+            "builtins",
+            "base64",
+            "b64decode",
+            "shell",
+            "run",
+            "call",
+        )
+    ):
+        return ()
     try:
         if len(source.encode("utf-8")) > MAX_PYTHON_SHELL_SOURCE_BYTES:
             return ()
@@ -3751,3 +3770,12 @@ class _StraightLineShellScanner:
             cls._poison_known_modules(identities, poisoned_modules)
             bindings.clear()
             identities.clear()
+
+
+_SUBPROCESS_SPELLINGS = frozenset(f"subprocess.{method}" for method in _SUBPROCESS_METHODS)
+
+
+def _name_or_attribute(node: ast.expr) -> str:
+    return (
+        f"{node.value.id}.{node.attr}" if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else ""
+    )

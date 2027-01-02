@@ -146,6 +146,7 @@ pipeline:
     - "deno.land"
     - "get.volta.sh"
     - "brew.sh"
+    - "raw.githubusercontent.com/Homebrew/install/HEAD"
     - "getcomposer.org"
     - "nixos.org"
     - "get.pnpm.io"
@@ -180,6 +181,7 @@ pipeline:
     - 'git\s.*\|\s*(grep|head|wc|sort)'
 
   doc_path_indicators:
+    - "doc"
     - "references"
     - "docs"
     - "examples"
@@ -259,6 +261,7 @@ rule_scoping:
     - "sql_injection_generic"
 
   doc_path_indicators:
+    - "doc"
     - "references"
     - "docs"
     - "examples"
@@ -360,6 +363,10 @@ file_classification:
     - ".tiff"
     - ".pyc"
     - ".pyo"
+    # Databases (binary but not security-relevant)
+    - ".db"
+    - ".sqlite"
+    - ".sqlite3"
     # Extras for permissive – treat more formats as inert
     - ".mp3"
     - ".mp4"
@@ -512,6 +519,21 @@ command_safety:
     - "dnf"
     - "pacman"
     - "apk"
+    # GTFOBins-capable: safe in common use but can execute arbitrary code
+    - "find"
+    - "less"
+    - "more"
+    - "git"
+    - "npm"
+    - "yarn"
+    - "pnpm"
+    - "pip"
+    - "pip3"
+    - "uv"
+    - "cargo"
+    - "go"
+    - "java"
+    - "javac"
     # Demoted from risky in permissive mode
     - "docker"
     - "podman"
@@ -565,6 +587,7 @@ finding_output:
     - "meta"
     - "llm"
     - "behavioral"
+    - "correlation"
     - "pipeline"
     - "static"
     - "yara"

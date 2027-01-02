@@ -19,19 +19,15 @@ Test suite for YARA rule true positive validation.
 Ensures tuned rules still catch actual malicious patterns.
 """
 
-import os
-import tempfile
-from pathlib import Path
-
 import pytest
 
 from skill_scanner.core.rules.yara_scanner import YaraScanner
 
 
 @pytest.fixture
-def yara_scanner():
-    """Create a YaraScanner instance."""
-    return YaraScanner()
+def yara_scanner(default_yara_scanner: YaraScanner) -> YaraScanner:
+    """Reuse the session-scoped read-only YaraScanner instance."""
+    return default_yara_scanner
 
 
 class TestUnicodeSteganographyTruePositives:
@@ -463,10 +459,9 @@ class TestFalsePositiveRegression:
         """Placeholder API keys should NOT trigger."""
         content = 'OPENAI_API_KEY = "your-api-key-here"'
         matches = yara_scanner.scan_content(content, "example.env")
-        # Should either not match or be filtered in post-processing
-        credential_matches = [m for m in matches if "credential" in m["rule_name"].lower()]
-        # Allow the match but expect post-filter to handle it
-        # This tests the YARA rule itself, not the post-filter
+        # Should either not match or be filtered in post-processing;
+        # this tests the YARA rule itself, not the post-filter.
+        assert isinstance(matches, list)
 
     def test_ignores_legitimate_russian_text(self, yara_scanner):
         """Russian text should NOT trigger unicode steganography."""

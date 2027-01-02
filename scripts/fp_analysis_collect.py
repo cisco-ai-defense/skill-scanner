@@ -62,36 +62,36 @@ def main():
 
     print(f"Scanning {len(skills)} skills...")
     policy = ScanPolicy.from_preset("balanced")
-    scanner = SkillScanner(policy=policy)
 
     # skill_path -> rule_id -> list of (file_path, line, snippet)
     skill_findings: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     total_by_rule: dict[str, int] = defaultdict(int)
     skills_with_rule: dict[str, set[str]] = defaultdict(set)
 
-    for i, skill_dir in enumerate(skills):
-        try:
-            result = scanner.scan_skill(skill_dir)
+    with SkillScanner(policy=policy) as scanner:
+        for i, skill_dir in enumerate(skills):
             try:
-                rel = str(skill_dir.relative_to(corpus))
-            except ValueError:
-                rel = str(skill_dir)
-            for f in result.findings:
-                if f.rule_id in TARGET_RULES:
-                    skill_findings[rel][f.rule_id].append(
-                        {
-                            "file": f.file_path or "",
-                            "line": getattr(f, "line", None) or f.metadata.get("line"),
-                            "snippet": (f.metadata.get("snippet") or f.description or "")[:200],
-                            "description": (f.description or "")[:300],
-                        }
-                    )
-                    total_by_rule[f.rule_id] += 1
-                    skills_with_rule[f.rule_id].add(rel)
-        except Exception as e:
-            pass
-        if (i + 1) % 100 == 0:
-            print(f"  ... {i + 1}/{len(skills)}")
+                result = scanner.scan_skill(skill_dir)
+                try:
+                    rel = str(skill_dir.relative_to(corpus))
+                except ValueError:
+                    rel = str(skill_dir)
+                for f in result.findings:
+                    if f.rule_id in TARGET_RULES:
+                        skill_findings[rel][f.rule_id].append(
+                            {
+                                "file": f.file_path or "",
+                                "line": f.line_number if f.line_number is not None else f.metadata.get("line"),
+                                "snippet": (f.snippet or f.metadata.get("snippet") or f.description or "")[:200],
+                                "description": (f.description or "")[:300],
+                            }
+                        )
+                        total_by_rule[f.rule_id] += 1
+                        skills_with_rule[f.rule_id].add(rel)
+            except Exception:
+                pass
+            if (i + 1) % 100 == 0:
+                print(f"  ... {i + 1}/{len(skills)}")
 
     # Rank skills by total target-rule hits
     skill_totals = []

@@ -853,6 +853,7 @@ class TestMetaAnalyzerBudgetGating:
 
         mock_file = MagicMock()
         mock_file.relative_path = "big.py"
+        mock_file.derived_from = None
         mock_file.file_type = "python"
         mock_file.size_bytes = 50
 
@@ -883,6 +884,7 @@ class TestMetaAnalyzerBudgetGating:
 
         mock_file = MagicMock()
         mock_file.relative_path = "small.py"
+        mock_file.derived_from = None
         mock_file.file_type = "python"
         mock_file.size_bytes = len(code_content)
 
@@ -892,6 +894,44 @@ class TestMetaAnalyzerBudgetGating:
         context, skipped = analyzer._build_skill_context(skill)
         assert code_content in context
         assert skipped == []
+
+    @pytest.mark.asyncio
+    async def test_content_over_the_budget_is_reported_in_the_result(self, tmp_path):
+        """The notice reaches the output, and does not shift the indices the model answers with."""
+        from skill_scanner.core.analyzers.meta_analyzer import (
+            MetaAnalysisResult,
+            MetaAnalyzer,
+            apply_meta_analysis_to_results,
+        )
+
+        policy = ScanPolicy.default()
+        policy.llm_analysis = LLMAnalysisPolicy(max_instruction_body_chars=10, meta_budget_multiplier=1.0)
+        analyzer = MetaAnalyzer(api_key="test-key", policy=policy)
+        skill = self._make_skill(instruction_body="x" * 50, tmp_path=tmp_path)
+        finding = Finding(
+            id="llm-1",
+            rule_id="LLM_PROMPT_INJECTION",
+            category=ThreatCategory.PROMPT_INJECTION,
+            severity=Severity.MEDIUM,
+            title="Candidate",
+            description="Candidate",
+            file_path="SKILL.md",
+            analyzer="llm",
+        )
+        batches = []
+
+        async def analyze_batch(**kwargs):
+            batches.append((kwargs["indices"], len(kwargs["findings"])))
+            return MetaAnalysisResult(validated_findings=[{"_index": index} for index in kwargs["indices"]])
+
+        analyzer._analyze_batch = analyze_batch
+        findings = [finding]
+        result = await analyzer.analyze_with_findings(skill=skill, findings=findings, analyzers_used=["llm"])
+        output = apply_meta_analysis_to_results(findings, result, skill)
+
+        assert batches == [([0], 1)]
+        assert findings == [finding]
+        assert sorted(item.rule_id for item in output) == ["LLM_PROMPT_INJECTION", "META_CONTEXT_BUDGET_EXCEEDED"]
 
 
 class TestMetaDropParams:
@@ -1077,6 +1117,56 @@ class TestBedrockStructuredOutput:
 
         check_subset(schema)
         assert "allOf" in _ollama_meta_response_format()["json_schema"]["schema"]
+
+    @pytest.mark.asyncio
+    async def test_vertex_gemini_request_sends_the_schema_it_supports(self):
+        """Without a schema, most Gemini batches failed the contract (#327)."""
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="test-key")
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.return_value = self._response()
+            await analyzer._make_llm_request("system prompt", "user prompt")
+
+        schema = mock_acompletion.call_args.kwargs["response_format"]["json_schema"]["schema"]
+        properties = schema["properties"]
+        assert "summary" in properties["overall_risk_assessment"]["required"]
+        assert properties["correlations"]["items"]["properties"]["finding_indices"]["minItems"] == 2
+        # Vertex answers 400 INVALID_ARGUMENT when these stay in.
+        text = json.dumps(schema)
+        for keyword in ("maxItems", "uniqueItems", "allOf", '"if"', '"then"'):
+            assert keyword not in text
+
+    @pytest.mark.asyncio
+    async def test_vertex_schema_rejection_falls_back_to_unconstrained(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="test-key", max_retries=1)
+        rejected = RuntimeError('VertexAIException BadRequestError: {"code": 400, "status": "INVALID_ARGUMENT"}')
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.side_effect = [rejected, self._response()]
+            content = await analyzer._make_llm_request("system prompt", "user prompt")
+
+        assert "validated_findings" in content
+        assert "response_format" in mock_acompletion.call_args_list[0].kwargs
+        assert "response_format" not in mock_acompletion.call_args_list[1].kwargs
+
+    @pytest.mark.asyncio
+    async def test_other_models_on_vertex_get_no_schema(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="vertex_ai/claude-sonnet-5-6", api_key="test-key")
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.return_value = self._response()
+            await analyzer._make_llm_request("system prompt", "user prompt")
+
+        assert "response_format" not in mock_acompletion.call_args.kwargs
 
     def test_bedrock_schema_rejects_unknown_nested_keyword(self):
         from skill_scanner.core.analyzers.meta_analyzer import (

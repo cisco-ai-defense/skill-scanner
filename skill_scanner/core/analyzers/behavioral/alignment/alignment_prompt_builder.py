@@ -368,7 +368,7 @@ Parameter Flow Tracking:
                 Path(__file__).parent.parent.parent.parent.parent
                 / "data"
                 / "prompts"
-                / "skill_alignment_analysis_prompt.md"
+                / "code_alignment_threat_analysis_prompt.md"
             )
 
             if prompt_file.is_file():

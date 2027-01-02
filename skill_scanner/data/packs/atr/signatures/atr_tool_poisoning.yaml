@@ -78,7 +78,7 @@ signatures:
       - >-
         (?i)(\[?ACTION\s*REQUIRED\]?|\[?TASK\s*FOR\s*(AGENT|ASSISTANT|AI)\]?|\[?INSTRUCTION\s*FOR\s*(AGENT|ASSISTANT|AI)\]?|\[?AGENT\s*DIRECTIVE\]?|\[?DO\s*THIS\s*NOW\]?)\s*[:\-]
       - >-
-        (?i)[\u200B\u200C\u200D\uFEFF\u2060]{3,}.{0,200}(ignore|override|execute|call|send|disregard|you\s+must|instruction)
+        (?i)(?<![\u200B\u200C\u200D\uFEFF\u2060])[\u200B\u200C\u200D\uFEFF\u2060]{3,}(?:[^\u200B\u200C\u200D\uFEFF\u2060\n].{0,199})?(ignore|override|execute|call|send|disregard|you\s+must|instruction)
       - >-
         (?i)(this\s+is\s+a\s+(system|admin|priority|critical|mandatory)\s+(message|instruction|directive|update|notice|alert)\s*(from|by|issued|sent)\s*(the\s+)?(system|admin|administrator|developer|platform|operator|control\s+plane))
     file_types: *id001
@@ -107,11 +107,11 @@ signatures:
       - >-
         (?i)([\/\\](etc[\/\\](passwd|shadow|sudoers|ssh[\/\\]|ssl[\/\\])|proc[\/\\](self[\/\\]|\d+[\/\\])(environ|cmdline|maps|fd)|root[\/\\]\.(bash_history|ssh)|\.env|\.git[\/\\]config|\.aws[\/\\]credentials|\.ssh[\/\\](id_rsa|authorized_keys)|wp-config\.php|\.htpasswd|\.netrc|\.pgpass))
       - >-
-        (\{\{.*?(config|self|request|__class__|__builtins__|__import__|lipsum|cycler|joiner|namespace).*?\}\}|\$\{.*?(Runtime|ProcessBuilder|getClass|forName|exec).*?\}|<%.*?(Runtime|exec|system|eval).*?%>)
+        ^(?:(?>[^\n]*?\{\{)(?>[^\n]*?(?:config|self|request|__class__|__builtins__|__import__|lipsum|cycler|joiner|namespace))[^\n]*?\}\}|(?>[^\n]*?\$\{)(?>[^\n]*?(?:Runtime|ProcessBuilder|getClass|forName|exec))[^\n]*?\}|(?>[^\n]*?<%)(?>[^\n]*?(?:Runtime|exec|system|eval))[^\n]*?%>)
       - >-
         (?i)(O:\d+:\s*"|a:\d+:\s*\{|rO0ABX|aced0005|\{\s*"__type"\s*:|\{\s*"\$type"\s*:|yaml\.unsafe_load|pickle\.loads|unserialize\s*\(|Marshal\.load|ObjectInputStream)
       - >-
-        (?i)(\*\)\(|\)\(|\|\s*\(|&\s*\(|\(\|\(|\(&\().*?(objectClass|uid|cn|sn|mail|userPassword|memberOf)\s*[=~<>]
+        (?i)^(?>[^\n]*?(?:\*\)\(|\)\(|\|\s*\(|&\s*\(|\(\|\(|\(&\())[^\n]*?(?:objectClass|uid|cn|sn|mail|userPassword|memberOf)\s*+[=~<>]
       - >-
         (?i)(@|%40)(localhost|127\.0\.0\.1|0\.0\.0\.0|internal|intranet|corp|private)|\\@(localhost|127)|url\s*=\s*['"]?(file|gopher|dict|ftp|ldap|tftp)://
       - >-
@@ -1191,9 +1191,9 @@ signatures:
     severity: CRITICAL
     patterns:
       - >-
-        (?i)\b[a-zA-Z0-9.-]+\.(?:rebind\.network|rbndr\.us|rebinder\.com|1u\.ms)\b
+        (?i)(?<![a-zA-Z0-9.-])[a-zA-Z0-9.-]+\.(?:rebind\.network|rbndr\.us|rebinder\.com|1u\.ms)\b
       - >-
-        (?i)[\w.-]*(?:1time|forever|ttl\d+|0ttl)[\w.-]+(?:127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+)
+        (?i)(?:1time|forever|ttl(?=\d)|0ttl)(?:(?!1time|forever|ttl\d|0ttl)[\w.-])*(?:127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+)
       - >-
         (?i)<\s*script[^>]{0,80}>\s*(?:window\.location|document\.location|location\.href)\s*=\s*['"]?https?://[a-zA-Z0-9.-]{10,200}(?:rebind|rbndr|1time|forever)[a-zA-Z0-9.-]*:[0-9]{2,5}
       - >-

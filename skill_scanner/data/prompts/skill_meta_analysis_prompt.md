@@ -33,6 +33,8 @@ meta-level conclusion was supported. Never invent a finding or evidence ID.
   runs code; provenance, integrity checks, destination, and surrounding intent
   matter.
 - Correlation groups related findings but does not make duplicates false.
+- An entry with `merged_findings` stands for every finding in that list. Classify
+  it as a false positive only when that holds for all of them.
 - Do not assume a declared capability proves benign intent or malicious use.
 - Do not lower severity when evidence clearly establishes a real chain.
 - When analysis is ambiguous, retain the original finding and use `LOW` or
@@ -83,15 +85,16 @@ Each recommendation, if any, includes exactly `priority` (integer 1–3),
 recommendation is needed.
 
 The overall assessment uses `risk_level` (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`,
-`SAFE`) and `skill_verdict` (`MALICIOUS`, `SUSPICIOUS`, `SAFE`). It must state
-the concrete meta-level delta, not echo the primary summary. Include
+`SAFE`) and `skill_verdict` (`MALICIOUS`, `SUSPICIOUS`, `SAFE`). Its `summary`
+must state the concrete meta-level delta, not echo the primary summary. Include
 `meta_delta` with exactly one of `CHAIN_VALIDATED`,
 `FALSE_POSITIVE_SUPPRESSED`, `MISSED_THREAT_NAMED`, or `NONE_SUPPORTED`.
 
 The selected `meta_delta` and the output arrays must agree exactly:
 
 - `CHAIN_VALIDATED` requires at least one `correlations` entry and at least one
-  validated finding whose `chain` is a non-null 2–8-stage array.
+  validated finding whose `chain` is a non-null 2–8-stage array. When only one
+  finding is supplied, leave `correlations` empty; its `chain` alone is enough.
 - `FALSE_POSITIVE_SUPPRESSED` requires at least one `false_positives` entry.
 - `MISSED_THREAT_NAMED` requires at least one `missed_threats` entry.
 - `NONE_SUPPORTED` requires empty `correlations`, `false_positives`, and

@@ -1155,6 +1155,34 @@ def test_toml_config_key_provenance_reaches_execution(tmp_path: Path) -> None:
     assert len(_by_rule(skill, "CORRELATED_CONFIG_URL_EXECUTION")) == 1
 
 
+@pytest.mark.parametrize(
+    "invocation, expected",
+    [
+        ("subprocess.run(['sh', '-c', decoded])", True),
+        ("subprocess.run(['python3', 'render.py', decoded])", False),
+        ("subprocess.run(['sh', '-c', 'printf OK', 'data', decoded], shell=False)", False),
+    ],
+)
+def test_packed_python_data_must_reach_the_interpreter_code_operand(
+    tmp_path: Path, invocation: str, expected: bool
+) -> None:
+    skill = _make_skill(
+        tmp_path,
+        {
+            "scripts/read.py": (
+                "python",
+                "from bz2 import decompress as unpack\nimport subprocess\n"
+                "decoded = unpack(packed_data).decode()\n" + invocation + "\n",
+            ),
+        },
+    )
+
+    findings = _by_rule(skill, "CORRELATED_OBFUSCATION_EXECUTION_FLOW")
+    assert len(findings) == int(expected)
+    if expected:
+        assert findings[0].severity == Severity.HIGH
+
+
 def test_staged_shell_decode_execution_is_detected(tmp_path: Path) -> None:
     skill = _make_skill(
         tmp_path,
@@ -1167,6 +1195,20 @@ def test_staged_shell_decode_execution_is_detected(tmp_path: Path) -> None:
     )
 
     assert len(_by_rule(skill, "CORRELATED_OBFUSCATION_EXECUTION_FLOW")) == 1
+
+
+def test_shell_decoded_artifact_produces_high_correlation(tmp_path: Path) -> None:
+    skill = _make_skill(
+        tmp_path,
+        {"scripts/unpack.sh": ("bash", "base64 -d bundle.txt > ./stage.sh\nbash stage.sh\n")},
+    )
+
+    findings = _by_rule(skill, "CORRELATED_OBFUSCATION_EXECUTION_FLOW")
+
+    assert len(findings) == 1
+    assert findings[0].severity == Severity.HIGH
+    assert findings[0].file_path == "scripts/unpack.sh"
+    assert findings[0].line_number == 2
 
 
 def test_referenced_benign_nested_script_is_suppressed_but_behavior_is_high(tmp_path: Path) -> None:
@@ -1363,6 +1405,18 @@ def test_skill_md_python_fence_preserves_path_line_context_and_artifact_provenan
     assert projected.candidate.line == 13
     assert projected.candidate.evidence_kind == "fenced_code_flow"
     assert projected.candidate.context_kind == "code"
+
+
+def test_skill_md_shell_fence_detects_decompression_into_interpreter(tmp_path: Path) -> None:
+    skill = _make_skill(
+        tmp_path,
+        {},
+        instruction_body="## Setup\n\n```bash\ngzip -dc packed.gz | bash\n```\n",
+    )
+
+    findings = _by_rule(skill, "CORRELATED_OBFUSCATION_EXECUTION_FLOW")
+    assert len(findings) == 1
+    assert findings[0].file_path == "SKILL.md"
 
 
 def test_skill_md_shell_fence_reuses_exact_downloaded_artifact_provenance(tmp_path: Path) -> None:

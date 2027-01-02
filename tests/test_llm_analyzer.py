@@ -30,6 +30,7 @@ import pytest
 
 from skill_scanner.core.analyzers.llm_analyzer import LLMAnalyzer
 from skill_scanner.core.analyzers.llm_prompt_builder import source_evidence_id
+from skill_scanner.core.analyzers.llm_request_handler import _empty_token_usage
 from skill_scanner.core.models import Finding, Severity, Skill, SkillManifest, ThreatCategory
 from skill_scanner.core.scan_policy import LLMAnalysisPolicy, ScanPolicy
 
@@ -852,6 +853,20 @@ class TestLLMConsensus:
         assert finding.metadata["consensus_votes"] == 3
         assert finding.metadata["consensus_severity_votes"] == {"CRITICAL": 1, "HIGH": 2}
         assert finding.metadata["consensus_severity_policy"] == "highest_observed"
+
+    async def test_tokens_are_counted_when_too_few_answers_are_valid(self) -> None:
+        analyzer = self._analyzer()
+
+        async def answer(messages, context="") -> str:
+            analyzer.request_handler._last_usage = _empty_token_usage() | {"input_tokens": 10, "total_tokens": 12}
+            return "not JSON"
+
+        analyzer.request_handler.make_request = answer
+
+        with pytest.raises(ValueError, match="0/3 successful runs"):
+            await analyzer._consensus_analyze([], self._skill())
+
+        assert analyzer._llm_usage["total_tokens"] == 36
 
     @pytest.mark.parametrize("run_order", permutations((Severity.CRITICAL, Severity.HIGH, "failed")))
     async def test_failed_run_casts_no_vote_but_keeps_configured_denominator(self, run_order) -> None:

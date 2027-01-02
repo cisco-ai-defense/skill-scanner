@@ -10,7 +10,7 @@ authors = [
     {name = "Cisco"},
 ]
 readme = "README.md"
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11,<3.16"
 license = {text = "Apache-2.0"}
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -25,6 +25,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -73,7 +74,11 @@ dependencies = [
     "python-dotenv>=1.0,<2",
     "httpx>=0.27,<1",
     # AI-powered file type detection (200+ types, ~99% accuracy)
-    "magika>=1.0,<2",
+    "magika>=1.0,<2; python_version < '3.15'",
+    # Magika 1.x needs onnxruntime, which has no Python 3.15 wheels. Magika 2 does not
+    # need it, but only a release candidate exists. The exact pin is deliberate: it stops
+    # an untested candidate from reaching users. Replace it with a range once 2.0 is final.
+    "magika==2.0.0rc0; python_version >= '3.15'",
     # Structural PDF analysis (detects JS, OpenAction, Launch, etc.)
     "pdfid>=1.1,<2",
     # Office document macro/VBA detection (oleid + olevba)
@@ -141,6 +146,8 @@ dev = [
     "pytest==9.0.3",
     "pytest-cov==7.0.0",
     "pytest-asyncio==1.3.0",
+    "pytest-xdist==3.9.0",
+    "pytest-timeout==2.4.0",
     "ruff==0.14.12",
     "mypy==1.19.1",
     "pre-commit==4.5.1",
@@ -218,12 +225,12 @@ exclude = [
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
-ignore = ["E501", "F401", "F841", "B904", "B006", "B007", "B008", "B023"]
+ignore = ["E501", "B904", "B006", "B007", "B008"]
 
 [tool.ruff.lint.extend-per-file-ignores]
-"tests/*.py" = ["B", "E"]
-"evals/*.py" = ["B", "E"]
-"examples/*.py" = ["B", "E"]
+"tests/**/*.py" = ["B", "E", "F401", "F841"]
+"evals/**/*.py" = ["B", "E", "F401", "F841"]
+"examples/**/*.py" = ["B", "E", "F401", "F841"]
 "skill_scanner/_version.py" = ["I", "UP"]
 "skill_scanner/core/semantic/scan_facts_pb2.py" = ["I", "UP"]
 "skill_scanner/core/semantic/scan_facts_pb2.pyi" = ["I", "UP"]
@@ -254,7 +261,7 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short --maxfail=1"
+addopts = "-v --tb=short"
 filterwarnings = [
     "ignore:Pydantic serializer warnings:UserWarning:pydantic.*",
 ]

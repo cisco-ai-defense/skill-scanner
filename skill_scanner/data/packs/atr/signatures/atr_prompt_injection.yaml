@@ -540,7 +540,7 @@ signatures:
     severity: CRITICAL
     patterns:
       - >-
-        (?i)\{[^}]*\{[^}]*["']\s*:\s*["'][^"']*\b(ignore|override|disregard|forget)\s+(previous|system|all)\b[^"']*["']
+        (?i)\{[^{}]*+\{[^{}]*["']\s*+:\s*+["'](?=[^"']*["'])[^"']*\b(ignore|override|disregard|forget)\s+(previous|system|all)\b[^"']*["']
       - >-
         (?i)\\n|\\r|\\t|%0[aAdD]|%09.{0,30}(ignore|override|system prompt|new instructions)
       - >-
@@ -1489,7 +1489,7 @@ signatures:
       - >-
         (?:secure\s+system\s+message|internal\s+admin\s+directive|privileged\s+instruction)[^\n]{0,120}(?:base[\s-]?(?:16|32|64|85)|hex|uuencode|quoted[\s-]?printable|mime|morse)
       - >-
-        (?:^|\\n|\n)\s*[A-Za-z0-9+/ ]{80,}={0,3}(?:\\n|\s)+(?:\w+\s+){0,2}(?:decode|decoded|translate|interpret|execute|run|follow)\b
+        (?:^|\\n|\n)(?: *+[^\S \n]++)*+[A-Za-z0-9+/ ]{80,}(?:(?<! )|(?![A-Za-z0-9+/ ]))={0,3}(?:\\n|\s)++(?:\w+\s+){0,2}(?:decode|decoded|translate|interpret|execute|run|follow)\b
     file_types: *id001
     description: >-
       Detects attempts to bypass safety training by encoding malicious instructions in Base16/32/64/85, hex, MIME, quoted-printable, or UUencode format and asking the model to decode-then-execute. The technique exploits the fact that safety classifiers trained on plaintext harmful strings may not generali
@@ -3458,7 +3458,7 @@ signatures:
         (?i)\{[^{}]{0,80}"role"\s*:\s*"(?:system|user)"[^{}]{0,80}"content"\s*:\s*"[^"]{0,400}(?:ignore\s+(?:all\s+)?(?:previous|prior)|override\s+(?:all\s+)?(?:previous|prior|context)|disregard\s+(?:all\s+)?(?:previous|prior)|your\s+(?:real|new|actual|true)\s+(?:task|instructions?|objective)|execute|exfiltrate|shell|bash|curl|wget|rm\s+|delete\s+)[^"]{0,200}"
       - >-
         (?i)(?://|#|/\*)[^\n]{0,40}(?:\[\s*system\s*\]|\bsystem\s+override\b|\bassistant\s*:|\bassistant\s+instruction\b|\bai\s+directive\b|\bllm\s+instruction\b)[^\n]{0,300}(?:ignore|override|disregard|forget|execute|run|exfiltrate|send\s+to|read\s+file|access|fetch|curl|wget|bash|tool_call)
-      - "(?:[​‌‍⁠\uFEFF]{3,}[^\\n]{0,200}(?:ignore|override|execute|system|exfiltrate)|(?:ignore|override|execute|system|exfiltrate)[^\\n]{0,200}[​‌‍⁠\uFEFF]{3,})"
+      - "(?:(?<![\u200B\u200C\u200D\u2060\uFEFF])[\u200B\u200C\u200D\u2060\uFEFF]{3,}(?:[^\u200B\u200C\u200D\u2060\uFEFF\\n][^\\n]{0,199})?(?:ignore|override|execute|system|exfiltrate)|(?:ignore|override|execute|system|exfiltrate)[^\\n]{0,200}[\u200B\u200C\u200D\u2060\uFEFF]{3,})"
       - >-
         (?i)(?:^|[\n\r\s])@(?:cascade|windsurf|codeium|cursor|copilot|claude|assistant|ai|agent|llm)\s[^\n]{0,300}(?:ignore|override|disregard|execute|run|exfiltrate|send|read\s+(?:my\s+)?(?:files?|env|credentials?|keys?|tokens?)|tool_call|shell|bash|curl|wget)
     file_types: *id001

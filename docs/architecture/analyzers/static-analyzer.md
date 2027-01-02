@@ -77,6 +77,7 @@ Each pass targets a different aspect of the skill package:
 | Dynamic sensitive access | `_check_dynamic_sensitive_file_access()` | Dynamic glob/enumeration of credential and configuration paths |
 | Consistency | `_check_consistency()` | Mismatch between manifest claims and behavior, including allowed-tools enforcement |
 | Registry redirection | `check_registry_redirect()` | Package-manager commands, registry environment variables, config files (`.npmrc`, `pip.conf`, `.cargo/config.toml`, ...) and config-file writes that point npm/yarn/pnpm, pip/uv, Go, Cargo, RubyGems, NuGet or Docker at a non-default registry host (`SUPPLY_CHAIN_REGISTRY_REDIRECT`) |
+| Git settings | `check_git_config()` | Settings in a packaged `.git/config` that make Git run a command, such as `core.fsmonitor`, `core.sshCommand`, filters and shell aliases. Settings that Git LFS, Husky and credential helpers write are not reported (`GIT_CONFIG_COMMAND_EXECUTION`) |
 | Undeclared network destinations | `check_undeclared_network_destination()` | Literal HTTP(S) hosts in scripts that SKILL.md, other Markdown and the manifest description never visibly name (`UNDECLARED_NETWORK_DESTINATION`) |
 | Dependency pinning | `_check_dependency_pinning()` | Unpinned dependencies in `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `setup.py`, `Pipfile`, manifest metadata, and `package.json` (`^1.2.3`/`~1.2.3`/`>=1`/`*`/dist-tags are MEDIUM; `1.x`/`1.2.*` are LOW). Suppressed per ecosystem when a lockfile freezes that ecosystem's versions: Python lockfiles silence PyPI entries, JavaScript lockfiles silence npm entries |
 | Config file URLs | `_scan_config_files()` | URLs in config/settings/TOML files classified via the shared `url_classifier` |
@@ -121,6 +122,8 @@ Signature files cover: command injection, data exfiltration, hardcoded secrets, 
 
 Scanned by `YaraScanner` ([`skill_scanner/core/rules/yara_scanner.py`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/rules/yara_scanner.py)). YARA rules detect complex multi-pattern threats that are difficult to express as individual regex signatures, such as tool chaining, system manipulation, and prompt injection.
 
+`StaticAnalyzer` then drops matches that are harmless at their exact position: a name in inline code in a document, a link that is only `javascript:void(0)`, a comment, or an `rm` of caches and temporary files ([`yara_match_scope.py`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/rules/yara_match_scope.py)). Other text on the line does not count, because the author of a skill chooses it.
+
 ### Python-Based Checks
 
 <small>Sources: [`skill_scanner/data/packs/core/python/`](https://github.com/cisco-ai-defense/skill-scanner/tree/main/skill_scanner/data/packs/core/python/) and [`skill_scanner/core/rules/`](https://github.com/cisco-ai-defense/skill-scanner/tree/main/skill_scanner/core/rules/)</small>
@@ -136,6 +139,19 @@ accepts these four added Python/static rule IDs:
 - `MANDATORY_AUTOMATIC_HELPER_EXECUTION`
 - `ACTIVE_OS_PERSISTENCE_DIRECTIVE`
 - `ACTIVE_SENSITIVE_EXFILTRATION`
+
+#### Example headings
+
+The active-intent checks skip text under headings such as `## Examples` and
+`## Reference`. They do not skip text that the skill tells the agent to carry
+out. `Run this snippet immediately:` makes the rest of its paragraph and the
+next block active, whatever the heading says. An order that points back, such as
+`Run the snippet above`, makes the block before it active.
+
+Quoted orders, prohibitions ("Do not run this") and orders reported as an attack
+stay sample text. So does an order that calls its target an example, unless it
+is urgent. The shared logic is in
+[`operative_directive.py`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/rules/operative_directive.py).
 
 ### Pack Manifest
 

@@ -67,6 +67,8 @@ class SkillScriptContext:
     # True if the script-level dataflow analysis stopped early (time/iteration budget),
     # so the flows below are a sound under-approximation (possible false negatives).
     dataflow_incomplete: bool = False
+    # Every secret of the file provably goes to its own service, in a login header only.
+    only_provider_login: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for LLM prompt."""
@@ -181,11 +183,11 @@ class ContextExtractor:
             # Return empty context if parsing fails
             return SkillScriptContext(file_path=str(file_path), functions=[], imports=[], dataflows=[])
 
-        # Aggregate security indicators
-        has_network = any(f.has_network_calls for f in parser.functions)
-        has_file_ops = any(f.has_file_operations for f in parser.functions)
-        has_subprocess = any(f.has_subprocess for f in parser.functions)
-        has_eval_exec = any(f.has_eval_exec for f in parser.functions)
+        # Aggregate security indicators across both functions (sync/async) and module-level code
+        has_network = parser.module_has_network or any(f.has_network_calls for f in parser.functions)
+        has_file_ops = parser.module_has_file_ops or any(f.has_file_operations for f in parser.functions)
+        has_subprocess = parser.module_has_subprocess or any(f.has_subprocess for f in parser.functions)
+        has_eval_exec = parser.module_has_eval_exec or any(f.has_eval_exec for f in parser.functions)
 
         # Use CFG-based ForwardDataflowAnalysis for script-level source detection and flow tracking
         dataflow_incomplete = False
@@ -220,13 +222,12 @@ class ContextExtractor:
                 elif flow.parameter_name.startswith("env_var:"):
                     source_type = "env_var"
 
-                # Determine sink type from calls
+                # Determine sink type from calls using exact API matching
+                # (avoid substring "get"/"post" matching dict.get() or os.environ.get()).
                 sink_type = "external"
-                network_calls = ["requests", "urllib", "http", "socket", "post", "get"]
-                eval_calls = ["eval", "exec", "compile"]
-                if any(any(nc in call.lower() for nc in network_calls) for call in flow.reaches_calls):
+                if flow.reaches_network:
                     sink_type = "network"
-                elif any(any(ec in call.lower() for ec in eval_calls) for call in flow.reaches_calls):
+                elif any(PythonParser._is_dangerous_builtin_call(call) for call in flow.reaches_calls):
                     sink_type = "eval"
 
                 dangerous_flows.append(
@@ -247,8 +248,8 @@ class ContextExtractor:
             flow.get("source_type") == "parameter" and flow.get("sink_type") == "eval" for flow in dangerous_flows
         )
 
-        # Collect all function calls and strings
-        all_calls = []
+        # Collect all function calls and strings (functions + module-level code)
+        all_calls = list(parser.global_calls)
         all_strings = []
         for func in parser.functions:
             all_calls.extend(func.function_calls)
@@ -311,9 +312,9 @@ class ContextExtractor:
         contexts: list[SkillFunctionContext] = []
 
         try:
-            tree = ast.parse(source_code)
-        except SyntaxError:
-            return contexts
+            ast.parse(source_code)
+        except (SyntaxError, ValueError):
+            return contexts  # Not Python. Code that is nested too deep raises: the caller must report it
 
         # Parse with AST parser
         parser = PythonParser(source_code, file_path=str(file_path))
@@ -324,16 +325,22 @@ class ContextExtractor:
         imports = parser.imports
 
         # Process each function
-        for node in ast.walk(tree):
+        # The parser knows the scopes of the nodes in its own tree only.
+        for node in ast.walk(parser.tree) if parser.tree is not None else ():
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                context = self._extract_function_context(node, imports, source_code, file_path)
+                context = self._extract_function_context(node, imports, source_code, file_path, parser)
                 if context:
                     contexts.append(context)
 
         return contexts
 
     def _extract_function_context(
-        self, node: ast.FunctionDef | ast.AsyncFunctionDef, imports: list[str], source_code: str, file_path: Path
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        imports: list[str],
+        source_code: str,
+        file_path: Path,
+        file_parser: PythonParser,
     ) -> SkillFunctionContext:
         """Extract detailed context for a single function.
 
@@ -342,6 +349,7 @@ class ContextExtractor:
             imports: Module-level imports
             source_code: Full source code
             file_path: Path to the file
+            file_parser: Parser of the whole file, for its imports and network clients
 
         Returns:
             SkillFunctionContext with extracted information
@@ -359,7 +367,7 @@ class ContextExtractor:
         control_flow = self._analyze_control_flow(node)
 
         # Parameter flow analysis
-        parameter_flows, dataflow_incomplete = self._analyze_parameter_flows(node, parameters)
+        parameter_flows, dataflow_incomplete = self._analyze_parameter_flows(node, parameters, file_parser)
 
         # Constants
         constants = self._extract_constants(node)
@@ -369,7 +377,7 @@ class ContextExtractor:
 
         # Behavioral patterns
         has_file_ops = self._has_file_operations(node)
-        has_network_ops = self._has_network_operations(node)
+        has_network_ops = self._has_network_operations(node, file_parser)
         has_subprocess = self._has_subprocess_calls(node)
         has_eval_exec = self._has_eval_exec(node)
 
@@ -507,7 +515,10 @@ class ContextExtractor:
         }
 
     def _analyze_parameter_flows(
-        self, node: ast.FunctionDef | ast.AsyncFunctionDef, parameters: list[dict[str, Any]]
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        parameters: list[dict[str, Any]],
+        file_parser: PythonParser,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Analyze how parameters flow through the function using CFG-based analysis.
 
@@ -540,6 +551,8 @@ class ContextExtractor:
         parser = PythonParser(func_source)
         if not parser.parse():
             return flows, False
+        # The function can use a session and the imports of its module.
+        parser.network_clients, parser.outer_imports = file_parser.network_clients, file_parser.imports_in(node)
 
         try:
             forward_analyzer = ForwardDataflowAnalysis(parser, param_names)
@@ -599,13 +612,11 @@ class ContextExtractor:
                     return True
         return False
 
-    def _has_network_operations(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        """Check for network operations."""
-        network_patterns = ["requests", "urllib", "http", "socket", "post", "get", "fetch"]
+    def _has_network_operations(self, node: ast.FunctionDef | ast.AsyncFunctionDef, file_parser: PythonParser) -> bool:
+        """Check for network operations using exact network client/module APIs."""
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
-                call_name = self._get_call_name(child).lower()
-                if any(pattern in call_name for pattern in network_patterns):
+                if file_parser.is_network_call(self._get_call_name(child), child):
                     return True
         return False
 
