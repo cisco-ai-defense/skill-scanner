@@ -57,6 +57,7 @@ _SHELL_FUNCTION_OR_ALIAS = re.compile(
 _SCAN_STOP = re.compile(r"[\s'\"\\#;&|<>(){}`$]")
 _ANSI_C_TEXT = re.compile(r"(?:[^'\\]|\\.)*+", re.DOTALL)
 PLACEHOLDER = "$_"
+_RUNS_SUBSTITUTION = re.compile(r"[\"']?\$_")
 
 
 @dataclass(slots=True)
@@ -258,22 +259,20 @@ def _is_inert(segment: ShellSegment, shadowed: frozenset[str]) -> bool:
     return words[0] in _PACKAGE_MANAGERS and all(_PLAIN_PACKAGE_ARGUMENT.fullmatch(word) for word in words[1:])
 
 
-def active_text(
-    line: str,
-    segments: list[ShellSegment],
-    closed: bool,
-    shadowed: frozenset[str] = frozenset(),
-) -> str:
-    """Return ``line`` with the commands blanked that only print, test or store their arguments.
+def active_segments(segments: list[ShellSegment], closed: bool, shadowed: frozenset[str] = frozenset()) -> list[bool]:
+    """Tell for each segment whether a word in it may be run.
 
-    What is left can run any word in it: the command may be a wrapper nobody has
-    listed, a function, or a shell that is handed a command in quotes. A printing
-    command stays when its output goes to a file or to a command that is itself
-    left, and so does everything on a line with open quoting.
+    Only commands that print, test or store their arguments are left out. Any other
+    command may be a wrapper nobody has listed, a function, or a shell that is handed
+    a command in quotes. A printing command counts when its output goes to a file or
+    to a command that itself counts, and every segment does on a line with open quoting.
     """
     if not closed:
-        return line
+        return [True] * len(segments)
     keep = [not _is_inert(segment, shadowed) for segment in segments]
+    if any(_RUNS_SUBSTITUTION.match(segment.text) for segment in segments):
+        # ``$(command -v curl) ...`` runs what the nested command prints
+        keep = [kept or segment.depth > 0 for segment, kept in zip(segments, keep, strict=True)]
     reader: dict[int, int] = {}
     # Segments come in the order they end, so the next one of the same depth reads this one's pipe.
     for position in range(len(segments) - 1, -1, -1):
@@ -281,6 +280,14 @@ def active_text(
         if segment.operator == "|" and keep[reader.get(segment.depth, position)]:
             keep[position] = True
         reader[segment.depth] = position
+    return keep
+
+
+def active_text(line: str, segments: list[ShellSegment], closed: bool, shadowed: frozenset[str] = frozenset()) -> str:
+    """Return ``line`` with everything blanked that :func:`active_segments` leaves out."""
+    if not closed:
+        return line
+    keep = active_segments(segments, closed, shadowed)
     text: list[str] = []
     done = 0
     for start, end in sorted((s.start, s.end) for s, kept in zip(segments, keep, strict=True) if kept):
@@ -337,6 +344,7 @@ def lines_that_always_run(content: str) -> list[bool]:
     # An open top-level function: its name and its direct body lines so far.
     body: tuple[str, list[int]] | None = None
     waiting: tuple[str, list[int]] | None = None
+    called: list[int] = []  # Body lines that count unless the call turns out to be piped or in the background
     index = 0
     length = len(content)
 
@@ -350,7 +358,7 @@ def lines_that_always_run(content: str) -> list[bool]:
             body[1].append(line)
 
     def finish_word() -> None:
-        nonlocal poisoned, joined, function_name, reading_function, in_test, body, waiting
+        nonlocal poisoned, joined, function_name, reading_function, in_test, body, waiting, called
         scope = scopes[-1]
         if not scope.word and not scope.word_quoted:
             return
@@ -382,8 +390,7 @@ def lines_that_always_run(content: str) -> list[bool]:
         if len(scopes) == 1 and not scope.compounds and waiting is not None:
             # The first command after a function: it runs the body only if it is a call to it.
             if text == waiting[0] and not quoted and not behind_list:
-                for body_line in waiting[1]:
-                    runs[body_line] = True
+                called = waiting[1]
             waiting = None
         if _ASSIGNMENT_WORD.match(text):
             return
@@ -423,6 +430,13 @@ def lines_that_always_run(content: str) -> list[bool]:
     def next_line() -> None:
         nonlocal line
         line += 1
+
+    def finish_call(in_own_shell: bool) -> None:
+        nonlocal called
+        if called and len(scopes) == 1:
+            for body_line in called if in_own_shell else ():
+                runs[body_line] = True
+            called = []
 
     fresh_line()
     while index < length:
@@ -528,6 +542,7 @@ def lines_that_always_run(content: str) -> list[bool]:
             continue
         if char == "\n":
             finish_word()
+            finish_call(True)
             next_line()
             index += 1
             scope = scopes[-1]
@@ -556,6 +571,7 @@ def lines_that_always_run(content: str) -> list[bool]:
                 index += 1
                 continue
             doubled = following == char
+            finish_call(doubled or char == ";")
             if scope.case_pattern and char == "|":
                 index += 1
                 continue
@@ -647,6 +663,7 @@ def lines_that_always_run(content: str) -> list[bool]:
             scope.word.append(content[index:end])
         index = end
     finish_word()
+    finish_call(True)
     return runs
 
 
