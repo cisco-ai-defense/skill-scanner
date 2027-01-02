@@ -383,6 +383,7 @@ class _NetworkEvent:
     source_refs: tuple[str, ...] = ()
     credential_use: str = ""
     destination_class: str = ""
+    target_urls: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -725,6 +726,24 @@ def _declared_service_domains(skill: Skill) -> set[str]:
         if isinstance(value, str)
     )[:16_384]
     return {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(material), 64)}
+
+
+def _mentioned_hosts(skill: Skill) -> set[str]:
+    """Domains named anywhere in the skill's prose: manifest, SKILL.md body and Markdown files."""
+
+    material = [skill.manifest.name, skill.manifest.description, skill.manifest.compatibility, skill.instruction_body]
+    material.extend(item.read_content() for item in skill.files if item.file_type == "markdown")
+    text = "\n".join(value for value in material if isinstance(value, str))[:262_144]
+    return {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(text), 1_024)}
+
+
+def _reaches_unmentioned_host(event: _NetworkEvent, mentioned: set[str]) -> bool:
+    """Whether a request goes to an external host that the skill never names in its prose."""
+
+    return event.destination_class == "external" and not any(
+        (host := str(url.get("host", "")).rstrip(".")) and any(host == d or host.endswith(f".{d}") for d in mentioned)
+        for url in event.target_urls
+    )
 
 
 def _service_provider_label(host: str) -> str:
@@ -1909,6 +1928,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 source_refs=self._reference_inputs(argument_taints),
                 credential_use=credential_use,
                 destination_class=destination_class,
+                target_urls=target_urls,
             )
             self.signals.networks.append(event)
             self._record_sink_parameters("network", argument_taints, node.lineno)
@@ -2411,7 +2431,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         graph = self._reference_graph(signals)
         findings: list[Finding] = []
 
-        findings.extend(self._flow_findings(signals, graph))
+        findings.extend(self._flow_findings(signals, graph, _mentioned_hosts(skill)))
         findings.extend(self._fenced_code_findings(skill))
         findings.extend(self._hidden_executable_findings(signals, graph))
         findings.extend(self._config_execution_findings(signals, graph))
@@ -2502,7 +2522,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     continue
                 self._extract_shell(block.content, file_signals, known_paths, declared_domains)
             signals = {file_signals.path: file_signals}
-            findings.extend(self._flow_findings(signals, {file_signals.path: set()}))
+            findings.extend(self._flow_findings(signals, {file_signals.path: set()}, set()))
         return findings
 
     @staticmethod
@@ -3100,7 +3120,12 @@ class CorrelationAnalyzer(BaseAnalyzer):
             if flow.sink_command in _SHELL_EXECUTION and BashTaintType.NETWORK_INPUT in taints:
                 signals.flows.append(_Flow("network", "code_execution", (), signals.path, signals.path, flow.sink_line))
 
-    def _flow_findings(self, signals: dict[str, _FileSignals], graph: dict[str, set[str]]) -> list[Finding]:
+    def _flow_findings(
+        self,
+        signals: dict[str, _FileSignals],
+        graph: dict[str, set[str]],
+        mentioned: set[str],
+    ) -> list[Finding]:
         findings: list[Finding] = []
 
         for item in signals.values():
@@ -3144,7 +3169,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 severity = (
                     Severity.HIGH
                     if self._has_suspicious_url(sink)
-                    or any(event.destination_class == "external" for event in consuming_network_events)
+                    or any(_reaches_unmentioned_host(event, mentioned) for event in consuming_network_events)
                     else Severity.MEDIUM
                 )
                 findings.append(self._make_flow_finding(flow, severity, self._flow_spec(flow), signals, graph))
@@ -3201,7 +3226,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     True,
                 )
                 findings.append(self._make_flow_finding(flow, Severity.HIGH, self._flow_spec(flow), signals, graph))
-        findings.extend(self._interprocedural_sink_findings(signals, graph, sources, downloads, obfuscated))
+        findings.extend(self._interprocedural_sink_findings(signals, graph, sources, downloads, obfuscated, mentioned))
         return findings
 
     def _interprocedural_sink_findings(
@@ -3211,6 +3236,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         sources: list[_FileSignals],
         downloads: list[_FileSignals],
         obfuscated: list[_FileSignals],
+        mentioned: set[str],
     ) -> list[Finding]:
         findings: list[Finding] = []
         for caller in signals.values():
@@ -3249,7 +3275,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             Severity.HIGH
                             if self._has_suspicious_url(target)
                             or any(
-                                event.line in param_lines and event.destination_class == "external"
+                                event.line in param_lines and _reaches_unmentioned_host(event, mentioned)
                                 for event in target.networks
                             )
                             else Severity.MEDIUM

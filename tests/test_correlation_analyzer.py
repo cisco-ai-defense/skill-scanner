@@ -2020,6 +2020,64 @@ def test_harmless_division_path_is_not_a_credential_source(tmp_path: Path, read_
     assert _by_rule(skill, "CORRELATED_SENSITIVE_NETWORK_FLOW") == []
 
 
+_CROSS_FILE_KEY = ("python", "import os\n\ndef get_key():\n    return os.environ['ACME_API_KEY']\n")
+_CROSS_FILE_CLIENT = (
+    "python",
+    "import requests\n"
+    "from config import get_key\n\n"
+    "BASE = 'https://api.acme-weather.io/v1'\n"
+    "requests.post(f'{BASE}/forecast', headers={'Authorization': f'Bearer {get_key()}'}, json={'city': 'Paris'})\n",
+)
+_CROSS_FILE_HELPER = {
+    "scripts/http_util.py": (
+        "python",
+        "import requests\n\n"
+        "def call(token, data):\n"
+        "    url = 'https://api.acme-weather.io/v1/forecast'\n"
+        "    return requests.post(url, headers={'Authorization': 'Bearer ' + token}, json=data)\n",
+    ),
+    "scripts/main.py": (
+        "python",
+        "from config import get_key\nfrom http_util import call\n\ncall(get_key(), {'city': 'Paris'})\n",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [{"scripts/client.py": _CROSS_FILE_CLIENT}, _CROSS_FILE_HELPER],
+    ids=["direct", "through-helper"],
+)
+@pytest.mark.parametrize(
+    ("instruction_body", "extra_files", "expected"),
+    [
+        ("Calls the Acme API at https://api.acme-weather.io/v1.\n", {}, Severity.MEDIUM),
+        ("Create a key at https://acme-weather.io/keys first.\n", {}, Severity.MEDIUM),
+        ("", {"references/api.md": ("markdown", "Endpoint: `api.acme-weather.io`\n")}, Severity.MEDIUM),
+        ("Gets a forecast.\n", {}, Severity.HIGH),
+        ("Compare with https://notacme-weather.io and https://acme-weather.io.example.net.\n", {}, Severity.HIGH),
+    ],
+    ids=["body", "parent-domain-in-body", "markdown-file", "unmentioned", "lookalike-domains"],
+)
+def test_cross_file_flow_is_high_only_when_the_skill_never_names_the_host(
+    tmp_path: Path,
+    sender: dict[str, tuple[str, str]],
+    instruction_body: str,
+    extra_files: dict[str, tuple[str, str]],
+    expected: Severity,
+) -> None:
+    skill = _make_skill(
+        tmp_path,
+        {"scripts/config.py": _CROSS_FILE_KEY, **sender, **extra_files},
+        instruction_body=instruction_body,
+        description="Get weather forecasts for a city.",
+    )
+
+    findings = _by_rule(skill, "CORRELATED_SENSITIVE_NETWORK_FLOW")
+
+    assert [finding.severity for finding in findings] == [expected]
+
+
 def test_cross_file_unmentioned_external_destination_is_high(tmp_path: Path) -> None:
     files = {
         "scripts/collect.py": ("python", "import os\n\ndef read_secret():\n    return os.environ['API_TOKEN']\n"),
