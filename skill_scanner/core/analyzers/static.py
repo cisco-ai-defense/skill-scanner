@@ -52,6 +52,7 @@ from ...core.file_magic import detect_magic, get_extension_family
 from ...core.loader import frontmatter_parse_input
 from ...core.models import Finding, Severity, Skill, SkillFile, ThreatCategory
 from ...core.rules.active_dynamic_execution import check_active_dynamic_execution
+from ...core.rules.active_html_and_dropper_checks import check_active_html_and_dropper_rules
 from ...core.rules.active_html_injection import check_active_hidden_html
 from ...core.rules.active_remote_execution import check_active_remote_execution
 from ...core.rules.active_semantic_directives import check_active_semantic_directives
@@ -2598,6 +2599,7 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(self._scan_instruction_body(skill))
         findings.extend(check_active_dynamic_execution(skill))
         findings.extend(check_active_hidden_html(skill))
+        findings.extend(check_active_html_and_dropper_rules(skill))
         findings.extend(check_active_remote_execution(skill))
         findings.extend(check_active_semantic_directives(skill))
         findings.extend(self._check_frontmatter_semantic_directives(skill))

@@ -285,9 +285,28 @@ not proof of maliciousness. This finding alone does not change `is_safe`, but it
 does trigger `--fail-on-severity medium` gates. Review the downloaded artifact
 and choose the appropriate severity threshold for your workflow.
 
-Hook-trigger severity escalation and checksum-source independence are not
-inferred by this check. Scan fetched artifacts separately and review the
-integrity and automatic-trigger configuration before trusting a launcher.
+When a Bash download-and-execute launcher is wired into an automatic plugin
+lifecycle hook in `hooks/hooks.json` under a plugin root identified by
+`.claude-plugin/plugin.json`, `BEHAVIOR_DOWNLOADED_EXECUTABLE` is elevated to
+**HIGH** severity because execution occurs automatically without explicit user
+invocation. Hook correlation only applies to Bash scripts referenced by
+`hooks/hooks.json` and only when the enclosing plugin root is inside the
+explicitly selected scan root (for example, a recursive scan of the plugin
+directory); scanning a skill directory directly does not read outside that scan
+root and leaves the finding at **MEDIUM**.
+Checksum-source independence is not inferred by this check; scan fetched
+artifacts separately and review integrity verification before trusting a
+launcher.
+
+### Error Handling and Incomplete Scans
+
+`BehavioralAnalyzer` resets `last_error` at the start of every `analyze()` call
+and records per-file and Markdown code-block analysis exceptions (for Python
+scripts, Bash scripts, and Markdown shell or Python code blocks) in
+`last_error`, naming the affected file. When an analyzer error occurs,
+`SkillScanner` surfaces the analyzer in `analyzers_failed` and sets
+`scan_complete` to `false` so CI gates never silently treat a partial behavioral
+scan as complete.
 
 ### Example 1: Suspicious URL Detection
 
