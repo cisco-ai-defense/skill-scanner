@@ -278,6 +278,48 @@ class ScanResult:
         return not any(f.severity in (Severity.CRITICAL, Severity.HIGH) for f in self.findings)
 
     @property
+    def scan_complete(self) -> bool:
+        """Return False when a requested analyzer failed and the scan is incomplete.
+
+        This is reported separately from ``is_safe``, which only reflects findings.
+        A ``skill_loader`` entry means the manifest was malformed or missing a
+        field. The skill was still scanned, so that entry does not count. A skill
+        that could not be loaded at all was not scanned, so it is never complete.
+        """
+        return not self.failed_analyzers
+
+    @property
+    def failed_analyzers(self) -> list[dict[str, str]]:
+        """The failures that make the scan incomplete."""
+        failed = [entry for entry in self.analyzers_failed if entry.get("analyzer") != "skill_loader"]
+        loader = (self.scan_metadata or {}).get("loader")
+        if not failed and isinstance(loader, dict) and loader.get("content_scanned") is False:
+            # Loading stopped before any analyzer could run.
+            return [{"analyzer": "skill_loader", "error": str(loader.get("strict_error_code") or "SKILL_LOAD_FAILED")}]
+        return failed
+
+    @property
+    def reported_failures(self) -> list[dict[str, str]]:
+        """Every failure to show in a report, including a skill that could not be loaded."""
+        return self.analyzers_failed + [entry for entry in self.failed_analyzers if entry not in self.analyzers_failed]
+
+    @property
+    def status_tag(self) -> str:
+        """Short status for text reports; an incomplete scan is never ``[OK]``."""
+        if not self.is_safe:
+            return "[FAIL]"
+        return "[OK]" if self.scan_complete else "[INCOMPLETE]"
+
+    @property
+    def status_label(self) -> str:
+        """Status line for text reports."""
+        if self.scan_complete:
+            detail = "SAFE" if self.is_safe else "ISSUES FOUND"
+        else:
+            detail = "ANALYZER FAILED" if self.is_safe else "ISSUES FOUND, ANALYZER FAILED"
+        return f"{self.status_tag} {detail}"
+
+    @property
     def max_severity(self) -> Severity:
         """Get the highest severity level found."""
         if not self.findings:
@@ -307,6 +349,7 @@ class ScanResult:
             "skill_name": self.skill_name,
             "skill_path": self.skill_directory,
             "is_safe": self.is_safe,
+            "scan_complete": self.scan_complete,
             "max_severity": self.max_severity.value,
             "findings_count": len(self.findings),
             "findings": [f.to_dict() for f in self.findings],
@@ -316,8 +359,8 @@ class ScanResult:
             "timestamp": self.timestamp.isoformat(),
             "scan_metadata": self.scan_metadata or {},
         }
-        if self.analyzers_failed:
-            result["analyzers_failed"] = self.analyzers_failed
+        if self.reported_failures:
+            result["analyzers_failed"] = self.reported_failures
         if self.llm_usage:
             result["llm_usage"] = self.llm_usage
         if self.suppressed_findings:

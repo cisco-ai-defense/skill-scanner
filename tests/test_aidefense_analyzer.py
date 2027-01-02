@@ -707,6 +707,78 @@ class TestResponseProcessing:
         # Should have no findings for NONE_VIOLATION
         assert len(findings) == 0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {},
+            {"classifications": [], "rules": [], "action": "Allow"},
+            {"is_safe": "false", "classifications": [], "rules": [], "action": "Allow"},
+            {"is_safe": None, "classifications": [], "rules": [], "action": "Allow"},
+        ],
+    )
+    @patch("httpx.AsyncClient.post")
+    async def test_prompt_reply_without_boolean_verdict_fails_closed(self, mock_post, reply):
+        """A reply with no boolean is_safe verdict is an analysis failure, not safe."""
+        analyzer = AIDefenseAnalyzer(api_key="test-key")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = reply
+        mock_post.return_value = mock_response
+
+        findings = await analyzer._analyze_prompt_content(
+            content="test content", skill_name="test", file_path="SKILL.md", content_type="test"
+        )
+
+        assert [f.rule_id for f in findings] == ["AIDEFENSE_ANALYSIS_FAILED"]
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient.post")
+    async def test_prompt_unsafe_without_classifications_still_reports(self, mock_post):
+        """is_safe=false with no classifications/rules/action still yields a finding."""
+        analyzer = AIDefenseAnalyzer(api_key="test-key")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "classifications": [],
+            "is_safe": False,
+            "rules": [],
+            "action": "Allow",
+        }
+        mock_post.return_value = mock_response
+
+        findings = await analyzer._analyze_prompt_content(
+            content="test content", skill_name="test", file_path="SKILL.md", content_type="test"
+        )
+
+        assert [f.rule_id for f in findings] == ["AIDEFENSE_BLOCKED"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply,expected_rule_id",
+        [
+            ({}, "AIDEFENSE_ANALYSIS_FAILED"),
+            (
+                {"classifications": [], "is_safe": False, "rules": [], "action": "Allow"},
+                "AIDEFENSE_CODE_BLOCKED",
+            ),
+        ],
+    )
+    @patch("httpx.AsyncClient.post")
+    async def test_code_reply_without_verdict_or_classifications(self, mock_post, reply, expected_rule_id):
+        """The code path fails closed the same way as the prompt path."""
+        analyzer = AIDefenseAnalyzer(api_key="test-key")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = reply
+        mock_post.return_value = mock_response
+
+        findings = await analyzer._analyze_code_content(
+            content="print('hi')", skill_name="test", file_path="script.py", language="python"
+        )
+
+        assert [f.rule_id for f in findings] == [expected_rule_id]
+
 
 class TestIntegrationScenarios:
     """Integration tests for realistic scenarios."""

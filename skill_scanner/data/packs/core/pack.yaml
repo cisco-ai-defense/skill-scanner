@@ -1542,6 +1542,16 @@ rules:
       enabled: true
     description: "Skill could not be loaded (for example invalid UTF-8 or a symlinked SKILL.md) and was not analyzed"
 
+  SKILL_SCAN_FAILED:
+    source: python
+    analyzer: scanner
+    category: policy_violation
+    taxonomy: not_applicable
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Scanning the skill raised an unexpected error, so its analysis did not complete"
+
   FINDING_OUTPUT_NORMALIZATION:
     source: python
     analyzer: scanner
@@ -1660,6 +1670,26 @@ rules:
     knobs:
       enabled: true
     description: "Archive contains a symbolic or hard link that may escape extraction boundaries"
+
+  ARCHIVE_DUPLICATE_ENTRY:
+    source: python
+    analyzer: content_extractor
+    category: obfuscation
+    taxonomy: AISubtech-9.2.1
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Archive contains duplicate member paths"
+
+  ARCHIVE_TRUNCATED:
+    source: python
+    analyzer: content_extractor
+    category: obfuscation
+    taxonomy: AISubtech-9.2.1
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Archive extraction truncated by safety limits"
 
   ACTIVE_DYNAMIC_EXECUTION:
     source: python

@@ -324,7 +324,7 @@ rule_scoping:
     - "coercive_injection_generic"
     - "autonomy_abuse_generic"
 
-  skip_in_docs:              # Rules skipped for files in documentation dirs
+  skip_in_docs:              # Rules skipped for non-code files in documentation dirs
     - "code_execution_generic"
 
   code_only:                 # Rules that only fire on code files (.py, .sh, etc.)

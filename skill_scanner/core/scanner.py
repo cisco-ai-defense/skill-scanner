@@ -385,6 +385,10 @@ class SkillScanner:
             return "MISSING_REQUIRED_MANIFEST_FIELD"
         return None
 
+    def load_skill(self, skill_directory: Path, *, lenient: bool = False, skill_file: str | None = None) -> Skill:
+        """Load a skill exactly as a scan does, recovering a malformed or incomplete manifest."""
+        return self._load_skill_for_scan(skill_directory, lenient=lenient, skill_file=skill_file)[0]
+
     def _load_skill_for_scan(
         self,
         skill_directory: Path,
@@ -602,8 +606,19 @@ class SkillScanner:
             scan_metadata=policy_meta,
         )
 
-    def _scan_load_failure(self, skill_directory: Path, error: SkillLoadError) -> ScanResult:
-        """Report a skill that could not be loaded as a HIGH finding.
+    def _scan_load_failure(
+        self,
+        skill_directory: Path,
+        error: Exception,
+        *,
+        rule_id: str = "SKILL_LOAD_FAILED",
+        title: str = "Skill could not be loaded and was not analyzed",
+        description: str | None = None,
+        remediation: str = "Fix the load error (for example invalid UTF-8 or a symlinked SKILL.md) and rescan.",
+        analyzer: str = "skill_loader",
+        analyzers_failed: list[dict[str, str]] | None = None,
+    ) -> ScanResult:
+        """Report a skill that could not be loaded or scanned as a HIGH finding.
 
         A package that was never analyzed must not look clean in any output
         format or exit code. The finding goes through the same contract,
@@ -625,18 +640,34 @@ class SkillScanner:
             manifest_complete=False,
             load_metadata=dict(proof),
         )
-        finding = Finding(
-            id="SKILL_LOAD_FAILED",
-            rule_id="SKILL_LOAD_FAILED",
-            category=ThreatCategory.POLICY_VIOLATION,
-            severity=Severity.HIGH,
-            title="Skill could not be loaded and was not analyzed",
-            description=f"The skill failed to load, so none of its content was scanned: {error}",
-            file_path=skill_directory.name,
-            remediation="Fix the load error (for example invalid UTF-8 or a symlinked SKILL.md) and rescan.",
-            analyzer="skill_loader",
-            metadata={"content_scanned": False},
-        )
+        # Literal rule_id/analyzer per branch: the bundled-pack inventory
+        # discovers Python implementations by AST, so these must stay literal.
+        if rule_id == "SKILL_SCAN_FAILED":
+            finding = Finding(
+                id="SKILL_SCAN_FAILED",
+                rule_id="SKILL_SCAN_FAILED",
+                category=ThreatCategory.POLICY_VIOLATION,
+                severity=Severity.HIGH,
+                title=title,
+                description=description or f"Scanning this skill failed: {error}",
+                file_path=skill_directory.name,
+                remediation=remediation,
+                analyzer="scanner",
+                metadata={"content_scanned": False},
+            )
+        else:
+            finding = Finding(
+                id="SKILL_LOAD_FAILED",
+                rule_id="SKILL_LOAD_FAILED",
+                category=ThreatCategory.POLICY_VIOLATION,
+                severity=Severity.HIGH,
+                title=title,
+                description=description or f"The skill failed to load, so none of its content was scanned: {error}",
+                file_path=skill_directory.name,
+                remediation=remediation,
+                analyzer="skill_loader",
+                metadata={"content_scanned": False},
+            )
 
         checked, invalid_ids, contract_errors, _ = self._validate_bundled_python_findings([finding])
         suppressed_findings: list[Finding] = []
@@ -672,8 +703,8 @@ class SkillScanner:
             findings=findings,
             suppressed_findings=suppressed_findings,
             scan_duration_seconds=time.time() - started,
-            analyzers_used=["skill_loader"],
-            analyzers_failed=[],
+            analyzers_used=[analyzer],
+            analyzers_failed=analyzers_failed or [],
             scan_metadata=policy_meta,
         )
 
@@ -801,9 +832,17 @@ class SkillScanner:
                 if analyzer.get_name() in ("llm_analyzer", "meta_analyzer"):
                     llm_analyzers.append(analyzer)
                     continue
+                if hasattr(analyzer, "last_error"):
+                    analyzer.last_error = None
                 findings = analyzer.analyze(skill)
                 all_findings.extend(findings)
                 analyzer_names.append(analyzer.get_name())
+
+                # Phase-1 analyzers report partial failure through
+                # last_error, the same contract Phase 2 uses. system_one is
+                # advisory only by design and must never affect completeness.
+                if analyzer.get_name() != "system_one" and hasattr(analyzer, "last_error") and analyzer.last_error:
+                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": analyzer.last_error})
 
                 if hasattr(analyzer, "validated_binary_files"):
                     validated_binary_files.update(analyzer.validated_binary_files)
@@ -968,6 +1007,8 @@ class SkillScanner:
                                 else {"complete": False, "trusted": False}
                             ),
                         )
+                    if hasattr(analyzer, "last_error"):
+                        analyzer.last_error = None
                     findings = analyzer.analyze(skill)
                     (
                         llm_contract_checked,
@@ -1703,8 +1744,12 @@ class SkillScanner:
                 report.add_scan_result(result)
 
                 # A manifest skill whose analysis failed does not claim its files,
-                # so the Markdown inside it is still scanned on its own.
-                if track_manifest_coverage and not synthetic and not result.analyzers_failed:
+                # so the Markdown inside it is still scanned on its own. VirusTotal
+                # only checks binaries, so its failures say nothing about Markdown.
+                text_analysis_failed = any(
+                    entry["analyzer"] != "virustotal_analyzer" for entry in result.analyzers_failed
+                )
+                if track_manifest_coverage and not synthetic and not text_analysis_failed:
                     manifest_coverage[skill_root] = skill_files
 
                 if check_overlap and skill.manifest_complete:
@@ -1721,6 +1766,24 @@ class SkillScanner:
             except Exception as e:
                 logger.error("Unexpected error scanning %s: %s", skill_dir, e, exc_info=True)
                 report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
+                # A crashed skill was not analyzed: give it the same HIGH
+                # result record as a load failure so report totals, safe
+                # counts and every output format include it instead of
+                # silently dropping it from scan_results.
+                report.add_scan_result(
+                    self._scan_load_failure(
+                        skill_dir,
+                        e,
+                        rule_id="SKILL_SCAN_FAILED",
+                        title="Skill scan failed and the skill was not analyzed",
+                        description=(
+                            f"Scanning this skill raised an unexpected error, so its analysis did not complete: {e}"
+                        ),
+                        remediation="Fix the error reported for this skill and rescan it.",
+                        analyzer="scanner",
+                        analyzers_failed=[{"analyzer": "scanner", "error": str(e)}],
+                    )
+                )
                 continue
 
         # Perform cross-skill analysis if requested

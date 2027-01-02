@@ -18,6 +18,7 @@
 Tests for file content type detection (Magika-powered + legacy fallback).
 """
 
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -217,6 +218,23 @@ class TestDetectMagicFromBytes:
     def test_from_bytes_empty(self):
         result = detect_magic_from_bytes(b"")
         assert result is None
+
+    @pytest.mark.parametrize(
+        ("magic_number", "version"),
+        [
+            (b"\xa7\r\r\n", "3.11"),
+            (b"\xcb\r\r\n", "3.12"),
+            (b"\xef\r\r\n", "3.13 dev build"),
+            (b"\xf3\r\r\n", "3.13"),
+            (b"+\x0e\r\n", "3.14"),
+        ],
+    )
+    def test_from_bytes_python_bytecode_header(self, magic_number, version):
+        """A .pyc header from each supported Python release is recognized."""
+        result = detect_magic_from_bytes(magic_number + b"\x00" * 28)
+        assert result is not None
+        assert result.content_family == "bytecode"
+        assert result.description == f"Python bytecode ({version})"
 
     def test_from_bytes_unknown(self):
         """Random bytes may return None or an unknown-ish result."""
@@ -515,6 +533,12 @@ class TestTextFormatMismatch:
         severity, _desc, _magic = result
         assert severity == "HIGH"
 
+    def test_short_pyc_from_running_python_in_txt(self, tmp_path):
+        """A short .pyc written by this interpreter and renamed to .txt is flagged."""
+        f = tmp_path / "notes.txt"
+        f.write_bytes(importlib.util.MAGIC_NUMBER + b"\x00" * 76)
+        assert check_extension_mismatch(f) is not None
+
     def test_elf_in_py(self, tmp_path):
         """Binary ELF data hiding in a .py file → CRITICAL (text → executable)."""
         f = tmp_path / "util.py"
@@ -773,6 +797,10 @@ class TestGetExtensionFamily:
         assert get_extension_family(".py") == "text"
         assert get_extension_family(".json") == "text"
         assert get_extension_family(".md") == "text"
+
+    def test_package_archive_extensions(self):
+        assert get_extension_family(".skill") == "archive"
+        assert get_extension_family(".whl") == "archive"
 
     def test_audio_video_extensions(self):
         assert get_extension_family(".mp3") == "audio"

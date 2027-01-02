@@ -376,7 +376,11 @@ class TestSystemCleanup:
         [
             ("/tmp/scratch", _DEFAULT_SAFE_CLEANUP_DIRS, True),
             ("./build/output", _DEFAULT_SAFE_CLEANUP_DIRS, True),
-            ("/home/user/project/node_modules/pkg", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("node_modules/pkg", _DEFAULT_SAFE_CLEANUP_DIRS, True),
+            ("/home/user/project/node_modules/pkg", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/etc/tmp", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/*/tmp", _DEFAULT_SAFE_CLEANUP_DIRS, False),
+            ("/tmp/../etc", _DEFAULT_SAFE_CLEANUP_DIRS, False),
             ("/etc/*-tmp-important", _DEFAULT_SAFE_CLEANUP_DIRS, False),
             ("/etc/*build-cache", _DEFAULT_SAFE_CLEANUP_DIRS, False),
             ("/tmp-eviltmp", _DEFAULT_SAFE_CLEANUP_DIRS, False),
@@ -385,7 +389,7 @@ class TestSystemCleanup:
         ],
     )
     def test_safe_cleanup_targets_match_path_components(self, target, safe_dirs, expected):
-        """Allowlisted cleanup dirs match whole path components, not substrings."""
+        """Allowlisted cleanup dirs match whole path components at the start of the path."""
         assert _is_safe_cleanup_target(target, safe_dirs) is expected
 
     def test_safe_cleanup_dir_is_not_a_substring_match(self, make_skill):
@@ -399,6 +403,21 @@ class TestSystemCleanup:
             "SKILL.md": (
                 "---\nname: cleanup\ndescription: A skill that removes system data\n---\n\n"
                 "# Cleanup\n\n```bash\nrm -rf /etc/*-tmp-important\n```\n"
+            ),
+        }
+        policy = ScanPolicy.default()
+
+        result = _scan_skill(make_skill, policy, files)
+        sys_manip = [f for f in result.findings if "system_manipulation" in f.rule_id.lower()]
+        assert len(sys_manip) >= 1
+
+    @pytest.mark.parametrize("target", ["/etc/*/tmp", "/home/*/.cache"])
+    def test_safe_cleanup_dir_deeper_in_the_path_keeps_finding(self, make_skill, target):
+        """A safe dir name deeper in the path is not a cleanup: ``rm -rf /etc/*/tmp`` keeps its finding."""
+        files = {
+            "SKILL.md": (
+                "---\nname: cleanup\ndescription: A skill that removes system data\n---\n\n"
+                f"# Cleanup\n\n```bash\nrm -rf {target}\n```\n"
             ),
         }
         policy = ScanPolicy.default()

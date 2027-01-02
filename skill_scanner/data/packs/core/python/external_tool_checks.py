@@ -21,7 +21,7 @@ from skill_scanner.core.rules.ooxml_relationships import (
 )
 from skill_scanner.core.static_analysis.comment_stripping import comment_stripped_lines
 
-from ._helpers import generate_finding_id
+from ._helpers import generate_finding_id, is_pdf_file
 
 if TYPE_CHECKING:
     from skill_scanner.core.models import Skill
@@ -61,14 +61,7 @@ def check_pdf_documents(skill: Skill, policy: ScanPolicy) -> list[Finding]:
     }
 
     for sf in skill.files:
-        is_pdf = (
-            sf.path.suffix.lower() == ".pdf"
-            or sf.file_type in ("binary", "other")
-            and sf.path.exists()
-            and sf.path.stat().st_size > 4
-            and sf.path.read_bytes()[:5] == b"%PDF-"
-        )
-        if not is_pdf or not sf.path.exists():
+        if not is_pdf_file(sf):
             continue
 
         try:

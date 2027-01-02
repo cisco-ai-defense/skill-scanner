@@ -104,11 +104,13 @@ curl -X POST http://localhost:8000/scan-upload \
 | `scan_id` | `str` |
 | `skill_name` | `str` |
 | `is_safe` | `bool` |
+| `scan_complete` | `bool` |
 | `max_severity` | `str` |
 | `findings_count` | `int` |
 | `scan_duration_seconds` | `float` |
 | `timestamp` | `str` |
 | `findings` | `list[dict]` |
+| `analyzers_failed` | `list[dict[str, str]]` |
 | `scan_metadata` | `dict[str, object]` |
 | `llm_usage` | `dict[str, int] \| None` |
 

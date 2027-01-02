@@ -173,6 +173,7 @@ class VirusTotalAnalyzer(BaseAnalyzer):
             List of findings for malicious files. Also stores validated file paths
             in skill metadata to allow suppression of binary file warnings.
         """
+        self.last_error = None
         if not self.enabled:
             return []
 
@@ -189,6 +190,7 @@ class VirusTotalAnalyzer(BaseAnalyzer):
 
                 logger.info("Checking file: %s (SHA256: %s)", skill_file.relative_path, file_hash)
 
+                earlier_errors = self.last_error
                 vt_result, hash_found = self._query_virustotal(file_hash)
 
                 if hash_found and vt_result is not None:
@@ -218,7 +220,15 @@ class VirusTotalAnalyzer(BaseAnalyzer):
                     logger.warning("Hash not found in VT database - uploading for analysis")
                     vt_result = self._upload_and_scan(file_path, file_hash)
 
-                    if vt_result:
+                    if not vt_result or not vt_result.get("total_engines", 0):
+                        # Nobody has checked this file yet, for example because it is still queued.
+                        if self.last_error == earlier_errors:
+                            self._note_error(
+                                f"{skill_file.relative_path}: VirusTotal returned no verdict for the upload"
+                            )
+                    else:
+                        # The upload checked this file, so a failed lookup no longer matters.
+                        self.last_error = earlier_errors
                         if vt_result.get("malicious", 0) > 0:
                             findings.append(
                                 self._create_finding(skill_file=skill_file, file_hash=file_hash, vt_result=vt_result)
@@ -230,12 +240,17 @@ class VirusTotalAnalyzer(BaseAnalyzer):
 
             except Exception as e:
                 logger.warning("VirusTotal scan failed for %s: %s", skill_file.relative_path, e)
+                self._note_error(f"{skill_file.relative_path}: {type(e).__name__}: {e}")
                 continue
 
         # Store validated files in analyzer instance for post-processing
         self.validated_binary_files = validated_files
 
         return findings
+
+    def _note_error(self, message: str) -> None:
+        """Record an incomplete lookup; a 404 (hash unknown) is not an error."""
+        self.last_error = message if self.last_error is None else f"{self.last_error}; {message}"
 
     def _is_binary_file(self, file_path: str) -> bool:
         """
@@ -322,12 +337,15 @@ class VirusTotalAnalyzer(BaseAnalyzer):
 
             if response.status_code == 429:
                 logger.warning("VirusTotal rate limit exceeded. Please wait before retrying.")
+                self._note_error("VirusTotal rate limit exceeded (HTTP 429); file was not checked")
             else:
                 logger.warning("VirusTotal API returned status %d", response.status_code)
+                self._note_error(f"VirusTotal API returned HTTP {response.status_code}; file was not checked")
             return None, False
 
         except httpx.RequestError as e:
             logger.warning("VirusTotal API request failed: %s", e)
+            self._note_error(f"VirusTotal API request failed: {type(e).__name__}: {e}")
             return None, False
 
     def _upload_and_scan(self, file_path: Path, file_hash: str) -> dict | None:
@@ -347,6 +365,7 @@ class VirusTotalAnalyzer(BaseAnalyzer):
             file_size = file_path.stat().st_size
             if file_size > 32 * 1024 * 1024:
                 logger.warning("File too large to upload to VT: %s (%d bytes)", file_path.name, file_size)
+                self._note_error(f"{file_path.name}: too large to upload to VirusTotal; file was not checked")
                 return None
 
             with open(file_path, "rb") as f:
@@ -355,6 +374,7 @@ class VirusTotalAnalyzer(BaseAnalyzer):
 
             if response.status_code != 200:
                 logger.warning("File upload failed with status %d", response.status_code)
+                self._note_error(f"VirusTotal upload failed with HTTP {response.status_code}; file was not checked")
                 return None
 
             upload_data = response.json()
@@ -404,9 +424,11 @@ class VirusTotalAnalyzer(BaseAnalyzer):
 
         except httpx.RequestError as e:
             logger.warning("File upload to VirusTotal failed: %s", e)
+            self._note_error(f"VirusTotal upload failed: {type(e).__name__}: {e}")
             return None
         except Exception as e:
             logger.warning("Unexpected error during file upload: %s", e)
+            self._note_error(f"VirusTotal upload failed: {type(e).__name__}: {e}")
             return None
 
     def _create_finding(self, skill_file, file_hash: str, vt_result: dict) -> Finding:

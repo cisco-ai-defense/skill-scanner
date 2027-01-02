@@ -29,7 +29,9 @@ confidently say it's safe.
 
 from __future__ import annotations
 
+import codecs
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -105,6 +107,55 @@ _INERT_EXTENSIONS = {
     ".eot",
 }
 
+# Text-format entries above are inert only while their content really is that
+# format: `.svg` is XML text, so an opaque payload renamed to `.svg` must stay
+# unanalyzable instead of being trusted by its extension alone.
+_CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg"}
+
+
+# Only this much of a content-validated file is read, so a huge file cannot
+# slow the scan down or use a lot of memory. The second size is only read when
+# the first one ends before the root element, after a long comment or doctype.
+_CONTENT_CHECK_PREFIX_BYTES = (4096, 65536)
+
+
+# The element can carry a namespace prefix: ``<s:svg xmlns:s="http://www.w3.org/2000/svg">``.
+_SVG_ELEMENT = re.compile(r"<(?:[a-z_][\w.-]*:)?svg", re.IGNORECASE)
+
+
+def _read_text_prefix(sf: SkillFile, size: int) -> str:
+    """Decode the start of a file, honouring a UTF-8 or UTF-16 byte order mark."""
+    # read_content() leaves "" for text it could not decode as UTF-8 (UTF-16 included),
+    # so only non-empty loaded content is trusted; otherwise read the bytes again.
+    if sf.content:
+        return sf.content[:size]
+    try:
+        with open(sf.path, "rb") as f:
+            raw = f.read(size)
+    except OSError:
+        return ""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    # Undecodable bytes stay visible, so opaque data before the markup is not skipped over.
+    return raw.decode(encoding, errors="replace")
+
+
+def _inert_content_matches_format(sf: SkillFile) -> bool:
+    """True when a content-validated inert file holds its format's text."""
+    if sf.path.suffix.lower() == ".svg":
+        # An SVG document starts with markup (an XML declaration, comment,
+        # doctype or the root element) and contains an <svg element.
+        for size in _CONTENT_CHECK_PREFIX_BYTES:
+            text = _read_text_prefix(sf, size).lstrip("\ufeff \t\r\n")
+            if any(char < " " and char not in "\t\r\n" for char in text):
+                return False  # XML cannot contain control characters, so this is opaque data behind a tag
+            if text.startswith("<") and _SVG_ELEMENT.search(text):
+                return True
+        return False
+    return True
+
 
 def _is_inert_embedded_ooxml_asset(sf: SkillFile) -> bool:
     """Recognize non-executable font resources by container role, not vendor."""
@@ -116,6 +167,22 @@ def _is_inert_embedded_ooxml_asset(sf: SkillFile) -> bool:
     return (suffix == ".odttf" and inner_path.startswith("word/fonts/")) or (
         suffix == ".fntdata" and inner_path.startswith("ppt/fonts/")
     )
+
+
+def _is_empty_file(sf: SkillFile) -> bool:
+    """Recognize files without any content, such as ``__init__.py`` or ``.gitkeep``.
+
+    There is nothing in them to inspect. Archive members never count as empty:
+    a later member with the same name or a forged header can leave an empty file
+    on disk for a member that has content.
+    """
+
+    if sf.extracted_from:
+        return False
+    try:
+        return sf.path.stat().st_size == 0
+    except OSError:
+        return False
 
 
 def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> AnalyzabilityReport:
@@ -142,7 +209,9 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
 
     for sf in skill.files:
         # Compute weight based on size (min 1, log-scaled)
-        weight = max(1.0, math.log2(max(sf.size_bytes, 1)))
+        # Empty files have no weight, so that they can't raise the score of the others
+        is_empty = _is_empty_file(sf)
+        weight = 0.0 if is_empty else max(1.0, math.log2(max(sf.size_bytes, 1)))
 
         fa = FileAnalyzability(
             relative_path=sf.relative_path,
@@ -154,14 +223,22 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
 
         ext = sf.path.suffix.lower()
 
-        if _is_inert_embedded_ooxml_asset(sf):
+        if is_empty:
+            fa.is_analyzable = True
+            fa.analysis_methods = ["empty_file"]
+
+        elif _is_inert_embedded_ooxml_asset(sf):
             fa.is_analyzable = True
             fa.analysis_methods = ["office_asset_role", "extension_validation"]
 
         elif ext in _INERT_EXTENSIONS:
-            # Inert files are "analyzable" (nothing executable to inspect).
-            fa.is_analyzable = True
-            fa.analysis_methods = ["magic_byte_check", "extension_validation"]
+            if ext in _CONTENT_VALIDATED_INERT_EXTENSIONS and not _inert_content_matches_format(sf):
+                fa.is_analyzable = False
+                fa.skip_reason = f"Binary file ({ext}) - content does not match the extension"
+            else:
+                # Inert files are "analyzable" (nothing executable to inspect).
+                fa.is_analyzable = True
+                fa.analysis_methods = ["magic_byte_check", "extension_validation"]
 
         elif sf.file_type in _ANALYZABLE_TYPES:
             content = sf.read_content()

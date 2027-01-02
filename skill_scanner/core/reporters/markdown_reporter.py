@@ -49,6 +49,18 @@ def extract_pipeline_flows(group: dict[str, Any], findings: list[Finding]) -> li
     return chains
 
 
+def code_span(text: str) -> str:
+    """Return *text* as a one-line code span, so none of it is parsed as Markdown."""
+    text = re.sub(r"[\r\n]+", " ", text)
+    if not text:
+        return ""
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    # Markdown drops one space from each end when both ends have one, unless
+    # the span is only spaces.
+    pad = " " if "`" in text or (text[0] == text[-1] == " " and text.strip(" ")) else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 class MarkdownReporter:
     """Generates Markdown format reports."""
 
@@ -85,7 +97,7 @@ class MarkdownReporter:
         lines.append("")
         lines.append(f"**Skill:** {result.skill_name}")
         lines.append(f"**Directory:** {result.skill_directory}")
-        lines.append(f"**Status:** {'[OK] SAFE' if result.is_safe else '[FAIL] ISSUES FOUND'}")
+        lines.append(f"**Status:** {result.status_label}")
         lines.append(f"**Max Severity:** {result.max_severity.value}")
         lines.append(f"**Scan Duration:** {result.scan_duration_seconds:.2f}s")
         lines.append(f"**Timestamp:** {result.timestamp.isoformat()}")
@@ -120,10 +132,11 @@ class MarkdownReporter:
                         lines.extend(self._format_finding(finding))
                         lines.append("")
         else:
-            lines.append("## [OK] No Issues Found")
+            lines.append(f"## {result.status_tag} No Issues Found")
             lines.append("")
-            lines.append("This skill passed all security checks.")
-            lines.append("")
+            if result.scan_complete:
+                lines.append("This skill passed all security checks.")
+                lines.append("")
 
         # Meta-analysis sections (correlations, recommendations, risk)
         meta = result.scan_metadata or {}
@@ -169,6 +182,8 @@ class MarkdownReporter:
         total_suppressed = sum(len(r.suppressed_findings) for r in report.scan_results)
         if total_suppressed:
             lines.append(f"- **Suppressed by policy:** {total_suppressed}")
+        if report.skills_skipped:
+            lines.append(f"- **Skills Skipped:** {len(report.skills_skipped)}")
         lines.append("")
 
         # Individual skill results
@@ -177,8 +192,7 @@ class MarkdownReporter:
 
         for result in report.scan_results:
             lines.append("\n---\n")
-            status_icon = "[OK]" if result.is_safe else "[FAIL]"
-            lines.append(f"### {status_icon} {result.skill_name}")
+            lines.append(f"### {result.status_tag} {result.skill_name}")
             lines.append("")
             lines.append(f"- **Max Severity:** {result.max_severity.value}")
             lines.append(f"- **Findings:** {len(result.findings)}")
@@ -202,6 +216,14 @@ class MarkdownReporter:
                 for finding in report.cross_skill_findings:
                     lines.extend(self._format_finding(finding, indent=1))
                     lines.append("")
+
+        if report.skills_skipped:
+            lines.append("\n---\n")
+            lines.append("### Skipped Skills")
+            lines.append("")
+            for entry in report.skills_skipped:
+                lines.append(f"- [SKIP] {code_span(entry['skill'])} - {code_span(entry['reason'])}")
+            lines.append("")
 
         return "\n".join(lines)
 

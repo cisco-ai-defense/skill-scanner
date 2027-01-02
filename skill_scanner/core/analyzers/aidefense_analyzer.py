@@ -288,6 +288,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
             List of security findings
         """
         findings = []
+        self.last_error = None
 
         try:
             # 1. Analyze SKILL.md content (prompts/instructions)
@@ -325,6 +326,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
 
         except Exception as e:
             logger.error("AI Defense API analysis failed for %s: %s", skill.name, type(e).__name__)
+            self.last_error = f"AI Defense analysis stopped early: {type(e).__name__}"
             # Return partial findings - don't fail completely
 
         return findings
@@ -386,7 +388,11 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 #   "action": "Block"
                 # }
 
-                is_safe = response.get("is_safe", True)
+                is_safe = response.get("is_safe")
+                if not isinstance(is_safe, bool):
+                    # A reply without a verdict is not a safe verdict: fail
+                    # closed via the generic handler's analysis-failed finding.
+                    raise ValueError("AI Defense response did not include a boolean is_safe verdict")
                 classifications = response.get("classifications", [])
                 rules = response.get("rules", [])
                 action = response.get("action", "").lower()
@@ -446,8 +452,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
                     )
 
-                # Check overall action
-                if action == "block" and not is_safe:
+                # An unsafe verdict must produce a finding even when the
+                # reply carries no classifications, rules, or block action.
+                if not is_safe:
                     # Only add if we haven't already added findings for the specific violations
                     if not findings:
                         findings.append(
@@ -528,7 +535,11 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 findings.append(self._analysis_failed_finding(file_path, "code"))
             else:
                 # Process AI Defense response (same format as prompt inspection)
-                is_safe = response.get("is_safe", True)
+                is_safe = response.get("is_safe")
+                if not isinstance(is_safe, bool):
+                    # A reply without a verdict is not a safe verdict: fail
+                    # closed via the generic handler's analysis-failed finding.
+                    raise ValueError("AI Defense response did not include a boolean is_safe verdict")
                 classifications = response.get("classifications", [])
                 rules = response.get("rules", [])
                 action = response.get("action", "").lower()
@@ -585,8 +596,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
                     )
 
-                # Check action
-                if action == "block" and not is_safe and not findings:
+                # An unsafe verdict must produce a finding even when the
+                # reply carries no classifications, rules, or block action.
+                if not is_safe and not findings:
                     findings.append(
                         Finding(
                             id=self._generate_id("AIDEFENSE_CODE_BLOCKED", file_path),
@@ -615,7 +627,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
         return findings
 
     def _analysis_failed_finding(self, file_path: str, content_type: str, auth_status: int | None = None) -> Finding:
-        """Keep an uninspected file from being reported as safe."""
+        """Keep an uninspected file from being reported as safe, and the scan from counting as complete."""
+        reason = f"AI Defense could not inspect {file_path}" + (f" (HTTP {auth_status})" if auth_status else "")
+        self.last_error = f"{self.last_error}; {reason}" if self.last_error else reason
         remediation = "Retry the scan when the AI Defense API is available before trusting the result"
         if auth_status == 401:
             remediation = "Check the AI Defense API key and retry the scan before trusting the result"

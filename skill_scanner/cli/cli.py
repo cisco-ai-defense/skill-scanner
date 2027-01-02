@@ -441,6 +441,34 @@ def _configure_taxonomy_and_threat_mapping(args: argparse.Namespace, status: Cal
         status(f"Using custom threat mapping profile: {threat_mapping_source}")
 
 
+def _record_meta_failure(result, error: Exception) -> None:
+    """Record a meta-analysis failure on the result it should have judged.
+
+    The original findings survive a meta failure, but the missed-threat /
+    false-positive pass never ran. Without an ``analyzers_failed`` entry the
+    output reads as a complete scan; recording it lets JSON consumers (and
+    any completeness gate) tell the difference. The message is redacted the
+    same way as CLI status output before it is stored.
+    """
+    result.analyzers_failed.append(
+        {"analyzer": "meta_analyzer", "error": _redact_status_message(f"{type(error).__name__}: {error}")}
+    )
+
+
+def _record_meta_call_failures(result, meta_result) -> None:
+    """Record meta-analysis batches whose model call failed in ``analyzers_failed``.
+
+    MetaAnalyzer keeps the findings of such a batch and reports a warning
+    instead of raising, so the exception handler never runs for an LLM outage.
+    A malformed reply stays a warning in the scan metadata: every original
+    finding is kept, so it must not fail a severity gate.
+    """
+    for warning in meta_result.failed_calls:
+        result.analyzers_failed.append(
+            {"analyzer": "meta_analyzer", "error": _redact_status_message(f"{warning['code']}: {warning['message']}")}
+        )
+
+
 _SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
 
 
@@ -464,13 +492,27 @@ def _report_has_findings_at_or_above(report, threshold: str) -> bool:
     return any(count > 0 for level, count in counts if _SEVERITY_ORDER.index(level) <= idx)
 
 
+def _result_fails_gate(result, threshold: str) -> bool:
+    """Return True if a single-skill *result* should fail a severity gate.
+
+    A scan where an analyzer failed is incomplete, so it fails the gate just
+    like a finding at or above *threshold*.
+    """
+    return not result.scan_complete or _has_findings_at_or_above(result.findings, threshold)
+
+
 def _report_fails_gate(report, threshold: str) -> bool:
     """Return True if *report* should fail a severity gate.
 
-    A skill that was skipped (its analysis crashed) was never scanned, so it
-    fails the gate just like a finding at or above *threshold*.
+    A skill that was skipped (its analysis crashed) was never scanned, and a
+    skill whose analyzer failed was only partly scanned, so both fail the gate
+    just like a finding at or above *threshold*.
     """
-    return bool(report.skills_skipped) or _report_has_findings_at_or_above(report, threshold)
+    return (
+        bool(report.skills_skipped)
+        or any(not result.scan_complete for result in report.scan_results)
+        or _report_has_findings_at_or_above(report, threshold)
+    )
 
 
 def _resolve_fail_severity(args: argparse.Namespace) -> str | None:
@@ -607,13 +649,14 @@ def scan_command(args: argparse.Namespace) -> int:
         if meta_analyzer and result.findings and apply_meta_analysis_to_results is not None:
             status("Running meta-analysis to filter false positives...")
             try:
-                skill = scanner.loader.load_skill(skill_dir, lenient=lenient, skill_file=skill_file)
+                skill = scanner.load_skill(skill_dir, lenient=lenient, skill_file=skill_file)
                 original_count = len(result.findings)
                 meta_result = asyncio.run(
                     meta_analyzer.analyze_with_findings(
                         skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                     )
                 )
+                _record_meta_call_failures(result, meta_result)
                 filtered = apply_meta_analysis_to_results(
                     original_findings=result.findings, meta_result=meta_result, skill=skill
                 )
@@ -643,6 +686,7 @@ def scan_command(args: argparse.Namespace) -> int:
                     parts.append(f"{new} new threats detected")
                 status(f"Meta-analysis complete: {', '.join(parts)}")
             except Exception as e:
+                _record_meta_failure(result, e)
                 logger.warning("Meta-analysis failed: %s", _redact_status_message(str(e)))
 
         # Strip false positives from output unless --verbose
@@ -654,7 +698,7 @@ def scan_command(args: argparse.Namespace) -> int:
         _write_output(args, _format_output(args, result))
 
         fail_severity = _resolve_fail_severity(args)
-        if fail_severity and _has_findings_at_or_above(result.findings, fail_severity):
+        if fail_severity and _result_fails_gate(result, fail_severity):
             return 1
         return 0
 
@@ -733,15 +777,14 @@ def scan_all_command(args: argparse.Namespace) -> int:
                 if not result.findings:
                     continue
                 try:
-                    skill = scanner.loader.load_skill(
-                        Path(result.skill_directory), lenient=lenient, skill_file=skill_file
-                    )
+                    skill = scanner.load_skill(Path(result.skill_directory), lenient=lenient, skill_file=skill_file)
                     original_count = len(result.findings)
                     meta_result = asyncio.run(
                         meta_analyzer.analyze_with_findings(
                             skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                         )
                     )
+                    _record_meta_call_failures(result, meta_result)
                     filtered = apply_meta_analysis_to_results(
                         original_findings=result.findings, meta_result=meta_result, skill=skill
                     )
@@ -763,6 +806,7 @@ def scan_all_command(args: argparse.Namespace) -> int:
                     if meta_result.overall_risk_assessment:
                         result.scan_metadata["meta_risk_assessment"] = meta_result.overall_risk_assessment
                 except Exception as e:
+                    _record_meta_failure(result, e)
                     logger.warning(
                         "Meta-analysis failed for %s: %s",
                         _redact_status_message(result.skill_name),
@@ -876,7 +920,7 @@ def scan_repo_command(args: argparse.Namespace) -> int:
                         if not result.findings:
                             continue
                         try:
-                            skill = scanner.loader.load_skill(
+                            skill = scanner.load_skill(
                                 Path(result.skill_directory),
                                 lenient=getattr(args, "lenient", False),
                                 skill_file=getattr(args, "skill_file", None),
@@ -887,6 +931,7 @@ def scan_repo_command(args: argparse.Namespace) -> int:
                                     skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                                 )
                             )
+                            _record_meta_call_failures(result, meta_result)
                             filtered = apply_meta_analysis_to_results(
                                 original_findings=result.findings, meta_result=meta_result, skill=skill
                             )
@@ -908,6 +953,7 @@ def scan_repo_command(args: argparse.Namespace) -> int:
                             if meta_result.overall_risk_assessment:
                                 result.scan_metadata["meta_risk_assessment"] = meta_result.overall_risk_assessment
                         except Exception as e:
+                            _record_meta_failure(result, e)
                             logger.warning(
                                 "Meta-analysis failed for %s: %s",
                                 _redact_status_message(result.skill_name),
@@ -1139,7 +1185,7 @@ def _generate_summary(result) -> str:
         "=" * 60,
         f"Skill: {result.skill_name}",
         "=" * 60,
-        f"Status: {'[OK] SAFE' if result.is_safe else '[FAIL] ISSUES FOUND'}",
+        f"Status: {result.status_label}",
         f"Max Severity: {result.max_severity.value}",
         f"Total Findings: {len(result.findings)}",
         f"Scan Duration: {result.scan_duration_seconds:.2f}s",
@@ -1175,8 +1221,7 @@ def _generate_multi_skill_summary(report) -> str:
         "Individual Skills:",
     ]
     for r in report.scan_results:
-        tag = "[OK]" if r.is_safe else "[FAIL]"
-        lines.append(f"  {tag} {r.skill_name} - {len(r.findings)} findings ({r.max_severity.value})")
+        lines.append(f"  {r.status_tag} {r.skill_name} - {len(r.findings)} findings ({r.max_severity.value})")
     if report.cross_skill_findings:
         lines.append("")
         lines.append("Cross-Skill Findings:")

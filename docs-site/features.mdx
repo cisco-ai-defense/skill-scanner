@@ -113,8 +113,9 @@ Instead of blanket allow/deny, Skill Scanner applies policy-sensitive handling t
 | Nesting depth | 3 levels | `ARCHIVE_NESTED_TOO_DEEP` (HIGH) |
 | Path traversal | Rejects `..` and leading `/` | `ARCHIVE_PATH_TRAVERSAL` (CRITICAL) |
 | Symlink detection | ZIP and TAR symlinks/hardlinks | `ARCHIVE_SYMLINK` (CRITICAL) |
-| Total size | 50 MB uncompressed | Extraction stops |
-| File count | 500 files | Extraction stops |
+| Duplicate entries | One entry per path | `ARCHIVE_DUPLICATE_ENTRY` (HIGH) |
+| Total size | 50 MB uncompressed | Extraction stops, `ARCHIVE_TRUNCATED` (HIGH) |
+| File count | 2,000 files | Extraction stops, `ARCHIVE_TRUNCATED` (HIGH) |
 | Office threats | VBA macros and embedded OLE | `OFFICE_VBA_MACRO`, `OFFICE_EMBEDDED_OLE` |
 
 ---

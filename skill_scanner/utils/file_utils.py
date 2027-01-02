@@ -18,8 +18,10 @@
 File utility functions.
 """
 
+import codecs
 import os
 import stat
+import tokenize
 from pathlib import Path
 
 
@@ -133,6 +135,40 @@ def read_text_strict(
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError as e:
         raise FileValidationError(f"{path.name} is not valid UTF-8: {path} ({e})") from e
+
+
+# Decoding these takes time quadratic in the input (12 s for 400 KB), and no real source file declares them.
+_SLOW_SOURCE_CODECS = frozenset({"idna", "punycode"})
+
+
+def read_python_source(path: Path, *, max_size_bytes: int | None = None) -> str | None:
+    """Decode a Python source file using the encoding Python itself would use.
+
+    Python reads source as UTF-8 unless a PEP 263 declaration (for example
+    ``# -*- coding: latin-1 -*-``) on the first or second line names another
+    encoding. Returns ``None`` when the file is larger than ``max_size_bytes``,
+    when it cannot be read or decoded that way,
+    when the decoded text contains NUL bytes, or when the decoded text cannot be
+    encoded back to UTF-8 (for example lone surrogates produced by a
+    ``unicode_escape`` declaration), so such files stay binary.
+    """
+    try:
+        with path.open("rb") as handle:
+            limit = -1 if max_size_bytes is None else max_size_bytes + 1
+            encoding, _ = tokenize.detect_encoding(lambda: handle.readline(limit))
+            if codecs.lookup(encoding).name in _SLOW_SOURCE_CODECS:
+                return None
+            handle.seek(0)
+            raw = handle.read(limit)
+        if max_size_bytes is not None and len(raw) > max_size_bytes:
+            return None
+        text = raw.decode(encoding)
+        text.encode("utf-8")
+    except (OSError, SyntaxError, UnicodeError, LookupError):
+        return None
+    if "\x00" in text:
+        return None
+    return text
 
 
 def read_file_safe(file_path: Path, max_size_mb: int = 10) -> str | None:

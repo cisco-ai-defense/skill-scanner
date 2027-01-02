@@ -65,7 +65,7 @@ class TableReporter:
         # Summary table
         summary_data = [
             ["Skill", result.skill_name],
-            ["Status", "[OK] SAFE" if result.is_safe else "[FAIL] ISSUES FOUND"],
+            ["Status", result.status_label],
             ["Max Severity", result.max_severity.value],
             ["Total Findings", len(result.findings)],
             ["Scan Duration", f"{result.scan_duration_seconds:.2f}s"],
@@ -129,7 +129,7 @@ class TableReporter:
                         lines.append(f"  Fix: {finding.remediation}")
                     lines.append("")
         else:
-            lines.append("[OK] No security issues found!")
+            lines.append(f"{result.status_tag} No security issues found!")
 
         lines.append("")
         return "\n".join(lines)
@@ -158,6 +158,8 @@ class TableReporter:
         total_suppressed = sum(len(r.suppressed_findings) for r in report.scan_results)
         if total_suppressed:
             summary_data.append(["Suppressed by Policy", total_suppressed])
+        if report.skills_skipped:
+            summary_data.append(["Skills Skipped", len(report.skills_skipped)])
         lines.append(tabulate(summary_data, tablefmt=self.format_style))
         lines.append("")
 
@@ -167,7 +169,7 @@ class TableReporter:
         for result in report.scan_results:
             row = [
                 result.skill_name,
-                "[OK] SAFE" if result.is_safe else "[FAIL] ISSUES",
+                result.status_label,
                 result.max_severity.value,
                 len(result.findings),
                 len(result.get_findings_by_severity(Severity.CRITICAL)),
@@ -209,6 +211,17 @@ class TableReporter:
             )
         )
         lines.append("")
+
+        if report.skills_skipped:
+            lines.append("Skipped Skills:")
+            lines.append(
+                tabulate(
+                    [[entry["skill"], entry["reason"]] for entry in report.skills_skipped],
+                    headers=["Skill", "Reason"],
+                    tablefmt=self.format_style,
+                )
+            )
+            lines.append("")
 
         return "\n".join(lines)
 

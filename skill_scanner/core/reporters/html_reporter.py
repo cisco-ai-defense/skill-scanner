@@ -111,10 +111,18 @@ class HTMLReporter:
         parts.append(f"<p>Total findings: {report.total_findings}</p>")
         for res in report.scan_results:
             parts.append(f"<h2>{_esc(res.skill_name)}</h2>")
+            if not res.scan_complete:
+                parts.append(f"<p>{_esc(res.status_label)}</p>")
             parts.append(self._findings_table(res.findings))
         if report.cross_skill_findings:
             parts.append("<h2>Cross-Skill Findings</h2>")
             parts.append(self._findings_table(report.cross_skill_findings))
+        if report.skills_skipped:
+            parts.append(f"<h2>Skipped Skills ({len(report.skills_skipped)})</h2>")
+            parts.append("<ul>")
+            for entry in report.skills_skipped:
+                parts.append(f"<li>{_esc(entry['skill'])} - {_esc(entry['reason'])}</li>")
+            parts.append("</ul>")
         parts.append("</div>")
         parts.append(self._scripts())
         parts.append("</body>\n</html>")
@@ -224,6 +232,8 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
     # ------------------------------------------------------------------
     def _banner(self, result: ScanResult, ra: dict[str, Any]) -> str:
         verdict = ra.get("skill_verdict", "SAFE" if result.is_safe else "SUSPICIOUS")
+        if verdict == "SAFE" and not result.scan_complete:
+            verdict = "INCOMPLETE"
         risk = ra.get("risk_level", result.max_severity.value)
         summary = ra.get("summary", "")
         reasoning = ra.get("verdict_reasoning", "")
@@ -237,6 +247,9 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
             f'    <span class="badge" style="background:{_SEV_COLORS.get(risk, "#6b7280")}">Risk: {_esc(risk)}</span>',
             "  </div>",
         ]
+        if not result.scan_complete:
+            failed = ", ".join(dict.fromkeys(entry.get("analyzer", "unknown") for entry in result.failed_analyzers))
+            lines.append(f"  <p><strong>Scan incomplete:</strong> these analyzers failed: {_esc(failed)}</p>")
         if summary:
             lines.append(f"  <p>{_esc(summary)}</p>")
         if reasoning:

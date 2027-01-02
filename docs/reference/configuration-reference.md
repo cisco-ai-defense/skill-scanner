@@ -130,7 +130,7 @@ Paths, allowlists, and other advanced settings.
 
 ## OSV Dependency Scanning
 
-The OSV analyzer queries [OSV.dev](https://osv.dev) for known-vulnerable pinned dependencies. It is an external service that requires **no API key**, only outbound network access to `api.osv.dev`. Enable it with `--use-osv` (or `use_osv` on the API). Skip it in air-gapped environments — with no network it fails open and reports nothing.
+The OSV analyzer queries [OSV.dev](https://osv.dev) for known-vulnerable pinned dependencies. It is an external service that requires **no API key**, only outbound network access to `api.osv.dev`. Enable it with `--use-osv` (or `use_osv` on the API). Leave it off in air-gapped environments: with no network the scan is reported as incomplete.
 
 <details>
 <summary>Source file mapping</summary>

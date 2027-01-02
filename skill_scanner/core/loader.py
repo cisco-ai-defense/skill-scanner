@@ -33,6 +33,7 @@ import yaml
 from ..utils.file_utils import (
     FileValidationError,
     get_file_type,
+    read_python_source,
     read_text_strict,
     resolve_path_within_root,
 )
@@ -231,13 +232,162 @@ def _classify_extensionless_script(
         return shebang_type
 
     suffix = path.suffix.lower()
-    if suffix and (get_extension_family(suffix) is not None or suffix in _KNOWN_NON_SCRIPT_SUFFIXES):
+    ext_family = get_extension_family(suffix) if suffix else None
+    if suffix and ((ext_family is not None and ext_family != "archive") or suffix in _KNOWN_NON_SCRIPT_SUFFIXES):
         return file_type
 
     magic = detect_magic(path)
     if magic is None or magic.score < _SCRIPT_MAGIC_MIN_CONFIDENCE:
         return file_type
     return _SCRIPT_MAGIC_TYPES.get(magic.content_type, file_type)
+
+
+# ``python3 helper.txt`` in SKILL.md: the interpreter, not the file suffix, decides how it runs.
+_INTERPRETER_TYPES = {"python": "python", "node": "javascript", "bash": "bash", "sh": "bash", "zsh": "bash"}
+_INTERPRETER_NAME_RE = re.compile(r"(python(?:3(?:\.\d+)?)?|pythonw|node|bash|sh|zsh)")
+# Options that take a separate value. ``None`` marks options whose value is code or a module, not a script file.
+_INTERPRETER_VALUE_OPTIONS: dict[str, dict[str, str | None]] = {
+    "python": {
+        "-W": "python",
+        "-X": "python",
+        "-Q": "python",
+        "--check-hash-based-pycs": "python",
+        "-c": None,
+        "-m": None,
+    },
+    "node": {
+        "-r": "javascript",
+        "--require": "javascript",
+        "--loader": "javascript",
+        "--import": "javascript",
+        "-e": None,
+        "--eval": None,
+        "-p": None,
+        "--print": None,
+    },
+    "bash": {"-o": "bash", "-O": "bash", "-c": None},
+}
+_SHELL_COMMAND_SEPARATORS = frozenset({"&&", "||", "|", ";", "&"})
+# shlex builds tokens one character at a time, which takes quadratic time on a long line (an inline base64 image).
+_MAX_SHLEX_LINE_CHARS = 4096
+
+
+def _interpreter_family(name: str) -> str | None:
+    base = name.replace(chr(92), "/").rsplit("/", 1)[-1].lower()
+    match = _INTERPRETER_NAME_RE.fullmatch(base)
+    if match is None:
+        return None
+    interpreter = match.group(1)
+    return "python" if interpreter.startswith("python") else interpreter
+
+
+def _command_tokens(instructions: str) -> list[list[str]]:
+    """Tokenize SKILL.md with shell quoting rules, one token list per command."""
+    commands: list[list[str]] = []
+    for line in instructions.splitlines():
+        lexer = shlex.shlex(line.replace("`", " "), posix=True, punctuation_chars="|&;")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            if len(line) > _MAX_SHLEX_LINE_CHARS:
+                raise ValueError("line too long for shlex")
+            tokens = list(lexer)
+        except ValueError:
+            # Unbalanced quotes or a very long line: fall back to plain whitespace splitting.
+            tokens = line.replace("`", " ").split()
+        current: list[str] = []
+        for token in tokens:
+            if token in _SHELL_COMMAND_SEPARATORS:
+                commands.append(current)
+                current = []
+            else:
+                current.append(token)
+        commands.append(current)
+    return commands
+
+
+def _script_after_options(family: str, tokens: list[str], start: int, known: dict[int, str | None]) -> str | None:
+    """Return the script file an interpreter runs, skipping its options, or None.
+
+    The options begin at ``tokens[start]``. Options that take a value (``-W ignore``,
+    ``-X utf8``, ``-Wignore``, ``-W=ignore``) are skipped together with their value.
+    ``-c`` and ``-m`` run inline code or a module, so no file follows them as a script.
+
+    ``known`` holds the answer for every position already visited in ``tokens`` for
+    this family, so a line that repeats an interpreter is still read only once.
+    """
+    value_options = _INTERPRETER_VALUE_OPTIONS.get(family, {})
+    visited: list[int] = []
+    script: str | None = None
+    index = start
+    while index < len(tokens):
+        if index in known:
+            script = known[index]
+            break
+        visited.append(index)
+        arg = tokens[index]
+        if arg == "--":
+            following = tokens[index + 1] if index + 1 < len(tokens) else "-"
+            script = None if following.startswith("-") else following
+            break
+        if arg == "-":
+            break
+        if not arg.startswith("-"):
+            script = arg
+            break
+        option, equals, _ = arg.partition("=")
+        if not equals and option not in value_options and len(arg) > 2 and arg[:2] in value_options:
+            option = arg[:2]  # attached value, such as -Wignore
+        if option in value_options:
+            if value_options[option] is None:
+                break
+            index += 1 if equals or option != arg else 2
+            continue
+        index += 1
+    known.update(dict.fromkeys(visited, script))
+    return script
+
+
+def _interpreter_invoked_types(instructions: str) -> dict[str, str]:
+    """Map each path SKILL.md runs with an explicit interpreter to the script type it runs as."""
+    invoked: dict[str, str] = {}
+    for tokens in _command_tokens(instructions):
+        known: dict[str, dict[int, str | None]] = {}
+        for position, token in enumerate(tokens):
+            family = _interpreter_family(token)
+            if family is None:
+                continue
+            target = _script_after_options(family, tokens, position + 1, known.setdefault(family, {}))
+            if target is None:
+                continue
+            target = target.removeprefix("./")
+            invoked.setdefault(target, _INTERPRETER_TYPES[family])
+    return invoked
+
+
+def _classify_interpreter_invoked_files(files: list[SkillFile], instructions: str) -> None:
+    """Give a script type to files SKILL.md runs with an interpreter, whatever their suffix.
+
+    ``python3 helper.txt`` runs ``helper.txt`` as Python, so a suffix that is not a
+    script suffix must not hide it from the script analyzers. Commands are tokenized
+    with ``shlex`` so interpreter options with values and quoted paths with spaces are
+    handled. Only files that would otherwise be ``other`` are changed, so files keep
+    the type their shebang or content gave them. Asset checks select files by path and
+    suffix, so a retyped ``.txt`` file is still checked by them. A target written with a
+    prefix such as ``{baseDir}/scripts/helper.txt`` matches the file by its relative path.
+    """
+    invoked = _interpreter_invoked_types(instructions)
+    if not invoked:
+        return
+    for skill_file in files:
+        if skill_file.file_type != "other" or skill_file.content is None:
+            continue
+        relative = Path(skill_file.relative_path).as_posix()
+        for target, script_type in invoked.items():
+            normalized = target.replace(chr(92), "/")
+            if normalized == relative or normalized.endswith("/" + relative):
+                skill_file.file_type = script_type
+                break
 
 
 class SkillLoader:
@@ -362,6 +512,7 @@ class SkillLoader:
         # Discover all files in the skill package
         skipped_symlinks: list[dict[str, Any]] = []
         files = self._discover_files(skill_directory, skipped_symlinks)
+        _classify_interpreter_invoked_files(files, instruction_body)
 
         # Extract referenced files from instruction body
         referenced_files = self._extract_referenced_files(instruction_body)
@@ -657,8 +808,13 @@ class SkillLoader:
                         root=skill_root,
                     )
                 except (FileValidationError, OSError, UnicodeDecodeError):
-                    # Treat as binary if can't read as text
-                    file_type = "binary"
+                    # A Python file may declare a non-UTF-8 source encoding (PEP 263).
+                    # Decode it the way Python does before treating it as binary.
+                    if file_type == "python":
+                        content = read_python_source(resolved, max_size_bytes=self.max_file_size_bytes)
+                    if content is None:
+                        # Treat as binary if can't read as text
+                        file_type = "binary"
 
             if content is not None and file_type == "other":
                 file_type = _classify_extensionless_script(resolved, file_type, content=content)

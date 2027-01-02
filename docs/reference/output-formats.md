@@ -72,6 +72,7 @@ Selected fields from this scan (other report and finding fields omitted):
 {
   "skill_name": "sensitive-file-reader",
   "is_safe": false,
+  "scan_complete": true,
   "max_severity": "HIGH",
   "findings_count": 1,
   "findings": [
@@ -148,6 +149,8 @@ Selected fields from this scan (other report and finding fields omitted):
   }
 }
 ```
+
+`is_safe` reflects findings only. `scan_complete` is `false` when a requested analyzer failed or had no API key (the failures are listed in `analyzers_failed`), so the scan is incomplete even if `is_safe` is `true`. Batch (`scan-all`) output carries both fields on each entry in `results`, and the API returns them for `/scan` and `/scan-upload` too. A malformed manifest or a missing `name` or `description` is also listed in `analyzers_failed`, as `skill_loader`, but the skill is still scanned, so `scan_complete` stays `true`. It is `false` for a skill that could not be loaded at all. The text and HTML formats show `INCOMPLETE` instead of `[OK]` or `SAFE` for an incomplete scan without high or critical findings. SARIF sets `executionSuccessful` to `false` and adds an error-level entry to `toolExecutionNotifications`.
 
 Every finding's `metadata` carries the Cisco AI taxonomy fields (`aitech`, `aisubtech`, their names, crosswalks, `taxonomy_status`, `taxonomy_source`). The ordered crosswalks come from taxonomy 2.2.0; other codes can also include MITRE ATT&CK or Cisco AI MDL mappings. See [Threat Taxonomy](../architecture/threat-taxonomy.md#finding-fields) for what each field means.
 
@@ -297,4 +300,5 @@ The `summary` format is the default and is implemented directly in the CLI (`ski
 - Use `--compact` with JSON for machine pipelines.
 - Use `--detailed` with Markdown for deep triage output.
 - Use `--fail-on-findings` with SARIF or JSON in CI gates.
+- When `scan-all` or `scan-repo` skips a skill it could not scan, the report lists that skill with the reason in every format. SARIF records it as an error-level entry in `toolExecutionNotifications` and sets `executionSuccessful` to `false`.
 - Use `--output-<fmt>` (e.g. `--output-json`) to write a specific format to a file; `--output`/`-o` serves as the default when no format-specific flag is given. Omit both to print to stdout.

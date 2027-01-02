@@ -23,6 +23,7 @@ https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_from_bytes, urlsplit
@@ -87,12 +88,7 @@ class SARIFReporter:
                 {
                     "tool": self._create_tool_component(rules),
                     "results": results,
-                    "invocations": [
-                        {
-                            "executionSuccessful": True,
-                            "endTimeUtc": result.timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        }
-                    ],
+                    "invocations": [self._invocation(result.timestamp, self._analyzer_errors(result))],
                 }
             ],
         }
@@ -117,6 +113,10 @@ class SARIFReporter:
             all_results.extend(results)
         all_results.extend(self._convert_findings(report.cross_skill_findings))
 
+        errors = [f"Skill skipped: {entry['skill']} - {entry['reason']}" for entry in report.skills_skipped]
+        for scan_result in report.scan_results:
+            errors.extend(self._analyzer_errors(scan_result))
+
         return {
             "$schema": self.SARIF_SCHEMA,
             "version": self.SARIF_VERSION,
@@ -124,15 +124,33 @@ class SARIFReporter:
                 {
                     "tool": self._create_tool_component(rules),
                     "results": all_results,
-                    "invocations": [
-                        {
-                            "executionSuccessful": True,
-                            "endTimeUtc": report.timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        }
-                    ],
+                    "invocations": [self._invocation(report.timestamp, errors)],
                 }
             ],
         }
+
+    @staticmethod
+    def _analyzer_errors(result: ScanResult) -> list[str]:
+        """Describe each analyzer failure that left *result* incomplete."""
+        return [
+            f"Analyzer failed: {entry['analyzer']} on {result.skill_name} - {entry['error']}"
+            for entry in result.failed_analyzers
+        ]
+
+    @staticmethod
+    def _invocation(timestamp: datetime, errors: list[str]) -> dict[str, Any]:
+        """Describe the run. Any error means its results may be incomplete."""
+        invocation: dict[str, Any] = {
+            "executionSuccessful": not errors,
+            "endTimeUtc": timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if errors:
+            # SARIF 3.20.21: an "error" notification means the run failed, so
+            # consumers must not assume its results are complete.
+            invocation["toolExecutionNotifications"] = [
+                {"level": "error", "message": {"text": error}} for error in errors
+            ]
+        return invocation
 
     def _create_tool_component(self, rules: list[dict[str, Any]]) -> dict[str, Any]:
         """Create the tool component with rules."""

@@ -44,6 +44,7 @@ import os
 import re
 import secrets
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -584,6 +585,40 @@ def _meta_evidence_id(finding: Finding) -> str:
 # first request is made.  This avoids import-time remote cost-map traffic.
 acompletion: Any = None
 
+# Warnings for a batch whose model call failed, so no reply came back. The other
+# codes mean a reply arrived but could not be used in full.
+_META_CALL_FAILED_CODES = frozenset({"META_BATCH_REQUEST_FAILED", "META_BATCH_CONTEXT_WINDOW"})
+
+
+def _parse_missed_threat_location(location: str, skill: Skill) -> tuple[str | None, int | None]:
+    """Resolve a model-reported ``path:line`` to a file of the skill and a line inside it."""
+    parts = location.strip().split(":")
+
+    def normalize(value: str) -> str:
+        return value.replace("\\", "/").lstrip("/")
+
+    # A file name may contain ":", so try the longest path first.
+    for end in range(len(parts), 0, -1):
+        path = ":".join(parts[:end]).strip()
+        matches = [file for file in skill.files if file.relative_path == path.lstrip("/")] or [
+            file for file in skill.files if normalize(file.relative_path) == normalize(path)
+        ]
+        if not matches:
+            continue
+        if len(matches) > 1:
+            break
+        # The part after the path is the line, possibly a range ("12-15").
+        start = parts[end].split("-")[0].strip() if end < len(parts) else ""
+        line_number = None
+        if start.isdecimal():
+            with suppress(ValueError):
+                line_number = int(start) or None
+        content = matches[0].content
+        if line_number and (content is None or line_number > len(content.splitlines())):
+            line_number = None
+        return matches[0].relative_path, line_number
+    return None, None
+
 
 @dataclass
 class MetaAnalysisResult:
@@ -610,6 +645,11 @@ class MetaAnalysisResult:
     overall_risk_assessment: dict[str, Any] = field(default_factory=dict)
     analysis_warnings: list[dict[str, Any]] = field(default_factory=list)
     routing: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def failed_calls(self) -> list[dict[str, Any]]:
+        """Warnings for batches whose model call failed."""
+        return [warning for warning in self.analysis_warnings if warning.get("code") in _META_CALL_FAILED_CODES]
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary format."""
@@ -739,6 +779,12 @@ class MetaAnalysisResult:
                 except ValueError:
                     category = ThreatCategory.POLICY_VIOLATION
 
+                file_path = threat_data.get("file_path")
+                line_number = threat_data.get("line_number")
+                location = threat_data.get("location")
+                if isinstance(location, str) and location.strip():
+                    file_path, line_number = _parse_missed_threat_location(location, skill)
+
                 finding = Finding(
                     id=f"meta_missed_{skill.name}_{idx}",
                     rule_id=meta_detected_rule_id(category),
@@ -746,8 +792,8 @@ class MetaAnalysisResult:
                     severity=severity,
                     title=threat_data.get("title", "Threat detected by meta-analysis"),
                     description=threat_data.get("description", ""),
-                    file_path=threat_data.get("file_path"),
-                    line_number=threat_data.get("line_number"),
+                    file_path=file_path,
+                    line_number=line_number,
                     snippet=threat_data.get("evidence"),
                     remediation=threat_data.get("remediation"),
                     analyzer="meta",
@@ -911,6 +957,7 @@ class MetaAnalyzer(BaseAnalyzer):
             or self.provider == "bedrock-mantle"
             or self.model.lower().startswith("bedrock-mantle/")
             or (not _openai_compatible and (self.provider == "apple-fm" or self.model.lower().startswith("apple-fm/")))
+            or (not _openai_compatible and self.model.lower().startswith("vertex_ai/"))
         )
         if _wants_provider_config:
             self.provider_config = ProviderConfig(
@@ -929,6 +976,10 @@ class MetaAnalyzer(BaseAnalyzer):
             self.provider = self.provider_config.provider
 
         self.is_bedrock = bool(self.model and "bedrock/" in self.model)
+        self.is_vertex = bool(getattr(self.provider_config, "is_vertex", False))
+        self.is_orcarouter = bool(getattr(self.provider_config, "is_orcarouter", False))
+        if self.provider_config is not None and self.is_vertex and not self.is_orcarouter:
+            self.provider_config.is_gemini = False
         # The mantle route is OpenAI-compatible but authenticates with SigV4, so it
         # has no API key. "bedrock/" is not a substring of "bedrock-mantle/", so
         # without this it would be treated as a keyed provider and rejected.
@@ -962,6 +1013,7 @@ class MetaAnalyzer(BaseAnalyzer):
             and not self.is_bedrock_mantle
             and not self.is_ollama
             and not self.is_apple_fm
+            and not (self.is_vertex and not self.is_orcarouter)
         ):
             raise ValueError(
                 "Meta-Analyzer LLM API key not configured. "
@@ -2043,12 +2095,12 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             # json_schema response format, so leave the prompt unconstrained.
             handler.response_schema = None
             try:
-                content = await handler.make_request(messages, context="meta-analysis")
+                reply = await handler.make_request(messages, context="meta-analysis")
             except AppleFMContextWindowError as exc:
                 _add_token_usage(self._llm_usage, handler.last_usage)
                 raise MetaAnalysisContextWindowError(str(exc)) from exc
             _add_token_usage(self._llm_usage, handler.last_usage)
-            return content
+            return reply
 
         api_params: dict[str, Any] = {
             "model": self.model,

@@ -621,6 +621,150 @@ class TestReportHasFindingsAtOrAbove:
         assert _report_has_findings_at_or_above(report, "info") is False
 
 
+class TestFailGateAnalyzerFailures:
+    _FAILED = [{"analyzer": "llm_analyzer", "error": "HTTP 500"}]
+
+    def _result(self, analyzers_failed=None):
+        return ScanResult(
+            skill_name="note-formatter",
+            skill_directory="/tmp/note-formatter",
+            findings=[],
+            analyzers_failed=list(analyzers_failed or []),
+        )
+
+    def test_single_result_with_failed_analyzer_fails_gate(self):
+        from skill_scanner.cli.cli import _result_fails_gate
+
+        assert _result_fails_gate(self._result(self._FAILED), "high") is True
+
+    def test_single_clean_result_passes_gate(self):
+        from skill_scanner.cli.cli import _result_fails_gate
+
+        assert _result_fails_gate(self._result(), "high") is False
+
+    def test_report_with_failed_analyzer_fails_gate(self):
+        from skill_scanner.cli.cli import _report_fails_gate
+
+        report = Report()
+        report.add_scan_result(self._result())
+        report.add_scan_result(self._result(self._FAILED))
+        assert _report_fails_gate(report, "high") is True
+
+    def test_report_without_failures_passes_gate(self):
+        from skill_scanner.cli.cli import _report_fails_gate
+
+        report = Report()
+        report.add_scan_result(self._result())
+        assert _report_fails_gate(report, "high") is False
+
+
+class _FailingLLMAnalyzer:
+    """Stand-in for an LLM analyzer whose backend returned an error."""
+
+    last_error = None
+
+    def get_name(self):
+        return "llm_analyzer"
+
+    def analyze(self, skill):
+        # Set per run: the scanner clears last_error before each analysis.
+        self.last_error = "HTTP 500"
+        return []
+
+
+_CLEAN_SKILL = "---\nname: {n}\ndescription: Formats text files nicely for the user\nlicense: MIT\n---\nhello\n"
+
+
+class TestCliFailGateOnIncompleteScan:
+    @pytest.fixture(autouse=True)
+    def _failing_analyzer(self, monkeypatch):
+        from skill_scanner.cli import cli
+
+        real = cli._build_analyzers
+        monkeypatch.setattr(cli, "_build_analyzers", lambda *a, **kw: [*real(*a, **kw), _FailingLLMAnalyzer()])
+
+    def _run(self, monkeypatch, argv):
+        from skill_scanner.cli import cli
+
+        monkeypatch.setattr("sys.argv", ["skill-scanner", *argv])
+        return cli.main()
+
+    @pytest.mark.parametrize("gate", [["--fail-on-findings"], ["--fail-on-severity", "high"]])
+    def test_scan_exits_1_and_reports_incomplete_scan(self, tmp_path, monkeypatch, capsys, gate):
+        import json
+
+        (tmp_path / "SKILL.md").write_text(_CLEAN_SKILL.format(n="note-formatter"))
+        rc = self._run(monkeypatch, ["scan", str(tmp_path), "--format", "json", *gate])
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1
+        assert data["scan_complete"] is False
+        assert data["is_safe"] is True
+
+    def test_scan_all_exits_1_and_reports_incomplete_scan(self, tmp_path, monkeypatch, capsys):
+        import json
+
+        for name in ("alpha", "beta"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "SKILL.md").write_text(_CLEAN_SKILL.format(n=name))
+        rc = self._run(monkeypatch, ["scan-all", str(tmp_path), "--format", "json", "--fail-on-findings"])
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1
+        assert [r["scan_complete"] for r in data["results"]] == [False, False]
+        assert all(r["is_safe"] for r in data["results"])
+
+    @pytest.mark.parametrize(
+        ("fmt", "status"),
+        [
+            ("summary", "Status: [INCOMPLETE] ANALYZER FAILED"),
+            ("markdown", "**Status:** [INCOMPLETE] ANALYZER FAILED"),
+            ("table", "[INCOMPLETE] ANALYZER FAILED"),
+            ("html", ">INCOMPLETE</span>"),
+        ],
+    )
+    def test_scan_report_does_not_call_an_incomplete_scan_safe(self, tmp_path, monkeypatch, capsys, fmt, status):
+        (tmp_path / "SKILL.md").write_text(_CLEAN_SKILL.format(n="note-formatter"))
+        self._run(monkeypatch, ["scan", str(tmp_path), "--format", fmt])
+        out = capsys.readouterr().out
+        assert status in out
+        assert "[OK]" not in out
+        assert "passed all security checks" not in out
+        assert ">SAFE</span>" not in out
+
+    @pytest.mark.parametrize("fmt", ["summary", "markdown", "table", "html"])
+    def test_scan_all_report_does_not_call_an_incomplete_scan_safe(self, tmp_path, monkeypatch, capsys, fmt):
+        (tmp_path / "alpha").mkdir()
+        (tmp_path / "alpha" / "SKILL.md").write_text(_CLEAN_SKILL.format(n="alpha"))
+        self._run(monkeypatch, ["scan-all", str(tmp_path), "--format", fmt])
+        out = capsys.readouterr().out
+        assert "[INCOMPLETE]" in out
+        assert "[OK]" not in out
+
+
+class TestCliFailGateOnMalformedManifest:
+    """A missing manifest field is not an analyzer failure: the skill was scanned."""
+
+    @pytest.mark.parametrize("gate", [["--fail-on-findings"], ["--fail-on-severity", "high"]])
+    @pytest.mark.parametrize("command", ["scan", "scan-all"])
+    def test_missing_name_does_not_fail_the_gate(self, tmp_path, monkeypatch, capsys, command, gate):
+        import json
+
+        from skill_scanner.cli import cli
+
+        skill_dir = tmp_path / "formatter"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text("---\ndescription: Formats text files for the user\n---\nhello\n")
+        target = skill_dir if command == "scan" else tmp_path
+        monkeypatch.setattr("sys.argv", ["skill-scanner", command, str(target), "--format", "json", *gate])
+
+        rc = cli.main()
+
+        data = json.loads(capsys.readouterr().out)
+        result = data if command == "scan" else data["results"][0]
+        assert rc == 0
+        assert result["scan_complete"] is True
+        assert [entry["analyzer"] for entry in result["analyzers_failed"]] == ["skill_loader"]
+
+
 class TestResolveFailSeverity:
     def test_fail_on_severity_takes_precedence(self):
         from types import SimpleNamespace

@@ -32,7 +32,7 @@ import re
 import tomllib
 import unicodedata
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, islice
@@ -47,6 +47,7 @@ import yara_x
 
 from ...config.yara_modes import YaraModeConfig
 from ...core.brand_claims import claims_anthropic_affiliation
+from ...core.file_magic import detect_magic, get_extension_family
 from ...core.loader import frontmatter_parse_input
 from ...core.models import Finding, Severity, Skill, SkillFile, ThreatCategory
 from ...core.rules.active_dynamic_execution import check_active_dynamic_execution
@@ -72,6 +73,7 @@ from ...core.rules.yara_behavior_context import classify_yara_behavior_context
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
 from ...core.static_analysis.comment_stripping import comment_stripped_lines
+from ...core.static_analysis.python_named_sockets import named_socket_calls
 from ...core.static_analysis.python_sensitive_file_reads import find_constructed_sensitive_file_reads
 from ...core.static_analysis.python_shell_semantics import (
     PythonShellLiteralCandidate,
@@ -79,7 +81,7 @@ from ...core.static_analysis.python_shell_semantics import (
 )
 from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
-from ...data.packs.core.python._helpers import description_length
+from ...data.packs.core.python._helpers import description_length, is_pdf_file
 from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool, declares_tool
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
@@ -95,6 +97,12 @@ from .npm_manifest import (
 )
 
 logger = logging.getLogger(__name__)
+
+# File types the loader classifies as executable code. ``code_only`` YARA rules
+# fire on these and are skipped for markdown, configs and other data files.
+_CODE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
+# ``sql_injection_generic`` also matches ordinary UNION and CAST queries, so it stays off JS/TS.
+_SQL_RULE_FILE_TYPES = frozenset({"python", "bash"})
 
 
 # Pre-compiled regex patterns for file operation checks
@@ -1447,7 +1455,8 @@ def _is_safe_cleanup_target(target: str, safe_cleanup_dirs: set[str]) -> bool:
 
     The allowlist is matched on whole path components, never as a substring:
     ``/etc/*-tmp-important`` is not a temp-directory cleanup just because its
-    file name contains ``tmp``.
+    file name contains ``tmp``. An entry also has to start the path, so
+    ``/etc/tmp`` and ``/*/tmp`` are not cleanups of ``tmp``.
     """
 
     def _components(value: str) -> tuple[str, ...]:
@@ -1464,8 +1473,7 @@ def _is_safe_cleanup_target(target: str, safe_cleanup_dirs: set[str]) -> bool:
             safe_parts = safe_parts[:-1]
         if not safe_parts:
             continue
-        width = len(safe_parts)
-        if any(parts[i : i + width] == safe_parts for i in range(len(parts) - width + 1)):
+        if parts[: len(safe_parts)] == safe_parts:
             return True
     return False
 
@@ -1632,6 +1640,53 @@ def _is_extracted_ooxml_text(skill_file: SkillFile) -> bool:
     """Return whether a readable member came from bounded OOXML extraction."""
 
     return skill_file.file_type != "binary" and _ooxml_member_identity(skill_file) is not None
+
+
+_INVISIBLE_CHARACTER_RE = re.compile(rb"\xf3\xa0[\x80-\x87][\x80-\xbf]|\xe2\x80[\x8b-\x8d]")
+_MAX_CHANCE_INVISIBLE_CHARACTERS = 16
+
+
+def _holds_invisible_text(data: bytes) -> bool:
+    """Whether invisible characters (tags, variation selectors, zero-width) form a message.
+
+    Compressed data holds about one of their encodings per 3 MB by chance. Four
+    close together, or many more than that in the whole file, are not chance, even
+    if other bytes separate them.
+    """
+    limit = _MAX_CHANCE_INVISIBLE_CHARACTERS + len(data) // 2**20
+    recent: deque[int] = deque(maxlen=4)
+    for count, match in enumerate(_INVISIBLE_CHARACTER_RE.finditer(data), 1):
+        recent.append(match.start())
+        if count > limit or (len(recent) == 4 and recent[-1] - recent[0] <= 64):
+            return True
+    return False
+
+
+def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
+    """Identify inert binary images/fonts whose content matches their extension.
+
+    YARA scans raw bytes, so ordinary compressed images and font tables can
+    coincidentally contain valid UTF-8 encodings for tag-block, bidi, or
+    separator characters.  An extension alone must not suppress the finding: a
+    renamed text or payload file can still carry hidden Unicode instructions.
+    Suppress only when the configured inert extension maps to an image/font
+    family, the detected content family confirms that format, and the file holds
+    no text of invisible characters, which metadata or trailing data could carry.
+    """
+
+    if skill_file.file_type != "binary":
+        return False
+    ext = skill_file.path.suffix.lower()
+    expected_family = get_extension_family(ext)
+    if expected_family not in ("image", "font"):
+        return False
+    try:
+        magic = detect_magic(skill_file.path)
+        if magic is None or magic.content_family != expected_family:
+            return False
+        return not _holds_invisible_text(skill_file.path.read_bytes())
+    except OSError:
+        return False
 
 
 def _semantic_metadata(
@@ -2033,6 +2088,120 @@ def _yaml_inline_comment(line: str) -> str:
     return ""
 
 
+_PY_EVAL_CALL_RE = re.compile(r"(?<!['\"])\beval\s*\(")
+_PY_EVAL_DEF_PREFIX_RE = re.compile(r"\bdef\s+$")
+_PY_EVAL_DOT_PREFIX_RE = re.compile(r"\.\s*$")
+_PY_EVAL_BUILTINS_PREFIX_RE = re.compile(r"(?<![\w.])(?:builtins|__builtins__)\s*\.\s*$")
+# ``import builtins as b; b.eval(x)``: in such a file any receiver can be the module.
+_PY_BUILTINS_ACCESS_RE = re.compile(r"\b(?:__)?builtins(?:__)?\b|\b__import__\b|\bimport_module\b|\bsys\.modules\b")
+
+
+def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] | None:
+    """Return ``(builtin_eval_lines, non_builtin_eval_lines)`` from the Python AST.
+
+    Returns ``None`` when ``content`` cannot be parsed as Python so callers can
+    fall back to regex inspection.
+    """
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+    builtin_eval_lines: set[int] = set()
+    non_builtin_eval_lines: set[int] = set()
+    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    if "importlib" in content and _reads_computed_attribute(tree):
+        # ``getattr(importlib, "import_" + "module")("builtins")``: any receiver can be the module.
+        return set(), set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "eval" and id(node) not in called:
+            # ``obj.eval = eval``: a method call can now reach the builtin.
+            return set(), set()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "eval":
+            non_builtin_eval_lines.add(node.lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "eval":
+                builtin_eval_lines.add(func.lineno)
+                if func.end_lineno is not None:
+                    builtin_eval_lines.add(func.end_lineno)
+            elif isinstance(func, ast.Attribute) and func.attr == "eval":
+                target = (
+                    builtin_eval_lines
+                    if isinstance(func.value, ast.Name) and func.value.id in ("builtins", "__builtins__")
+                    else non_builtin_eval_lines
+                )
+                target.add(func.lineno)
+                if func.end_lineno is not None:
+                    target.add(func.end_lineno)
+
+    return builtin_eval_lines, non_builtin_eval_lines
+
+
+def _reads_computed_attribute(tree: ast.AST) -> bool:
+    """Whether ``getattr`` is used other than as ``getattr(value, "name")``."""
+    named = {
+        id(node.func)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+    }
+    return any(isinstance(node, ast.Name) and node.id == "getattr" and id(node) not in named for node in ast.walk(tree))
+
+
+def _is_python_eval_method_or_definition_regex(lines: tuple[str, ...], line_number: int) -> bool:
+    """Fallback check when a Python file does not parse with ``ast.parse``.
+
+    Returns True only when every ``eval(`` occurrence on ``line_number`` is a
+    method call (excluding ``builtins.eval(`` / ``__builtins__.eval(``) or a
+    ``def eval(`` definition.
+    """
+    line = lines[line_number - 1]
+    occurrences = list(_PY_EVAL_CALL_RE.finditer(line))
+    if not occurrences:
+        return False
+    for occ in occurrences:
+        before = line[: occ.start()]
+        is_def = bool(_PY_EVAL_DEF_PREFIX_RE.search(before))
+        is_method = bool(_PY_EVAL_DOT_PREFIX_RE.search(before)) and not _PY_EVAL_BUILTINS_PREFIX_RE.search(before)
+        if not is_def and not is_method:
+            return False
+    return True
+
+
+def _filter_python_eval_matches(
+    content: str,
+    lines: tuple[str, ...],
+    matches: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop Python COMMAND_INJECTION_EVAL regex matches that are only method calls or definitions.
+
+    Uses ``ast.parse`` when the file is valid Python so comments ending in ``.`` and lines
+    containing both ``obj.eval(`` and builtin ``eval(`` are handled accurately. Falls back
+    to line-level regex inspection when the file does not parse as Python.
+    """
+    if not matches or _PY_BUILTINS_ACCESS_RE.search(content):
+        return matches
+
+    ast_lines = _classify_python_eval_lines_ast(content)
+    filtered: list[dict[str, Any]] = []
+    for match in matches:
+        if match.get("pattern_index") is None or not str(match.get("matched_text", "")).startswith("eval"):
+            filtered.append(match)
+            continue
+        line_number = match.get("line_number")
+        if not isinstance(line_number, int) or not 1 <= line_number <= len(lines):
+            filtered.append(match)
+            continue
+        if ast_lines is not None:
+            builtin_eval_lines, non_builtin_eval_lines = ast_lines
+            if line_number in builtin_eval_lines or line_number not in non_builtin_eval_lines:
+                filtered.append(match)
+        elif not _is_python_eval_method_or_definition_regex(lines, line_number):
+            filtered.append(match)
+    return filtered
+
+
 class StaticAnalyzer(BaseAnalyzer):
     """Static pattern-based security analyzer."""
 
@@ -2361,14 +2530,19 @@ class StaticAnalyzer(BaseAnalyzer):
                 return True
         return False
 
-    def _is_doc_file(self, rel_path: str) -> bool:
+    def _is_doc_file(self, rel_path: str, file_type: str | None = None) -> bool:
         """Check if a file is in a documentation directory or is an educational file.
 
         Uses ``doc_path_indicators`` and ``doc_filename_patterns`` from the
         active scan policy to determine if a given relative path belongs to a
         documentation or example area (e.g. ``docs/``, ``examples/``).
+        Code is never documentation: the skill author picks the directory, so
+        ``examples/helper.js`` can still be run.
         """
         path_obj = Path(rel_path)
+        code_extensions = self.policy.file_classification.code_extensions
+        if file_type in _CODE_FILE_TYPES or path_obj.suffix.lower() in code_extensions:
+            return False
         parts = path_obj.parts
         doc_indicators = self.policy.rule_scoping.doc_path_indicators
         if any(p.lower() in doc_indicators for p in parts):
@@ -2548,10 +2722,11 @@ class StaticAnalyzer(BaseAnalyzer):
             if not content:
                 continue
 
-            is_doc = self._is_doc_file(skill_file.relative_path)
+            is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
             scan_context = SignatureScanContext(content)
             python_shell_candidates = None
             sensitive_file_candidates = None
+            named_socket_connects = None
 
             for rule in rules:
                 # Skip rules scoped out of documentation files
@@ -2684,6 +2859,57 @@ class StaticAnalyzer(BaseAnalyzer):
                                 "match_end": relative_end,
                                 "matched_pattern": "python_ast:constructed_sensitive_file_read",
                                 "matched_text": path_candidate.path,
+                                "file_path": skill_file.relative_path,
+                                "context_kind": context_kind,
+                                "polarity": polarity,
+                            }
+                        )
+                if rule.id == "COMMAND_INJECTION_EVAL" and skill_file.file_type == "python":
+                    # Keep flagging .eval( in JavaScript/TypeScript, but in Python drop
+                    # method calls and definitions named eval, which are not the builtin.
+                    matches = _filter_python_eval_matches(content, scan_context.lines, matches)
+                if (
+                    rule.id == "DATA_EXFIL_SOCKET_CONNECT"
+                    and skill_file.file_type == "python"
+                    and self._is_rule_enabled(rule.id)
+                ):
+                    # ``s = socket.socket(); s.connect((host, port))``: the
+                    # receiver is only known to be a socket from the AST, so
+                    # these calls are reported here rather than by a regex.
+                    if named_socket_connects is None:
+                        named_socket_connects = self._named_external_socket_connects(content)
+                    regex_match_lines = {match.get("line_number") for match in matches}
+                    for call in named_socket_connects:
+                        if call.lineno in regex_match_lines or not 1 <= call.lineno <= len(scan_context.lines):
+                            continue
+                        # The exclude patterns describe ``def`` lines. On a proven call
+                        # they could only match a trailing comment.
+                        line = scan_context.lines[call.lineno - 1]
+                        leading_space = len(line) - len(line.lstrip())
+                        # The AST counts UTF-8 bytes, the rest of the scan characters.
+                        encoded = line.encode("utf-8")
+                        start_column = len(encoded[: call.col_offset].decode("utf-8", "ignore"))
+                        end_column = (
+                            len(encoded[: call.end_col_offset].decode("utf-8", "ignore"))
+                            if call.end_lineno == call.lineno and call.end_col_offset is not None
+                            else len(line)
+                        )
+                        context_kind, polarity = scan_context.classify_match(
+                            call.lineno - 1,
+                            skill_file.relative_path,
+                            match_start=start_column,
+                            match_end=end_column,
+                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                        )
+                        matches.append(
+                            {
+                                "line_number": call.lineno,
+                                "line_content": line.strip(),
+                                "pattern_index": None,
+                                "match_start": max(0, start_column - leading_space),
+                                "match_end": min(len(line.strip()), end_column - leading_space),
+                                "matched_pattern": "python_ast:named_socket_connect",
+                                "matched_text": line[start_column:end_column],
                                 "file_path": skill_file.relative_path,
                                 "context_kind": context_kind,
                                 "polarity": polarity,
@@ -3460,6 +3686,8 @@ class StaticAnalyzer(BaseAnalyzer):
                         display_path,
                         scan_context=scan_context,
                     )
+                    if rule.id == "COMMAND_INJECTION_EVAL" and suffix == ".py":
+                        matches = _filter_python_eval_matches(content, scan_context.lines, matches)
                     for match in matches:
                         finding = self._create_finding_from_match(rule, match)
                         finding.metadata["reference_depth"] = current_depth
@@ -4031,17 +4259,29 @@ class StaticAnalyzer(BaseAnalyzer):
 
         return False
 
-    def _socket_call_can_contact_remote(self, node: ast.Call) -> bool:
-        """Classify one supported socket call using its own target argument."""
-        call_path = self._attribute_path(node.func)
-        if (
-            call_path is None
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "connect"
-            and isinstance(node.func.value, ast.Call)
-            and self._attribute_path(node.func.value.func) == "socket.socket"
-        ):
-            call_path = "socket.socket.connect"
+    @classmethod
+    def _is_network_socket(cls, node: ast.AST) -> bool:
+        """Return whether ``node`` builds a ``socket.socket`` other than a local ``AF_UNIX`` one."""
+        return (
+            isinstance(node, ast.Call)
+            and cls._attribute_path(node.func) == "socket.socket"
+            and not any(
+                cls._attribute_path(argument) == "socket.AF_UNIX"
+                for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
+            )
+        )
+
+    @classmethod
+    def _socket_call_can_contact_remote(cls, node: ast.Call, named: Collection[ast.Call] = ()) -> bool:
+        """Classify one supported socket call using its own target argument.
+
+        ``named`` holds the calls whose receiver is a variable with a socket in it.
+        """
+        call_path = cls._attribute_path(node.func)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex"}:
+            if cls._is_network_socket(node.func.value) or node in named:
+                # ``socket.socket().connect(...)`` or ``s = socket.socket(); s.connect(...)``
+                call_path = "socket.socket.connect"
 
         target_apis = {
             "socket.connect",
@@ -4061,9 +4301,10 @@ class StaticAnalyzer(BaseAnalyzer):
             return False
 
         target = node.args[0] if node.args else None
-        return not self._socket_target_is_local(target)
+        return not cls._socket_target_is_local(target)
 
-    def _content_uses_external_socket_api(self, content: str) -> bool:
+    @classmethod
+    def _content_uses_external_socket_api(cls, content: str) -> bool:
         """Return whether any individual socket call can contact a remote host."""
         try:
             tree = ast.parse(content)
@@ -4077,7 +4318,25 @@ class StaticAnalyzer(BaseAnalyzer):
                 or re.search(r"socket\.socket\s*\([^)]*\)\.connect\s*\(", content)
             )
 
-        return any(self._socket_call_can_contact_remote(node) for node in ast.walk(tree) if isinstance(node, ast.Call))
+        named = set(named_socket_calls(tree, cls._is_network_socket))
+        return any(
+            cls._socket_call_can_contact_remote(node, named) for node in ast.walk(tree) if isinstance(node, ast.Call)
+        )
+
+    @classmethod
+    def _named_external_socket_connects(cls, content: str) -> list[ast.Call]:
+        """Return ``name.connect(...)`` calls on names bound to a socket that can reach a remote host.
+
+        ``socket.socket().connect(...)`` and module-level ``socket.*`` calls are
+        left to the signature regexes; this only covers receivers that the AST
+        has seen bound to ``socket.socket(...)``.
+        """
+        try:
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError):
+            return []
+        calls = named_socket_calls(tree, cls._is_network_socket)
+        return [call for call in calls if cls._socket_call_can_contact_remote(call, (call,))]
 
     @staticmethod
     def _decode_obfuscated_unicode_with_provenance(text: str) -> _DecodedUnicodeText:
@@ -4980,7 +5239,7 @@ class StaticAnalyzer(BaseAnalyzer):
             if not content:
                 continue
 
-            is_doc = self._is_doc_file(skill_file.relative_path)
+            is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
 
             for pattern, rule_id, severity, description in ASSET_PATTERNS:
                 matches = list(pattern.finditer(content))
@@ -5424,7 +5683,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     _ext = skill_file.path.suffix.lower()
                     _inert_exts = set(self.policy.file_classification.inert_extensions)
                     _is_inert = _ext in _inert_exts
-                    _skip_shebang_inert = self.policy.file_classification.skip_inert_extensions
+                    _skip_inert = self.policy.file_classification.skip_inert_extensions
                     try:
                         yara_matches = self.yara_scanner.scan_file(
                             skill_file.path,
@@ -5440,13 +5699,17 @@ class StaticAnalyzer(BaseAnalyzer):
                             # provenance; unopened containers and every other
                             # member fail open.  Readable OOXML members are
                             # scanned below so active document text is retained.
-                            if rule_name == "prompt_injection_unicode_steganography" and _is_inert_ooxml_unicode_asset(
-                                skill_file
+                            # Confirmed inert image/font assets outside OOXML are
+                            # also raw compressed bytes, not text, but only when
+                            # their detected content matches the inert extension.
+                            if rule_name == "prompt_injection_unicode_steganography" and (
+                                _is_inert_ooxml_unicode_asset(skill_file)
+                                or (_is_inert and _skip_inert and _is_validated_inert_unicode_asset(skill_file))
                             ):
                                 continue
                             # Skip shebang-in-binary for inert file types (images,
                             # fonts, databases) — shebang-like bytes are coincidental.
-                            if rule_name == "embedded_shebang_in_binary" and _is_inert and _skip_shebang_inert:
+                            if rule_name == "embedded_shebang_in_binary" and _is_inert and _skip_inert:
                                 continue
                             findings.extend(self._create_findings_from_yara_match(match, skill))
                     except Exception as e:
@@ -5456,12 +5719,12 @@ class StaticAnalyzer(BaseAnalyzer):
             # For text files, read content and scan
             content = skill_file.read_content()
             if content:
-                is_doc = self._is_doc_file(skill_file.relative_path)
+                is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
                 prompt_rule = "prompt_injection_generic"
                 prompt_in_scope = not (
                     (prompt_rule in _SKILLMD_AND_SCRIPTS_ONLY and not _is_skillmd_or_script(skill_file))
                     or (is_doc and prompt_rule in _SCRIPT_ONLY_YARA_RULES)
-                    or (skill_file.file_type not in ("python", "bash") and prompt_rule in _CODE_ONLY_YARA_RULES)
+                    or (skill_file.file_type not in _CODE_FILE_TYPES and prompt_rule in _CODE_ONLY_YARA_RULES)
                 )
 
                 yara_matches, incomplete = self._scan_yara_text_with_zh_rescue(
@@ -5484,7 +5747,9 @@ class StaticAnalyzer(BaseAnalyzer):
                         continue
 
                     # Skip code-only YARA rules for non-script files (markdown, configs)
-                    is_non_script = skill_file.file_type not in ("python", "bash")
+                    is_non_script = skill_file.file_type not in (
+                        _SQL_RULE_FILE_TYPES if rule_name == "sql_injection_generic" else _CODE_FILE_TYPES
+                    )
                     if is_non_script and rule_name in _CODE_ONLY_YARA_RULES:
                         # Hidden Unicode remains actionable in readable OOXML
                         # members, including document/slide/sheet content,
@@ -5585,14 +5850,7 @@ class StaticAnalyzer(BaseAnalyzer):
         }
 
         for sf in skill.files:
-            # Target PDF files by extension or content family
-            is_pdf = sf.path.suffix.lower() == ".pdf" or (
-                sf.file_type in ("binary", "other")
-                and sf.path.exists()
-                and sf.path.stat().st_size > 4
-                and sf.path.read_bytes()[:5] == b"%PDF-"
-            )
-            if not is_pdf or not sf.path.exists():
+            if not is_pdf_file(sf):
                 continue
 
             try:

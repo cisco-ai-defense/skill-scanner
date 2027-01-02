@@ -2340,12 +2340,13 @@ def test_dynamic_exec_respects_rule_disabling(make_skill) -> None:
     assert _eval_findings(make_skill, ISSUE_204_SOURCE, analyzer=analyzer) == []
 
 
-def test_dynamic_exec_respects_documentation_scoping(make_skill) -> None:
+def test_dynamic_exec_in_documentation_directory_is_reported(make_skill) -> None:
     policy = ScanPolicy.default()
     policy.rule_scoping.skip_in_docs.add(_EVAL_RULE_ID)
     analyzer = StaticAnalyzer(use_yara=False, policy=policy)
 
-    assert _eval_findings(make_skill, ISSUE_204_SOURCE, analyzer=analyzer, path="docs/example.py") == []
+    # Code is never documentation, so ``skip_in_docs`` does not exempt it.
+    assert _eval_findings(make_skill, ISSUE_204_SOURCE, analyzer=analyzer, path="docs/example.py")
 
 
 def test_dynamic_exec_respects_rule_file_types(make_skill, tmp_path) -> None:

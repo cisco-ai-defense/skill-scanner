@@ -143,7 +143,11 @@ LEGITIMATE_DOMAINS: list[str] = [
 ]
 
 # Matches http(s) URLs; stops at whitespace, quotes, and common delimiters.
-_URL_RE = re.compile(r"https?://[^\s\"'`<>)\]}]+", re.IGNORECASE)
+# The brackets of an IPv6 address belong to the URL: ``https://[2606:4700::1111]/u``.
+_URL_RE = re.compile(
+    r"https?://(?:\[[0-9a-f:.]{2,45}\][^\s\"'`<>)\]}]*|[^\s\"'`<>)\]}]+)",
+    re.IGNORECASE,
+)
 
 
 def _domain_matches(hostname: str, domain: str, *, allow_label: bool = False) -> bool:

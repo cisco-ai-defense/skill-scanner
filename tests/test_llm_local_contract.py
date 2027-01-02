@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,10 +41,13 @@ from skill_scanner.core.analyzers.meta_analyzer import (
     _meta_evidence_id,
     _meta_request_sha256,
     _ollama_meta_response_format,
+    _parse_missed_threat_location,
     _sha256_text,
+    apply_meta_analysis_to_results,
     meta_contract_repair_policy_identity,
     ollama_meta_response_schema_sha256,
 )
+from skill_scanner.core.loader import load_skill
 from skill_scanner.core.models import Finding, Severity, Skill, SkillFile, SkillManifest, ThreatCategory
 from skill_scanner.core.scan_policy import ScanPolicy
 from skill_scanner.core.scanner import SkillScanner
@@ -163,7 +167,7 @@ def _false_positive_meta(index: int, evidence_id: str) -> dict[str, object]:
     return value
 
 
-def _missed_threat_meta(index: int, evidence_id: str) -> dict[str, object]:
+def _missed_threat_meta(index: int, evidence_id: str, location: str = "SKILL.md") -> dict[str, object]:
     value = _valid_meta(index, evidence_id)
     value["missed_threats"] = [
         {
@@ -172,7 +176,7 @@ def _missed_threat_meta(index: int, evidence_id: str) -> dict[str, object]:
             "severity": "HIGH",
             "category": "command_injection",
             "aitech": "AITech-9.1",
-            "location": "SKILL.md",
+            "location": location,
             "evidence_ids": [evidence_id],
         }
     ]
@@ -972,6 +976,75 @@ def test_meta_schema_and_parser_accept_missed_threat_delta() -> None:
     assert len(result.missed_threats) == 1
 
 
+@pytest.mark.parametrize(
+    ("location", "file_path", "line_number"),
+    [
+        ("SKILL.md", "SKILL.md", None),
+        ("scripts/a.py:12", "scripts/a.py", 12),
+        ("scripts/a.py:12-15", "scripts/a.py", 12),
+        ("scripts/a.py:12:5", "scripts/a.py", 12),
+        (r"scripts\a.py:12", "scripts/a.py", 12),
+        ("scripts/a.py:²", "scripts/a.py", None),
+        ("scripts/a.py:0", "scripts/a.py", None),
+        ("scripts/a.py:16", "scripts/a.py", None),
+        ("unknown.py:12", None, None),
+        ("scripts/A.py:12", None, None),
+        ("/scripts/a.py:12", "scripts/a.py", 12),
+        (r"C:\scripts\a.py:12", None, None),
+        ("scripts/../SKILL.md:12", None, None),
+    ],
+)
+def test_meta_reports_missed_threat_location(
+    tmp_path: Path, location: str, file_path: str | None, line_number: int | None
+) -> None:
+    skill_dir = _skill(tmp_path).directory
+    script = skill_dir / "scripts" / "a.py"
+    script.parent.mkdir()
+    script.write_text("pass\n" * 15)
+    skill = load_skill(skill_dir)
+    if location == "SKILL.md":
+        location = file_path = skill.skill_md_path.name
+    analyzer = MetaAnalyzer(model="ollama/test", base_url="http://127.0.0.1:11434")
+    finding = _finding(context_kind="documentation")
+    reply = _missed_threat_meta(0, _meta_evidence_id(finding), location)
+    analyzer._make_llm_request = AsyncMock(return_value=json.dumps(reply))  # type: ignore[method-assign]
+
+    result = asyncio.run(analyzer.analyze_with_findings(skill, [finding], ["static"]))
+    findings = apply_meta_analysis_to_results([finding], result, skill)
+
+    (missed,) = [item for item in findings if item.analyzer == "meta"]
+    assert (missed.file_path, missed.line_number) == (str(Path(file_path)) if file_path else None, line_number)
+    assert missed.snippet is None
+    assert missed.remediation is None
+
+
+@pytest.mark.parametrize(
+    ("location", "file_path", "line_number"),
+    [
+        ("scripts/a:b.py:2", "scripts/a:b.py", 2),
+        ("scripts/a:b.py", "scripts/a:b.py", None),
+        (r"scripts\a:b.py:2", "scripts/a:b.py", 2),
+        ("scripts/c.py:2", "scripts/c.py", 2),
+        (r"scripts\c.py:2", r"scripts\c.py", 2),
+        ("big.py:2", "big.py", None),
+        ("x/y/z.py:2", None, None),
+        ("scripts/d:e.py:2", r"scripts\d:e.py", 2),
+    ],
+)
+def test_missed_threat_location_resolves_unusual_files(
+    location: str, file_path: str | None, line_number: int | None
+) -> None:
+    # Built in memory: these names cannot all exist on every filesystem.
+    names = ["scripts/a", "scripts/a:b.py", r"scripts\c.py", "scripts/c.py", "big.py"]
+    names += [r"x\y/z.py", r"x/y\z.py", "scripts/d", r"scripts\d:e.py"]
+    files = [
+        SkillFile(Path(name), name, "python", content=None if name == "big.py" else "pass\n" * 3) for name in names
+    ]
+    skill = Skill(Path("."), SkillManifest(name="s", description="d"), Path("SKILL.md"), "", files)
+
+    assert _parse_missed_threat_location(location, skill) == (file_path, line_number)
+
+
 def test_meta_schema_and_parser_accept_chain_delta() -> None:
     analyzer = MetaAnalyzer(
         model="ollama/test",
@@ -1162,3 +1235,34 @@ def test_meta_contract_repair_policy_identity_is_bounded_and_frozen() -> None:
         "max_attempts_per_batch": 1,
         "instruction_set_sha256": "5f325cf951ce6e36997ba1257988099a5df62447db99f831d017fa6bcaaea4c7",
     }
+
+
+@pytest.mark.parametrize("wrapper", ['{"result": %s}', '{"results": [{"label": "a {{ b"}, %s]}'])
+def test_analysis_wrapped_in_another_object_is_found(wrapper: str) -> None:
+    analysis = '{"findings": [{"id": 1}], "verdict": "MALICIOUS"}'
+
+    assert ResponseParser.parse("Result: " + wrapper % analysis)["findings"] == [{"id": 1}]
+
+
+def test_braces_in_a_reply_are_read_in_linear_time() -> None:
+    analysis = '{"findings": [], "verdict": "SAFE", "overall_assessment": "ok", "primary_threats": []}'
+    started = time.monotonic()
+
+    assert ResponseParser.parse(f'{analysis} {{"label": "{"{" * 200_000}"}} {"{" * 200_000}x')["verdict"] == "SAFE"
+    assert time.monotonic() - started < 3
+
+
+def test_object_nested_too_deeply_does_not_discard_the_analysis_before_it() -> None:
+    threat = '{"findings": [{"id": 1}], "verdict": "MALICIOUS"}'
+    clean = '{"findings": [], "verdict": "SAFE", "overall_assessment": "ok", "primary_threats": []}'
+    deep = '{"x":' * 50_000 + "0" + "}" * 50_000
+
+    assert ResponseParser.parse(f"```json\n{threat}\n```\n{deep}")["verdict"] == "MALICIOUS"
+    try:
+        json.loads(deep)
+    except RecursionError:
+        for reply in (f"{clean}\n{deep}", deep):  # What could not be read may report a threat
+            with pytest.raises(ValueError):
+                ResponseParser.parse(reply)
+    else:  # Python 3.14 reads it where the stack is large enough
+        assert ResponseParser.parse(f"{clean}\n{deep}")["verdict"] == "SAFE"

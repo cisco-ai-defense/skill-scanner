@@ -170,6 +170,8 @@ _EXTENSION_FAMILY: dict[str, str] = {
     ".jar": "archive",
     ".war": "archive",
     ".apk": "archive",
+    ".skill": "archive",
+    ".whl": "archive",
     # Documents (ZIP-based Office formats)
     ".docx": "archive",
     ".docm": "archive",
@@ -385,7 +387,9 @@ _MAGIC_SIGNATURES: list[tuple[int, bytes, MagicMatch]] = [
     # Python bytecode
     (0, b"\xa7\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.11)")),
     (0, b"\xcb\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.12)")),
-    (0, b"\xef\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.13)")),
+    (0, b"\xef\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.13 dev build)")),
+    (0, b"\xf3\r\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.13)")),
+    (0, b"+\x0e\r\n", MagicMatch("bytecode/python", "bytecode", "Python bytecode (3.14)")),
     # Fonts
     (0, b"\x00\x01\x00\x00", MagicMatch("font/ttf", "font", "TrueType font")),
     (0, b"OTTO", MagicMatch("font/otf", "font", "OpenType font")),

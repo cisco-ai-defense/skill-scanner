@@ -316,11 +316,19 @@ class ScanResponse(BaseModel):
     scan_id: str
     skill_name: str
     is_safe: bool
+    scan_complete: bool = Field(
+        True,
+        description="False when a requested analyzer failed, so is_safe only covers the analyzers that ran",
+    )
     max_severity: str
     findings_count: int
     scan_duration_seconds: float
     timestamp: str
     findings: list[dict]
+    analyzers_failed: list[dict[str, str]] = Field(
+        default_factory=list,
+        description="Analyzers that failed, each with the reason",
+    )
     scan_metadata: dict[str, object] = Field(
         default_factory=dict,
         description="Scan provenance and decision-layer telemetry, including CEL mode and counters",
@@ -653,12 +661,12 @@ async def scan_skill(
                 llm_reasoning_effort=request.llm_reasoning_effort,
             )
             with _create_api_scanner(analyzers, policy) as scanner:
-                return scanner.scan_skill(skill_dir)
+                return scanner, scanner.scan_skill(skill_dir)
 
     try:
         loop = asyncio.get_running_loop()
         with concurrent.futures.ThreadPoolExecutor() as executor:
-            result = await loop.run_in_executor(executor, run_scan)
+            scanner, result = await loop.run_in_executor(executor, run_scan)
 
         # Meta-analysis
         if meta_analyzer is not None and apply_meta_analysis_to_results is not None and len(result.findings) > 0:
@@ -668,10 +676,7 @@ async def scan_skill(
                 scan_id=scan_id,
             ):
                 try:
-                    from ..core.loader import SkillLoader
-
-                    loader = SkillLoader()
-                    skill = loader.load_skill(skill_dir)
+                    skill = scanner.load_skill(skill_dir)
 
                     meta_result = await meta_analyzer.analyze_with_findings(
                         skill=skill,
@@ -679,6 +684,9 @@ async def scan_skill(
                         analyzers_used=result.analyzers_used,
                     )
 
+                    result.analyzers_failed.extend(
+                        {"analyzer": "meta_analyzer", "error": warning["code"]} for warning in meta_result.failed_calls
+                    )
                     filtered_findings = apply_meta_analysis_to_results(
                         original_findings=result.findings,
                         meta_result=meta_result,
@@ -692,12 +700,17 @@ async def scan_skill(
                 except ReasoningConfigurationError:
                     raise
                 except Exception as meta_error:
+                    # Type only: exception text can carry private tokens and
+                    # must not reach the stored report.
+                    result.analyzers_failed.append({"analyzer": "meta_analyzer", "error": type(meta_error).__name__})
                     logger.warning("Meta-analysis failed: %s", meta_error)
 
         return ScanResponse(
             scan_id=scan_id,
             skill_name=result.skill_name,
             is_safe=result.is_safe,
+            scan_complete=result.scan_complete,
+            analyzers_failed=result.reported_failures,
             max_severity=result.max_severity.value,
             findings_count=len(result.findings),
             scan_duration_seconds=result.scan_duration_seconds,
@@ -1023,11 +1036,15 @@ def _run_batch_scan(
                             skill_path=str(skill_dir_path.resolve()),
                         ):
                             try:
-                                skill = scanner_ref.loader.load_skill(skill_dir_path)
+                                skill = scanner_ref.load_skill(skill_dir_path)
                                 meta_result = await meta_analyzer.analyze_with_findings(
                                     skill=skill,
                                     findings=result.findings,
                                     analyzers_used=result.analyzers_used,
+                                )
+                                result.analyzers_failed.extend(
+                                    {"analyzer": "meta_analyzer", "error": warning["code"]}
+                                    for warning in meta_result.failed_calls
                                 )
                                 filtered_findings = apply_meta_analysis_to_results(
                                     original_findings=result.findings,
@@ -1040,6 +1057,9 @@ def _run_batch_scan(
                                 if merge_meta_analyzer_usage is not None:
                                     merge_meta_analyzer_usage(result, meta_analyzer)
                             except Exception as meta_error:
+                                result.analyzers_failed.append(
+                                    {"analyzer": "meta_analyzer", "error": type(meta_error).__name__}
+                                )
                                 logger.warning(
                                     "Meta-analysis failed for %.200r (%s)",
                                     result.skill_name,
