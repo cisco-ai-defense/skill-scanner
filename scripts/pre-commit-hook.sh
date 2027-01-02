@@ -68,7 +68,9 @@ SKILL_DIRS=$(
         [ -z "$file" ] && continue
 
         case "$file" in
-            "${SKILLS_BASE}/"*)
+            # The leading "(" is for bash 3.2 (macOS), which cannot parse the
+            # pattern inside $(...) without it.
+            ("${SKILLS_BASE}/"*)
                 relative="${file#${SKILLS_BASE}/}"
                 [ -z "$relative" ] && continue
 
@@ -104,7 +106,8 @@ for SKILL_DIR in $SKILL_DIRS; do
         TOTAL=$((CRITICAL + HIGH + MEDIUM + LOW))
         TOTAL_FINDINGS=$((TOTAL_FINDINGS + TOTAL))
 
-        if [ "$SCAN_EXIT" -ne 0 ] && [ "$TOTAL" -eq 0 ]; then
+        if [ "$SCAN_EXIT" -ne 0 ] && [ "$((CRITICAL + HIGH))" -eq 0 ]; then
+            # Findings below the threshold do not explain a failed scan.
             echo -e "   ${RED}🚫 BLOCKED: skill-scanner failed (exit ${SCAN_EXIT})${NC}"
             BLOCKED=1
         elif [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then

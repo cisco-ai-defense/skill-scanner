@@ -1,18 +1,12 @@
 name: Run Unit Tests
 
+# No paths-ignore here: this workflow reports a required check, and a required
+# check that is skipped by a path filter blocks the pull request forever.
 on:
   push:
     branches:
       - main
-    paths-ignore:
-      - "docs/**"
-      - "docs-site/**"
-      - "*.md"
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "docs-site/**"
-      - "*.md"
   # The Homebrew workflow dispatches this on its formula branch, because pull
   # requests opened with GITHUB_TOKEN do not trigger pull_request runs.
   workflow_dispatch:
@@ -20,9 +14,11 @@ on:
 permissions:
   contents: read
 
+# A new push replaces the run of a pull request. Runs on main always finish, so
+# every merged commit keeps its own result.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -151,7 +147,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: uv sync --frozen --no-install-project
+        # All extras: pip-audit can only check packages that are installed.
+        run: uv sync --all-extras --frozen --no-install-project
 
       # Fails the build on any new CVE in the locked tree.
       # To temporarily allow a known-not-applicable finding, append

@@ -968,207 +968,6 @@ def normalized_loss_population_sha256(
     return hashlib.sha256(_NORMALIZED_LOSS_POPULATION_DOMAIN + encoded).hexdigest()
 
 
-NORMALIZED_LOSS_COUNTERFACTUALS_FIELD = "normalized_loss_counterfactuals"
-NORMALIZED_LOSS_COUNTERFACTUALS_SCHEMA_VERSION = 1
-_PRECOMPACTED_COUNTERFACTUAL_FIELDS = frozenset(
-    {
-        "schema_version",
-        "generation_sha256",
-        "population_sha256",
-        "targeted_benign_sample_ids",
-        "malicious_support_sample_ids",
-        "baseline_actionable_fp_sample_ids",
-        "candidate_actionable_fp_sample_ids",
-        "resolved_actionable_fp_sample_ids",
-        "malicious_block_loss_sample_ids",
-    }
-)
-
-
-def _valid_sorted_unique_ids(value: Any) -> list[str] | None:
-    if isinstance(value, (str, bytes)) or not isinstance(value, list):
-        return None
-    if any(not isinstance(item, str) or not item for item in value):
-        return None
-    if len(value) != len(set(value)) or value != sorted(value):
-        return None
-    return list(value)
-
-
-def _precompacted_normalized_loss_evidence(
-    baseline_report: Mapping[str, Any],
-    candidate_report: Mapping[str, Any],
-    *,
-    rule_id: str,
-    benign_sample_ids: Sequence[str],
-    malicious_sample_ids: Sequence[str],
-) -> dict[str, Any] | None:
-    """Validate and consume bounded pre-compaction exact counterfactuals."""
-
-    raw_map = candidate_report.get(NORMALIZED_LOSS_COUNTERFACTUALS_FIELD)
-    if not isinstance(raw_map, Mapping):
-        return None
-    entry = raw_map.get(rule_id)
-    if not isinstance(entry, Mapping) or set(entry) != _PRECOMPACTED_COUNTERFACTUAL_FIELDS:
-        return None
-    if entry.get("schema_version") != NORMALIZED_LOSS_COUNTERFACTUALS_SCHEMA_VERSION:
-        return None
-
-    targeted_benign = _valid_sorted_unique_ids(entry.get("targeted_benign_sample_ids"))
-    malicious_support = _valid_sorted_unique_ids(entry.get("malicious_support_sample_ids"))
-    baseline_actionable = _valid_sorted_unique_ids(entry.get("baseline_actionable_fp_sample_ids"))
-    candidate_actionable = _valid_sorted_unique_ids(entry.get("candidate_actionable_fp_sample_ids"))
-    resolved_actionable = _valid_sorted_unique_ids(entry.get("resolved_actionable_fp_sample_ids"))
-    malicious_block_loss = _valid_sorted_unique_ids(entry.get("malicious_block_loss_sample_ids"))
-    if (
-        targeted_benign is None
-        or malicious_support is None
-        or baseline_actionable is None
-        or candidate_actionable is None
-        or resolved_actionable is None
-        or malicious_block_loss is None
-    ):
-        return None
-
-    benign_ids = sorted(benign_sample_ids)
-    malicious_ids = sorted(malicious_sample_ids)
-    if targeted_benign != benign_ids or malicious_support != malicious_ids:
-        return None
-    if (
-        not set(baseline_actionable) <= set(benign_ids)
-        or not set(candidate_actionable) <= set(benign_ids)
-        or resolved_actionable != sorted(set(baseline_actionable) - set(candidate_actionable))
-        or not set(malicious_block_loss) <= set(malicious_ids)
-    ):
-        return None
-
-    baseline_identity = _evidence_identity(baseline_report, "baseline")
-    candidate_identity = _evidence_identity(candidate_report, "candidate")
-    expected_generation = normalized_loss_generation_sha256(baseline_identity, candidate_identity)
-    expected_population = normalized_loss_population_sha256(
-        rule_id=rule_id,
-        targeted_benign_sample_ids=benign_ids,
-        baseline_actionable_sample_ids=baseline_actionable,
-        candidate_actionable_sample_ids=candidate_actionable,
-        resolved_actionable_sample_ids=resolved_actionable,
-        malicious_support_sample_ids=malicious_ids,
-        malicious_block_loss_sample_ids=malicious_block_loss,
-    )
-    if entry.get("generation_sha256") != expected_generation or entry.get("population_sha256") != expected_population:
-        return None
-
-    relative_reduction = (
-        (len(baseline_actionable) - len(candidate_actionable)) / len(baseline_actionable)
-        if baseline_actionable
-        else None
-    )
-    return {
-        "normalized_loss_evidence_status": "computed_exact_sample_outcomes",
-        "normalized_loss_evidence_exact": True,
-        "normalized_loss_population_sha256": expected_population,
-        "normalized_loss_generation_sha256": expected_generation,
-        "baseline_actionable_fp_sample_ids": baseline_actionable,
-        "candidate_actionable_fp_sample_ids": candidate_actionable,
-        "resolved_actionable_fp_sample_ids": resolved_actionable,
-        "malicious_block_loss_sample_ids": malicious_block_loss,
-        "relative_actionable_fp_reduction": relative_reduction,
-        "passes_twenty_percent_reduction": (
-            relative_reduction is not None and relative_reduction + _EPSILON >= 0.20 and not malicious_block_loss
-        ),
-    }
-
-
-def _collect_rule_sample_populations(
-    candidate_report: Mapping[str, Any],
-    *,
-    promoted_rule_ids: frozenset[str],
-) -> dict[str, dict[str, set[str]]]:
-    """Collect per-rule benign and malicious sample populations from tracks."""
-
-    populations: dict[str, dict[str, set[str]]] = {
-        rule_id: {"benign": set(), "malicious": set()} for rule_id in promoted_rule_ids
-    }
-    tracks = _tracks(candidate_report, "candidate")
-    for track_name, track in tracks.items():
-        outcomes = track.get("sample_outcomes")
-        if not isinstance(outcomes, Mapping):
-            continue
-        for benchmark_id, raw_outcome in outcomes.items():
-            if not isinstance(raw_outcome, Mapping):
-                continue
-            label = raw_outcome.get("label")
-            if label not in {"malicious", "benign"}:
-                continue
-            stable_id = f"{track_name}:{benchmark_id}"
-            for entry in raw_outcome.get("cel_suppressed", []) or []:
-                if not isinstance(entry, Mapping):
-                    continue
-                rule_id = entry.get("rule_id")
-                severity = entry.get("severity")
-                if rule_id in promoted_rule_ids and severity in {"CRITICAL", "HIGH", "MEDIUM"}:
-                    populations[rule_id][label].add(stable_id)
-            for finding in raw_outcome.get("findings", []) or []:
-                if not isinstance(finding, Mapping):
-                    continue
-                severity = finding.get("severity")
-                if severity not in {"CRITICAL", "HIGH", "MEDIUM"}:
-                    continue
-                raw_lineage = finding.get("cel_decisions")
-                if raw_lineage is None:
-                    singular_decision = finding.get("cel_decision")
-                    if singular_decision is None:
-                        continue
-                    raw_lineage = [{"rule_id": finding.get("rule_id")}]
-                if not isinstance(raw_lineage, list):
-                    continue
-                for entry in raw_lineage:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    rule_id = entry.get("rule_id")
-                    if rule_id in promoted_rule_ids:
-                        populations[rule_id][label].add(stable_id)
-    return populations
-
-
-def build_pre_compaction_normalized_loss_counterfactuals(
-    baseline_report: Mapping[str, Any],
-    candidate_report: Mapping[str, Any],
-    *,
-    promoted_rule_ids: Sequence[str],
-) -> dict[str, dict[str, Any]]:
-    """Compute bounded exact counterfactuals before compacting to compact-v3."""
-
-    promoted = _promotion_rule_ids(promoted_rule_ids)
-    if not promoted:
-        return {}
-    populations = _collect_rule_sample_populations(candidate_report, promoted_rule_ids=promoted)
-    counterfactuals: dict[str, dict[str, Any]] = {}
-    for rule_id in sorted(promoted):
-        benign_ids = sorted(populations[rule_id]["benign"])
-        malicious_ids = sorted(populations[rule_id]["malicious"])
-        exact = _exact_normalized_loss_evidence(
-            baseline_report,
-            candidate_report,
-            rule_id=rule_id,
-            benign_sample_ids=benign_ids,
-            malicious_sample_ids=malicious_ids,
-        )
-        if exact is None:
-            continue
-        counterfactuals[rule_id] = {
-            "schema_version": NORMALIZED_LOSS_COUNTERFACTUALS_SCHEMA_VERSION,
-            "generation_sha256": exact["normalized_loss_generation_sha256"],
-            "population_sha256": exact["normalized_loss_population_sha256"],
-            "targeted_benign_sample_ids": benign_ids,
-            "malicious_support_sample_ids": malicious_ids,
-            "baseline_actionable_fp_sample_ids": exact["baseline_actionable_fp_sample_ids"],
-            "candidate_actionable_fp_sample_ids": exact["candidate_actionable_fp_sample_ids"],
-            "resolved_actionable_fp_sample_ids": exact["resolved_actionable_fp_sample_ids"],
-            "malicious_block_loss_sample_ids": exact["malicious_block_loss_sample_ids"],
-        }
-    return counterfactuals
-
-
 def _exact_normalized_loss_evidence(
     baseline_report: Mapping[str, Any],
     candidate_report: Mapping[str, Any],
@@ -1177,8 +976,12 @@ def _exact_normalized_loss_evidence(
     benign_sample_ids: Sequence[str],
     malicious_sample_ids: Sequence[str],
 ) -> dict[str, Any] | None:
-    """Compute a rule-attributable package counterfactual from full outcomes
-    or verified pre-compaction counterfactuals stored alongside compact-v3.
+    """Compute a rule-attributable package counterfactual from full outcomes.
+
+    The caller invokes this only for a single promoted rule in enforce mode;
+    every other CEL rule is required to remain shadow. Therefore the exact
+    actionable-package delta is attributable to this rule rather than to a
+    mixture of simultaneous suppressions.
     """
 
     baseline_tracks = _tracks(baseline_report, "baseline")
@@ -1186,7 +989,6 @@ def _exact_normalized_loss_evidence(
     if set(baseline_tracks) != set(candidate_tracks):
         return None
     outcome_pairs: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
-    has_compacted_outcomes = False
     for track_name in sorted(candidate_tracks):
         baseline_track = baseline_tracks[track_name]
         candidate_track = candidate_tracks[track_name]
@@ -1194,27 +996,16 @@ def _exact_normalized_loss_evidence(
             baseline_track.get("sample_outcomes_format") is not None
             or candidate_track.get("sample_outcomes_format") is not None
         ):
-            has_compacted_outcomes = True
-            break
+            return None
         baseline_outcomes = baseline_track.get("sample_outcomes")
         candidate_outcomes = candidate_track.get("sample_outcomes")
         if not isinstance(baseline_outcomes, Mapping) or not isinstance(candidate_outcomes, Mapping):
-            has_compacted_outcomes = True
-            break
+            return None
         for benchmark_id in set(baseline_outcomes) & set(candidate_outcomes):
             baseline_outcome = baseline_outcomes[benchmark_id]
             candidate_outcome = candidate_outcomes[benchmark_id]
             if isinstance(baseline_outcome, Mapping) and isinstance(candidate_outcome, Mapping):
                 outcome_pairs[f"{track_name}:{benchmark_id}"] = (baseline_outcome, candidate_outcome)
-
-    if has_compacted_outcomes:
-        return _precompacted_normalized_loss_evidence(
-            baseline_report,
-            candidate_report,
-            rule_id=rule_id,
-            benign_sample_ids=benign_sample_ids,
-            malicious_sample_ids=malicious_sample_ids,
-        )
 
     def classified(stable_id: str, *, label: str) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
         pair = outcome_pairs.get(stable_id)
@@ -1646,7 +1437,7 @@ def _rule_promotion_evidence(
         benign_near_miss_fixture_ids = fixtures["benign_near_miss_fixture_ids"]
         boundary_fixture_ids = fixtures["boundary_fixture_ids"]
         normalized_loss = None
-        if candidate_mode == CelMode.ENFORCE.value and len(promoted_rule_ids) >= 1:
+        if candidate_mode == CelMode.ENFORCE.value and len(promoted_rule_ids) == 1:
             normalized_loss = _exact_normalized_loss_evidence(
                 baseline_report,
                 candidate_report,
@@ -1732,9 +1523,6 @@ def _stability_fingerprint(report: Mapping[str, Any]) -> str:
                 )
             },
         }
-    counterfactuals = report.get(NORMALIZED_LOSS_COUNTERFACTUALS_FIELD)
-    if counterfactuals is not None:
-        normalized["__normalized_loss_counterfactuals__"] = counterfactuals
     payload = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
