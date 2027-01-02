@@ -78,20 +78,19 @@ class TestPassOrchestration:
         base = analyzer.prompt_builder.threat_analysis_prompt
         seen: list[str] = []
 
-        async def fake_single(skill: Any) -> list[Finding]:
-            seen.append(analyzer.prompt_builder.threat_analysis_prompt)
+        async def fake_single(skill: Any, *, focus_suffix: str | None = None) -> list[Finding]:
+            # Shared threat_analysis_prompt is never mutated across concurrent passes;
+            # each pass receives its focus via focus_suffix instead.
+            assert analyzer.prompt_builder.threat_analysis_prompt == base
+            seen.append(focus_suffix or "")
             return [_finding(f"RULE_{len(seen)}")]
 
         monkeypatch.setattr(analyzer, "_analyze_single", fake_single)
         findings = asyncio.run(analyzer._analyze_decomposed(object()))
 
         assert len(seen) == len(analyzer.prompt_builder.decomposed_focuses)
-        # Every pass must start from the shipped prompt, not from the previous focus.
-        for prompt in seen:
-            assert prompt.startswith(base)
-        assert len({p for p in seen}) == len(seen), "each pass should use a distinct focus"
-        # The prompt is shared mutable state; leaving a focus applied would silently
-        # change every later scan in the same process.
+        assert all(focus.strip() for focus in seen)
+        assert len(set(seen)) == len(seen), "each pass should use a distinct focus"
         assert analyzer.prompt_builder.threat_analysis_prompt == base
         assert len(findings) == len(seen)
 
