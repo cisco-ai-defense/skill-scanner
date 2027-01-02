@@ -39,7 +39,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Generic, TypeVar
 from urllib.parse import urlsplit
 
 import yaml
@@ -1778,7 +1778,10 @@ class _BoundedNetworkFileWriteTracker:
         return unique
 
 
-class _NameTable(dict[str, Any]):
+_Bound = TypeVar("_Bound")
+
+
+class _NameTable(dict[str, _Bound], Generic[_Bound]):
     """The names of one Python scope. It can take back what a branch of an ``if`` wrote.
 
     Only written names are recorded, so an ``if`` costs what it writes, not what the
@@ -1840,14 +1843,14 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self.known_paths = known_paths
         self.declared_provider_labels = frozenset(declared_provider_labels or ())
         self.declared_domains = set(declared_domains or ())
-        self._environments: list[_NameTable] = [_NameTable()]
-        self._object_types: list[_NameTable] = [_NameTable()]
-        self._file_handles: list[_NameTable] = [_NameTable()]
-        self._string_values: list[_NameTable] = [_NameTable()]
+        self._environments: list[_NameTable[set[str]]] = [_NameTable()]
+        self._object_types: list[_NameTable[str]] = [_NameTable()]
+        self._file_handles: list[_NameTable[str]] = [_NameTable()]
+        self._string_values: list[_NameTable[str]] = [_NameTable()]
         # URLs a name may also hold, because another branch of an ``if`` assigned them.
         self._other_urls: list[_NameTable] = [_NameTable()]
-        self._callable_aliases: list[_NameTable] = [_NameTable()]
-        self._partial_bindings: list[_NameTable] = [_NameTable()]
+        self._callable_aliases: list[_NameTable[str]] = [_NameTable()]
+        self._partial_bindings: list[_NameTable[tuple[set[str], tuple[str, ...]]]] = [_NameTable()]
         self._artifact_taints: dict[str, set[str]] = {}
         self._module_references: dict[str, tuple[str, str | None]] = {}
         self._name_aliases: dict[str, str] = {}
@@ -4038,10 +4041,10 @@ class CorrelationAnalyzer(BaseAnalyzer):
             for flow in item.flows:
                 spec = self._flow_spec(flow)
                 if spec is not None:
-                    classes = (flow.source_class, flow.sink_class)
-                    if classes not in grades:
-                        grades[classes] = self._same_file_flow_severity(item, flow)
-                    severity = grades[classes]
+                    kind = (flow.source_class, flow.sink_class)
+                    if kind not in grades:
+                        grades[kind] = self._same_file_flow_severity(item, flow)
+                    severity = grades[kind]
                     if (
                         flow.sink_class == "network"
                         and not suspicious

@@ -2286,11 +2286,20 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _match_extract_execute_pair(self, block_lines: list[str], shadowed: frozenset[str]) -> list[int] | None:
         """Find the first archive extraction and the first execution after it."""
         extract_index: int | None = None
+        command_end = -1  # last line of a command over several lines that was read as a whole
         for index, line in enumerate(block_lines):
             if not line or line.startswith("#"):
                 continue
             if extract_index is None:
-                if is_extraction(line, shadowed):
+                if index <= command_end or not is_extraction(line, shadowed):
+                    continue
+                start = command_end = index
+                while start and block_lines[start - 1].endswith("\\"):
+                    start -= 1
+                while command_end + 1 < len(block_lines) and block_lines[command_end].endswith("\\"):
+                    command_end += 1
+                command = " ".join(part.removesuffix("\\") for part in block_lines[start : command_end + 1])
+                if start == command_end or is_extraction(command, shadowed):
                     extract_index = index
             elif self._is_extraction_execution_step(_strip_inline_comment(line)):
                 return [extract_index, index]

@@ -137,9 +137,11 @@ class _Proof:
                 return False
             if module == "os":
                 return all(alias.name in {"environ", "getenv"} and alias.asname is None for alias in node.names)
-            return module in _PLAIN_MODULES | {"urllib.parse"} and all(
-                alias.name != "*" and not self._bind(alias.asname or alias.name, None) for alias in node.names
-            )
+            if module not in _PLAIN_MODULES | {"urllib.parse"} or any(alias.name == "*" for alias in node.names):
+                return False
+            for alias in node.names:
+                self._bind(alias.asname or alias.name, None)
+            return True
         if isinstance(node, ast.Name):
             if node.id in _REFLECTION:
                 return False

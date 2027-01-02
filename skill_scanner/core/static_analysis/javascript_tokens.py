@@ -260,10 +260,10 @@ def tokenize_javascript(
                     return end, current_line, error
                 continue
             if character == "/" and literals.slash_starts_regex(position, start):
-                closing = literals.regex_end(position, end)
-                if closing is None:
+                regex_end = literals.regex_end(position, end)
+                if regex_end is None:
                     return end, current_line, "JS_UNCLOSED_REGEX"
-                position = closing
+                position = regex_end
                 continue
             if character == "{":
                 brace_depth += 1

@@ -521,10 +521,11 @@ class _ShellArtifactCommand:
     incomplete: bool = False  # whether the command was too long to read
 
 
-def _mask_substitutions(line: str, masks: dict[str, str]) -> str:
+def _mask_substitutions(line: str, masks: dict[str, str | None]) -> str:
     """Replace each outermost command or process substitution with one opaque word.
 
-    The word keys the substituted text in ``masks``. Text that never closes is kept
+    The word keys the substituted text in ``masks``, which only ever grows, so that no
+    word stands for two substitutions. Text that never closes is kept
     as it is, so one pass over the line is enough.
     """
 
@@ -605,7 +606,7 @@ def _substitution_end(line: str, start: int) -> int | None:
 def _iter_shell_artifact_commands(
     content: str,
     variables: dict[str, str] | None = None,
-    masks: dict[str, str] | None = None,
+    masks: dict[str, str | None] | None = None,
 ) -> Iterator[_ShellArtifactCommand]:
     """Resolve leading assignments and file-backed streams without running shell code.
 
@@ -834,7 +835,7 @@ class _DecodedExecutionTracker:
         self.downloads_run: set[tuple[int, int]] = set()
         self.streams_run: set[tuple[int, int]] = set()
         self.variables: dict[str, str] = {}
-        self.masks: dict[str, str] = {}
+        self.masks: dict[str, str | None] = {}  # ``None`` once the text has been read
         self.outputs: dict[str, _ShellData] = {}
         self.relative_files: dict[str, _ShellData] = {}
         self.absolute_files: dict[str, _ShellData] = {}
@@ -964,8 +965,11 @@ class _DecodedExecutionTracker:
 
     def _evaluate_substitutions(self, word: str, line: int, stdin: _ShellData | None, depth: int) -> None:
         for match in _MASKED_SUBSTITUTION.finditer(word):
-            text = self.masks.pop(match[0], None)
-            if text is not None and (output := self.run(text, depth=depth + 1, line=line, stdin=stdin)):
+            text = self.masks.get(match[0])
+            if text is None:
+                continue
+            self.masks[match[0]] = None
+            if output := self.run(text, depth=depth + 1, line=line, stdin=stdin):
                 self.outputs[match[0]] = output
 
     def _carried(self, value: str) -> _ShellData | None:

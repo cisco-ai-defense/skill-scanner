@@ -225,7 +225,9 @@ class DownloadTrail:
                 or "/" in (words[0] if words else "")
                 or (_DYNAMIC_RE.search(text) and (head in _MOVES_FILES or writes_file(text)))
             ):
-                self._may_be_anywhere = self._may_replace_a_module = True
+                self._may_be_anywhere = True
+                if head not in {"for", "while"}:  # A loop only gives the file one more variable
+                    self._may_replace_a_module = True
 
     def linked(self, text: str) -> int | None:
         """Return the line of the download that ``text`` names, if it names one."""

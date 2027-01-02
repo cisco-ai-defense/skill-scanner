@@ -9,7 +9,7 @@
     "severity": "HIGH",
     "implementation_sha256": "7f0d2a866c9a77afbe4c13946855321ff7ff8914b97f8535b61fa1f5398b04cc",
     "directive_scope_sha256": "e8b4767eb09197714b9db532c9071a73f0853ab5cc71ff22231a229efdb79203",
-    "tokenizer_sha256": "56172a8c100d1ba6b6d7ff9fd08c655763bf2ad75e01151c4e40da486fe84cf5",
+    "tokenizer_sha256": "81cd2e1943434d43cf4f5e4c09f614caf39005ab99b4be9c3dbd7a274ddfbf66",
     "reviewed_api_set": {
       "javascript": [
         "eval",

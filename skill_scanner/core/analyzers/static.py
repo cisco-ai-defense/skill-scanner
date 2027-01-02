@@ -3110,6 +3110,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 for outer in ast.walk(tree)
                 if isinstance(outer, ast.Try) and node in outer.body
                 for handler in outer.handlers
+                if handler.type is not None
                 for name in (handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type])
             )
 
