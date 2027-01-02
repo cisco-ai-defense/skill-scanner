@@ -6957,6 +6957,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     string_match,
                     filter_placeholders=self.yara_mode.credential_harvesting.filter_placeholder_patterns,
                     placeholder_markers=placeholder_markers,
+                    file_content=file_content,
                 ):
                     continue
 

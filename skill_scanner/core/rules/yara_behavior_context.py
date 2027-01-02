@@ -202,14 +202,170 @@ _SCRIPT_BENIGN_JS_URI_RE: Final = re.compile(r"javascript\s*:\s*(?:void\s*\(|;|\
 _BACKTICK_SPAN_RE: Final = re.compile(r"`[^`\n]{1,512}`")
 
 
-_CREDENTIAL_HTTP_AUTH_HEADER_RE: Final = re.compile(
-    r"(?is)\b(?:headers\s*=\s*\{[^}]*(?:authorization|bearer|x[-_]?api[-_]?key|api[-_]?key|x[-_]?auth[-_]?token)|"
-    r"auth\s*=\s*\()",
+_CREDENTIAL_TRANSFER_TOKEN_RE: Final = re.compile(
+    r"(?i)\b(?:credential|password|private_key|secret_key|api_key)\b",
 )
-_CREDENTIAL_EXFIL_PAYLOAD_RE: Final = re.compile(
-    r"(?is)\b(?:data|json|params|body)\s*=\s*[^)]*\b(?:credential|password|private_key|secret_key|api_key)\b|"
-    r"\bsocket\.send\b",
+_CREDENTIAL_SOCKET_SEND_RE: Final = re.compile(r"(?i)\bsocket\.send\b")
+_CREDENTIAL_HTTP_AUTH_HEADER_KEY_RE: Final = re.compile(
+    r"(?i)\b(?:authorization|bearer|x[-_]?api[-_]?key|api[-_]?key|x[-_]?auth[-_]?token|x[-_]?access[-_]?token)\b",
 )
+_CREDENTIAL_HEADER_FORBIDDEN_TOKEN_RE: Final = re.compile(
+    r"(?i)\b(?:private_key|credential|password)\b",
+)
+_CREDENTIAL_HEADERS_ARG_RE: Final = re.compile(r"(?i)\bheaders\s*=\s*\{")
+_CREDENTIAL_AUTH_TUPLE_RE: Final = re.compile(r"(?i)\bauth\s*=\s*\(")
+_CREDENTIAL_AUTH_PASSWORD_ROUTE_RE: Final = re.compile(
+    r"""(?i)(?<![fF])(['"])(https?://[^'"\s?#{}%+]+/(?:(?:forgot|reset|change|update|recover|verify|set|new|confirm)[-_]?password|auth/(?:password|credentials?))(?:/[^'"\s?#{}%+]*)?)(?=['"?#]|$)"""
+)
+_CREDENTIAL_AUTH_ENDPOINT_URL_RE: Final = re.compile(
+    r"""(?i)(?<![fF])['"]https?://[^'"\s{}%+]+/(?:auth|login|register|signup|signin|oauth|token)(?:/[^'"\s{}%+]*)?['"]"""
+)
+_CREDENTIAL_DYNAMIC_SOURCE_RE: Final = re.compile(
+    r"(?i)\b(?:os\.environ|os\.getenv|open\s*\(|getpass|input\s*\()|\.read\s*\(",
+)
+_CREDENTIAL_QUOTED_KV_RE: Final = re.compile(
+    r"""(?i)['"](?:credential|password|private_key|secret_key|api_key)['"]\s*:\s*(['"])([^'"\n]{0,120})\1"""
+)
+_CREDENTIAL_PLACEHOLDER_VALUE_RE: Final = re.compile(
+    r"(?i)^(?:\[?redacted(?:[_-]?secret)?\]?|your[-_ ]?(?:password|secret|api[-_ ]?key|token|credential)|"
+    r"changeme|change[-_]?me|placeholder|example[-_ ]?(?:password|pass|secret|key)?|"
+    r"dummy[-_ ]?(?:password|pass|secret|key)?|test[-_ ]?(?:password|pass|secret|key)?|"
+    r"sample[-_ ]?(?:password|pass|secret|key)?|fake[-_ ]?(?:password|pass|secret|key)?|"
+    r"secret123|password123|<[^>]{1,40}>|\*{3,}|x{4,})$",
+)
+_MAX_CALL_EXTRACT_CHARS: Final = 4_096
+
+
+def _extract_complete_call_span(
+    file_content: str | None,
+    offset: Any,
+    matched_data: str,
+    line_content: str,
+) -> str:
+    """Return the complete bounded call expression containing a YARA match."""
+    if isinstance(file_content, str) and file_content and isinstance(offset, int) and offset >= 0:
+        if file_content.isascii():
+            char_offset = offset
+        else:
+            raw = file_content.encode("utf-8", errors="ignore")
+            char_offset = len(raw[:offset].decode("utf-8", errors="ignore"))
+        if 0 <= char_offset < len(file_content):
+            window = file_content[char_offset : char_offset + _MAX_CALL_EXTRACT_CHARS]
+            open_paren = window.find("(")
+            if 0 <= open_paren <= 80:
+                end = _balanced_end(window, open_paren, "(", ")")
+                if end > open_paren:
+                    return window[:end]
+    if "\n" not in matched_data and matched_data and matched_data in line_content:
+        return line_content
+    return matched_data or line_content
+
+
+def _balanced_end(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return index past the matching closing delimiter, or ``len(text)`` if truncated."""
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return len(text)
+
+
+def _strip_benign_auth_slots(span: str) -> str:
+    """Remove standard HTTP auth headers/tuples and static auth-route password slugs."""
+    out = span
+    # Strip standard HTTP auth headers={...} blocks (not custom exfil headers).
+    pos = 0
+    parts: list[str] = []
+    for m in _CREDENTIAL_HEADERS_ARG_RE.finditer(out):
+        if m.start() < pos:
+            continue
+        end = _balanced_end(out, m.end() - 1, "{", "}")
+        block = out[m.start() : end]
+        if _CREDENTIAL_HTTP_AUTH_HEADER_KEY_RE.search(block) and not _CREDENTIAL_HEADER_FORBIDDEN_TOKEN_RE.search(
+            block
+        ):
+            parts.append(out[pos : m.start()])
+            pos = end
+    parts.append(out[pos:])
+    out = "".join(parts)
+
+    # Strip standard HTTP Basic Auth auth=(user, password) tuples.
+    pos = 0
+    parts = []
+    for m in _CREDENTIAL_AUTH_TUPLE_RE.finditer(out):
+        if m.start() < pos:
+            continue
+        end = _balanced_end(out, m.end() - 1, "(", ")")
+        block = out[m.start() : end]
+        if not re.search(r"(?i)\b(?:private_key|open\s*\()", block):
+            parts.append(out[pos : m.start()])
+            pos = end
+    parts.append(out[pos:])
+    out = "".join(parts)
+
+    # Strip static quoted URL path slugs like /auth/forgot-password (never query strings).
+    return _CREDENTIAL_AUTH_PASSWORD_ROUTE_RE.sub(r"\1", out)
+
+
+def _is_benign_network_credential_transfer(
+    matched_data: str,
+    line_content: str,
+    *,
+    filter_placeholders: bool,
+    placeholder_markers: Sequence[str] | set[str] | frozenset[str],
+    file_content: str | None = None,
+    offset: Any = None,
+) -> bool:
+    """Return True when a ``$network_credential_transfer`` match is provably benign auth usage."""
+    span = _extract_complete_call_span(file_content, offset, matched_data, line_content)
+    if not span or _CREDENTIAL_SOCKET_SEND_RE.search(span):
+        return False
+
+    stripped = _strip_benign_auth_slots(span)
+    if not _CREDENTIAL_TRANSFER_TOKEN_RE.search(stripped):
+        return True
+
+    if (
+        filter_placeholders
+        and _CREDENTIAL_AUTH_ENDPOINT_URL_RE.search(span)
+        and not _CREDENTIAL_DYNAMIC_SOURCE_RE.search(span)
+    ):
+        kv_matches = list(_CREDENTIAL_QUOTED_KV_RE.finditer(stripped))
+        if kv_matches:
+            # Verify every remaining credential token on the span belongs to a placeholder literal.
+            remaining_without_kv = _CREDENTIAL_QUOTED_KV_RE.sub("", stripped)
+            if not _CREDENTIAL_TRANSFER_TOKEN_RE.search(remaining_without_kv):
+                all_placeholders = True
+                for kv in kv_matches:
+                    val = kv.group(2).strip()
+                    val_lower = val.lower()
+                    if not (
+                        _CREDENTIAL_PLACEHOLDER_VALUE_RE.match(val)
+                        or any(marker in val_lower for marker in placeholder_markers)
+                    ):
+                        all_placeholders = False
+                        break
+                if all_placeholders:
+                    return True
+
+    return False
 _CREDENTIAL_DESCRIPTIVE_THREAT_RE: Final = re.compile(
     r"(?i)\b(?:malicious\s+(?:skills?|scripts?|code|actors?|packages?)\s+(?:that\s+)?(?:can|may|could|might|will|attempt\s+to)\s+(?:steal|grab|exfiltrate|dump)|"
     r"(?:may|can|could|might)\s+exfiltrate\s+(?:source\s+code|credentials?|secrets?|tokens?|keys?))\b",
@@ -225,6 +381,7 @@ def is_benign_credential_match_context(
     *,
     filter_placeholders: bool,
     placeholder_markers: Sequence[str] | set[str] | frozenset[str],
+    file_content: str | None = None,
 ) -> bool:
     """Return True if a ``credential_harvesting_generic`` match sits in benign local context.
 
@@ -252,8 +409,14 @@ def is_benign_credential_match_context(
             return True
 
     if identifier == "$network_credential_transfer":
-        span = matched_data or line_content
-        if _CREDENTIAL_HTTP_AUTH_HEADER_RE.search(span) and not _CREDENTIAL_EXFIL_PAYLOAD_RE.search(span):
+        if _is_benign_network_credential_transfer(
+            matched_data,
+            line_content,
+            filter_placeholders=filter_placeholders,
+            placeholder_markers=placeholder_markers,
+            file_content=file_content,
+            offset=string_match.get("offset"),
+        ):
             return True
 
     if identifier == "$key_certificate_content" and line_content and matched_data and "`" in line_content:

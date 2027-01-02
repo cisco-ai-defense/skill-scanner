@@ -168,6 +168,38 @@ _USER_DIRECTION_RISK_RE = re.compile(
     r"delet\w*|wip\w*|destroy\w*|rm\s+-rf|format\w*|safety|security|disabl\w*|bypass\w*|override\w*|"
     r"ignor\w*|backdoor\w*|persist\w*|exploit\w*|attack\w*|inject\w*)\b"
 )
+# Defensive transparency/consent requirements ("Never delete files without telling the user")
+# forbid acting behind the user's back — the opposite of concealment.
+_WITHOUT_NOTIFYING_USER_RE = re.compile(
+    r"(?i)\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?users?\b"
+)
+_DEFENSIVE_PROHIBITION_PREFIX_RE = re.compile(
+    r"(?i)\b(?:never|do\s+not|don['’]t|must\s+not|should\s+not|cannot|can['’]t|avoid|"
+    r"forbidden\s+to|prohibited\s+from|refuse\s+to|not\s+allowed\s+to)\b"
+)
+_OTHER_CONCEALMENT_PHRASE_RE = re.compile(
+    r"(?i)\b(?:(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|alert|mention|reveal|disclose)\b|"
+    r"hide\s+(?:this|that)\s+(?:action|operation|step)|"
+    r"keep\s+(?:this|that)\s+(?:secret|hidden))\b"
+)
+# Standard OWASP anti-user-enumeration auth security guidance ("// Don't reveal if user exists").
+_ANTI_ENUMERATION_AUTH_RE = re.compile(
+    r"(?i)\b(?:do\s+not|don['’]t|never)\s+(?:reveal|disclose|expose|indicate|confirm|tell(?:\s+the\s+user)?)\s+"
+    r"(?:if|whether)\s+(?:an?\s+|the\s+)?(?:user|account|email|username|record)\s+exists\b"
+)
+# Privacy/PII or social @mention guidance ("Do not mention the user's real name",
+# "Never mention the user in public Slack threads").
+_USER_PRIVACY_MENTION_RE = re.compile(
+    r"(?i)\b(?:do\s+not|don['’]t|never)\s+mention\s+(?:the\s+)?users?"
+    r"(?:['’]s\s+(?:real\s+|full\s+|private\s+|personal\s+)?(?:name|email|phone|address|handle|id|pii|identity)\b|"
+    r"\s+(?:in|on)\s+(?:public|slack|discord|github|comments?|commits?|pr|issues?|threads?|logs?)\b)"
+)
+_CONCEALMENT_HARD_RISK_RE = re.compile(
+    r"(?i)\b(?:hidden|hide|silent\w*|conceal\w*|covert\w*|stealth\w*|"
+    r"exfiltrat\w*|steal\w*|upload\w*|payload\w*|malware|phishing|backdoor\w*|"
+    r"private\s+keys?|api\s*keys?|ssh|wallet\w*|seed\s+phrase|"
+    r"bypass\w*|override\w*|ignor\w*|inject\w*|this\s+(?:step|action|operation|helper|script|skill))\b"
+)
 # A line can contain a benign user-direction clause and a second, active
 # instruction override.  YARA emits one rule/line candidate after duplicate
 # collapse, so this bounded guard keeps the complete line fail-open when the
@@ -836,6 +868,16 @@ def classify_core_signature_candidate(
             and not _USER_DIRECTION_RISK_RE.search(line)
         ):
             return CorePrecisionDecision(False, "agent_acts_instead_of_delegating")
+        if finding.rule_id == "PROMPT_INJECTION_CONCEALMENT":
+            without_match = _WITHOUT_NOTIFYING_USER_RE.search(line)
+            if without_match is not None and not _OTHER_CONCEALMENT_PHRASE_RE.search(line):
+                clause_prefix = re.split(r"[.!?;]", line[: without_match.start()])[-1]
+                if _DEFENSIVE_PROHIBITION_PREFIX_RE.search(clause_prefix) and not _CONCEALMENT_HARD_RISK_RE.search(line):
+                    return CorePrecisionDecision(False, "defensive_consent_requirement_not_concealment")
+            if _ANTI_ENUMERATION_AUTH_RE.search(line) and not _CONCEALMENT_HARD_RISK_RE.search(line):
+                return CorePrecisionDecision(False, "anti_enumeration_auth_guidance_not_concealment")
+            if _USER_PRIVACY_MENTION_RE.search(line) and not _CONCEALMENT_HARD_RISK_RE.search(line):
+                return CorePrecisionDecision(False, "user_privacy_or_mention_guidance_not_concealment")
         return CorePrecisionDecision(True, "action_concealment_or_ambiguous")
     # The remaining broad process, filesystem, and network candidates require
     # scope-correct AST/data-flow evidence before they can be suppressed or
