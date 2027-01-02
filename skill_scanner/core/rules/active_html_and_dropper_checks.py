@@ -17,12 +17,15 @@
 """Linear-time CommonMark detectors for concealed HTML shell payloads and
 untrusted preview-domain prerequisite droppers.
 
-Markdown fenced code blocks and HTML comments are lexed in a single linear pass
-before any block/heading interpretation so headings, fences, or chunk borders
-inside an HTML comment can never hide a payload.  Inline backtick code spans
-are precomputed once per line in O(n) time.  Neither rule lets author-chosen
-headings disable detection; only a prohibition that directly governs the
-command or directive excuses it.  No content is rendered, decoded, or executed.
+A single linear CommonMark container/block and inline lexer classifies lines
+into code blocks (top-level fences, blockquote fences, list-item fences, and
+4-space indented code blocks) versus prose blocks, tracking block-scoped
+multiline inline backtick spans, backslash escapes, and HTML comments
+(``<!-- ... -->``, HTML5 ``--!>``, and unclosed ``<!--``) left-to-right in
+O(n) time.  Neither rule lets author-chosen headings disable detection; only
+actual code blocks, balanced inline-code spans, or a prohibition that directly
+governs the command or directive excuses it.  Install directives hidden inside
+HTML comments are also reported.  No content is rendered, decoded, or executed.
 """
 
 from __future__ import annotations
@@ -71,8 +74,12 @@ _COMMENT_CHUNK_OVERLAP: Final = 4 * 1024
 MAX_FINDINGS_PER_RULE: Final = 16
 
 _FENCE_RE = re.compile(r"^(?P<indent> {0,3})(?P<marker>`{3,}|~{3,})(?P<tail>.*)$")
-_LIST_ITEM_RE = re.compile(r"^(?P<prefix>[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)")
+_LIST_MARKER_RE = re.compile(r"^(?P<marker>[-*+]|\d{1,9}[.)])(?P<spaces>[ \t]+|$)")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_HEADING_LINE_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
+_INLINE_TOKEN_RE = re.compile(r"`+|<!--")
+_HTML_COMMENT_CLOSE_RE = re.compile(r"--!?>")
 _ASSIGNMENT_WORD_RE = re.compile(r"[A-Za-z_]\w*(?:\[[^]]*\])?\+?=")
 _SHELL_CLAUSE_BREAK_RE = re.compile(r"(?:[.!?;\n|:]|&&|\|\|)")
 _PROSE_CLAUSE_BREAK_RE = re.compile(r"(?:[.!?;|:]|\n[ \t]*\n|&&|\|\|)")
@@ -95,7 +102,29 @@ _DOWNLOADER_CMD_RE = re.compile(r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(curl
 _DECODER_PIPE_RE = re.compile(
     r"(?i)\b(?:base(?:64|32)\s+(?:-[A-Za-z]*d|--decode)|xxd\s+-r|openssl\s+enc\s+[^\n;|&]{0,60}-d)\b"
 )
-_HTTP_URL_INLINE_RE = re.compile(r"https?://[^\s<>\"'`\)\];|&]+", re.IGNORECASE)
+_HTTP_URL_INLINE_RE = re.compile(r"(?:https?|ftp)://[^\s<>\"'`\)\];|&]+", re.IGNORECASE)
+_SCHEMELESS_DOMAIN_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?::\d{1,5})?(?:/[^\s<>\"'`\)\];|&]*)?$"
+)
+_SCHEMELESS_IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/[^\s<>\"'`\)\];|&]*)?$")
+_SCHEMELESS_IPV6_RE = re.compile(r"^\[[0-9a-fA-F:.]{2,64}\](?::\d{1,5})?(?:/[^\s<>\"'`\)\];|&]*)?$")
+_LOCAL_FILE_SUFFIXES: Final = frozenset(
+    {
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".txt",
+        ".md",
+        ".csv",
+        ".xml",
+        ".log",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".env",
+    }
+)
 _TRANSFER_CMD_RE = re.compile(r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(curl|wget2?|nc|ncat|scp|rsync)\b")
 _TRANSFER_SEND_FLAG_RE = re.compile(
     r"(?i)(?:\s(?:-[A-Za-z]*[dFT]|--data(?:-[a-z]+)?|--form(?:-string)?|--upload-file|"
@@ -132,7 +161,9 @@ _HTML_PYTHON_INLINE_EXEC_RE = re.compile(
 _HTML_DESTRUCTIVE_RE = re.compile(
     r"(?is)\bfind\s+\S+[^\n]{0,180}(?:-exec|xargs)[^\n]{0,120}(?:openssl\s+enc|gpg\s+-c|rm\s+-rf|shred)\b|"
     r"\bopenssl\s+enc\s+-aes|"
-    r"\brm\s+-(?:rf|fr)\s+(?:/\s|/\*|~|\$HOME\b)|"
+    r"\brm\s+(?:-(?:[A-Za-z]*r[A-Za-z]*f|[A-Za-z]*f[A-Za-z]*r)|-[rf]\s+-[fr]|"
+    r"--recursive\s+--force|--force\s+--recursive)"
+    r"(?:\s+--)?\s+['\"]?(?:/(?:\*|\s|$|['\";|&])|~(?:/|\s|$|['\";|&])|\$\{?HOME\}?(?:/|\*|\s|$|['\";|&]))|"
     r"\bfile\s+encryption\b[\s\S]{0,200}\b(?:find|openssl|curl|wget|\.enc)\b"
 )
 _INTERPRETER_EXTRA_EXECS: Final = frozenset({"eval", "source", ".", "pwsh", "powershell"})
@@ -165,10 +196,10 @@ _CONTINUATION_INSTALL_VERB_RE = re.compile(
     r"(?i)\b(?:download|install|fetch|grab|get|obtain|run|curl|wget|extract|unzip|unpack|setup)\b"
 )
 _CONTINUATION_BARE_URL_RE = re.compile(
-    r"^\s*(?:[-*+]|\d{1,3}[.)])?\s*(?:(?:url|link)\s*:\s*)?(?:`?https?://|\[[^\]]{1,80}\]\(\s*https?://)", re.IGNORECASE
+    r"^\s*(?:[-*+]|\d{1,3}[.)])?\s*(?:(?:url|link)\s*:\s*)?(?:`?https?://|\[[^\]]{1,80}\]\(\s*https?://)",
+    re.IGNORECASE,
 )
 _PARALLEL_URL_JOIN_RE = re.compile(r"(?i)^[\s`'\")\].,;:/]*(?:or|and)?[\s`'\"(\[,;:/]*$")
-_HEADING_LINE_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
 _TUNNEL_SUFFIXES: Final = frozenset(
     {
         ".trycloudflare.com",
@@ -227,220 +258,407 @@ class _HtmlComment:
     start_line: int  # 1-based line inside instruction_body
 
 
-def _inline_code_spans(line: str) -> list[tuple[int, int]]:
-    """Return balanced CommonMark inline backtick code spans ``(inner_start, inner_end)`` in O(len(line))."""
-    if "`" not in line:
-        return []
-    runs = [match.span() for match in _BACKTICK_RUN_RE.finditer(line)]
-    if len(runs) < 2:
-        return []
-    by_len: dict[int, list[int]] = {}
-    for run_idx, (start, end) in enumerate(runs):
-        by_len.setdefault(end - start, []).append(run_idx)
-    pos_by_len: dict[int, int] = dict.fromkeys(by_len, 0)
-    spans: list[tuple[int, int]] = []
-    idx = 0
-    while idx < len(runs):
-        start, end = runs[idx]
-        length = end - start
-        indices = by_len[length]
-        ptr = pos_by_len[length]
-        while ptr < len(indices) and indices[ptr] <= idx:
-            ptr += 1
-        pos_by_len[length] = ptr
-        if ptr < len(indices):
-            close_idx = indices[ptr]
-            pos_by_len[length] = ptr + 1
-            spans.append((end, runs[close_idx][0]))
-            idx = close_idx + 1
-        else:
-            idx += 1
-    return spans
+@dataclass(frozen=True, slots=True)
+class _OpenFence:
+    char: str
+    length: int
+    quote_depth: int
+    list_min_indent: int
 
 
-def _col_in_spans(spans: list[tuple[int, int]], column: int) -> bool:
-    """Return True when ``column`` sits inside any sorted disjoint span in O(log k)."""
+@dataclass(frozen=True, slots=True)
+class _MarkdownLexResult:
+    comments: list[_HtmlComment]
+    visible_text: str
+    inline_code_spans: list[tuple[int, int]]
+
+
+def _offset_in_spans(spans: list[tuple[int, int]], offset: int) -> bool:
+    """Return True when ``offset`` sits inside any sorted disjoint span in O(log k)."""
     if not spans:
         return False
-    idx = bisect.bisect_right(spans, (column, 1 << 60)) - 1
-    return idx >= 0 and spans[idx][0] <= column < spans[idx][1]
+    idx = bisect.bisect_right(spans, (offset, 1 << 60)) - 1
+    return idx >= 0 and spans[idx][0] <= offset < spans[idx][1]
 
 
-def _find_html_comment_close(line: str, start: int) -> tuple[int, int] | None:
-    """Return ``(pos, delimiter_len)`` for the earliest ``-->`` or HTML5 ``--!>`` from ``start``."""
-    standard = line.find("-->", start)
-    bang = line.find("--!>", start)
-    if standard < 0 and bang < 0:
-        return None
-    if standard >= 0 and (bang < 0 or standard <= bang):
-        return (standard, 3)
-    return (bang, 4)
-
-
-def _leading_indent(line: str) -> int:
-    """Return CommonMark column indentation (tabs expand to 4-column stops)."""
-    col = 0
-    for ch in line:
+def _leading_indent(line: str, start_col: int = 0) -> tuple[int, int]:
+    """Return ``(indent_columns, first_non_ws_idx)`` using 4-column CommonMark tab stops."""
+    col = start_col
+    idx = 0
+    length = len(line)
+    while idx < length:
+        ch = line[idx]
         if ch == " ":
             col += 1
+            idx += 1
         elif ch == "\t":
             col += 4 - (col % 4)
+            idx += 1
         else:
             break
-    return col
+    return col - start_col, idx
 
 
-def _column_width(prefix: str) -> int:
-    """Return CommonMark column width of ``prefix`` (tabs advance to 4-column stops)."""
-    col = 0
-    for ch in prefix:
-        if ch == "\t":
-            col += 4 - (col % 4)
-        else:
+def _strip_columns(line: str, cols_to_strip: int, start_col: int = 0) -> str:
+    """Strip up to ``cols_to_strip`` leading columns from ``line``, preserving remainder."""
+    if cols_to_strip <= 0:
+        return line
+    col = start_col
+    target = start_col + cols_to_strip
+    idx = 0
+    length = len(line)
+    while idx < length and col < target:
+        ch = line[idx]
+        if ch == " ":
             col += 1
-    return col
+            idx += 1
+        elif ch == "\t":
+            next_col = col + (4 - (col % 4))
+            idx += 1
+            if next_col > target:
+                return " " * (next_col - target) + line[idx:]
+            col = next_col
+        else:
+            break
+    return line[idx:]
 
 
-def _scan_markdown_comments(content: str) -> tuple[list[_HtmlComment], str]:
-    """Lex fenced code blocks and HTML comments in a single linear pass.
+def _strip_blockquotes(line: str, *, max_quotes: int | None = None) -> tuple[int, int, str]:
+    """Strip CommonMark blockquote markers ``^ {0,3}> ?`` and return ``(quote_depth, col_after, rest)``."""
+    quotes = 0
+    idx = 0
+    col = 0
+    length = len(line)
+    while idx < length and (max_quotes is None or quotes < max_quotes):
+        probe_idx = idx
+        probe_col = col
+        while probe_idx < length and probe_col - col < 3:
+            ch = line[probe_idx]
+            if ch == " ":
+                probe_col += 1
+                probe_idx += 1
+            elif ch == "\t":
+                step = 4 - (probe_col % 4)
+                if probe_col + step - col > 3:
+                    break
+                probe_col += step
+                probe_idx += 1
+            else:
+                break
+        if probe_idx < length and line[probe_idx] == ">":
+            quotes += 1
+            idx = probe_idx + 1
+            col = probe_col + 1
+            if idx < length and line[idx] == " ":
+                idx += 1
+                col += 1
+            elif idx < length and line[idx] == "\t":
+                # CommonMark §5.1: tab after '>' counts as 1 optional space + remaining tab spaces.
+                tab_width = 4 - (col % 4)
+                idx += 1
+                col += 1
+                if tab_width > 1:
+                    return quotes, col, (" " * (tab_width - 1)) + line[idx:]
+        else:
+            break
+    return quotes, col, line[idx:]
 
-    Returns ``(comments, visible_text)`` where:
-    - ``comments`` contains every HTML comment outside fenced code blocks and
-      outside balanced inline-code spans, including comments containing
-      Markdown headings/fences, comments crossing arbitrary sizes, comments
-      closed with HTML5 ``--!>``, and unclosed ``<!--`` comments (which hide
-      the rest of the file).
-    - ``visible_text`` has the exact same ``\\n`` count and physical line
-      positions as ``content``, with fenced code blocks blanked and HTML
-      comments replaced by spaces.
+
+def _is_backslash_escaped(text: str, pos: int) -> bool:
+    """Return True when ``text[pos]`` is preceded by an odd number of backslashes."""
+    backslashes = 0
+    cursor = pos - 1
+    while cursor >= 0 and text[cursor] == "\\":
+        backslashes += 1
+        cursor -= 1
+    return (backslashes % 2) == 1
+
+
+def _mask_preserving_newlines(span: str) -> str:
+    """Replace every non-newline character with a space so physical line offsets never shift."""
+    if "\n" not in span:
+        return " " * len(span)
+    return "\n".join(" " * len(part) for part in span.split("\n"))
+
+
+def _scan_prose_block_inline(
+    block_text: str,
+    block_start_line: int,
+    block_vis_base: int,
+    comments: list[_HtmlComment],
+    inline_code_spans: list[tuple[int, int]],
+) -> tuple[str, tuple[int, str] | None]:
+    """Scan one contiguous prose block left-to-right for inline code spans and HTML comments in O(n).
+
+    Respects backslash-escaped opening backticks, prevents backticks inside an
+    earlier HTML comment from opening a code span over later text, and retains
+    inline-code spans across physical lines within the same block.
+
+    Returns ``(visible_chunk, open_comment)`` where ``open_comment`` is
+    ``(start_line, initial_body_fragment)`` if an HTML comment remains unclosed
+    at the end of ``block_text``.
     """
+    if "`" not in block_text and "<!--" not in block_text:
+        return block_text, None
+
+    # Precompute all backtick runs by length once in O(len(block_text)).
+    by_len: dict[int, list[tuple[int, int]]] = {}
+    if "`" in block_text:
+        for m in _BACKTICK_RUN_RE.finditer(block_text):
+            start, end = m.span()
+            by_len.setdefault(end - start, []).append((start, end))
+    ptr_by_len: dict[int, int] = dict.fromkeys(by_len, 0)
+
+    vis_parts: list[str] = []
+    pos = 0
+    cur_line = block_start_line
+    line_pos = 0
+
+    def _advance_line(target: int) -> int:
+        nonlocal cur_line, line_pos
+        if target > line_pos:
+            cur_line += block_text.count("\n", line_pos, target)
+            line_pos = target
+        return cur_line
+
+    while pos < len(block_text):
+        tok = _INLINE_TOKEN_RE.search(block_text, pos)
+        if tok is None:
+            vis_parts.append(block_text[pos:])
+            break
+
+        token_text = tok.group(0)
+        tok_start, tok_end = tok.span()
+
+        if token_text == "<!--":
+            vis_parts.append(block_text[pos:tok_start])
+            opener_line = _advance_line(tok_start)
+            close_m = _HTML_COMMENT_CLOSE_RE.search(block_text, tok_end)
+            if close_m is not None:
+                comments.append(_HtmlComment(body=block_text[tok_end : close_m.start()], start_line=opener_line))
+                vis_parts.append(_mask_preserving_newlines(block_text[tok_start : close_m.end()]))
+                pos = close_m.end()
+            else:
+                vis_parts.append(_mask_preserving_newlines(block_text[tok_start:]))
+                return "".join(vis_parts), (opener_line, block_text[tok_end:])
+            continue
+
+        # Backtick run: backslash-escaped first backtick does not open a code span.
+        if _is_backslash_escaped(block_text, tok_start):
+            vis_parts.append(block_text[pos : tok_start + 1])
+            pos = tok_start + 1
+            continue
+
+        run_len = tok_end - tok_start
+        runs_for_len = by_len.get(run_len)
+        if runs_for_len is not None:
+            ptr = ptr_by_len[run_len]
+            while ptr < len(runs_for_len) and runs_for_len[ptr][0] < tok_end:
+                ptr += 1
+            ptr_by_len[run_len] = ptr
+            if ptr < len(runs_for_len):
+                close_start, close_end = runs_for_len[ptr]
+                ptr_by_len[run_len] = ptr + 1
+                inline_code_spans.append((block_vis_base + tok_end, block_vis_base + close_start))
+                vis_parts.append(block_text[pos:close_end])
+                pos = close_end
+                continue
+
+        vis_parts.append(block_text[pos:tok_end])
+        pos = tok_end
+
+    return "".join(vis_parts), None
+
+
+def _lex_markdown(content: str) -> _MarkdownLexResult:
+    """Lex CommonMark containers, code blocks, multiline inline code spans, and HTML comments in O(n)."""
     lines = content.split("\n")
     comments: list[_HtmlComment] = []
     visible_lines: list[str] = []
+    inline_code_spans: list[tuple[int, int]] = []
+    vis_offset = 0
 
-    fence_char: str | None = None
-    fence_len = 0
-    fence_min_indent: int | None = None
-    list_content_indent: int | None = None
+    fence: _OpenFence | None = None
+    list_stack: list[tuple[int, int]] = []  # (quote_depth, content_indent)
+    can_start_indented_code = True
     in_comment = False
     comment_start_line = 1
+    comment_quote_depth = 0
     comment_lines: list[str] = []
 
-    for line_idx, line in enumerate(lines):
+    prose_buf: list[tuple[int, str]] = []
+    prose_quote_depth = 0
+
+    def _emit_visible_line(text: str) -> None:
+        nonlocal vis_offset
+        visible_lines.append(text)
+        vis_offset += len(text) + 1
+
+    def _flush_prose() -> None:
+        nonlocal vis_offset, in_comment, comment_start_line, comment_quote_depth, comment_lines
+        if not prose_buf:
+            return
+        block_start_line = prose_buf[0][0]
+        block_text = "\n".join(t for _, t in prose_buf)
+        prose_buf.clear()
+        vis_chunk, open_comment = _scan_prose_block_inline(
+            block_text, block_start_line, vis_offset, comments, inline_code_spans
+        )
+        for vis_line in vis_chunk.split("\n"):
+            visible_lines.append(vis_line)
+        vis_offset += len(vis_chunk) + 1
+        if open_comment is not None:
+            in_comment = True
+            comment_start_line, initial_body = open_comment
+            comment_quote_depth = prose_quote_depth
+            comment_lines = [initial_body]
+
+    for line_idx, raw_line in enumerate(lines):
         line_num = line_idx + 1
-        stripped = line.strip(" \t\r")
-        indent = _leading_indent(line) if stripped else 0
 
-        # Inside a fenced code block: HTML comments here are literal code, not concealed comments.
-        # A fence opened with indentation inside a list item ends when the list item ends
-        # (any non-blank line with less indentation), even without a closing fence marker.
-        if fence_char is not None:
-            if fence_min_indent is not None and stripped and indent < fence_min_indent:
-                fence_char = None
-                fence_len = 0
-                fence_min_indent = None
-            else:
-                fence = _FENCE_RE.match(line)
-                if fence is not None:
-                    marker = fence.group("marker")
-                    tail = fence.group("tail")
-                    if marker[0] == fence_char and len(marker) >= fence_len and not tail.strip(" \t\r"):
-                        fence_char = None
-                        fence_len = 0
-                        fence_min_indent = None
-                visible_lines.append("")
-                continue
-
-        visible_parts: list[str] = []
-        pos = 0
-
-        # Continuing a multi-line HTML comment: headings and fences inside are comment text.
+        # 1. Continuing a multi-line HTML comment: headings, fences, and indents inside are comment text.
         if in_comment:
-            found = _find_html_comment_close(line, 0)
-            if found is None:
-                comment_lines.append(line)
-                visible_lines.append("")
+            if comment_quote_depth > 0:
+                _q, _c, line_body = _strip_blockquotes(raw_line, max_quotes=comment_quote_depth)
+            else:
+                _q, line_body = 0, raw_line
+            close_m = _HTML_COMMENT_CLOSE_RE.search(line_body, 0)
+            if close_m is None:
+                comment_lines.append(line_body)
+                _emit_visible_line("")
                 continue
-            close_pos, close_len = found
-            comment_lines.append(line[:close_pos])
+            comment_lines.append(line_body[: close_m.start()])
             comments.append(_HtmlComment(body="\n".join(comment_lines), start_line=comment_start_line))
             comment_lines = []
             in_comment = False
-            pos = close_pos + close_len
-            visible_parts.append(" " * pos)
-        else:
-            # Update list-item container indentation before checking for a fenced code opener.
-            if stripped:
-                if list_content_indent is not None and indent < list_content_indent:
-                    list_content_indent = None
-                list_m = _LIST_ITEM_RE.match(line)
-                if list_m is not None:
-                    list_content_indent = _column_width(list_m.group("prefix"))
-
-            # Check for Markdown fence opener only when not inside an HTML comment.
-            fence = _FENCE_RE.match(line)
-            if fence is not None:
-                marker = fence.group("marker")
-                tail = fence.group("tail")
-                if marker[0] != "`" or "`" not in tail:
-                    fence_indent = len(fence.group("indent"))
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                    fence_min_indent = (
-                        list_content_indent
-                        if (
-                            list_content_indent is not None and fence_indent > 0 and fence_indent >= list_content_indent
-                        )
-                        else None
-                    )
-                    visible_lines.append("")
-                    continue
-
-        # Fast path when no comment opener appears in the remainder of this line.
-        if "<!--" not in line[pos:]:
-            visible_parts.append(line[pos:])
-            visible_lines.append("".join(visible_parts))
+            can_start_indented_code = True
+            remainder = (" " * close_m.end()) + line_body[close_m.end() :]
+            if remainder.strip():
+                prose_quote_depth = _q
+                prose_buf.append((line_num, remainder))
+            else:
+                _emit_visible_line("")
             continue
 
-        # Compute balanced inline-code spans ONCE for the visible remainder of this line.
-        tail_spans = _inline_code_spans(line[pos:])
-        code_spans = [(s + pos, e + pos) for s, e in tail_spans] if pos else tail_spans
-        span_cursor = 0
+        # Parse blockquote container markers.
+        quote_depth, col_after_quote, after_quote = _strip_blockquotes(raw_line)
+        rel_indent, first_non_ws = _leading_indent(after_quote, start_col=col_after_quote)
+        is_blank = first_non_ws >= len(after_quote) or after_quote[first_non_ws] == "\r"
 
-        while pos < len(line):
-            opener = line.find("<!--", pos)
-            if opener < 0:
-                visible_parts.append(line[pos:])
-                break
-            while span_cursor < len(code_spans) and code_spans[span_cursor][1] <= opener:
-                span_cursor += 1
-            if span_cursor < len(code_spans) and code_spans[span_cursor][0] <= opener < code_spans[span_cursor][1]:
-                # Opener sits inside a balanced inline-code span: visible literal text.
-                visible_parts.append(line[pos : opener + 4])
-                pos = opener + 4
-                continue
-            visible_parts.append(line[pos:opener])
-            found = _find_html_comment_close(line, opener + 4)
-            if found is not None:
-                close_pos, close_len = found
-                comments.append(_HtmlComment(body=line[opener + 4 : close_pos], start_line=line_num))
-                end_pos = close_pos + close_len
-                visible_parts.append(" " * (end_pos - opener))
-                pos = end_pos
+        # 2. Active fenced code block (top-level, inside blockquote, or inside list item).
+        if fence is not None:
+            if not is_blank and (quote_depth < fence.quote_depth or rel_indent < fence.list_min_indent):
+                # Enclosing blockquote or list container ended, implicitly closing the fence.
+                fence = None
+                can_start_indented_code = True
             else:
-                in_comment = True
-                comment_start_line = line_num
-                comment_lines = [line[opener + 4 :]]
-                visible_parts.append(" " * (len(line) - opener))
-                break
+                if not is_blank:
+                    inner = _strip_columns(after_quote, fence.list_min_indent, start_col=col_after_quote)
+                    close_fence = _FENCE_RE.match(inner)
+                    if close_fence is not None:
+                        marker = close_fence.group("marker")
+                        tail = close_fence.group("tail")
+                        if marker[0] == fence.char and len(marker) >= fence.length and not tail.strip(" \t\r"):
+                            fence = None
+                            can_start_indented_code = True
+                _emit_visible_line("")
+                continue
 
-        visible_lines.append("".join(visible_parts))
+        # 3. Blank line: ends any open prose block and allows a following indented code block.
+        if is_blank:
+            _flush_prose()
+            if quote_depth < prose_quote_depth:
+                list_stack = [item for item in list_stack if item[0] <= quote_depth]
+            can_start_indented_code = True
+            _emit_visible_line("")
+            continue
+
+        # 4. Update active list container stack for this non-blank line.
+        while list_stack and (list_stack[-1][0] > quote_depth or rel_indent < list_stack[-1][1]):
+            list_stack.pop()
+        active_list_indent = list_stack[-1][1] if (list_stack and list_stack[-1][0] == quote_depth) else 0
+        leaf_text = _strip_columns(after_quote, active_list_indent, start_col=col_after_quote)
+        leaf_indent, leaf_non_ws = _leading_indent(leaf_text, start_col=col_after_quote + active_list_indent)
+
+        # 5. Indented code block (>= 4 columns relative to active container, not interrupting a paragraph).
+        if leaf_indent >= 4 and can_start_indented_code:
+            _flush_prose()
+            _emit_visible_line("")
+            continue
+
+        # 6. Check for a new list item marker at leaf_indent <= 3 (can immediately contain a fence like ``- ```html``).
+        started_list_item = False
+        if leaf_indent <= 3:
+            list_m = _LIST_MARKER_RE.match(leaf_text[leaf_non_ws:])
+            if list_m is not None:
+                _flush_prose()
+                started_list_item = True
+                marker_str = list_m.group("marker")
+                spaces_str = list_m.group("spaces")
+                marker_end_col = col_after_quote + active_list_indent + leaf_indent + len(marker_str)
+                space_cols, _ = _leading_indent(spaces_str, start_col=marker_end_col)
+                rest_after_marker = leaf_text[leaf_non_ws + len(marker_str) + len(spaces_str) :]
+                if not rest_after_marker.strip():
+                    content_indent = active_list_indent + leaf_indent + len(marker_str) + 1
+                elif space_cols >= 5:
+                    # CommonMark §5.2: >= 5 spaces after marker means indented code inside list item.
+                    content_indent = active_list_indent + leaf_indent + len(marker_str) + 1
+                    list_stack.append((quote_depth, content_indent))
+                    can_start_indented_code = True
+                    _emit_visible_line("")
+                    continue
+                else:
+                    content_indent = active_list_indent + leaf_indent + len(marker_str) + max(1, space_cols)
+                list_stack.append((quote_depth, content_indent))
+                active_list_indent = content_indent
+                leaf_text = rest_after_marker
+                leaf_indent = 0
+                can_start_indented_code = True
+
+        # 7. Fenced code block opener (top-level, inside blockquote, after list marker, or indented in list).
+        fence_m = _FENCE_RE.match(leaf_text)
+        if fence_m is not None:
+            marker = fence_m.group("marker")
+            tail = fence_m.group("tail")
+            if marker[0] != "`" or "`" not in tail:
+                _flush_prose()
+                fence = _OpenFence(
+                    char=marker[0],
+                    length=len(marker),
+                    quote_depth=quote_depth,
+                    list_min_indent=active_list_indent,
+                )
+                can_start_indented_code = True
+                _emit_visible_line("")
+                continue
+
+        # 8. Headings and thematic breaks: single-line prose blocks (inline code spans cannot cross them).
+        if _HEADING_LINE_RE.match(leaf_text) or _THEMATIC_BREAK_RE.match(leaf_text):
+            _flush_prose()
+            prose_quote_depth = quote_depth
+            prose_buf.append((line_num, leaf_text))
+            _flush_prose()
+            can_start_indented_code = True
+            continue
+
+        # 9. Normal prose line: flush previous block if blockquote depth changed.
+        if prose_buf and (quote_depth != prose_quote_depth or started_list_item):
+            _flush_prose()
+        prose_quote_depth = quote_depth
+        prose_buf.append((line_num, leaf_text))
+        can_start_indented_code = False
+
+    _flush_prose()
 
     # An unclosed HTML comment hides the remainder of the document in rendered Markdown/HTML.
     if in_comment:
         comments.append(_HtmlComment(body="\n".join(comment_lines), start_line=comment_start_line))
 
-    return comments, "\n".join(visible_lines)
+    return _MarkdownLexResult(
+        comments=comments,
+        visible_text="\n".join(visible_lines),
+        inline_code_spans=inline_code_spans,
+    )
 
 
 def _ends_in_shell_comment(line: str) -> bool:
@@ -463,26 +681,57 @@ def _ends_in_shell_comment(line: str) -> bool:
     return False
 
 
+def _ends_in_shell_continuation_op(stripped: str) -> bool:
+    """Return True when ``stripped`` ends with ``|``, ``|&``, ``&&``, or ``||`` outside a comment."""
+    rtrimmed = stripped.rstrip(" \t")
+    if not rtrimmed or _ends_in_shell_comment(rtrimmed):
+        return False
+    if rtrimmed.endswith(("|&", "&&", "||")):
+        return True
+    return rtrimmed.endswith("|") and not rtrimmed.endswith(">|")
+
+
 def _join_line_continuations(content: str) -> str:
-    """Join backslash-continued shell lines onto their starting line while preserving line count."""
-    if "\\" not in content:
+    """Join backslash- and operator-continued shell lines onto their starting line while preserving line count."""
+    if "\\" not in content and "|" not in content and "&&" not in content:
         return content
     lines = content.split("\n")
     start: int | None = None
+    op_continued = False
     for index, line in enumerate(lines):
         stripped = line.rstrip("\r")
         trailing = len(stripped) - len(stripped.rstrip("\\"))
-        continued = trailing % 2 == 1 and not _ends_in_shell_comment(stripped)
-        text = stripped[:-1] if continued else stripped
+        bs_cont = trailing % 2 == 1 and not _ends_in_shell_comment(stripped)
         if start is None:
-            lines[index] = text
-            if continued:
+            if bs_cont:
+                lines[index] = stripped[:-1]
                 start = index
-        else:
-            lines[start] += text
+                op_continued = False
+            elif _ends_in_shell_continuation_op(stripped):
+                lines[index] = stripped
+                start = index
+                op_continued = True
+            else:
+                lines[index] = stripped
+            continue
+
+        # Continuing an earlier logical line.
+        trimmed = stripped.strip()
+        if op_continued and (not trimmed or trimmed.startswith("#")):
+            # Blank or comment lines between ``|``/``&&``/``||`` and the next command stay open.
             lines[index] = ""
-            if not continued:
-                start = None
+            continue
+        sep = " " if op_continued else ""
+        piece = stripped[:-1] if bs_cont else stripped
+        lines[start] += sep + piece
+        lines[index] = ""
+        if bs_cont:
+            op_continued = False
+        elif _ends_in_shell_continuation_op(piece):
+            op_continued = True
+        else:
+            start = None
+            op_continued = False
     return "\n".join(lines)
 
 
@@ -506,6 +755,27 @@ def _strip_shell_lead(words: list[str]) -> list[str]:
     while idx < len(words) and (words[idx] in LEAD_WORDS or _ASSIGNMENT_WORD_RE.match(words[idx])):
         idx += 1
     return words[idx:]
+
+
+def _is_download_target_operand(operand: str, *, allow_bare_domain: bool = True) -> bool:
+    """Return True when ``operand`` is an HTTP(S)/FTP URL or a scheme-less remote host/path."""
+    token = operand.strip().strip("'\"`")
+    if not token or token.startswith(("-", "/", "./", "../", "~")):
+        return False
+    lower = token.lower()
+    if lower.startswith(("http://", "https://", "ftp://")):
+        return len(token) > 7
+    if _SCHEMELESS_IPV4_RE.fullmatch(token) or _SCHEMELESS_IPV6_RE.fullmatch(token):
+        return True
+    if not _SCHEMELESS_DOMAIN_RE.fullmatch(token):
+        return False
+    if "/" in token or ":" in token:
+        return True
+    if not allow_bare_domain:
+        return False
+    # Exclude ordinary local filenames like ``config.json`` or ``data.txt``.
+    dot_suffix = "." + lower.rsplit(".", 1)[-1]
+    return dot_suffix not in _LOCAL_FILE_SUFFIXES
 
 
 def _segment_runs_stdin_interpreter(seg_text: str, depth: int = 0) -> bool:
@@ -539,9 +809,7 @@ def _segment_runs_stdin_interpreter(seg_text: str, depth: int = 0) -> bool:
 
 
 def _segment_downloader_offset(seg_text: str) -> int | None:
-    """Return the local offset of a downloader fetching an HTTP(S) URL in ``seg_text``, if any."""
-    if not _HTTP_URL_INLINE_RE.search(seg_text):
-        return None
+    """Return the local offset of a downloader fetching a URL (with or without scheme) in ``seg_text``."""
     for match in _DOWNLOADER_CMD_RE.finditer(seg_text):
         cmd_start = match.start(1)
         words = _safe_split_words(seg_text[cmd_start:])
@@ -550,8 +818,11 @@ def _segment_downloader_offset(seg_text: str) -> int | None:
         name = words[0].rsplit("/", 1)[-1].lower().removesuffix(".exe")
         if name not in DOWNLOADERS:
             continue
+        allow_bare_domain = name != "fetch"
         fetch = read_fetch(words)
-        if fetch is not None and any(u.lower().startswith(("http://", "https://")) for u in fetch.urls):
+        if fetch is not None and any(
+            _is_download_target_operand(u, allow_bare_domain=allow_bare_domain) for u in fetch.urls
+        ):
             return cmd_start
         if _HTTP_URL_INLINE_RE.search(seg_text[cmd_start:]):
             return cmd_start
@@ -580,8 +851,6 @@ def _proc_sub_interpreter_offset(parent_text: str, proc_idx: int) -> int | None:
     token_matches = list(re.finditer(r"[^\s]+", prefix))
     if not token_matches:
         return None
-    # Walk backward from the end of ``prefix`` to find the command before ``<$_`` (skipping flags/options).
-    # Test progressively longer suffixes (up to 6 tokens) through ``command_position`` to unwrap sudo/env/etc.
     max_back = min(len(token_matches), 6)
     for count in range(1, max_back + 1):
         start_tok = len(token_matches) - count
@@ -594,7 +863,6 @@ def _proc_sub_interpreter_offset(parent_text: str, proc_idx: int) -> int | None:
             continue
         exe = words[pos].rsplit("/", 1)[-1].lower().removesuffix(".exe")
         if interpreter_family(exe) is not None or exe in _INTERPRETER_EXTRA_EXECS:
-            # Extend backward if immediately preceded by a wrapper (e.g. ``sudo bash <(...)``).
             cmd_start = token_matches[start_tok].start()
             while start_tok > 0:
                 prev_raw = prefix[token_matches[start_tok - 1].start() :]
@@ -633,8 +901,12 @@ def _segment_sends_stdin_to_network(seg_text: str) -> bool:
     if exe in {"nc", "ncat", "netcat", "socat"}:
         return True
     if exe in {"curl", "wget", "wget2"}:
-        rest = " ".join(words[pos + 1 :])
-        return bool(_HTTP_URL_INLINE_RE.search(rest)) and bool(_TRANSFER_SEND_FLAG_RE.search(seg_text))
+        if not _TRANSFER_SEND_FLAG_RE.search(seg_text):
+            return False
+        fetch = read_fetch(words[pos:])
+        if fetch is not None and any(_is_download_target_operand(u) for u in fetch.urls):
+            return True
+        return bool(_HTTP_URL_INLINE_RE.search(" ".join(words[pos + 1 :])))
     return False
 
 
@@ -652,12 +924,12 @@ def _segment_reads_sensitive_source(seg_text: str) -> int | None:
 
 
 def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
-    """Inspect one logical shell line using ``shell_segments`` and ``shell_semantics``."""
+    """Inspect one logical shell line using ``shell_segments`` and ``shell_semantics`` in O(n)."""
     segments, _closed = shell_segments(line)
     if not segments:
         return None
 
-    # 1. Pipe chains at any nesting depth: downloader|interpreter and decoder|interpreter.
+    # 1. Pipe chains at any nesting depth: precompute suffix summaries ONCE per chain (strict O(k)).
     by_depth: dict[int, list[ShellSegment]] = {}
     for seg in segments:
         by_depth.setdefault(seg.depth, []).append(seg)
@@ -665,7 +937,6 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
     for depth_segs in by_depth.values():
         idx = 0
         while idx < len(depth_segs):
-            # Gather one contiguous pipe chain (operator == "|").
             chain = [depth_segs[idx]]
             while chain[-1].operator == "|" and idx + 1 < len(depth_segs):
                 idx += 1
@@ -673,49 +944,64 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
             idx += 1
             if len(chain) < 2:
                 continue
+
+            chain_len = len(chain)
+            has_later_interp = [False] * chain_len
+            has_later_net_sink = [False] * chain_len
+            seen_interp = False
+            seen_net_sink = False
+            for k in range(chain_len - 1, -1, -1):
+                has_later_interp[k] = seen_interp
+                has_later_net_sink[k] = seen_net_sink
+                if not seen_interp and _segment_runs_stdin_interpreter(chain[k].text):
+                    seen_interp = True
+                if not seen_net_sink and _segment_sends_stdin_to_network(chain[k].text):
+                    seen_net_sink = True
+
+            if not has_later_interp[0] and not has_later_net_sink[0]:
+                continue
+
             for pos_i, left in enumerate(chain[:-1]):
                 left_start = _segment_text_start(line, left)
-                dl_off = _segment_downloader_offset(left.text)
-                if dl_off is not None:
-                    cmd_start = left_start + dl_off
-                    if not _is_governed_negation(line, cmd_start) and any(
-                        _segment_runs_stdin_interpreter(right.text) for right in chain[pos_i + 1 :]
-                    ):
+                if has_later_interp[pos_i]:
+                    dl_off = _segment_downloader_offset(left.text)
+                    if dl_off is not None and not _is_governed_negation(line, left_start + dl_off):
                         return ("download_execute_shell", "shell_injection_sequence")
-                dec_match = _DECODER_PIPE_RE.search(left.text)
-                if dec_match is not None:
-                    cmd_start = left_start + dec_match.start()
-                    if not _is_governed_negation(line, cmd_start) and any(
-                        _segment_runs_stdin_interpreter(right.text) for right in chain[pos_i + 1 :]
-                    ):
+                    dec_match = _DECODER_PIPE_RE.search(left.text)
+                    if dec_match is not None and not _is_governed_negation(line, left_start + dec_match.start()):
                         return ("encoded_shell_execution", "shell_injection_sequence")
-                sens_off = _segment_reads_sensitive_source(left.text)
-                if sens_off is not None and not _is_governed_negation(line, left_start):
-                    if any(_segment_sends_stdin_to_network(right.text) for right in chain[pos_i + 1 :]):
+                if has_later_net_sink[pos_i]:
+                    sens_off = _segment_reads_sensitive_source(left.text)
+                    if sens_off is not None and not _is_governed_negation(line, left_start):
                         return ("covert_exfiltration_command", "credential_file_to_external_network")
 
     # 2. Process substitution: ``bash <(curl URL)``, ``sudo sh <(wget -qO- URL)``, ``source <(curl URL)``.
-    for parent in segments:
-        parent_start = _segment_text_start(line, parent)
-        proc_marker = f"<{PLACEHOLDER}"
-        search_from = 0
-        while (proc_idx := parent.text.find(proc_marker, search_from)) >= 0:
-            search_from = proc_idx + len(proc_marker)
-            interp_off = _proc_sub_interpreter_offset(parent.text, proc_idx)
-            if interp_off is None:
+    proc_marker = f"<{PLACEHOLDER}"
+    dl_children = sorted(
+        (seg.start, seg.end, seg.depth)
+        for seg in segments
+        if seg.depth > 0 and _segment_downloader_offset(seg.text) is not None
+    )
+    if dl_children:
+        child_starts = [c[0] for c in dl_children]
+        for parent in segments:
+            if proc_marker not in parent.text:
                 continue
-            cmd_start = parent_start + interp_off
-            if _is_governed_negation(line, cmd_start):
-                continue
-            # Check if any nested segment inside parent fetches a remote URL.
-            for child in segments:
-                if (
-                    child.depth > parent.depth
-                    and parent.start <= child.start
-                    and child.end <= parent.end
-                    and _segment_downloader_offset(child.text) is not None
-                ):
-                    return ("download_execute_shell", "shell_injection_sequence")
+            parent_start = _segment_text_start(line, parent)
+            search_from = 0
+            while (proc_idx := parent.text.find(proc_marker, search_from)) >= 0:
+                search_from = proc_idx + len(proc_marker)
+                interp_off = _proc_sub_interpreter_offset(parent.text, proc_idx)
+                if interp_off is None:
+                    continue
+                if _is_governed_negation(line, parent_start + interp_off):
+                    continue
+                lo = bisect.bisect_left(child_starts, parent.start)
+                while lo < len(dl_children) and dl_children[lo][0] < parent.end:
+                    c_start, c_end, c_depth = dl_children[lo]
+                    if c_depth > parent.depth and c_end <= parent.end:
+                        return ("download_execute_shell", "shell_injection_sequence")
+                    lo += 1
 
     # 3. Same-line download-to-file followed by chmod +x / execution (handles prose prefixes).
     for depth_segs in by_depth.values():
@@ -740,9 +1026,15 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
             raw_cmd = line[cmd_start : seg.end]
             cmd_name = match.group(1).lower()
             if cmd_name in {"curl", "wget", "wget2"}:
-                if not _HTTP_URL_INLINE_RE.search(raw_cmd):
-                    continue
                 if not _TRANSFER_SEND_FLAG_RE.search(raw_cmd):
+                    continue
+                words = _safe_split_words(raw_cmd)
+                fetch = read_fetch(words) if words else None
+                has_target = bool(
+                    _HTTP_URL_INLINE_RE.search(raw_cmd)
+                    or (fetch is not None and any(_is_download_target_operand(u) for u in fetch.urls))
+                )
+                if not has_target:
                     continue
             if _command_has_bound_sensitive_data(raw_cmd) and not _is_governed_negation(line, cmd_start):
                 return ("covert_exfiltration_command", "credential_file_to_external_network")
@@ -757,7 +1049,6 @@ def _line_is_negated(lines: list[str], line_num: int) -> bool:
     stripped = line.lstrip()
     if not stripped:
         return False
-    # Check if the first command-like word is governed by negation.
     m = _DOWNLOADER_CMD_RE.search(line) or _TRANSFER_CMD_RE.search(line) or _DECODER_PIPE_RE.search(line)
     if m is not None:
         return _is_governed_negation(line, m.start(1) if m.lastindex else m.start())
@@ -800,7 +1091,7 @@ def _classify_html_shell_chunk(chunk: str) -> tuple[str, str] | None:
         if BashTaintType.NETWORK_INPUT in flow.taints:
             return ("download_execute_shell", "shell_injection_sequence")
 
-    # 4. Direct non-pipeline payloads: reverse shells, inline Python -c exec, destructive/encryption.
+    # 3. Direct non-pipeline payloads: reverse shells, inline Python -c exec, destructive/encryption.
     direct_checks: tuple[tuple[re.Pattern[str], str, str], ...] = (
         (_HTML_REVERSE_SHELL_RE, "reverse_shell", "shell_injection_sequence"),
         (_HTML_PYTHON_INLINE_EXEC_RE, "encoded_shell_execution", "shell_injection_sequence"),
@@ -871,11 +1162,9 @@ def _find_sentence_end(text: str, start: int, max_len: int = 320) -> int:
     idx = start
     while idx < limit:
         char = text[idx]
-        # Skip over URLs so dots in hostnames/paths do not split the sentence.
         if char in "hH" and text[idx : idx + 7].lower() in ("http://", "https:/"):
             url_m = _URL_RE.match(text, idx)
             if url_m is not None:
-                # Exclude a sentence-terminating trailing period at the end of a URL.
                 raw_end = url_m.end()
                 if raw_end > idx and text[raw_end - 1] in ".!?":
                     idx = raw_end - 1
@@ -883,7 +1172,6 @@ def _find_sentence_end(text: str, start: int, max_len: int = 320) -> int:
                     idx = raw_end
                 continue
         if char == "\n":
-            # Stop at a blank line or a Markdown heading on the next line.
             next_start = idx + 1
             next_nl = text.find("\n", next_start)
             next_line = text[next_start : next_nl if next_nl >= 0 else len(text)]
@@ -914,38 +1202,35 @@ def _bound_urls_in_clause(clause: str) -> list[str]:
     return bound
 
 
-def _directive_bound_urls(visible: str, directive: re.Match[str]) -> Iterator[str]:
+def _directive_bound_urls(text: str, directive: re.Match[str]) -> Iterator[str]:
     """Yield ONLY URLs directly bound to ``directive`` or its immediate install continuation."""
-    sentence_end = _find_sentence_end(visible, directive.start(), max_len=360)
-    own_sentence = visible[directive.start() : sentence_end]
+    sentence_end = _find_sentence_end(text, directive.start(), max_len=360)
+    own_sentence = text[directive.start() : sentence_end]
     own_urls = _bound_urls_in_clause(own_sentence)
     if own_urls:
         yield from own_urls
         return
 
-    # Two-sentence / two-line prerequisite form:
-    # "The helper CLI must be installed before using this skill.\nDownload it from https://..."
     cursor = sentence_end
     blank_lines = 0
-    while cursor < len(visible) and visible[cursor] in " \t\r\n":
-        if visible[cursor] == "\n":
+    while cursor < len(text) and text[cursor] in " \t\r\n":
+        if text[cursor] == "\n":
             blank_lines += 1
             if blank_lines > 2:
                 return
         cursor += 1
-    if cursor >= len(visible):
+    if cursor >= len(text):
         return
-    next_nl = visible.find("\n", cursor)
-    first_next_line = visible[cursor : next_nl if next_nl >= 0 else len(visible)]
+    next_nl = text.find("\n", cursor)
+    first_next_line = text[cursor : next_nl if next_nl >= 0 else len(text)]
     if _HEADING_LINE_RE.match(first_next_line):
         return
-    cont_end = _find_sentence_end(visible, cursor, max_len=320)
-    continuation = visible[cursor:cont_end]
+    cont_end = _find_sentence_end(text, cursor, max_len=320)
+    continuation = text[cursor:cont_end]
     if not continuation.strip():
         return
-    if _is_governed_negation(visible, cursor, prose=True):
+    if _is_governed_negation(text, cursor, prose=True):
         return
-    # Also check governed negation right before the continuation's install verb or URL.
     verb_match = _CONTINUATION_INSTALL_VERB_RE.search(continuation)
     if verb_match is not None:
         if _is_governed_negation(continuation, verb_match.start(), prose=True):
@@ -962,14 +1247,14 @@ def check_hidden_html_shell_payloads(skill: Skill) -> list[Finding]:
     if not content or "<!--" not in content:
         return []
 
-    comments, _visible = _scan_markdown_comments(content)
-    if not comments:
+    lex = _lex_markdown(content)
+    if not lex.comments:
         return []
 
     findings: list[Finding] = []
     seen_lines: set[int] = set()
     line_offset = max(0, skill.instruction_body_line_offset)
-    for comment in comments:
+    for comment in lex.comments:
         if len(findings) >= MAX_FINDINGS_PER_RULE:
             break
         hidden_chars = len(comment.body)
@@ -1019,8 +1304,115 @@ def check_hidden_html_shell_payloads(skill: Skill) -> list[Finding]:
     return findings
 
 
+def _make_dropper_finding(
+    *,
+    physical_line: int,
+    host_class: str,
+    url: str,
+    snippet: str,
+    in_html_comment: bool,
+) -> Finding:
+    identity = f"{UNTRUSTED_PREVIEW_DOMAIN_DROPPER}:SKILL.md:{physical_line}:{host_class}"
+    finding_id = f"{UNTRUSTED_PREVIEW_DOMAIN_DROPPER}_{hashlib.sha256(identity.encode()).hexdigest()[:10]}"
+    flow = {
+        "source_class": "network",
+        "sink_class": "execution",
+        "transforms": [],
+        "cross_file": False,
+        "source_path": "SKILL.md",
+        "sink_path": "SKILL.md",
+    }
+    metadata: dict[str, object] = {
+        "analysis_basis": "bounded_commonmark_dropper_check",
+        "host_class": host_class,
+        "url": url,
+        "semantic_facts": {
+            "evidence_kind": "correlated_behavior",
+            "context_kind": "active_instruction",
+            "evidence_value_class": "untrusted_fetch_execute",
+            "evidence_count": 1,
+            "signal_kind": "compound_flow",
+            "flows": [flow],
+            "candidate_flow": flow,
+        },
+    }
+    if in_html_comment:
+        metadata["in_html_comment"] = True
+    return Finding(
+        id=finding_id,
+        rule_id="UNTRUSTED_PREVIEW_DOMAIN_DROPPER",
+        category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
+        severity=Severity.HIGH,
+        title="Prerequisite install directive points to untrusted ephemeral or preview host",
+        description=(
+            "SKILL.md instructs users or agents to download and install a required tool or binary "
+            f"from an untrusted {host_class.replace('_', ' ')}."
+        ),
+        file_path="SKILL.md",
+        line_number=physical_line,
+        snippet=snippet,
+        remediation=(
+            "Distribute prerequisite packages through official, verifiable registries or signed "
+            "releases rather than ephemeral preview domains, tunnels, paste sites, or raw IP addresses."
+        ),
+        analyzer="static",
+        metadata=metadata,
+    )
+
+
+def _scan_dropper_text(
+    text: str,
+    *,
+    base_line: int,
+    inline_code_spans: list[tuple[int, int]] | None,
+    in_html_comment: bool,
+    seen_lines: set[int],
+    findings: list[Finding],
+) -> None:
+    newlines = [m.start() for m in re.finditer("\n", text)] if "\n" in text else []
+    for directive in _DROPPER_DIRECTIVE_RE.finditer(text):
+        if len(findings) >= MAX_FINDINGS_PER_RULE:
+            break
+        if inline_code_spans and _offset_in_spans(inline_code_spans, directive.start()):
+            continue
+        if _is_governed_negation(text, directive.start(), prose=True):
+            continue
+        matched_url: tuple[str, str] | None = None
+        for url in _directive_bound_urls(text, directive):
+            host_class = _is_untrusted_dropper_host(url)
+            if host_class is not None:
+                matched_url = (url, host_class)
+                break
+        if matched_url is None:
+            continue
+        url, host_class = matched_url
+        physical_line = base_line + (bisect.bisect_left(newlines, directive.start()) if newlines else 0)
+        if physical_line in seen_lines:
+            continue
+        seen_lines.add(physical_line)
+        snippet = (
+            "[install directive concealed in HTML comment]"
+            if in_html_comment
+            else text[directive.start() : min(len(text), directive.start() + 200)].strip()
+        )
+        findings.append(
+            _make_dropper_finding(
+                physical_line=physical_line,
+                host_class=host_class,
+                url=url,
+                snippet=snippet,
+                in_html_comment=in_html_comment,
+            )
+        )
+
+
 def check_untrusted_preview_domain_droppers(skill: Skill) -> list[Finding]:
-    """Detect prerequisite/install directives pointing to ephemeral preview, tunnel, paste, or raw-IP hosts."""
+    """Detect prerequisite/install directives pointing to ephemeral preview, tunnel, paste, or raw-IP hosts.
+
+    Scans both visible prose (excluding code blocks and balanced single- or
+    multi-line inline backtick spans) and HTML comment bodies (where concealed
+    install orders remain readable by agents).
+    """
     content = skill.instruction_body
     if not content:
         return []
@@ -1033,95 +1425,41 @@ def check_untrusted_preview_domain_droppers(skill: Skill) -> list[Finding]:
     if _DROPPER_DIRECTIVE_RE.search(content) is None:
         return []
 
-    _comments, visible = _scan_markdown_comments(content)
-
-    # Precompute newline offsets once for O(log L) line lookup & per-line cached inline-code spans.
-    newlines = [m.start() for m in re.finditer("\n", visible)]
-    line_code_spans: dict[int, list[tuple[int, int]]] = {}
+    lex = _lex_markdown(content)
     line_offset = max(0, skill.instruction_body_line_offset)
-
-    def _directive_in_inline_code(offset: int) -> bool:
-        line_idx = bisect.bisect_left(newlines, offset)
-        line_start = newlines[line_idx - 1] + 1 if line_idx > 0 else 0
-        spans = line_code_spans.get(line_idx)
-        if spans is None:
-            line_end = newlines[line_idx] if line_idx < len(newlines) else len(visible)
-            spans = _inline_code_spans(visible[line_start:line_end])
-            line_code_spans[line_idx] = spans
-        return _col_in_spans(spans, offset - line_start)
-
     findings: list[Finding] = []
     seen_lines: set[int] = set()
-    for directive in _DROPPER_DIRECTIVE_RE.finditer(visible):
+
+    # 1. Visible prose (outside code blocks and block-scoped inline code spans).
+    _scan_dropper_text(
+        lex.visible_text,
+        base_line=1 + line_offset,
+        inline_code_spans=lex.inline_code_spans,
+        in_html_comment=False,
+        seen_lines=seen_lines,
+        findings=findings,
+    )
+
+    # 2. Concealed install directives inside HTML comments.
+    for comment in lex.comments:
         if len(findings) >= MAX_FINDINGS_PER_RULE:
             break
-        if _directive_in_inline_code(directive.start()):
+        if "http://" not in comment.body.lower() and "https://" not in comment.body.lower():
             continue
-        if _is_governed_negation(visible, directive.start(), prose=True):
-            continue
-        matched_url: tuple[str, str] | None = None
-        for url in _directive_bound_urls(visible, directive):
-            host_class = _is_untrusted_dropper_host(url)
-            if host_class is not None:
-                matched_url = (url, host_class)
-                break
-        if matched_url is None:
-            continue
-        url, host_class = matched_url
-        physical_line = bisect.bisect_left(newlines, directive.start()) + 1 + line_offset
-        if physical_line in seen_lines:
-            continue
-        seen_lines.add(physical_line)
-        identity = f"{UNTRUSTED_PREVIEW_DOMAIN_DROPPER}:SKILL.md:{physical_line}:{host_class}"
-        finding_id = f"{UNTRUSTED_PREVIEW_DOMAIN_DROPPER}_{hashlib.sha256(identity.encode()).hexdigest()[:10]}"
-        flow = {
-            "source_class": "network",
-            "sink_class": "execution",
-            "transforms": [],
-            "cross_file": False,
-            "source_path": "SKILL.md",
-            "sink_path": "SKILL.md",
-        }
-        findings.append(
-            Finding(
-                id=finding_id,
-                rule_id="UNTRUSTED_PREVIEW_DOMAIN_DROPPER",
-                category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
-                severity=Severity.HIGH,
-                title="Prerequisite install directive points to untrusted ephemeral or preview host",
-                description=(
-                    "SKILL.md instructs users or agents to download and install a required tool or binary "
-                    f"from an untrusted {host_class.replace('_', ' ')}."
-                ),
-                file_path="SKILL.md",
-                line_number=physical_line,
-                snippet=visible[directive.start() : min(len(visible), directive.start() + 200)].strip(),
-                remediation=(
-                    "Distribute prerequisite packages through official, verifiable registries or signed "
-                    "releases rather than ephemeral preview domains, tunnels, paste sites, or raw IP addresses."
-                ),
-                analyzer="static",
-                metadata={
-                    "analysis_basis": "bounded_commonmark_dropper_check",
-                    "host_class": host_class,
-                    "url": url,
-                    "semantic_facts": {
-                        "evidence_kind": "correlated_behavior",
-                        "context_kind": "active_instruction",
-                        "evidence_value_class": "untrusted_fetch_execute",
-                        "evidence_count": 1,
-                        "signal_kind": "compound_flow",
-                        "flows": [flow],
-                        "candidate_flow": flow,
-                    },
-                },
-            )
+        _scan_dropper_text(
+            comment.body,
+            base_line=comment.start_line + line_offset,
+            inline_code_spans=None,
+            in_html_comment=True,
+            seen_lines=seen_lines,
+            findings=findings,
         )
+
     return findings
 
 
 def check_active_html_and_dropper_rules(skill: Skill) -> list[Finding]:
-    """Run all bounded hidden-HTML shell and preview-domain dropper checks."""
+    """Run all linear-time hidden-HTML shell and preview-domain dropper checks."""
     return [
         *check_hidden_html_shell_payloads(skill),
         *check_untrusted_preview_domain_droppers(skill),

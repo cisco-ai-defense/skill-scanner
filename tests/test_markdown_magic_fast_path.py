@@ -26,10 +26,13 @@ def test_verified_plain_markdown_skips_magika_and_matches_magika_answer(tmp_path
     real_magika = fm._detect_magic_via_magika(md)
     assert real_magika is not None and real_magika.content_type == "text/markdown"
 
-    with patch.object(fm, "_get_magika", side_effect=AssertionError("Magika should not run on verified plain MD")):
+    with patch.object(
+        fm, "_get_magika", side_effect=AssertionError("Magika should not run on verified plain MD")
+    ) as mock_get_magika:
         match = fm.detect_magic(md)
         batch = fm.detect_magic_batch([md, md])
         mismatch = fm.check_extension_mismatch(md)
+    mock_get_magika.assert_not_called()
     assert match is not None and match.content_type == real_magika.content_type
     assert batch[md] is not None and batch[md].content_type == real_magika.content_type
     assert mismatch is None
@@ -270,6 +273,26 @@ def test_long_unbroken_letter_run_completes_in_linear_time(tmp_path: Path) -> No
             "---\n"
             + "\n".join(f"key_{i}: value_{i}" for i in range(100))
             + "\n---\n\nFirst short prose line.\nSecond short prose line.\n",
+        ),
+        # Regression (LUnyE): unrecognized unfenced code/markup dominating file must fall through
+        (
+            "ruby_code_after_prose.md",
+            "# Title\n\nThis is some prose here.\nMore prose words here.\n" + ('puts "hello world"\n' * 30),
+        ),
+        (
+            "powershell_after_prose.md",
+            "# Title\n\nThis is some prose here.\nMore prose words here.\n"
+            + ("Invoke-WebRequest https://example.com/a.exe -OutFile a.exe\n" * 20),
+        ),
+        (
+            "sql_after_prose.md",
+            "# Title\n\nThis is some prose here.\nMore prose words here.\n"
+            + ("SELECT id, name FROM users WHERE active = 1\n" * 20),
+        ),
+        (
+            "html_markup_after_prose.md",
+            "# Title\n\nThis is some prose here.\nMore prose words here.\n"
+            + ('<div><iframe src="https://example.com"></iframe></div>\n' * 20),
         ),
     ],
 )

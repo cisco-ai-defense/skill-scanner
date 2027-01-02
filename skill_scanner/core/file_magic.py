@@ -531,7 +531,24 @@ _EMBEDDED_POLYGLOT_MAGICS: tuple[bytes, ...] = (
     b"BZh91AY&SY",
 )
 _MARKDOWN_HEADING_LINE_RE = re.compile(r"^#{1,6}\s+\S")
+_MARKDOWN_LIST_LINE_RE = re.compile(r"^(?:[-*+]|\d{1,4}[.)])\s+\S")
+_MARKDOWN_TABLE_LINE_RE = re.compile(r"^\|.*\|$")
+_MARKDOWN_HR_LINE_RE = re.compile(r"^(?:---+|\*\*\*+|___+)$")
+_INLINE_BACKTICK_RE = re.compile(r"`[^`\n]+`")
 _PROSE_LINE_RE = re.compile(r"(?:[^\W\d_]{2}\s+[^\W\d_]{2}|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0600-\u06ff]{4})")
+_CODE_LIKE_NON_PROSE_RE = re.compile(
+    r"(?:"
+    r"^[<@$%]|"
+    r"^[A-Z][a-z]+-[A-Z][A-Za-z]+\s|"  # PowerShell Verb-Noun cmdlet
+    r"^(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|MERGE|GRANT|REVOKE|BEGIN|COMMIT|ROLLBACK|"
+    r"EXEC|DECLARE|TRUNCATE|WHERE|FROM|JOIN|REM|ECHO|CALL|GOTO|SETLOCAL|ENDLOCAL)\b|"
+    r"^(?:puts|chomp|undef|elsif|unless|my|our|sub|echo|call|goto|setlocal|endlocal|reg|icacls|schtasks|cmd)\b(?:\s|$)|"
+    r"^[a-z_][a-z0-9_]*\s+['\"]|"  # bare statement + quoted literal (e.g. Ruby puts "hello world")
+    r"^[A-Za-z_][A-Za-z0-9_.-]*\s+/[A-Za-z0-9]|"  # batch /flag options
+    r"(?:=>|::|&&|\|\||!=|==|<=|>=|->|\$[A-Za-z_{])|"
+    r"</?[A-Za-z][A-Za-z0-9-]*[\s/>]"  # raw HTML markup tags outside backticks
+    r")"
+)
 _FRONTMATTER_DISQUALIFYING_RE = re.compile(r"(?:(?i:<(?:script|svg)\b|<\?php\b)|\{\{|\{%|^\s*(?:#!|<[A-Za-z/!]))")
 _UNFENCED_CODE_OR_MARKUP_LINE_RE = re.compile(
     r"(?:"
@@ -642,8 +659,10 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
 
     non_empty = 0
     fenced_lines = 0
+    fence_marker_lines = 0
     heading_lines = 0
     prose_lines = 0
+    structure_lines = 0
     in_fence = False
     fence_char = ""
     fence_len = 0
@@ -656,6 +675,7 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
         if in_fence:
             if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char) == "":
                 in_fence = False
+                fence_marker_lines += 1
             else:
                 fenced_lines += 1
             continue
@@ -666,6 +686,7 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
                 in_fence = True
                 fence_char = ch
                 fence_len = flen
+                fence_marker_lines += 1
                 continue
         if _UNFENCED_CODE_OR_MARKUP_LINE_RE.search(stripped):
             return False
@@ -674,7 +695,21 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
         if _MARKDOWN_HEADING_LINE_RE.match(stripped):
             heading_lines += 1
             continue
-        if _PROSE_LINE_RE.search(stripped):
+        if _MARKDOWN_HR_LINE_RE.match(stripped) or _MARKDOWN_TABLE_LINE_RE.match(stripped):
+            structure_lines += 1
+            continue
+        candidate = _INLINE_BACKTICK_RE.sub(" code ", stripped) if "`" in stripped else stripped
+        if candidate.startswith(">"):
+            quote_body = candidate.lstrip("> \t")
+            if quote_body and not _CODE_LIKE_NON_PROSE_RE.search(quote_body):
+                structure_lines += 1
+            continue
+        if _MARKDOWN_LIST_LINE_RE.match(candidate):
+            list_body = _MARKDOWN_LIST_LINE_RE.sub("", candidate, count=1).lstrip()
+            if not _CODE_LIKE_NON_PROSE_RE.search(list_body):
+                structure_lines += 1
+            continue
+        if not _CODE_LIKE_NON_PROSE_RE.search(candidate) and _PROSE_LINE_RE.search(candidate):
             prose_lines += 1
 
     if in_fence or non_empty == 0:
@@ -683,6 +718,13 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
         return False
     # Reject comment-only / heading-dominated files (e.g., Python/shell comments).
     if heading_lines * 2 >= non_empty:
+        return False
+    # Require recognizable Markdown (headings, prose, lists, tables, blockquotes) to dominate
+    # unfenced content so files with mostly unrecognized code/markup fall through to Magika.
+    unfenced_non_empty = non_empty - fenced_lines - fence_marker_lines
+    recognized_md = heading_lines + prose_lines + structure_lines
+    unrecognized = unfenced_non_empty - recognized_md
+    if unfenced_non_empty > 0 and unrecognized * 4 > unfenced_non_empty:
         return False
     # Keep YAML-dominated files on Magika so Magika 1/2 classification stays exact.
     if has_frontmatter and frontmatter_body_lines > 0 and (prose_lines + heading_lines) < frontmatter_body_lines:
