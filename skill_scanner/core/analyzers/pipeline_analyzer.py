@@ -683,6 +683,8 @@ _PROJECT_DIRECTORY = re.compile(
     r"[\"']?(?:/[A-Za-z0-9_][\w.+@-]*)*/?[\"']?"
     r"(?(subshell)\s*(?:>\s*/dev/null\s*(?:2>&1\s*)?)?&&\s*pwd(?:\s+-P)?\s*\)[\"']?)"
 )
+# With ``CDPATH=/``, ``cd proc`` goes to ``/proc``. Emptying it (``CDPATH= cd docs``) is harmless.
+_SETS_CDPATH = re.compile(r"(?<!\bunset )(?<!\w)CDPATH\b(?!=(?:\"\"|'')?(?:[\s;&|)]|$))", re.IGNORECASE)
 _VARIABLE_DIRECTORY = re.compile(r"\$(?:(\w+)|\{(\w+)\})(?:/[A-Za-z0-9_][\w.+@-]*)*/?")
 _VARIABLE_ASSIGNMENT = re.compile(
     r"(?:(?:export|local|readonly|declare|typeset)\s+)?(?P<name>[A-Za-z_]\w*)=(?P<value>.*)"
@@ -823,8 +825,9 @@ _DEV_NULL_REDIRECT_RE = re.compile(r"(?:\s|^)(?:[12]?>|&>)\s*/dev/null\b|\s2>&1\
 class _UploadSurroundings:
     """What the other commands of one file say about the files it uploads."""
 
-    def __init__(self, commands: list[str]) -> None:
+    def __init__(self, commands: list[str], sets_cdpath: bool = False) -> None:
         self.commands = commands
+        self._sets_cdpath = sets_cdpath
         self.names_credentials = False
         self.private_prose_names: set[str] = set()
         self._private_prose_directories: set[str] = set()
@@ -876,6 +879,8 @@ class _UploadSurroundings:
         """Whether ``cd target`` provably stays inside the project."""
         target = target.strip()
         word = target.strip("\"'")
+        if self._sets_cdpath and not word.startswith("./"):
+            return word == "."
         if _ORDINARY_FILE_ARGUMENT.fullmatch(word) or word == "." or _PROJECT_DIRECTORY.fullmatch(target):
             return True
         variable = _VARIABLE_DIRECTORY.fullmatch(word)
@@ -1253,9 +1258,11 @@ class PipelineAnalyzer(BaseAnalyzer):
             if content := sf.read_content():
                 _, earlier = texts.get(sf.relative_path, ("", ""))
                 texts[sf.relative_path] = (sf.file_type, f"{earlier}\n{content}" if earlier else content)
+        # An exported variable reaches the other scripts of the skill too.
+        sets_cdpath = any(_SETS_CDPATH.search(content) for _, content in texts.values())
         surroundings: dict[str, _UploadSurroundings] = {}
         for path, (file_type, content) in texts.items():
-            surroundings[path] = _UploadSurroundings(self._command_lines(content, file_type))
+            surroundings[path] = _UploadSurroundings(self._command_lines(content, file_type), sets_cdpath)
             if file_type == "markdown":
                 surroundings[path].read_prose(content)
         handling_private = {
