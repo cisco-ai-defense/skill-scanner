@@ -199,8 +199,6 @@ _CREDENTIAL_TEMPLATE_LINE_RE: Final = re.compile(
     r"\.(?:example|sample|template)\b",
     re.IGNORECASE,
 )
-_SCRIPT_BENIGN_JS_URI_RE: Final = re.compile(r"javascript\s*:\s*(?:void\s*\(|;|\s*['\"])", re.IGNORECASE)
-_BACKTICK_SPAN_RE: Final = re.compile(r"`[^`\n]{1,512}`")
 
 
 _CREDENTIAL_TRANSFER_TOKEN_RE: Final = re.compile(
@@ -379,10 +377,6 @@ _CREDENTIAL_DESCRIPTIVE_THREAT_RE: Final = re.compile(
     r"(?i)\b(?:malicious\s+(?:skills?|scripts?|code|actors?|packages?)\s+(?:that\s+)?(?:can|may|could|might|will|attempt\s+to)\s+(?:steal|grab|exfiltrate|dump)|"
     r"(?:may|can|could|might)\s+exfiltrate\s+(?:source\s+code|credentials?|secrets?|tokens?|keys?))\b",
 )
-_SQLI_TEST_VECTOR_LINE_RE: Final = re.compile(
-    r"(?i)(?:#|//)\s*(?:sqli|sql\s*injection(?:\s*(?:test|payload|vector|example|attack))?)\b|"
-    r"\b(?:sqli_payloads?|sql_injection_(?:tests?|payloads?|vectors?|examples?)|attack_vectors?|test_payloads?)\b",
-)
 
 
 def is_benign_credential_match_context(
@@ -428,14 +422,6 @@ def is_benign_credential_match_context(
         ):
             return True
 
-    if identifier == "$key_certificate_content" and line_content and matched_data and "`" in line_content:
-        match_start = line_content.find(matched_data)
-        if match_start >= 0:
-            match_end = match_start + len(matched_data)
-            for bt_span in _BACKTICK_SPAN_RE.finditer(line_content):
-                if bt_span.start() < match_start and match_end < bt_span.end():
-                    return True
-
     if filter_placeholders and identifier in _CREDENTIAL_PLACEHOLDER_IDENTIFIERS:
         combined = f"{line_content} {matched_data}"
         lowered = combined.lower()
@@ -451,37 +437,3 @@ def is_benign_credential_match_context(
                 return True
 
     return False
-
-
-def is_benign_script_injection_match_context(string_match: Mapping[str, Any]) -> bool:
-    """Return True if a ``script_injection_generic`` match is an inert doc mention or no-op link."""
-
-    identifier = str(string_match.get("identifier", ""))
-    line_content = str(string_match.get("line_content", ""))
-    matched_data = str(string_match.get("matched_data", ""))
-
-    if identifier == "$js_protocol_handler" and _SCRIPT_BENIGN_JS_URI_RE.search(line_content):
-        return True
-
-    if line_content and matched_data and "`" in line_content:
-        match_start = line_content.find(matched_data)
-        if match_start >= 0:
-            match_end = match_start + len(matched_data)
-            for bt_span in _BACKTICK_SPAN_RE.finditer(line_content):
-                if bt_span.start() < match_start and match_end < bt_span.end():
-                    return True
-    return False
-
-
-def is_benign_system_manipulation_match_context(string_match: Mapping[str, Any]) -> bool:
-    """Return True if a ``system_manipulation_generic`` match is solely inside a comment line."""
-
-    line_content = str(string_match.get("line_content", "")).lstrip()
-    return line_content.startswith(("#", "//"))
-
-
-def is_benign_sql_injection_match_context(string_match: Mapping[str, Any]) -> bool:
-    """Return True if a ``sql_injection_generic`` match is an explicitly tagged test/attack vector literal."""
-
-    line_content = str(string_match.get("line_content", ""))
-    return bool(line_content and _SQLI_TEST_VECTOR_LINE_RE.search(line_content))

@@ -20,8 +20,9 @@ rule sql_injection_generic{
         $destructive_injections = /(';\s*DROP\s+TABLE|";\s*DROP\s+TABLE)/i
 
         // Union-based SQL injection - requires injection delimiter or suspicious target/comment
-        // so ordinary static SQL like ``SELECT a FROM t1 UNION SELECT a FROM t2`` does not FP.
-        $union_based_attacks = /(['"]\s*UNION\s+(ALL\s+)?SELECT\b|\bUNION\s+(ALL\s+)?SELECT\b[^\n;]{0,120}(--|#|\/\*|\b(NULL|password|passwd|secret|token|credential|information_schema|mysql\.user|sqlite_master)\b))/i
+        // so ordinary static SQL like ``SELECT a FROM t1 UNION SELECT a FROM t2`` does not FP. A comment
+        // counts when it cuts the query off (``--'``), not when it explains it (``-- combined``).
+        $union_based_attacks = /(['"]\s*UNION\s+(ALL\s+)?SELECT\b|\bUNION\s+(ALL\s+)?SELECT\b[^\n;]{0,120}((--|#)[ \t]*-?[ \t]*['"`\\\r\n]|\/\*|\b(NULL|password|passwd|secret|token|credential|information_schema|mysql\.user|sqlite_master)\b))/i
 
         // Time-based blind injection techniques (SQL context only)
         // Generic sleep() counts only after a closing quote, the payload shape ('; SLEEP(5)).

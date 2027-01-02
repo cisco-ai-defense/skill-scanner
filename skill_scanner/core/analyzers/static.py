@@ -73,9 +73,12 @@ from ...core.rules.unicode_smuggling import check_unicode_smuggling
 from ...core.rules.yara_behavior_context import (
     classify_yara_behavior_context,
     is_benign_credential_match_context,
-    is_benign_script_injection_match_context,
-    is_benign_sql_injection_match_context,
-    is_benign_system_manipulation_match_context,
+)
+from ...core.rules.yara_match_scope import (
+    is_disposable_delete,
+    is_in_comment,
+    is_inline_code_mention,
+    is_noop_javascript_link,
 )
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
@@ -2460,22 +2463,7 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(self._check_homoglyph_attacks(skill))
 
         if self.yara_scanner:
-            sensitive_file_lines = {
-                (f.file_path, f.line_number)
-                for f in findings
-                if f.rule_id == "DATA_EXFIL_SENSITIVE_FILES" and f.file_path and f.line_number
-            }
-            for yara_finding in self._yara_scan(skill):
-                # Avoid emitting a redundant hardcoded_secrets YARA finding on a Python
-                # open("/etc/shadow") line already owned by DATA_EXFIL_SENSITIVE_FILES.
-                if (
-                    yara_finding.rule_id == "YARA_credential_harvesting_generic"
-                    and yara_finding.metadata.get("matched_string")
-                    in {"$credential_file_access", "$hardcoded_credential_paths"}
-                    and (yara_finding.file_path, yara_finding.line_number) in sensitive_file_lines
-                ):
-                    continue
-                findings.append(yara_finding)
+            findings.extend(self._yara_scan(skill))
 
         findings.extend(self._scan_asset_files(skill))
 
@@ -6919,7 +6907,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     continue
 
             if rule_name == "system_manipulation_generic":
-                if is_benign_system_manipulation_match_context(string_match):
+                if is_in_comment(string_match, str(match.get("file_path") or ""), file_content):
                     continue
                 line_content = string_match.get("line_content", "").lower()
                 matched_data = string_match.get("matched_data", "").lower()
@@ -6943,13 +6931,16 @@ class StaticAnalyzer(BaseAnalyzer):
                         if all_safe:
                             continue
 
-            if rule_name == "script_injection_generic":
-                if is_benign_script_injection_match_context(string_match):
-                    continue
+            if string_identifier == "$dangerous_rm" and is_disposable_delete(string_match, file_content):
+                continue
 
-            if rule_name == "sql_injection_generic":
-                if is_benign_sql_injection_match_context(string_match):
-                    continue
+            if (
+                rule_name == "script_injection_generic" or string_identifier == "$key_certificate_content"
+            ) and is_inline_code_mention(string_match, str(match.get("file_path") or ""), file_content):
+                continue
+
+            if string_identifier == "$js_protocol_handler" and is_noop_javascript_link(string_match, file_content):
+                continue
 
             # Credential harvesting post-filters (match-offset-scoped, controlled by mode)
             if rule_name == "credential_harvesting_generic":

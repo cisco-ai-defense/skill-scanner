@@ -35,6 +35,7 @@ import yaml
 
 from ...core.models import Severity, ThreatCategory
 from .code_comments import CommentLanguage, comment_language, find_comment_starts, strip_possible_comment
+from .shell_targets import only_reads_account_list
 
 logger = logging.getLogger(__name__)
 
@@ -1713,9 +1714,7 @@ class SecurityRule:
                         )
                         bounded.sort(key=lambda match: match.start())
                     candidate_matches = iter(bounded)
-                elif self.id == "SECRET_PROVIDER_TOKEN" or (
-                    self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\("
-                ):
+                elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
                     candidate_matches = pattern.finditer(scan_line)
                 elif "negated" in pattern.groupindex:
                     candidate_matches = _without_negated(pattern, scan_line)
@@ -1739,6 +1738,12 @@ class SecurityRule:
                     if is_safe_subprocess_match(
                         match, line_num, match.start(), line_num, match.end()
                     ) or is_safe_bun_match(match, line_num, line):
+                        continue
+                    if (
+                        self.id == "TOOL_ABUSE_SYSTEM_MODIFICATION"
+                        and match.group(0) == "/etc/passwd"
+                        and only_reads_account_list(scan_line)
+                    ):
                         continue
                     stripped_line = line.strip()
                     leading_space = len(line) - len(line.lstrip())

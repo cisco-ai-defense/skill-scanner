@@ -37,8 +37,9 @@ rule command_injection_generic{
         $reverse_shell_socat = /\bsocat\b[^\n]{0,40}\bexec\b/i
         $reverse_shell_python = /\bpython[23]?\s+[^\n]{0,20}socket[^\n]{0,40}connect\s*\(\s*\(/i
 
-        // Shell command chaining with DANGEROUS targets only (safe cleanup paths like /tmp/ or node_modules cannot match)
-        $dangerous_rm = /[|&;]\s*rm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)\s+(\/(\s|\*|$)|~\/(\s|\*|$)|\$HOME(\s|\/\*|$)|\/etc(\s|\/\*|$)|\/root(\s|\/\*|$)|\/home(\s|\/\*|$))/
+        // Recursive delete after another command. This matches any absolute or home path; static.py
+        // then drops caches, temporary folders and the like (shell_targets.deletes_protected_path).
+        $dangerous_rm = /[|&;]\s*rm\s+(-{1,2}[a-zA-Z-]+\s+){0,3}(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(\s+-{1,2}[a-zA-Z-]*){0,3}\s+([^\s;&|\/~$]\S*\s+){0,4}["']?(\/|~|\$HOME|\$\{HOME)/
 
         // dd overwrite dangerous
         $dangerous_dd = /\bdd\s+if=\/dev\/(zero|random|urandom)\s+of=\//
