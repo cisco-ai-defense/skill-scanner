@@ -1022,10 +1022,11 @@ def _track_variable_assignment(
         if (quoted_or_declared or not only_assignments) and var_name not in tainted_vars:
             # Benign scripts use these forms, and assignments next to other
             # commands, for paths, versions and checksums, as in
-            # DIR="$(cd "$(dirname "$0")" && pwd)" or
+            # DIR="$(cd "$(dirname "$0")" && pwd)", VERSION="$(cat VERSION)" or
             # hash=$(sha256sum "$file") || return 1. Output of an arbitrary
-            # command is too weak a source to start tracking a variable there.
-            taints.discard(BashTaintType.COMMAND_OUTPUT)
+            # command, or a file whose name does not suggest a credential, is
+            # too weak a source to start tracking a variable there.
+            taints -= {BashTaintType.COMMAND_OUTPUT, BashTaintType.SENSITIVE_FILE}
 
         # Also propagate taints from variables used in the command
         for ref_match in _TAINT_VAR_REF.finditer(command):
