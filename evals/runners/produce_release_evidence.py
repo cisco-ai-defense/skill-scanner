@@ -34,14 +34,19 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from evals.runners.benchmark_comparison import (  # noqa: E402
+    NORMALIZED_LOSS_COUNTERFACTUALS_FIELD,
     BenchmarkComparisonError,
+    build_pre_compaction_normalized_loss_counterfactuals,
     compare_repeated_benchmark_reports,
 )
+from evals.runners.public_dataset_benchmark import compact_release_report  # noqa: E402
 from evals.runners.release_gate import (  # noqa: E402
     REQUIRED_REPEATED_RUNS,
     ReleaseGateError,
     _current_bundled_cel_generation,
     _read_json,
+    _reject_duplicate_keys,
+    _reject_nonfinite_number,
     _validate_attested_rule_fixtures,
     _validate_controlled_generation,
     _validate_golden_corpus,
@@ -51,6 +56,12 @@ from evals.runners.release_gate import (  # noqa: E402
 from skill_scanner.core.cel.models import CelMode  # noqa: E402
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_COMPACT_V3_MARKER = {
+    "format": "compact-v3",
+    "full_sample_outcomes_domain": "skill-scanner-release-sample-outcomes-v1",
+    "cel_decision_identity": "track.cel.per_rule",
+}
+_MAX_RAW_REPORT_JSON_BYTES = 128 * 1024 * 1024
 
 
 class EvidenceProductionError(ValueError):
@@ -75,6 +86,72 @@ def _write_json_new(path: Path, value: Mapping[str, Any]) -> None:
         handle.write(payload)
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def _is_compact_v3(report: Mapping[str, Any]) -> bool:
+    return report.get("release_evidence") == _COMPACT_V3_MARKER
+
+
+def _read_raw_report(path: Path, *, label: str) -> Mapping[str, Any]:
+    """Read one regular JSON report, permitting full pre-compaction inputs."""
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise ReleaseGateError(f"cannot open {label}: {path}: {exc}") from exc
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ReleaseGateError(f"{label} must be a regular file: {path}")
+        if file_stat.st_size > _MAX_RAW_REPORT_JSON_BYTES:
+            raise ReleaseGateError(f"{label} exceeds the {_MAX_RAW_REPORT_JSON_BYTES}-byte raw report limit")
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            descriptor = -1
+            try:
+                value = json.load(
+                    handle,
+                    object_pairs_hook=_reject_duplicate_keys,
+                    parse_constant=_reject_nonfinite_number,
+                )
+            except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
+                raise ReleaseGateError(f"{label} is not valid bounded UTF-8 JSON: {exc}") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if not isinstance(value, Mapping):
+        raise ReleaseGateError(f"{label} JSON root must be an object")
+    return value
+
+
+def compact_with_normalized_loss(
+    baseline_raw: Mapping[str, Any],
+    candidate_raw: Mapping[str, Any],
+    *,
+    promoted_rule_ids: Sequence[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute pre-compaction exact counterfactuals and compact to compact-v3."""
+
+    counterfactuals: dict[str, dict[str, Any]] = {}
+    if promoted_rule_ids and not _is_compact_v3(baseline_raw) and not _is_compact_v3(candidate_raw):
+        counterfactuals = build_pre_compaction_normalized_loss_counterfactuals(
+            baseline_raw,
+            candidate_raw,
+            promoted_rule_ids=promoted_rule_ids,
+        )
+    baseline_compact = (
+        dict(baseline_raw) if _is_compact_v3(baseline_raw) else compact_release_report(baseline_raw)
+    )
+    candidate_compact = (
+        dict(candidate_raw) if _is_compact_v3(candidate_raw) else compact_release_report(candidate_raw)
+    )
+    if counterfactuals:
+        candidate_compact[NORMALIZED_LOSS_COUNTERFACTUALS_FIELD] = counterfactuals
+    return baseline_compact, candidate_compact
 
 
 def _load_report(path: Path, *, label: str) -> Mapping[str, Any]:
@@ -111,16 +188,37 @@ def assemble_release_evidence(
     if not workflow_run_id or not workflow_run_attempt or not repository or not artifact_name:
         raise EvidenceProductionError("workflow run identity and artifact name are required")
 
-    baseline = _load_report(Path(baseline_path), label="producer.baseline")
+    mode, enforced_rule_ids = active_release_mode()
+    raw_baseline = _read_raw_report(Path(baseline_path), label="producer.baseline")
+    raw_candidates = [
+        _read_raw_report(Path(path), label=f"producer.candidate[{index}]")
+        for index, path in enumerate(candidate_paths)
+    ]
+    baseline_compact = (
+        raw_baseline if _is_compact_v3(raw_baseline) else compact_release_report(raw_baseline)
+    )
+    compacted_candidates: list[Mapping[str, Any]] = []
+    for raw_candidate in raw_candidates:
+        if _is_compact_v3(raw_candidate):
+            compacted_candidates.append(raw_candidate)
+        else:
+            _, compacted_candidate = compact_with_normalized_loss(
+                raw_baseline,
+                raw_candidate,
+                promoted_rule_ids=enforced_rule_ids,
+            )
+            compacted_candidates.append(compacted_candidate)
+
+    baseline = _validate_report(baseline_compact, location="producer.baseline")
     candidates = [
-        _load_report(Path(path), label=f"producer.candidate[{index}]") for index, path in enumerate(candidate_paths)
+        _validate_report(candidate_doc, location=f"producer.candidate[{index}]")
+        for index, candidate_doc in enumerate(compacted_candidates)
     ]
     if baseline["status"] != "passed" or baseline["errors"] or baseline["cel_mode"] != CelMode.OFF.value:
         raise EvidenceProductionError("baseline must be a clean release-profile cel_mode=off report")
     if baseline["profile"] != "release":
         raise EvidenceProductionError("baseline must use the release profile")
 
-    mode, enforced_rule_ids = active_release_mode()
     for index, candidate in enumerate(candidates):
         if candidate["status"] != "passed" or candidate["errors"]:
             raise EvidenceProductionError(f"candidate[{index}] is not a clean completed report")

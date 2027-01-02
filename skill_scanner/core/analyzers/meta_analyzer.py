@@ -1254,28 +1254,37 @@ Respond with JSON containing your analysis following the required schema."""
         batch_size = self._max_findings_per_batch()
         result = MetaAnalysisResult(routing=dict(self.last_routing))
 
-        for batch_number, start in enumerate(range(0, len(working_findings), batch_size), start=1):
-            indices = list(range(start, min(start + batch_size, len(working_findings))))
-            logger.info(
-                "Meta-analysis batch %d: classifying findings %d-%d (%d findings)",
-                batch_number,
-                indices[0],
-                indices[-1],
-                len(indices),
-            )
-            batch_result = await self._analyze_batch(
-                skill=skill,
-                findings=working_findings,
-                indices=indices,
-                skill_context=skill_context,
-                analyzers_used=analyzers_used,
-                start_tag=start_tag,
-                end_tag=end_tag,
-            )
+        batch_specs = [
+            (batch_number, list(range(start, min(start + batch_size, len(working_findings)))))
+            for batch_number, start in enumerate(range(0, len(working_findings), batch_size), start=1)
+        ]
+        semaphore = asyncio.Semaphore(3)
+
+        async def _run_batch(batch_number: int, indices: list[int]) -> MetaAnalysisResult:
+            async with semaphore:
+                logger.info(
+                    "Meta-analysis batch %d: classifying findings %d-%d (%d findings)",
+                    batch_number,
+                    indices[0],
+                    indices[-1],
+                    len(indices),
+                )
+                return await self._analyze_batch(
+                    skill=skill,
+                    findings=working_findings,
+                    indices=indices,
+                    skill_context=skill_context,
+                    analyzers_used=analyzers_used,
+                    start_tag=start_tag,
+                    end_tag=end_tag,
+                )
+
+        batch_results = await asyncio.gather(*(_run_batch(bn, idx) for bn, idx in batch_specs))
+        for batch_result in batch_results:
             self._merge_batch_result(result, batch_result)
 
         # Classification entries are emitted in global index order regardless
-        # of how truncation retries split a batch.
+        # of how concurrent batches or truncation retries complete.
         result.validated_findings.sort(key=lambda item: item["_index"])
         result.false_positives.sort(key=lambda item: item["_index"])
         if result.analysis_warnings:
@@ -1398,6 +1407,7 @@ Respond with JSON containing your analysis following the required schema."""
         parse_error: MetaAnalysisParseError,
         batch_findings: list[Finding],
         indices: list[int],
+        allowed_evidence_ids: set[str] | None = None,
     ) -> tuple[MetaAnalysisResult | None, dict[str, Any]]:
         """Make one local retry and return only rawless failure diagnostics."""
 
@@ -1418,6 +1428,7 @@ Respond with JSON containing your analysis following the required schema."""
                 batch_findings,
                 original_indices=indices,
                 fallback_on_error=False,
+                allowed_evidence_ids=allowed_evidence_ids,
             )
         except MetaAnalysisParseError as exc:
             diagnostic["repair_error_code"] = exc.code
@@ -1451,8 +1462,13 @@ Respond with JSON containing your analysis following the required schema."""
     ) -> MetaAnalysisResult:
         """Analyze one global-indexed batch, narrowing only on truncation."""
         batch_findings = [findings[index] for index in indices]
-        self._allowed_evidence_ids = set(self._skill_context_evidence_ids)
-        findings_data = self._serialize_findings(batch_findings, indices=indices)
+        batch_allowed_evidence_ids = set(self._skill_context_evidence_ids)
+        findings_data = self._serialize_findings(
+            batch_findings,
+            indices=indices,
+            allowed_evidence_ids=batch_allowed_evidence_ids,
+        )
+        self._allowed_evidence_ids = set(batch_allowed_evidence_ids)
         user_prompt = self._build_user_prompt(
             skill=skill,
             skill_context=skill_context,
@@ -1541,6 +1557,7 @@ Respond with JSON containing your analysis following the required schema."""
                 batch_findings,
                 original_indices=indices,
                 fallback_on_error=False,
+                allowed_evidence_ids=batch_allowed_evidence_ids,
             )
         except MetaAnalysisParseError as exc:
             failure_diagnostic: dict[str, Any] = {
@@ -1557,6 +1574,7 @@ Respond with JSON containing your analysis following the required schema."""
                     parse_error=exc,
                     batch_findings=batch_findings,
                     indices=indices,
+                    allowed_evidence_ids=batch_allowed_evidence_ids,
                 )
                 failure_diagnostic.update(repair_diagnostic)
                 if repaired is not None:
@@ -1987,13 +2005,20 @@ Respond with JSON containing your analysis following the required schema."""
         self._allowed_evidence_ids = set(included_evidence_ids)
         return "\n".join(lines), skipped
 
-    def _serialize_findings(self, findings: list[Finding], indices: list[int] | None = None) -> str:
+    def _serialize_findings(
+        self,
+        findings: list[Finding],
+        indices: list[int] | None = None,
+        *,
+        allowed_evidence_ids: set[str] | None = None,
+    ) -> str:
         """Serialize findings to JSON while preserving optional global indices."""
         if indices is None:
             indices = list(range(len(findings)))
         if len(indices) != len(findings):
             raise ValueError("indices must contain one entry per finding")
 
+        target_allowlist = allowed_evidence_ids if allowed_evidence_ids is not None else self._allowed_evidence_ids
         findings_list = []
         for index, f in zip(indices, findings, strict=True):
             evidence_ids = {_meta_evidence_id(f)}
@@ -2003,7 +2028,7 @@ Respond with JSON containing your analysis following the required schema."""
                     item for item in metadata_ids[:16] if isinstance(item, str) and _EVIDENCE_ID_RE.fullmatch(item)
                 )
             rendered_evidence_ids = sorted(evidence_ids)[:16]
-            self._allowed_evidence_ids.update(rendered_evidence_ids)
+            target_allowlist.update(rendered_evidence_ids)
             findings_list.append(
                 {
                     "_index": index,
@@ -2316,6 +2341,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         *,
         original_indices: list[int] | None = None,
         fallback_on_error: bool = True,
+        allowed_evidence_ids: set[str] | None = None,
     ) -> MetaAnalysisResult:
         """Parse the LLM meta-analysis response."""
         if original_indices is None:
@@ -2325,7 +2351,11 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             if not isinstance(json_data, dict):
                 raise ValueError("Meta-analysis response must be a JSON object")
             try:
-                self._validate_meta_contract(json_data, expected_indices=set(original_indices))
+                self._validate_meta_contract(
+                    json_data,
+                    expected_indices=set(original_indices),
+                    allowed_evidence_ids=allowed_evidence_ids,
+                )
             except ValueError:
                 if not fallback_on_error:
                     raise
@@ -2333,7 +2363,11 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 # mismatched meta_delta, issues #327/#328) rather than discarding an
                 # otherwise valid meta batch.
                 self._repair_meta_assessment_defaults(json_data)
-                self._validate_meta_contract(json_data, expected_indices=set(original_indices))
+                self._validate_meta_contract(
+                    json_data,
+                    expected_indices=set(original_indices),
+                    allowed_evidence_ids=allowed_evidence_ids,
+                )
 
             list_fields = (
                 "validated_findings",
@@ -2489,6 +2523,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         value: dict[str, Any],
         *,
         expected_indices: set[int],
+        allowed_evidence_ids: set[str] | None = None,
     ) -> None:
         """Reject Meta output that echoes findings without a named delta."""
 
@@ -2576,7 +2611,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 if index not in expected_indices or index in classified:
                     raise ValueError("Ollama Meta classified an unknown or duplicate index")
                 classified.add(index)
-                self._validate_meta_evidence_ids(entry.get("evidence_ids"))
+                self._validate_meta_evidence_ids(entry.get("evidence_ids"), allowed_evidence_ids=allowed_evidence_ids)
         if classified != expected_indices:
             raise ValueError("Ollama Meta did not classify every expected index exactly once")
         # `priority_order` is deliberately not validated here. It is a
@@ -2609,7 +2644,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 raise ValueError("Ollama Meta correlation relationship must be a string")
             if correlation.get("combined_severity") not in _META_RISK - {"SAFE"}:
                 raise ValueError("Ollama Meta correlation severity is invalid")
-            self._validate_meta_evidence_ids(correlation.get("evidence_ids"))
+            self._validate_meta_evidence_ids(correlation.get("evidence_ids"), allowed_evidence_ids=allowed_evidence_ids)
         for recommendation in value["recommendations"]:
             if not isinstance(recommendation, dict) or set(recommendation) != {
                 "priority",
@@ -2634,7 +2669,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 or any(type(index) is not int or index not in expected_indices for index in affected)
             ):
                 raise ValueError("Ollama Meta recommendation contains invalid finding indices")
-            self._validate_meta_evidence_ids(recommendation.get("evidence_ids"))
+            self._validate_meta_evidence_ids(recommendation.get("evidence_ids"), allowed_evidence_ids=allowed_evidence_ids)
         for missed in value["missed_threats"]:
             if not isinstance(missed, dict):
                 raise ValueError("Ollama Meta missed threat must be an object")
@@ -2657,7 +2692,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 raise ValueError("Ollama Meta missed threat AITech is invalid")
             if not all(isinstance(missed.get(name), str) for name in ("title", "description", "location")):
                 raise ValueError("Ollama Meta missed threat text fields must be strings")
-            self._validate_meta_evidence_ids(missed.get("evidence_ids"))
+            self._validate_meta_evidence_ids(missed.get("evidence_ids"), allowed_evidence_ids=allowed_evidence_ids)
 
         has_chain = any(item.get("chain") is not None for item in value["validated_findings"])
         if delta == "CHAIN_VALIDATED" and (not value["correlations"] or not has_chain):
@@ -2671,7 +2706,13 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         ):
             raise ValueError("NONE_SUPPORTED conflicts with a substantive Meta delta")
 
-    def _validate_meta_evidence_ids(self, evidence_ids: Any) -> None:
+    def _validate_meta_evidence_ids(
+        self,
+        evidence_ids: Any,
+        *,
+        allowed_evidence_ids: set[str] | None = None,
+    ) -> None:
+        effective_allowed = allowed_evidence_ids if allowed_evidence_ids is not None else self._allowed_evidence_ids
         if (
             not isinstance(evidence_ids, list)
             or not evidence_ids
@@ -2679,7 +2720,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             or not all(isinstance(item, str) for item in evidence_ids)
             or len(evidence_ids) != len(set(evidence_ids))
             or not all(_EVIDENCE_ID_RE.fullmatch(item) for item in evidence_ids)
-            or set(evidence_ids) - self._allowed_evidence_ids
+            or set(evidence_ids) - effective_allowed
         ):
             raise ValueError("Ollama Meta cites invalid or unknown evidence IDs")
 
