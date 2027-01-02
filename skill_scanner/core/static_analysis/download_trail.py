@@ -25,7 +25,9 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .shell_commands import active_segments, command_words, shell_segments, writes_file
+from ..shell_semantics import command_position
+from .fetch_command import read_fetch
+from .shell_commands import active_segments, command_words, shell_segments, split_words, writes_file
 
 _FETCH_WORD_RE = re.compile(r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b", re.IGNORECASE)
 _EXTRACT_WORD_RE = re.compile(r"\b(?:unzip|expand-archive)\b", re.IGNORECASE)
@@ -35,13 +37,15 @@ _URL_RE = re.compile(r"https?://[^\s'\"`<>|;)]+", re.IGNORECASE)
 _WORD_RE = re.compile(r"[\w.@+~/-]+")
 _VARIABLE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
 _ASSIGNMENT_RE = re.compile(r"(?:^|[\s;&|(])([A-Za-z_]\w*)=(\"[^\"]*\"|'[^']*'|\S*)")
+# A redirection, ``tee file`` and the option of PowerShell. ``read_fetch`` knows those of the other downloaders.
 _OUTPUT_RE = re.compile(
-    r"(?:(?<=\s)(?:-[A-Za-z]*[oO]|--output(?:-document)?|-outfile|-output-document)(?:\s+|=)|(?<![<>])>{1,2}\|?\s*)"
-    r"(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)",
+    r"(?:(?<=\s)-outfile(?:\s+|=)|\btee\s+(?:-\S+\s+)*|(?<![<>])>{1,2}\|?\s*)(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)",
     re.IGNORECASE,
 )
-_NAMES_ITS_OUTPUT_ELSEWHERE_RE = re.compile(
-    r"(?<=\s)(?:-[A-Za-z]*[JKi]\b|--(?:remote-header-name|config|input-file|content-disposition|execute))"
+# Files that hold no code under their own name. Archives, text and markup are left out.
+_DATA_FILE_RE = re.compile(
+    r"[\w./@+-]*\.(?:json[l5]?|geojson|[ct]sv|parquet|png|jpe?g|gif|webp|ico|svg|pdf|mp[34]|wav|ttf|otf|woff2?)",
+    re.IGNORECASE,
 )
 _DYNAMIC_RE = re.compile(r"[$`*?\[{]")
 _MOVES_FILES = frozenset({"cp", "dd", "install", "ln", "mv", "rename", "rsync"})
@@ -96,6 +100,7 @@ class DownloadTrail:
         self._variables: dict[str, int] = {}
         self._literals: dict[str, str] = {}
         self._may_be_anywhere = False
+        self._only_data = True
         self.last_fetch: int | None = None
 
     def add_fetch(self, index: int, line: str) -> None:
@@ -115,7 +120,18 @@ class DownloadTrail:
                 self._add_name(word, index)
         for match in _OUTPUT_RE.finditer(line):
             self._add_output(match[1], index)
-        self._may_be_anywhere = self._may_be_anywhere or _NAMES_ITS_OUTPUT_ELSEWHERE_RE.search(line) is not None
+        for text in _active_texts(line, self._shadowed):
+            try:
+                argv = split_words(text)
+            except ValueError:
+                argv = text.split()
+            if (fetch := read_fetch(argv[command_position(argv) :])) is not None:
+                for path in fetch.files:
+                    self._add_output(path, index)
+                self._may_be_anywhere = self._may_be_anywhere or fetch.unclear
+                self._only_data = (
+                    self._only_data and not fetch.prints and all(map(_DATA_FILE_RE.fullmatch, fetch.files))
+                )
 
     def _add_output(self, word: str, index: int) -> None:
         name = _base(word)
@@ -173,6 +189,10 @@ class DownloadTrail:
             if (source := self._variables.get(variable)) is not None:
                 return source
         return None
+
+    def holds_only_data(self) -> bool:
+        """Whether every download so far went to a file that is named as plain data and is still there."""
+        return self._only_data and not self._may_be_anywhere
 
     def executed_by(self, line: str, *, adjacent: bool, plain_file: bool) -> int | None:
         """Return the download that an execution line may run.
