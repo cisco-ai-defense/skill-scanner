@@ -55,6 +55,7 @@ from ...core.static_analysis.context_extractor import (
     SkillScriptContext,
 )
 from ...core.static_analysis.interprocedural.cross_file_analyzer import CrossFileAnalyzer, CrossFileCorrelation
+from ...core.static_analysis.python_provider_auth import only_authenticates_to_provider
 from ...threats.threats import get_threat_codes
 from .base import BaseAnalyzer
 
@@ -268,6 +269,10 @@ class BehavioralAnalyzer(BaseAnalyzer):
             skill_description = skill.manifest.description
 
         alignment_targets: list[tuple[str, list[SkillFunctionContext]]] = []
+        # A file or folder of this name can take the place of the library a script imports.
+        local_modules = frozenset(
+            part.partition(".")[0] for item in skill.files for part in item.relative_path.replace("\\", "/").split("/")
+        )
 
         # First pass: Extract context from each Python script
         for script_file in skill.get_scripts():
@@ -284,6 +289,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
             try:
                 context = self.context_extractor.extract_context(script_file.path, content)
                 context.file_path = rel_path
+                context.only_provider_login = only_authenticates_to_provider(content, local_modules)
 
                 # Add to cross-file analyzer
                 cross_file.add_file_context(rel_path, context)
@@ -517,6 +523,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
             context.has_exfiltration_chain
             and context.has_env_var_access
             and (env_exfil_flows or not context.dangerous_flows)
+            and not context.only_provider_login
         ):
             trace_hops = [
                 {

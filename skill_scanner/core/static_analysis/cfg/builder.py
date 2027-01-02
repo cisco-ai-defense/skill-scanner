@@ -330,19 +330,7 @@ class DataFlowAnalyzer(Generic[T]):
 
         iteration_count = 0
         cfg_size = len(self.cfg.nodes)
-        # Adaptive limit: Use higher multiplier for larger CFGs. A run that settles needs a few
-        # visits per node, so reaching the limit means that facts are missing.
-        if cfg_size < 20:
-            effective_multiplier = max_iteration_multiplier  # 1000
-        elif cfg_size < 50:
-            effective_multiplier = int(max_iteration_multiplier * 0.8)  # 800
-        elif cfg_size < 100:
-            effective_multiplier = int(max_iteration_multiplier * 0.6)  # 600
-        elif cfg_size < 200:
-            effective_multiplier = int(max_iteration_multiplier * 0.4)  # 400
-        else:
-            effective_multiplier = int(max_iteration_multiplier * 0.3)  # 300
-        max_iterations = max(min(cfg_size * effective_multiplier, 100_000), min(cfg_size * 20, 10_000_000))
+        max_iterations = self.iteration_limit(cfg_size, max_iteration_multiplier)
         deadline = time.monotonic() + self.max_analysis_seconds
         # Only consult the clock periodically to keep the hot loop cheap.
         time_check_interval = 2048
@@ -414,6 +402,16 @@ class DataFlowAnalyzer(Generic[T]):
                         if rank not in in_worklist:
                             heapq.heappush(worklist, rank)
                             in_worklist.add(rank)
+
+    @staticmethod
+    def iteration_limit(cfg_size: int, multiplier: int) -> int:
+        """Bound the visits of one run.
+
+        A run that settles needs a few visits per node, so reaching the limit means that
+        facts are missing. Small graphs get more visits per node.
+        """
+        scale = next((scale for size, scale in ((20, 1.0), (50, 0.8), (100, 0.6), (200, 0.4)) if cfg_size < size), 0.3)
+        return max(min(cfg_size * int(multiplier * scale), 100_000), min(cfg_size * 20, 10_000_000))
 
     def _visiting_order(self, forward: bool) -> list[CFGNode]:
         """Order the nodes so that each comes after the nodes it depends on, loops aside."""
