@@ -592,7 +592,6 @@ def _unicode_markdown_regions(content: str, *, line_offset: int = 0) -> list[_Un
     html_comment = False
     fence_character: str | None = None
     fence_length = 0
-    fence_language = ""
     fence_section = "active"
     fence_start = 0
     fence_lines: list[str] = []
@@ -681,7 +680,6 @@ def _unicode_markdown_regions(content: str, *, line_offset: int = 0) -> list[_Un
                         return None
                     fence_character = None
                     fence_length = 0
-                    fence_language = ""
                     previous_nonempty = line
                     index += 1
                     continue
@@ -772,7 +770,6 @@ def _unicode_markdown_regions(content: str, *, line_offset: int = 0) -> list[_Un
                     return None
                 fence_character = marker[0]
                 fence_length = len(marker)
-                fence_language = _unicode_fence_language(tail)
                 fence_section = current_section()
                 if fence_section == "active" and _unicode_fence_lead_is_inert(previous_nonempty):
                     fence_section = "negative"
@@ -2038,12 +2035,13 @@ def _decoded_frontmatter_values(raw: str) -> list[_DecodedScalar] | None:
 
 def _yaml_scalar_text(node: yaml.ScalarNode) -> str:
     """Return a scalar's text as the manifest gets it; ``!!binary`` is base64-decoded like SafeLoader does."""
+    raw_value = str(node.value)
     if node.tag != _YAML_BINARY_TAG:
-        return node.value
+        return raw_value
     try:
-        return base64.decodebytes(node.value.encode("ascii")).decode("utf-8", errors="replace")
+        return base64.decodebytes(raw_value.encode("ascii")).decode("utf-8", errors="replace")
     except (binascii.Error, UnicodeEncodeError):
-        return node.value
+        return raw_value
 
 
 def _starts_top_level_entry(line: str) -> bool:
@@ -2751,7 +2749,12 @@ class StaticAnalyzer(BaseAnalyzer):
                             *getattr(candidate, "equivalent_regex_spans", ()),
                         )
 
-                        def overlaps_semantic_evidence(match: dict[str, Any]) -> bool:
+                        def overlaps_semantic_evidence(
+                            match: dict[str, Any],
+                            *,
+                            _ctx=scan_context,
+                            _spans=equivalent_spans,
+                        ) -> bool:
                             match_line_number = match.get("line_number")
                             match_start = match.get("match_start")
                             match_end = match.get("match_end")
@@ -2760,10 +2763,10 @@ class StaticAnalyzer(BaseAnalyzer):
                                 or not isinstance(match_line_number, int)
                                 or not isinstance(match_start, int)
                                 or not isinstance(match_end, int)
-                                or not 1 <= match_line_number <= len(scan_context.lines)
+                                or not 1 <= match_line_number <= len(_ctx.lines)
                             ):
                                 return False
-                            match_line = scan_context.lines[match_line_number - 1]
+                            match_line = _ctx.lines[match_line_number - 1]
                             match_leading_space = len(match_line) - len(match_line.lstrip())
                             absolute_start = match_start + match_leading_space
                             absolute_end = match_end + match_leading_space
@@ -2771,7 +2774,7 @@ class StaticAnalyzer(BaseAnalyzer):
                                 span_line == match_line_number
                                 and span_start < absolute_end
                                 and absolute_start < span_end
-                                for span_line, span_start, span_end in equivalent_spans
+                                for span_line, span_start, span_end in _spans
                             )
 
                         if (
@@ -3395,15 +3398,15 @@ class StaticAnalyzer(BaseAnalyzer):
 
         if present.isdisjoint(self._JS_LOCKFILE_NAMES):
             for entry in self._collect_npm_entries(skill):
-                status = classify_spec(entry.spec)
-                if status is None or status == "pinned":
+                npm_status = classify_spec(entry.spec)
+                if npm_status is None or npm_status == "pinned":
                     continue
                 findings.append(
                     self._unpinned_dependency_finding(
                         entry.source,
                         entry.line_number,
                         entry.name,
-                        status,
+                        npm_status,
                         snippet=f'"{entry.name}": "{entry.spec}"',
                         pin_hint="exact",
                         pin_example='\'"package": "1.2.3"\'',
@@ -6016,7 +6019,6 @@ class StaticAnalyzer(BaseAnalyzer):
                 for indicator in indicators:
                     ind_id = getattr(indicator, "id", "")
                     ind_value = getattr(indicator, "value", None)
-                    ind_name = getattr(indicator, "name", str(indicator))
 
                     macro_kind = classify_oleid_macro_indicator(ind_id, ind_value)
                     if macro_kind == VBA_MACRO:

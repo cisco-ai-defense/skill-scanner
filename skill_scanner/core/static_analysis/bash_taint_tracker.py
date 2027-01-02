@@ -34,7 +34,6 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from typing import Any
 from urllib.parse import urlsplit
 
 
@@ -354,6 +353,7 @@ def _download_target(
         index += 1
     if url is None or (name == "curl" and output_selectors > 1):
         return None
+    destination: str | None
     if output_mode == "remote":
         if server_name or any(char in url for char in "{}[]"):
             return None

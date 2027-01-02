@@ -113,6 +113,7 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, li
         seen.add(name.value)
         first = index + 2
         literal = tokens[first]
+        end: int | None
         if literal.kind == "string":
             end = first
         elif literal.kind == "punctuation" and literal.value == "[":
@@ -366,16 +367,16 @@ def child_process_use_is_shell_free(source: str) -> bool:
                 bindings[local] = imported
             declarations.update(range(start, end + 1))
         elif rename == "as" and end >= 3 and [t.value for t in tokens[end - 3 : end]] == ["import", "*", "as"]:
-            local = tokens[end]
-            if local.kind != "identifier" or local.value in bindings or local.value in namespaces:
+            ns_token = tokens[end]
+            if ns_token.kind != "identifier" or ns_token.value in bindings or ns_token.value in namespaces:
                 return False
-            namespaces.add(local.value)
+            namespaces.add(ns_token.value)
             declarations.add(end)
         elif rename == ":" and end >= 1 and tokens[end - 1].value in _DECLARATORS:
-            local = tokens[end]
-            if local.kind != "identifier" or local.value in bindings or local.value in namespaces:
+            ns_token = tokens[end]
+            if ns_token.kind != "identifier" or ns_token.value in bindings or ns_token.value in namespaces:
                 return False
-            namespaces.add(local.value)
+            namespaces.add(ns_token.value)
             declarations.add(end)
         else:
             return False

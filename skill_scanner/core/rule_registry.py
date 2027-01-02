@@ -1282,7 +1282,7 @@ class PackLoader:
             raise ValueError("Bundled Python implementation(s) not declared in pack.yaml: " + ", ".join(orphaned))
         return len(actual)
 
-    def _validate_bundled_implementations_with_signatures(
+    def _validate_bundled_implementations(
         self,
         pack_path: Path,
         definitions: dict[str, RuleDefinition],
@@ -1411,36 +1411,14 @@ class PackLoader:
                 f"({', '.join(unsupported_categories)})"
             )
 
-        return (
-            PackValidationReport(
-                schema_status="legacy",
-                validation_scope="implementation_identity_and_declared_metadata",
-                signature_implementation_count=len(signature_implementations),
-                yara_implementation_count=len(yara_implementations),
-                metadata_incomplete_rule_ids=incomplete_metadata,
-                promotion_blockers=tuple(blockers),
-            ),
-            signature_implementations,
+        return PackValidationReport(
+            schema_status="legacy",
+            validation_scope="implementation_identity_and_declared_metadata",
+            signature_implementation_count=len(signature_implementations),
+            yara_implementation_count=len(yara_implementations),
+            metadata_incomplete_rule_ids=incomplete_metadata,
+            promotion_blockers=tuple(blockers),
         )
-
-    def _validate_bundled_implementations(
-        self,
-        pack_path: Path,
-        definitions: dict[str, RuleDefinition],
-        manifest_rules: dict[str, dict[str, Any]],
-        signatures_file: Path | None,
-        signatures_dir: Path | None,
-        yara_dirs: list[Path],
-    ) -> PackValidationReport:
-        report, _signature_implementations = self._validate_bundled_implementations_with_signatures(
-            pack_path,
-            definitions,
-            manifest_rules,
-            signatures_file,
-            signatures_dir,
-            yara_dirs,
-        )
-        return report
 
     def load_bundled_pack(self, path: Path | str) -> RulePack:
         """Load one release-owned schema-v2 pack with strict validation.

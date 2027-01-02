@@ -38,7 +38,7 @@ echo "================================"
 # Check if skill-scanner is installed
 if ! command -v skill-scanner &> /dev/null; then
     echo -e "${YELLOW}Warning: skill-scanner not found in PATH${NC}"
-    echo "Install with: pip install skill-scanner"
+    echo "Install with: pip install cisco-ai-skill-scanner"
     echo "Skipping security scan..."
     exit 0
 fi
@@ -86,19 +86,28 @@ for SKILL_DIR in $SKILL_DIRS; do
         echo ""
         echo "📦 Scanning: ${SKILL_DIR}"
 
-        # Run skill-scanner and capture output
-        OUTPUT=$(skill-scanner scan "${SKILL_DIR}" --format json 2>/dev/null || echo '{"error": true}')
+        # Run skill-scanner and capture output (fail closed on scanner error)
+        SCAN_EXIT=0
+        OUTPUT=$(skill-scanner scan "${SKILL_DIR}" --format json 2>/dev/null) || SCAN_EXIT=$?
+        if [ "$SCAN_EXIT" -ne 0 ] && [ -z "$OUTPUT" ]; then
+            echo -e "   ${RED}🚫 BLOCKED: skill-scanner exited with status ${SCAN_EXIT}${NC}"
+            BLOCKED=1
+            continue
+        fi
 
-        # Check for critical/high findings using grep
-        CRITICAL=$(echo "$OUTPUT" | grep -o '"severity": "critical"' | wc -l || echo "0")
-        HIGH=$(echo "$OUTPUT" | grep -o '"severity": "high"' | wc -l || echo "0")
-        MEDIUM=$(echo "$OUTPUT" | grep -o '"severity": "medium"' | wc -l || echo "0")
-        LOW=$(echo "$OUTPUT" | grep -o '"severity": "low"' | wc -l || echo "0")
+        # Check for critical/high findings using case-insensitive grep (Severity values are UPPERCASE)
+        CRITICAL=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"critical"' | wc -l | tr -d ' ' || echo "0")
+        HIGH=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"high"' | wc -l | tr -d ' ' || echo "0")
+        MEDIUM=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"medium"' | wc -l | tr -d ' ' || echo "0")
+        LOW=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"low"' | wc -l | tr -d ' ' || echo "0")
 
         TOTAL=$((CRITICAL + HIGH + MEDIUM + LOW))
         TOTAL_FINDINGS=$((TOTAL_FINDINGS + TOTAL))
 
-        if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
+        if [ "$SCAN_EXIT" -ne 0 ] && [ "$TOTAL" -eq 0 ]; then
+            echo -e "   ${RED}🚫 BLOCKED: skill-scanner failed (exit ${SCAN_EXIT})${NC}"
+            BLOCKED=1
+        elif [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
             echo -e "   ${RED}🚫 BLOCKED: ${CRITICAL} critical, ${HIGH} high findings${NC}"
             BLOCKED=1
         elif [ "$TOTAL" -gt 0 ]; then

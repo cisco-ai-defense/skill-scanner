@@ -10,6 +10,7 @@ Rules: ALLOWED_TOOLS_READ_VIOLATION, ALLOWED_TOOLS_WRITE_VIOLATION,
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from skill_scanner.core.models import Finding, Severity, ThreatCategory
@@ -114,7 +115,7 @@ def _code_uses_network(skill: Skill) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def declares_tool(allowed_tools: list[str] | str, tool_name: str) -> bool:
+def declares_tool(allowed_tools: Sequence[object] | str, tool_name: str) -> bool:
     """Recognize plain and scoped declarations of one tool.
 
     A declaration such as ``Bash(scripts/cli:*)`` or ``Read(./data/**)`` names

@@ -237,6 +237,8 @@ class SkillScanner:
 
         # Track expired entries per scan so directory scans warn once.
         self._warned_expired_suppressions: set[int] = set()
+        # Reusable Adjudicator instance (created lazily when policy enables it).
+        self._adjudicator: Any = None
 
     @staticmethod
     def _cel_rules_from_registry(rule_registry: RuleRegistry | None) -> list[CelRule]:
@@ -839,15 +841,29 @@ class SkillScanner:
                     continue
                 if hasattr(analyzer, "last_error"):
                     analyzer.last_error = None
-                findings = analyzer.analyze(skill)
+                try:
+                    findings = analyzer.analyze(skill)
+                except Exception as exc:
+                    logger.error(
+                        "Analyzer %s failed on %s: %s",
+                        analyzer.get_name(),
+                        skill.name,
+                        exc,
+                        exc_info=True,
+                    )
+                    analyzers_failed.append(
+                        {"analyzer": analyzer.get_name(), "error": f"{type(exc).__name__}: {exc}"}
+                    )
+                    continue
                 all_findings.extend(findings)
                 analyzer_names.append(analyzer.get_name())
 
                 # Phase-1 analyzers report partial failure through
                 # last_error, the same contract Phase 2 uses. system_one is
                 # advisory only by design and must never affect completeness.
-                if analyzer.get_name() != "system_one" and hasattr(analyzer, "last_error") and analyzer.last_error:
-                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": analyzer.last_error})
+                phase1_error = getattr(analyzer, "last_error", None)
+                if analyzer.get_name() != "system_one" and phase1_error:
+                    analyzers_failed.append({"analyzer": analyzer.get_name(), "error": str(phase1_error)})
 
                 if hasattr(analyzer, "validated_binary_files"):
                     validated_binary_files.update(analyzer.validated_binary_files)
@@ -935,9 +951,15 @@ class SkillScanner:
                 try:
                     from .analyzers.adjudicator import Adjudicator
 
-                    adj = Adjudicator(
-                        min_fp_confidence=self.policy.adjudicator.min_fp_confidence,
-                    )
+                    adj = self._adjudicator
+                    if adj is None or adj.min_fp_confidence != self.policy.adjudicator.min_fp_confidence:
+                        adj = Adjudicator(
+                            min_fp_confidence=self.policy.adjudicator.min_fp_confidence,
+                            rule_registry=self.rule_registry,
+                        )
+                        self._adjudicator = adj
+                    else:
+                        adj.audit.clear()
                     try:
                         if adj.is_available():
                             adj.adjudicate(adjudicable_findings, skill)
@@ -970,6 +992,8 @@ class SkillScanner:
             if llm_analyzers:
                 enrichment = self._build_enrichment_context(skill, all_findings, unreferenced_scripts)
                 for analyzer in llm_analyzers:
+                    if hasattr(analyzer, "enrichment_context"):
+                        analyzer.enrichment_context = None
                     if hasattr(analyzer, "set_enrichment_context") and enrichment:
                         # Build structured enrichment for the LLM
                         type_counts: dict[str, int] = {}
@@ -1097,6 +1121,15 @@ class SkillScanner:
                     "demoted": len(demoted),
                     "audit": adjudicator_audit,
                 }
+            # Surface real analyzer completeness without turning benign metadata
+            # fallback issues (like missing name/description) into hard failures.
+            real_analyzer_failures = [
+                entry for entry in analyzers_failed if entry.get("analyzer") != "skill_loader"
+            ]
+            policy_meta["analysis_completeness"] = {
+                "complete": not real_analyzer_failures,
+                "failed_analyzers": [entry["analyzer"] for entry in real_analyzer_failures],
+            }
             # Every finding, suppressed or not, leaves with Cisco AI taxonomy codes.
             annotate_findings_taxonomy([*all_findings, *suppressed_findings], self.rule_registry)
             policy_meta["taxonomy"] = taxonomy_scan_metadata(all_findings)

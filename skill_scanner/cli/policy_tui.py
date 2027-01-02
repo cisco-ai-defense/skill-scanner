@@ -12,7 +12,6 @@ Run via:  skill-scanner configure-policy [-o my_policy.yaml]
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any, cast
 

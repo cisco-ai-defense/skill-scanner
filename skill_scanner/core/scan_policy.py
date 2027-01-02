@@ -616,7 +616,8 @@ class ScanPolicy:
         cache_key = (raw_patterns, max_len)
         cached = getattr(self, "_dangerous_arg_patterns_cache", None)
         if cached is not None and cached[0] == cache_key:
-            return cached[1]
+            cached_patterns: list[tuple[str, re.Pattern]] = cached[1]
+            return cached_patterns
         compiled: list[tuple[str, re.Pattern]] = []
         for pat_str in raw_patterns:
             c = _safe_compile(pat_str, max_length=max_len)

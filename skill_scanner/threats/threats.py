@@ -50,7 +50,7 @@ class ThreatMapping:
     """Mapping of threat names to AITech Taxonomy classifications with severity."""
 
     # LLM Analyzer Threats
-    LLM_THREATS = {
+    LLM_THREATS: dict[str, dict[str, Any]] = {
         "PROMPT INJECTION": {
             "scanner_category": "PROMPT INJECTION",
             "severity": "HIGH",
@@ -112,7 +112,7 @@ class ThreatMapping:
     }
 
     # YARA/Static Analyzer Threats
-    YARA_THREATS = {
+    YARA_THREATS: dict[str, dict[str, Any]] = {
         "COMMAND INJECTION": {
             "scanner_category": "INJECTION ATTACK",
             "severity": "CRITICAL",
@@ -313,7 +313,7 @@ class ThreatMapping:
     }
 
     # Behavioral Analyzer Threats
-    BEHAVIORAL_THREATS = {
+    BEHAVIORAL_THREATS: dict[str, dict[str, Any]] = {
         "PROMPT INJECTION": {
             "scanner_category": "PROMPT INJECTION",
             "severity": "HIGH",
@@ -432,7 +432,7 @@ class ThreatMapping:
     # SECURITY_VIOLATION name no technique and are left out, so those findings stay
     # unmapped. Findings take their severity from the API response; the severity here
     # is the usual level for the label.
-    AI_DEFENSE_THREATS = {
+    AI_DEFENSE_THREATS: dict[str, dict[str, Any]] = {
         "PROMPT INJECTION": {
             "scanner_category": "PROMPT INJECTION",
             "severity": "HIGH",

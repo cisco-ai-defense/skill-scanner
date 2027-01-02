@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..models import Finding, Severity, Skill, SkillFile, ThreatCategory
+from ..models import Finding, Severity, Skill, ThreatCategory
 from ..scan_policy import ScanPolicy
 from ..shell_semantics import interpreter_reads_stdin_program
 from ..static_analysis.python_xor_commands import find_decoded_python_commands

@@ -42,6 +42,10 @@ _YARA_RULES_CACHE: dict[
 ] = {}
 _YARA_RULES_CACHE_LOCK = threading.Lock()
 _YARA_RULES_CACHE_MAX_ENTRIES = 32
+# Module-level thread-local so yara_x.Scanner (a PyO3 !Send Rust object) is
+# always created, reused, and dropped on the same OS thread — never dropped on
+# another thread when a YaraScanner wrapper is garbage-collected.
+_THREAD_YARA_SCANNER_LOCAL = threading.local()
 
 
 class YaraScanner:
@@ -98,7 +102,6 @@ class YaraScanner:
         self.rules_dirs = (self.rules_dir, *(Path(path) for path in additional_rules_dirs or []))
         self.rules: yara_x.Rules | None = None
         self._loaded_namespaces: list[str] = []
-        self._scanner_local = threading.local()
         self._load_rules()
 
     def _load_rules(self):
@@ -254,12 +257,13 @@ class YaraScanner:
 
         if self.rules is None:  # pragma: no cover - guarded by public methods
             raise RuntimeError("YARA rules are not loaded")
-        cached = getattr(self._scanner_local, "entry", None)
+        cached = getattr(_THREAD_YARA_SCANNER_LOCAL, "entry", None)
         if cached is not None and cached[0] is self.rules and cached[1] == self.max_matches_per_pattern:
-            return cached[2]
+            reused: yara_x.Scanner = cached[2]
+            return reused
         scanner = yara_x.Scanner(self.rules)
         scanner.max_matches_per_pattern(self.max_matches_per_pattern)
-        self._scanner_local.entry = (self.rules, self.max_matches_per_pattern, scanner)
+        _THREAD_YARA_SCANNER_LOCAL.entry = (self.rules, self.max_matches_per_pattern, scanner)
         return scanner
 
     def matches_rule_bytes(self, content: bytes, rule_identifier: str) -> bool | None:

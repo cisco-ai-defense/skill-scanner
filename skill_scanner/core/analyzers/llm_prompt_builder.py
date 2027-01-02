@@ -137,7 +137,7 @@ class PromptBuilder:
         Returns:
             Tuple of (prompt, injection_detected)
         """
-        # Build comprehensive analysis content
+        # Build comprehensive analysis content (untrusted package evidence only)
         analysis_content = f"""Skill Name: {skill_name}
 Description: {description}
 
@@ -154,23 +154,21 @@ Referenced Files:
 {referenced_files}
 """
 
-        # Add enrichment context if available
-        if enrichment_context:
-            analysis_content += f"""
-TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
-{enrichment_context}
-"""
-
-        # Derive the delimiter tags from the wrapped content. A random tag made every
-        # scan of the same skill send a different prompt, so the model's findings,
-        # severities and titles moved between identical scans. Content cannot carry
-        # its own tag: the tag is a hash of the text that would have to contain it.
+        # Derive the delimiter tags from the wrapped untrusted content. A random tag
+        # made every scan of the same skill send a different prompt, so the model's
+        # findings, severities and titles moved between identical scans. Content cannot
+        # carry its own tag: the tag is a hash of the text that would have to contain it.
         delimiter_id = hashlib.sha256(analysis_content.encode("utf-8", errors="replace")).hexdigest()[:32]
         start_tag = f"<!---UNTRUSTED_INPUT_START_{delimiter_id}--->"
         end_tag = f"<!---UNTRUSTED_INPUT_END_{delimiter_id}--->"
 
-        # Check for delimiter injection (security violation)
-        injection_detected = start_tag in analysis_content or end_tag in analysis_content
+        # Check for delimiter injection (exact or generic delimiter-spoofing attempt)
+        injection_detected = (
+            start_tag in analysis_content
+            or end_tag in analysis_content
+            or "<!---UNTRUSTED_INPUT_START" in analysis_content
+            or "<!---UNTRUSTED_INPUT_END" in analysis_content
+        )
 
         if injection_detected:
             logger.warning("Potential prompt injection detected in skill %s", skill_name)
@@ -180,10 +178,19 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
             "<!---UNTRUSTED_INPUT_END--->", end_tag
         )
 
+        # Keep trusted pre-scan context OUTSIDE the untrusted delimiters so
+        # package content cannot blur or spoof the scanner's structured context.
+        trusted_context_block = ""
+        if enrichment_context:
+            trusted_context_block = f"""
+
+TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
+{enrichment_context}"""
+
         # Construct full prompt
         prompt = f"""{protected_rules}
 
-{self.threat_analysis_prompt}
+{self.threat_analysis_prompt}{trusted_context_block}
 
 {start_tag}
 {analysis_content}
@@ -253,10 +260,16 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 "(selected excerpts; original line numbers)**"
             )
 
-            def rendered_block_size(header: str, body_chars: int) -> int:
+            def rendered_block_size(
+                header: str,
+                body_chars: int,
+                *,
+                _open_len: int = len(opening_fence),
+                _close_len: int = len(closing_fence),
+            ) -> int:
                 line_count = 5
                 newline_count = line_count if lines else line_count - 1
-                return len(header) + len(opening_fence) + body_chars + len(closing_fence) + newline_count
+                return len(header) + _open_len + body_chars + _close_len + newline_count
 
             per_file_exceeded = file_size > max_file_chars
             full_block_chars = rendered_block_size(full_header, file_size)

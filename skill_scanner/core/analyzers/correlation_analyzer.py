@@ -2879,7 +2879,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     command_taints.add("sensitive_environment")
                     signals.source_lines.setdefault("sensitive_environment", line_number)
 
-                def add_reference(value: str) -> None:
+                def add_reference(value: str, *, _ref_paths: set[str] = referenced_paths) -> None:
                     if not value or "\x00" in value or len(value) > 1_024:
                         return
                     candidate = PurePosixPath(value.replace("\\", "/"))
@@ -2889,7 +2889,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                         path = _normalise_path(possible)
                         if path in known_paths:
                             signals.references.add(path)
-                            referenced_paths.add(path)
+                            _ref_paths.add(path)
                             return
 
                 add_reference(command.raw_executable)

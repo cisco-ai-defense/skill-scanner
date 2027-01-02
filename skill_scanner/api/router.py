@@ -106,11 +106,13 @@ except (ImportError, ModuleNotFoundError):
 MetaAnalyzer: type | None
 apply_meta_analysis_to_results: Callable[..., list] | None
 merge_meta_analyzer_usage: Callable[..., None] | None
+partition_meta_false_positives: Callable[..., list] | None
 try:
     from ..core.analyzers.meta_analyzer import (
         MetaAnalyzer,
         apply_meta_analysis_to_results,
         merge_meta_analyzer_usage,
+        partition_meta_false_positives,
     )
 
     META_AVAILABLE = True
@@ -119,6 +121,7 @@ except (ImportError, ModuleNotFoundError):
     MetaAnalyzer = None
     apply_meta_analysis_to_results = None
     merge_meta_analyzer_usage = None
+    partition_meta_false_positives = None
 
 router = APIRouter()
 
@@ -326,6 +329,14 @@ class ScanResponse(BaseModel):
     scan_duration_seconds: float
     timestamp: str
     findings: list[dict]
+    suppressed_findings: list[dict] = Field(
+        default_factory=list,
+        description="Findings suppressed by policy or meta-analysis, retained for auditability",
+    )
+    analyzers_failed: list[dict[str, str]] = Field(
+        default_factory=list,
+        description="Analyzers that failed during the scan",
+    )
     scan_metadata: dict[str, object] = Field(
         default_factory=dict,
         description="Scan provenance and decision-layer telemetry, including CEL mode and counters",
@@ -594,7 +605,6 @@ async def scan_skill(
 ):
     """Scan a single skill package."""
     import asyncio
-    import concurrent.futures
 
     skill_dir = _validate_path(
         request.skill_directory,
@@ -692,6 +702,12 @@ async def scan_skill(
                         skill=skill,
                     )
                     result.findings = filtered_findings
+                    if partition_meta_false_positives is not None:
+                        partition_meta_false_positives(result, strip=True)
+                    else:
+                        result.findings = [
+                            f for f in result.findings if not f.metadata.get("meta_false_positive", False)
+                        ]
                     refresh_taxonomy_scan_metadata(result)
                     result.analyzers_used.append("meta_analyzer")
                     if merge_meta_analyzer_usage is not None:
@@ -713,6 +729,8 @@ async def scan_skill(
             scan_duration_seconds=result.scan_duration_seconds,
             timestamp=result.timestamp.isoformat(),
             findings=[f.to_dict() for f in result.findings],
+            suppressed_findings=[f.to_dict() for f in result.suppressed_findings],
+            analyzers_failed=list(result.analyzers_failed),
             scan_metadata=result.scan_metadata or {},
             llm_usage=result.llm_usage,
         )
@@ -907,7 +925,7 @@ async def scan_batch(
     aidefense_api_key: str | None = Header(None, alias="X-AIDefense-Key"),
 ):
     """Scan multiple skills in a directory (batch scan)."""
-    skills_dir = _validate_path(
+    _validate_path(
         request.skills_directory,
         label="skills_directory",
         must_exist=True,
@@ -1013,9 +1031,10 @@ def _run_batch_scan(
         )
 
         # Meta-analysis per skill
-        if request.enable_meta:
+        if request.enable_meta and apply_meta_analysis_to_results is not None:
             import asyncio
 
+            apply_meta_fn = apply_meta_analysis_to_results
             # Built before the per-skill loop so a configuration error fails the
             # batch instead of being swallowed with the per-skill failures below.
             meta_analyzer = _build_api_meta_analyzer(
@@ -1044,12 +1063,18 @@ def _run_batch_scan(
                                     {"analyzer": "meta_analyzer", "error": warning["code"]}
                                     for warning in meta_result.failed_calls
                                 )
-                                filtered_findings = apply_meta_analysis_to_results(
+                                filtered_findings = apply_meta_fn(
                                     original_findings=result.findings,
                                     meta_result=meta_result,
                                     skill=skill,
                                 )
                                 result.findings = filtered_findings
+                                if partition_meta_false_positives is not None:
+                                    partition_meta_false_positives(result, strip=True)
+                                else:
+                                    result.findings = [
+                                        f for f in result.findings if not f.metadata.get("meta_false_positive", False)
+                                    ]
                                 refresh_taxonomy_scan_metadata(result)
                                 result.analyzers_used.append("meta_analyzer")
                                 if merge_meta_analyzer_usage is not None:

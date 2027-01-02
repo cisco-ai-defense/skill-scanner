@@ -27,7 +27,6 @@ import hashlib
 import io
 import logging
 import lzma
-import os
 import re
 import stat
 import struct

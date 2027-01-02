@@ -32,7 +32,7 @@ _PREFIX = "apple-fm/"
 
 def is_apple_fm_model(model: str | None) -> bool:
     """Return True when ``model`` selects the on-device Foundation Model."""
-    return bool(model) and model.lower().startswith(_PREFIX)
+    return isinstance(model, str) and model.lower().startswith(_PREFIX)
 
 
 def require_apple_fm_sdk() -> None:
@@ -53,7 +53,7 @@ def require_apple_fm_sdk() -> None:
 def apple_fm_runtime_status() -> tuple[bool, str]:
     """Return whether the on-device model can run, and why if it cannot."""
     try:
-        import apple_fm_sdk as fm
+        import apple_fm_sdk as fm  # type: ignore[import-not-found]
     except ImportError:
         return (
             False,
@@ -146,7 +146,8 @@ def _apple_json_schema(schema: dict) -> dict:
             cleaned["title"] = f"Object{titles['n']}"
         return cleaned
 
-    return visit(schema)
+    result: dict[str, Any] = visit(schema)
+    return result
 
 
 def _generation_options(fm: Any, params: dict) -> Any:

@@ -507,7 +507,7 @@ class SkillLoader:
         # Extract referenced files from instruction body
         referenced_files = self._extract_referenced_files(instruction_body)
 
-        load_metadata = (
+        load_metadata: dict[str, Any] = (
             {
                 "synthetic_instruction_body": True,
                 "synthetic_instruction_source_count": sum(file.file_type == "markdown" for file in files),
@@ -962,8 +962,8 @@ class SkillLoader:
             references.append(f"assets/{pattern}")
             references.append(f"templates/{pattern}")
 
-        # Filter out any references with path traversal sequences
-        return list({r for r in references if ".." not in r and not r.startswith("/")})
+        # Filter out any references with path traversal sequences (deterministic order)
+        return list(dict.fromkeys(r for r in references if ".." not in r and not r.startswith("/")))
 
     def extract_references_from_file(self, file_path: Path, content: str) -> list[str]:
         """
@@ -1025,8 +1025,8 @@ class SkillLoader:
             source_patterns = re.findall(r"(?:source|\.)\s+([A-Za-z0-9_\-./]+\.(?:sh|bash))", content)
             references.extend(source_patterns)
 
-        # Filter out any references with path traversal sequences
-        return list({r for r in references if ".." not in r and not r.startswith("/")})
+        # Filter out any references with path traversal sequences (deterministic order)
+        return list(dict.fromkeys(r for r in references if ".." not in r and not r.startswith("/")))
 
 
 def load_skill(

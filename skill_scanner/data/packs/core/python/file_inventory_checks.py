@@ -11,8 +11,6 @@ StaticAnalyzer because it writes to ``self._unreferenced_scripts``.
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from skill_scanner.core.models import Finding, Severity, ThreatCategory

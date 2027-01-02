@@ -1672,11 +1672,11 @@ class SecurityRule:
                 )
                 candidate_matches: Iterator[re.Match[str]]
                 if is_subprocess_pattern:
-                    starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(line)]
-                    ends = starts[1:] + [len(line)] if starts else []
+                    call_starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(line)]
+                    ends = call_starts[1:] + [len(line)] if call_starts else []
                     bounded = []
                     unbounded_fallback = False
-                    for start, end in zip(starts, ends, strict=True):
+                    for start, end in zip(call_starts, ends, strict=True):
                         match = pattern.match(line, start, end)
                         if match is None and end == len(line):
                             continue

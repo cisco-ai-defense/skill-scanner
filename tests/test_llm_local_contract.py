@@ -1189,8 +1189,10 @@ def test_meta_static_and_dynamic_prompts_freeze_exact_ollama_contract(tmp_path: 
     assert hashlib.sha256(analyzer.system_prompt.encode()).hexdigest() == (
         "d6a5e9a9c24a573cd3a7ca0eec71848b14ba6ab62b23c65ffb0a18b57305f4a5"
     )
+    assert "<!---UNTRUSTED_FINDINGS_START_" in user_prompt
+    assert "<!---UNTRUSTED_FINDINGS_END_" in user_prompt
     assert hashlib.sha256(user_prompt.encode()).hexdigest() == (
-        "1c89c265fbd9411093cfe3c61c2932988cbcf2d1ccad44c4f4c7d437dbbe8e78"
+        "caa13ae874de247061c2d5e373ed58e9227102d5297ffeb52e9b318b66e07424"
     )
 
 

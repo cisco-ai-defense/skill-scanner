@@ -60,11 +60,13 @@ except (ImportError, ModuleNotFoundError):
 MetaAnalyzer: type | None
 apply_meta_analysis_to_results: Callable[..., list] | None
 merge_meta_analyzer_usage: Callable[..., None] | None
+partition_meta_false_positives: Callable[..., list] | None
 try:
     from ..core.analyzers.meta_analyzer import (
         MetaAnalyzer,
         apply_meta_analysis_to_results,
         merge_meta_analyzer_usage,
+        partition_meta_false_positives,
     )
 
     META_AVAILABLE = True
@@ -73,6 +75,7 @@ except (ImportError, ModuleNotFoundError):
     MetaAnalyzer = None
     apply_meta_analysis_to_results = None
     merge_meta_analyzer_usage = None
+    partition_meta_false_positives = None
 
 logger = logging.getLogger("skill_scanner.cli")
 
@@ -689,8 +692,10 @@ def scan_command(args: argparse.Namespace) -> int:
                 _record_meta_failure(result, e)
                 logger.warning("Meta-analysis failed: %s", _redact_status_message(str(e)))
 
-        # Strip false positives from output unless --verbose
-        if not getattr(args, "verbose", False):
+        # Record and strip false positives from output unless --verbose
+        if partition_meta_false_positives is not None:
+            partition_meta_false_positives(result, strip=not getattr(args, "verbose", False))
+        elif not getattr(args, "verbose", False):
             result.findings = [f for f in result.findings if not f.metadata.get("meta_false_positive", False)]
         refresh_taxonomy_scan_metadata(result)
 
@@ -821,10 +826,14 @@ def scan_all_command(args: argparse.Namespace) -> int:
                 parts.append(f"{total_new} new threats detected")
             status(f"Meta-analysis complete: {', '.join(parts)}")
 
-        # Strip false positives from output unless --verbose
-        if not getattr(args, "verbose", False):
-            for result in report.scan_results:
+        # Record and strip false positives from output unless --verbose
+        strip_fp = not getattr(args, "verbose", False)
+        for result in report.scan_results:
+            if partition_meta_false_positives is not None:
+                partition_meta_false_positives(result, strip=strip_fp)
+            elif strip_fp:
                 result.findings = [f for f in result.findings if not f.metadata.get("meta_false_positive", False)]
+        if strip_fp:
             report.cross_skill_findings = [
                 f for f in report.cross_skill_findings if not f.metadata.get("meta_false_positive", False)
             ]

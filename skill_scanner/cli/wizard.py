@@ -28,7 +28,6 @@ from __future__ import annotations
 import os
 import platform
 import shlex
-import sys
 from pathlib import Path
 
 from rich import box

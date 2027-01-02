@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Any, cast
 
 try:
@@ -172,6 +173,8 @@ class AIDefenseAnalyzer(BaseAnalyzer):
 
         # Initialize async client (api_key is guaranteed str after __init__)
         self._client: httpx.AsyncClient | None = None
+        # Tracks the last API failure (read by SkillScanner for analyzers_failed)
+        self.last_error: str | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
@@ -260,70 +263,96 @@ class AIDefenseAnalyzer(BaseAnalyzer):
         """
         Analyze skill using AI Defense API (sync wrapper).
 
-        Args:
-            skill: Skill to analyze
-
-        Returns:
-            List of security findings
+        Safe to invoke whether or not the current thread already has a running
+        event loop (e.g. FastAPI async workers).
         """
-        try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+
+        async def _run_and_close() -> list[Finding]:
+            try:
+                return await self.analyze_async(skill)
+            finally:
+                await self._close_client()
 
         try:
-            return loop.run_until_complete(self.analyze_async(skill))
-        finally:
-            loop.run_until_complete(self._close_client())
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(_run_and_close())
+
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, _run_and_close()).result()
 
     async def analyze_async(self, skill: Skill) -> list[Finding]:
         """
         Analyze skill using AI Defense API (async).
 
-        Args:
-            skill: Skill to analyze
-
-        Returns:
-            List of security findings
+        Parallelizes per-file inspection calls with a bounded semaphore and
+        skips re-scanning ``SKILL.md`` in ``get_markdown_files()``.
         """
-        findings = []
+        findings: list[Finding] = []
+        self.last_error = None
+        semaphore = asyncio.Semaphore(4)
+
+        async def _bounded(coro):
+            async with semaphore:
+                return await coro
 
         try:
-            # 1. Analyze SKILL.md content (prompts/instructions)
-            skill_md_findings = await self._analyze_prompt_content(
-                skill.instruction_body, skill.name, "SKILL.md", "skill_instructions"
-            )
-            findings.extend(skill_md_findings)
+            tasks = [
+                _bounded(
+                    self._analyze_prompt_content(
+                        skill.instruction_body, skill.name, "SKILL.md", "skill_instructions"
+                    )
+                ),
+                _bounded(
+                    self._analyze_prompt_content(
+                        f"Name: {skill.manifest.name}\nDescription: {skill.manifest.description}",
+                        skill.name,
+                        "manifest",
+                        "skill_manifest",
+                    )
+                ),
+            ]
 
-            # 2. Analyze manifest/description
-            manifest_findings = await self._analyze_prompt_content(
-                f"Name: {skill.manifest.name}\nDescription: {skill.manifest.description}",
-                skill.name,
-                "manifest",
-                "skill_manifest",
-            )
-            findings.extend(manifest_findings)
-
-            # 3. Analyze each markdown file
+            # 3. Analyze each additional markdown file (exclude SKILL.md already scanned above)
+            skill_md_resolved = Path(skill.skill_md_path).resolve() if getattr(skill, "skill_md_path", None) else None
             for md_file in skill.get_markdown_files():
+                rel_norm = (md_file.relative_path or "").replace("\\", "/").lstrip("/")
+                if rel_norm == "SKILL.md" or (
+                    skill_md_resolved is not None
+                    and getattr(md_file, "path", None) is not None
+                    and Path(md_file.path).resolve() == skill_md_resolved
+                ):
+                    continue
                 content = md_file.read_content()
                 if content:
-                    md_findings = await self._analyze_prompt_content(
-                        content, skill.name, md_file.relative_path, "markdown_content"
+                    tasks.append(
+                        _bounded(
+                            self._analyze_prompt_content(
+                                content, skill.name, md_file.relative_path, "markdown_content"
+                            )
+                        )
                     )
-                    findings.extend(md_findings)
 
             # 4. Analyze code files
             for script_file in skill.get_scripts():
                 content = script_file.read_content()
                 if content:
-                    code_findings = await self._analyze_code_content(
-                        content, skill.name, script_file.relative_path, script_file.file_type
+                    tasks.append(
+                        _bounded(
+                            self._analyze_code_content(
+                                content, skill.name, script_file.relative_path, script_file.file_type
+                            )
+                        )
                     )
-                    findings.extend(code_findings)
+
+            results = await asyncio.gather(*tasks)
+            for batch in results:
+                findings.extend(batch)
 
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             logger.error("AI Defense API analysis failed for %s: %s", skill.name, type(e).__name__)
             # Return partial findings - don't fail completely
 
@@ -368,14 +397,17 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 "content_type": content_type,
             }
 
-            # Get appropriate rules for prompt content (includes Code Detection)
+            # Get appropriate rules for prompt content (honoring self.include_rules)
             rules_for_prompts = self._get_rules_for_content_type(content_type)
-            payload = self._get_payload(messages, metadata, include_rules=True, rules_override=rules_for_prompts)
+            payload = self._get_payload(
+                messages, metadata, include_rules=self.include_rules, rules_override=rules_for_prompts
+            )
 
             # Call AI Defense API - chat inspection endpoint
             response = await self._make_api_request(endpoint="/inspect/chat", payload=payload)
 
             if response is None:
+                self.last_error = self.last_error or f"AI Defense inspection failed for {file_path}"
                 findings.append(self._analysis_failed_finding(file_path, content_type))
             else:
                 # Process AI Defense response format:
@@ -474,9 +506,11 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                         )
 
         except _AIDefenseAuthError as e:
+            self.last_error = f"HTTP {e.status_code}: {e}"
             logger.error("AI Defense prompt analysis failed for %s: HTTP %d", file_path, e.status_code)
             findings.append(self._analysis_failed_finding(file_path, content_type, auth_status=e.status_code))
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             logger.error("AI Defense prompt analysis failed for %s: %s", file_path, type(e).__name__)
             findings.append(self._analysis_failed_finding(file_path, content_type))
 
@@ -522,14 +556,17 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 "content_type": "code",
             }
 
-            # Get appropriate rules for code files (excludes Code Detection)
+            # Get appropriate rules for code files (honoring self.include_rules)
             rules_for_code = self._get_rules_for_content_type("code")
-            payload = self._get_payload(messages, metadata, include_rules=True, rules_override=rules_for_code)
+            payload = self._get_payload(
+                messages, metadata, include_rules=self.include_rules, rules_override=rules_for_code
+            )
 
             # Call AI Defense API - chat inspection endpoint for code
             response = await self._make_api_request(endpoint="/inspect/chat", payload=payload)
 
             if response is None:
+                self.last_error = self.last_error or f"AI Defense code inspection failed for {file_path}"
                 findings.append(self._analysis_failed_finding(file_path, "code"))
             else:
                 # Process AI Defense response (same format as prompt inspection)
@@ -616,9 +653,11 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                     )
 
         except _AIDefenseAuthError as e:
+            self.last_error = f"HTTP {e.status_code}: {e}"
             logger.error("AI Defense code analysis failed for %s: HTTP %d", file_path, e.status_code)
             findings.append(self._analysis_failed_finding(file_path, "code", auth_status=e.status_code))
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             logger.error("AI Defense code analysis failed for %s: %s", file_path, type(e).__name__)
             findings.append(self._analysis_failed_finding(file_path, "code"))
 
@@ -697,6 +736,7 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                             logger.warning(
                                 "AI Defense API key has pre-configured rules, retrying without enabled_rules config..."
                             )
+                            self.include_rules = False
                             payload = payload_without_rules
                             tried_without_rules = True
                             continue

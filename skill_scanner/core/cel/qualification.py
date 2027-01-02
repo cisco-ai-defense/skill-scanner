@@ -24,7 +24,7 @@ binds the helper build version to the scanner build that produced the report.
 
 from __future__ import annotations
 
-from .go_runtime import CEL_GO_VERSION, MINIMUM_GO_VERSION, PROTOCOL_VERSION, SCAN_FACTS_DESCRIPTOR_HASH
+from .go_runtime import CEL_GO_VERSION, PROTOCOL_VERSION, SCAN_FACTS_DESCRIPTOR_HASH
 
 QUALIFIED_RUNTIME = "cel-go"
 QUALIFIED_MODULE = "cel.dev/cel-go"
