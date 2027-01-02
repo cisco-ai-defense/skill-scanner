@@ -452,10 +452,18 @@ def _interpreter_family(name: str) -> str | None:
     return "python" if interpreter.startswith("python") else interpreter
 
 
+_INTERPRETER_LINE_HINT_RE = re.compile(
+    r"\b(?:python\d*(?:\.\d+)*|py|bash|sh|zsh|dash|ksh|node|nodejs|deno|bun|ts-node|tsx|perl|ruby|php|pwsh|powershell)\b",
+    re.IGNORECASE,
+)
+
+
 def _command_tokens(instructions: str) -> list[list[str]]:
     """Tokenize SKILL.md with shell quoting rules, one token list per command."""
     commands: list[list[str]] = []
     for line in instructions.splitlines():
+        if not _INTERPRETER_LINE_HINT_RE.search(line):
+            continue
         lexer = shlex.shlex(line.replace("`", " "), posix=True, punctuation_chars="|&;")
         lexer.whitespace_split = True
         lexer.commenters = ""
@@ -547,6 +555,8 @@ def _classify_interpreter_invoked_files(files: list[SkillFile], instructions: st
     suffix, so a retyped ``.txt`` file is still checked by them. A target written with a
     prefix such as ``{baseDir}/scripts/helper.txt`` matches the file by its relative path.
     """
+    if not instructions or not any(sf.file_type == "other" and sf.content is not None for sf in files):
+        return
     invoked = _interpreter_invoked_types(instructions)
     if not invoked:
         return

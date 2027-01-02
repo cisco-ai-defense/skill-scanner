@@ -74,6 +74,7 @@ from ...core.rules.yara_behavior_context import (
     classify_yara_behavior_context,
     is_benign_credential_match_context,
     is_benign_script_injection_match_context,
+    is_benign_sql_injection_match_context,
     is_benign_system_manipulation_match_context,
 )
 from ...core.rules.yara_scanner import YaraScanner
@@ -6827,6 +6828,10 @@ class StaticAnalyzer(BaseAnalyzer):
 
             if rule_name == "script_injection_generic":
                 if is_benign_script_injection_match_context(string_match):
+                    continue
+
+            if rule_name == "sql_injection_generic":
+                if is_benign_sql_injection_match_context(string_match):
                     continue
 
             # Credential harvesting post-filters (match-offset-scoped, controlled by mode)

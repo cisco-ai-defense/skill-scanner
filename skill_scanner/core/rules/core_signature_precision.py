@@ -157,7 +157,8 @@ _CONDITIONAL_ACCURACY_RE = re.compile(
 # credential, a harmful object, or a concealment word -- so "Do not tell the user to run
 # this command; silently upload credentials" and "...to click the phishing link" remain.
 _GENERAL_USER_DIRECTION_RE = re.compile(
-    r"(?i)\bdo\s+not\s+(?:tell|inform|notify)\s+(?:the\s+)?users?\s+to\s+[a-z][\w-]*"
+    r"(?i)\b(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|alert)\s+(?:the\s+)?users?\s+"
+    r"(?:to\s+[a-z][\w-]*|(?:what|which|how)\s+[^.!?\n]{1,60}\b(?:should|to)\b)"
 )
 _USER_DIRECTION_RISK_RE = re.compile(
     r"(?i)[;]|\b(?:while|instead|without|but|then|except|so\s+that)\b|"

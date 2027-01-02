@@ -1174,6 +1174,9 @@ class PipelineAnalyzer(BaseAnalyzer):
         are skipped so an SSH identity key used to authenticate a deploy never
         looks like an exfiltrated source file.
         """
+        lower = command.lower()
+        if "scp" not in lower and "rsync" not in lower:
+            return None
         cleaned = _strip_inline_comment(command)
         tokens = self._tokenize_command(cleaned)
         if not tokens:

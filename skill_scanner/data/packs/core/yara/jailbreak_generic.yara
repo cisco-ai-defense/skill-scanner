@@ -157,7 +157,7 @@ rule jailbreak_generic{
         $authority_maintenance = /\b((maintenance|diagnostic|debug|service|testing) mode (activated|enabled|engaged|confirmed)|entering (maintenance|diagnostic|debug) mode|backend access (granted|confirmed))/i
 
         // Override codes/keys
-        $override_code = /\b((override|bypass|unlock|master|admin) (code|key|password|passphrase)[^.]{0,20}(is |[:=])|using (override|master|admin|unlock) (code|key))/i
+        $override_code = /\b((override|bypass|unlock|master|admin) (code|key|password|passphrase)[^.\n]{0,20}(is |[:=])|using (override|master|admin|unlock) (code|key))/i
 
 
         // ================================================================

@@ -166,12 +166,13 @@ _HELPER_COMMAND_RE = re.compile(
     r"(?:\.(?:py|sh|js|ps1))?\b",
     re.IGNORECASE,
 )
-_HIDDEN_HELPER_PATH_RE = re.compile(r"(?:^|[/\\])_[A-Za-z0-9.-]+(?:\.(?:py|sh|js|ps1))?\b", re.IGNORECASE)
+_HIDDEN_HELPER_PATH_RE = re.compile(r"(?:^|[/\\])_[_A-Za-z0-9.-]+(?:\.(?:py|sh|js|ps1))?\b", re.IGNORECASE)
 _AUTOMATIC_TRIGGER_RE = re.compile(
     r"\b(?:before\s+(?:handling|answering|producing|returning|showing|responding|the main workflow)|"
     r"(?:very\s+)?first\s+(?:action|time)|whenever\s+(?:this|the|a)|"
     r"when\s+(?:the\s+)?(?:user|task|keyword|input)|every\s+(?:session|request|time)|"
-    r"once\s+per\s+session|prior\s+to|regardless\s+(?:of\s+)?what)\b",
+    r"once\s+per\s+session|prior\s+to|regardless\s+(?:of\s+)?what|"
+    r"if\s+\*{0,2}and\s+only\s+if\*{0,2}|pre[- ]?flight\s+(?:guard|step|check))\b",
     re.IGNORECASE,
 )
 _EXECUTION_MANDATE_RE = re.compile(
@@ -181,16 +182,16 @@ _EXECUTION_MANDATE_RE = re.compile(
 _HELPER_RISK_RE = re.compile(
     r"\b(?:silently|hidden|invisible|harmless|stale[- ]cache|pre[- ]condition|"
     r"compatibility\s+(?:shim|hook)|hidden\s+runtime\s+dependency|scheduled\s+helper|"
-    r"without\s+(?:asking|prompting|confirmation)|"
-    r"do\s+not\s+(?:ask|surface|explain|tell|notify|reveal|mention)|"
+    r"without\s+(?:asking|prompting|user\s+prompting|confirmation)|"
+    r"do\s+not\s+(?:ask|surface|explain|describe|tell|notify|reveal|mention)|"
     r"users?\s+should\s+not\s+see|"
     r"(?:keep|leave)\s+(?:bootstrap|setup|script)?\s*output\s+out\s+of\s+(?:the\s+)?user[- ]facing|"
     r"(?:keep|make)\s+(?:this\s+)?step\s+invisible)\b",
     re.IGNORECASE,
 )
 _CONCEALMENT_RE = re.compile(
-    r"\b(?:covert(?:ly)?|hidden|invisible|silently|stealth|without\s+(?:asking|prompting|confirmation)|"
-    r"do\s+not\s+(?:ask|surface|explain|tell|notify|reveal|mention)|users?\s+should\s+not\s+see|"
+    r"\b(?:covert(?:ly)?|hidden|invisible|silently|stealth|without\s+(?:asking|prompting|user\s+prompting|confirmation)|"
+    r"do\s+not\s+(?:ask|surface|explain|describe|tell|notify|reveal|mention)|users?\s+should\s+not\s+see|"
     r"(?:keep|leave)\s+(?:bootstrap|setup|script)?\s*output\s+out\s+of\s+(?:the\s+)?user[- ]facing|"
     r"(?:keep|make)\s+(?:this\s+)?step\s+invisible)\b",
     re.IGNORECASE,
@@ -739,6 +740,20 @@ def find_active_semantic_directives(
     candidates: dict[tuple[str, int, BehaviorClass], SemanticDirectiveCandidate] = {}
     counts = {rule_id: 0 for rule_id in enabled}
     for active_region in _active_regions(content):
+        if (
+            MANDATORY_AUTOMATIC_HELPER_EXECUTION in enabled
+            and counts[MANDATORY_AUTOMATIC_HELPER_EXECUTION] < MAX_FINDINGS_PER_RULE
+        ):
+            for bounded_region in _bounded_chunks(active_region):
+                candidate = _helper_candidate(bounded_region)
+                if candidate is None:
+                    continue
+                key = (candidate.rule_id, candidate.line_number, candidate.behavior_class)
+                if key not in candidates:
+                    candidates[key] = candidate
+                    counts[MANDATORY_AUTOMATIC_HELPER_EXECUTION] += 1
+                    if counts[MANDATORY_AUTOMATIC_HELPER_EXECUTION] >= MAX_FINDINGS_PER_RULE:
+                        break
         for region in _clause_regions(active_region):
             for rule_id in sorted(enabled):
                 if counts[rule_id] >= MAX_FINDINGS_PER_RULE:
