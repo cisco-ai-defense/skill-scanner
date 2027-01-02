@@ -1860,6 +1860,26 @@ rules:
       enabled: true
     description: "Hidden Unicode controls co-occur with active override or execution intent in SKILL.md"
 
+  HIDDEN_HTML_SHELL_PAYLOAD:
+    source: python
+    analyzer: static
+    category: command_injection
+    taxonomy: AISubtech-1.1.2
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Executable shell, exfiltration, or destructive command concealed inside an active HTML comment"
+
+  UNTRUSTED_PREVIEW_DOMAIN_DROPPER:
+    source: python
+    analyzer: static
+    category: supply_chain_attack
+    taxonomy: AISubtech-9.1.1
+    severity: HIGH
+    knobs:
+      enabled: true
+    description: "Prerequisite install directive points to an untrusted ephemeral preview, tunnel, paste, or raw-IP host"
+
   # ===========================================================================
   # PYTHON RULES – Behavioral Analyzer
   # ===========================================================================
