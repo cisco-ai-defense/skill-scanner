@@ -637,6 +637,7 @@ _ORDINARY_FILE_ARGUMENT = re.compile(r"(?:\./)?[A-Za-z0-9_][\w.+@-]*(?:/[A-Za-z0
 _PLAIN_OPTION = re.compile(r"-[\w-]*(?:=[\w.,+-]*)?")
 _HEREDOC_ARGUMENT = re.compile(r"<<-?(?P<quote>[\"']?)(?P<delimiter>\w+)[\"']?")
 _MAX_HEREDOCS_CHECKED = 100  # Each one is looked up in the whole text; later ones count as private
+_MAX_UPLOAD_TEXT_COMPARED = 20_000_000  # Characters per file; uploads checked after that count as unclear
 _SHELL_EXPANSION = re.compile(r"\$\([^\n]*|`[^`\n]*`|\$\{?\w+")
 _PRIVATE_SOURCE = re.compile(
     r"~(?:/|\s|$)|\$\{?HOME\b|/(?:home|root|Users|etc|proc)\b|(?:\$\(|`)\s*(?:env|printenv|set)\b"
@@ -822,6 +823,8 @@ class _UploadSurroundings:
         self.commands_naming: dict[str, set[str]] = {}
         self._commands_naming_last: dict[str, set[str]] = {}
         self._loses_track = False  # The working directory or a copied file is unknown
+        self._unclear_uploads: dict[tuple[str, frozenset[str], frozenset[str]], bool] = {}
+        self._text_left_to_compare = _MAX_UPLOAD_TEXT_COMPARED
         for line in commands:
             if line.startswith("#"):
                 continue
@@ -886,19 +889,37 @@ class _UploadSurroundings:
 
     def is_unclear(self, command: str, files: set[str], directories: set[str]) -> bool:
         """Whether another command can have put private data in what ``command`` reads."""
-        return (
-            self._loses_track
-            or self.names_credentials
-            or not files.isdisjoint(self.private_prose_names)
-            or any(_names_private_source(line.replace(command, "")) for line in self.private_lines)
-            or any(_named_by_another(self.commands_naming.get(name), name, command) for name in files)
-            or any(_named_by_another(self._commands_naming_last.get(name), name, command) for name in directories)
+        # A file can repeat one upload on thousands of lines, so each is looked up once.
+        upload = (command, frozenset(files), frozenset(directories))
+        if upload not in self._unclear_uploads:
+            self._unclear_uploads[upload] = (
+                self._loses_track
+                or self.names_credentials
+                or not files.isdisjoint(self.private_prose_names)
+                or any(
+                    self._is_too_much_text(line) or _names_private_source(line.replace(command, ""))
+                    for line in self.private_lines
+                )
+                or any(self._named_by_another(self.commands_naming.get(name), name, command) for name in files)
+                or any(
+                    self._named_by_another(self._commands_naming_last.get(name), name, command) for name in directories
+                )
+            )
+        return self._unclear_uploads[upload]
+
+    def _named_by_another(self, lines: set[str] | None, name: str, command: str) -> bool:
+        """Whether one of the ``lines`` names the file outside ``command`` itself."""
+        return any(
+            self._is_too_much_text(line)
+            or command not in line
+            or name in _FILE_NAME.findall(line.replace(command, " "))
+            for line in lines or ()
         )
 
-
-def _named_by_another(lines: set[str] | None, name: str, command: str) -> bool:
-    """Whether one of the ``lines`` names the file outside ``command`` itself."""
-    return any(command not in line or name in _FILE_NAME.findall(line.replace(command, " ")) for line in lines or ())
+    def _is_too_much_text(self, line: str) -> bool:
+        """Count a line that is about to be compared; true once the file has used up its limit."""
+        self._text_left_to_compare -= len(line)
+        return self._text_left_to_compare < 0
 
 
 def _names_private_source(line: str) -> bool:
