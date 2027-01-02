@@ -268,6 +268,8 @@ _INTERPRETER_VALUE_OPTIONS: dict[str, dict[str, str | None]] = {
     "bash": {"-o": "bash", "-O": "bash", "-c": None},
 }
 _SHELL_COMMAND_SEPARATORS = frozenset({"&&", "||", "|", ";", "&"})
+# shlex builds tokens one character at a time, which takes quadratic time on a long line (an inline base64 image).
+_MAX_SHLEX_LINE_CHARS = 4096
 
 
 def _interpreter_family(name: str) -> str | None:
@@ -287,9 +289,11 @@ def _command_tokens(instructions: str) -> list[list[str]]:
         lexer.whitespace_split = True
         lexer.commenters = ""
         try:
+            if len(line) > _MAX_SHLEX_LINE_CHARS:
+                raise ValueError("line too long for shlex")
             tokens = list(lexer)
         except ValueError:
-            # Unbalanced quotes: fall back to plain whitespace splitting.
+            # Unbalanced quotes or a very long line: fall back to plain whitespace splitting.
             tokens = line.replace("`", " ").split()
         current: list[str] = []
         for token in tokens:

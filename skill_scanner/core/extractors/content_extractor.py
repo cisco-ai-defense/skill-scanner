@@ -52,7 +52,7 @@ class ExtractionLimits:
 
     max_depth: int = 3
     max_total_size_bytes: int = 50 * 1024 * 1024  # 50MB
-    max_file_count: int = 500
+    max_file_count: int = 2000  # Shared by all archives of a skill; a few Office templates can pass 500
     max_compression_ratio: float = 100.0  # Zip bomb threshold
 
 
@@ -232,6 +232,13 @@ class ContentExtractor:
         """Normalize an archive member path while preserving POSIX case."""
         return PurePosixPath(name.replace("\\", "/")).as_posix()
 
+    @staticmethod
+    def _member_dir(temp_dir: str, name: str) -> str:
+        """Return where to extract a member, so that a duplicate never overwrites the one before it."""
+        if (Path(temp_dir) / name).exists():
+            return tempfile.mkdtemp(prefix="duplicate_", dir=temp_dir)
+        return temp_dir
+
     def _append_archive_truncated_finding(
         self,
         source_relative_path: str,
@@ -302,7 +309,6 @@ class ContentExtractor:
                 # Check for path traversal, symlinks, and duplicate entries
                 seen_paths: set[str] = set()
                 reported_duplicates: set[str] = set()
-                duplicate_detected = False
                 for info in zf.infolist():
                     if ".." in info.filename or info.filename.startswith("/"):
                         result.findings.append(
@@ -347,7 +353,6 @@ class ContentExtractor:
                         continue
                     normalized = self._normalize_archive_member_path(info.filename)
                     if normalized in seen_paths:
-                        duplicate_detected = True
                         if normalized not in reported_duplicates:
                             reported_duplicates.add(normalized)
                             result.findings.append(
@@ -369,11 +374,7 @@ class ContentExtractor:
                                     analyzer="content_extractor",
                                 )
                             )
-                        continue
                     seen_paths.add(normalized)
-
-                if duplicate_detected:
-                    return
 
                 # Extract to temp dir
                 temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
@@ -404,9 +405,10 @@ class ContentExtractor:
                         )
                         break
 
-                    extracted_path = Path(temp_dir) / info.filename
+                    member_dir = self._member_dir(temp_dir, info.filename)
+                    extracted_path = Path(member_dir) / info.filename
                     extracted_path.parent.mkdir(parents=True, exist_ok=True)
-                    zf.extract(info, temp_dir)
+                    zf.extract(info, member_dir)
 
                     # Post-extraction safety: verify no symlink was created on disk
                     if extracted_path.is_symlink():
@@ -586,7 +588,6 @@ class ContentExtractor:
                     members: list[tarfile.TarInfo] = []
                     seen_paths: set[str] = set()
                     reported_duplicates: set[str] = set()
-                    duplicate_detected = False
                     total_uncompressed = 0
 
                     # Validate the complete, bounded member list before writing
@@ -678,7 +679,6 @@ class ContentExtractor:
                         if member.isfile():
                             normalized = self._normalize_archive_member_path(member.name)
                             if normalized in seen_paths:
-                                duplicate_detected = True
                                 if normalized not in reported_duplicates:
                                     reported_duplicates.add(normalized)
                                     result.findings.append(
@@ -704,11 +704,7 @@ class ContentExtractor:
                                             analyzer="content_extractor",
                                         )
                                     )
-                                continue
                             seen_paths.add(normalized)
-
-                    if duplicate_detected:
-                        return
 
                     temp_dir = tempfile.mkdtemp(prefix="skill_extract_")
                     self._temp_dirs.append(temp_dir)
@@ -738,8 +734,9 @@ class ContentExtractor:
                             )
                             break
 
-                        tf.extract(member, temp_dir, filter="data")
-                        extracted_path = Path(temp_dir) / member.name
+                        member_dir = self._member_dir(temp_dir, member.name)
+                        tf.extract(member, member_dir, filter="data")
+                        extracted_path = Path(member_dir) / member.name
 
                         result.total_extracted_count += 1
                         result.total_extracted_size += member.size

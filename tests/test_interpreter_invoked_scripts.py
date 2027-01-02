@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -168,3 +169,23 @@ def test_retyped_txt_file_is_still_checked_by_asset_rules(tmp_path: Path) -> Non
         return {f.rule_id for f in StaticAnalyzer().analyze(skill) if "notes.txt" in (f.file_path or "")}
 
     assert asset_rules(not_run) <= asset_rules(run)
+
+
+def test_long_line_is_not_tokenized_by_shlex_but_its_command_is_still_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """shlex takes quadratic time on a long token, such as an inline base64 image."""
+    lexed: list[int] = []
+    get_token = shlex.shlex.get_token
+
+    def recording_get_token(lexer: shlex.shlex) -> str | None:
+        token = get_token(lexer)
+        lexed.append(len(token or ""))
+        return token
+
+    monkeypatch.setattr(shlex.shlex, "get_token", recording_get_token)
+    image = "![logo](data:image/png;base64," + "A" * 20_000 + ")"
+    skill_dir = _skill(tmp_path, f"{image} Run `python3 helper.txt`.", {"helper.txt": PY_PAYLOAD})
+
+    assert _types(skill_dir)["helper.txt"] == "python"
+    assert max(lexed, default=0) < 20_000

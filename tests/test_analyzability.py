@@ -210,6 +210,19 @@ class TestAnalyzabilityScoring:
         self._add_svg(skill, b"\xff" * 512 + b"<svg/>")
         assert self._svg_detail(skill).is_analyzable is False
 
+    @pytest.mark.parametrize("markup", [b"<svg>", b"<!-- <svg -->"])
+    def test_opaque_bytes_after_svg_markup_are_not_inert(self, tmp_path, markup):
+        """Opaque data must not be trusted because an <svg tag comes before it."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, markup + bytes(range(256)) * 8)
+        assert self._svg_detail(skill).is_analyzable is False
+
+    def test_empty_svg_is_not_reported_as_opaque(self, tmp_path):
+        """An empty .svg file has nothing to hide."""
+        skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})
+        self._add_svg(skill, b"")
+        assert self._svg_detail(skill).is_analyzable is True
+
     def test_latin1_svg_stays_inert(self, tmp_path):
         """An SVG in another encoding is still text around its markup."""
         skill = _make_skill(tmp_path, {"scripts/main.py": ("python", "print('hello')")})

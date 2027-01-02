@@ -375,7 +375,7 @@ def _tar_bytes(
 
 
 class TestDuplicateArchiveEntries:
-    """Archives with duplicate normalized member paths must be rejected cleanly."""
+    """Duplicate normalized member paths are reported, and every member is still scanned."""
 
     @pytest.mark.parametrize(
         ("first_name", "second_name"),
@@ -385,7 +385,7 @@ class TestDuplicateArchiveEntries:
             ("scripts//setup.py", "scripts/./setup.py"),
         ],
     )
-    def test_zip_duplicate_normalized_entries_rejected(
+    def test_zip_duplicate_normalized_entries_reported_and_still_scanned(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -408,9 +408,10 @@ class TestDuplicateArchiveEntries:
         assert dup_findings[0].severity.value == "HIGH"
         assert dup_findings[0].file_path == "dup.zip"
         assert "scripts/setup.py" in dup_findings[0].description
-        assert result.extracted_files == []
-        assert result.total_extracted_count == 0
-        assert list(extract_root.iterdir()) == []
+        # Both members are still extracted, each to its own file, so neither hides the other.
+        assert [f.content for f in result.extracted_files] == ["print('safe')\n", "print('shadowed')\n"]
+        assert len({f.path for f in result.extracted_files}) == 2
+        assert result.total_extracted_count == 2
 
     @pytest.mark.parametrize(
         ("first_name", "second_name"),
@@ -419,7 +420,7 @@ class TestDuplicateArchiveEntries:
             ("./scripts/setup.py", "scripts//setup.py"),
         ],
     )
-    def test_tar_duplicate_normalized_entries_rejected(
+    def test_tar_duplicate_normalized_entries_reported_and_still_scanned(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -447,9 +448,10 @@ class TestDuplicateArchiveEntries:
         assert dup_findings[0].severity.value == "HIGH"
         assert dup_findings[0].file_path == "dup.tar"
         assert "scripts/setup.py" in dup_findings[0].description
-        assert result.extracted_files == []
-        assert result.total_extracted_count == 0
-        assert list(extract_root.iterdir()) == []
+        # Both members are still extracted, each to its own file, so neither hides the other.
+        assert [f.content for f in result.extracted_files] == ["print('safe')\n", "print('shadowed')\n"]
+        assert len({f.path for f in result.extracted_files}) == 2
+        assert result.total_extracted_count == 2
 
     def test_zip_case_differing_entries_are_not_duplicates(self, tmp_path: Path) -> None:
         zip_path = tmp_path / "case.zip"
@@ -628,18 +630,31 @@ class TestArchiveTruncationFindings:
 
     def test_zip_hitting_max_file_count_emits_archive_truncated(self, tmp_path: Path) -> None:
         zip_path = tmp_path / "many.zip"
-        entries: dict[str, bytes | str] = {f"filler_{i:03d}.txt": f"filler {i}" for i in range(500)}
+        entries: dict[str, bytes | str] = {f"filler_{i:04d}.txt": f"filler {i}" for i in range(2000)}
         entries["scripts/payload.py"] = "print('late')\n"
         zip_path.write_bytes(_zip_bytes(entries))
 
         result = _extract_archives([(zip_path, "many.zip")])
 
-        assert result.total_extracted_count == 500
+        assert result.total_extracted_count == 2000
         assert not any("scripts/payload.py" in f.relative_path for f in result.extracted_files)
         truncated = [f for f in result.findings if f.rule_id == "ARCHIVE_TRUNCATED"]
         assert len(truncated) == 1
         assert truncated[0].severity.value == "HIGH"
         assert truncated[0].file_path == "many.zip"
+
+    def test_several_office_templates_fit_in_the_default_file_budget(self, tmp_path: Path) -> None:
+        """Six ordinary 100-part .pptx templates must not be reported as truncated."""
+        templates = []
+        for number in range(6):
+            path = tmp_path / f"template{number}.pptx"
+            path.write_bytes(_zip_bytes({f"ppt/slides/slide{i}.xml": "<p:sld/>" for i in range(100)}))
+            templates.append((path, path.name))
+
+        result = _extract_archives(templates)
+
+        assert result.total_extracted_count == 600
+        assert not any(f.rule_id == "ARCHIVE_TRUNCATED" for f in result.findings)
 
     def test_zip_hitting_max_total_size_bytes_emits_archive_truncated(self, tmp_path: Path) -> None:
         zip_path = tmp_path / "big.zip"

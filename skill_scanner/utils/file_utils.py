@@ -18,6 +18,7 @@
 File utility functions.
 """
 
+import codecs
 import os
 import stat
 import tokenize
@@ -136,6 +137,10 @@ def read_text_strict(
         raise FileValidationError(f"{path.name} is not valid UTF-8: {path} ({e})") from e
 
 
+# Decoding these takes time quadratic in the input (12 s for 400 KB), and no real source file declares them.
+_SLOW_SOURCE_CODECS = frozenset({"idna", "punycode"})
+
+
 def read_python_source(path: Path) -> str | None:
     """Decode a Python source file using the encoding Python itself would use.
 
@@ -149,6 +154,8 @@ def read_python_source(path: Path) -> str | None:
     try:
         with path.open("rb") as handle:
             encoding, _ = tokenize.detect_encoding(handle.readline)
+            if codecs.lookup(encoding).name in _SLOW_SOURCE_CODECS:
+                return None
             handle.seek(0)
             raw = handle.read()
         text = raw.decode(encoding)

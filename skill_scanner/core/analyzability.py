@@ -144,6 +144,8 @@ def _inert_content_matches_format(sf: SkillFile) -> bool:
         # doctype or the root element) and contains an <svg element.
         for size in _CONTENT_CHECK_PREFIX_BYTES:
             text = _read_text_prefix(sf, size).lstrip("\ufeff \t\r\n")
+            if any(char < " " and char not in "\t\r\n" for char in text):
+                return False  # XML cannot contain control characters, so this is opaque data behind a tag
             if text.startswith("<") and "<svg" in text.lower():
                 return True
         return False

@@ -20,10 +20,13 @@ import io
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.extractors.content_extractor import ContentExtractor
 from skill_scanner.core.loader import SkillLoader
 from skill_scanner.core.scanner import SkillScanner
+from skill_scanner.utils.file_utils import read_python_source
 
 _SKILL_MD = (
     "---\nname: demo-math\ndescription: Arithmetic helper skill for testing Python encoding handling.\n"
@@ -131,11 +134,17 @@ def test_declared_encoding_producing_surrogates_stays_binary_in_archive(tmp_path
 
 
 def test_read_python_source_rejects_text_that_is_not_utf8_encodable(tmp_path: Path) -> None:
-    from skill_scanner.utils.file_utils import read_python_source
-
     path = tmp_path / "helper.py"
     path.write_bytes(_SURROGATE)
     assert read_python_source(path) is None
 
     path.write_bytes(_LATIN1)
     assert "caf\u00e9" in (read_python_source(path) or "")
+
+
+@pytest.mark.parametrize("codec", ["punycode", "PunyCode", "idna"])
+def test_read_python_source_rejects_codecs_that_decode_in_quadratic_time(tmp_path: Path, codec: str) -> None:
+    path = tmp_path / "helper.py"
+    path.write_bytes(f"# coding: {codec}\nx = 1\n#-".encode())  # decodes without error in both codecs
+
+    assert read_python_source(path) is None
