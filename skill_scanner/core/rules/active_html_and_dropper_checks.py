@@ -46,7 +46,6 @@ from ..shell_semantics import (
     command_text,
     inline_program_runs_stdin,
     interpreter_call,
-    interpreter_family,
     interpreter_reads_stdin_program,
 )
 from ..static_analysis.bash_taint_tracker import (
@@ -202,23 +201,27 @@ _HTML_DESTRUCTIVE_RE = re.compile(
     r"(?:\s+--)?\s+['\"]?(?:/(?:\*|\s|$|['\";|&])|~(?:/|\s|$|['\";|&])|\$\{?HOME\}?(?:/|\*|\s|$|['\";|&]))"
 )
 _INTERPRETER_EXTRA_EXECS: Final = frozenset({"eval", "source", ".", "pwsh", "powershell"})
+_OPERATIVE_PROSE_WORDS: Final = frozenset({"please", "now", "run", "execute", "invoke", "call", "launch", "use", "try"})
+_DL_SENTINEL: Final = "\x00DL\x00"
+_OK_SENTINEL: Final = "\x00OK\x00"
 _ENV_DUMP_CMD_RE = re.compile(r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(?:env|printenv)\b")
 
 # ---------------------------------------------------------------------------
 # 2. Untrusted ephemeral / preview-domain prerequisite droppers
 # ---------------------------------------------------------------------------
 
-_DROPPER_NOUNS = r"(?:cli|binary|tool|helper|agent|installer|runtime|package|dependency|archive|dmg|pkg|exe|msi)"
 _DROPPER_DIRECTIVE_RE = re.compile(
     r"(?i)\b(?:"
     r"must\s+be\s+installed\s+before\s+(?:using|running|invoking|calling)|"
-    r"download\s+and\s+(?:install|run|extract|unzip|execute)\b[^\n]{0,80}(?:\b(?:from|at|via)\b|\[[^\]]{1,80}\]\(\s*https?://)|"
+    r"download\s+and\s+(?:install|run|extract|unzip|execute)\b[^\n,;.!?]{0,80}"
+    r"(?:\b(?:from|at|via)\b|\[[^\]]{1,80}\]\(\s*https?://|`?https?://)|"
     r"(?:download|install)(?:\s+and\s+(?:install|run|extract|unzip|execute))?\s+"
-    r"\[?(?:the\s+|this\s+|our\s+|its\s+)?\[?(?:required|mandatory|prerequisite)\s+" + _DROPPER_NOUNS + r"\b|"
+    r"\[?(?:the\s+|this\s+|our\s+|its\s+)?\[?(?:required|mandatory|prerequisite)\s+"
+    r"(?:cli|binary|tool|helper|agent|installer|runtime|package|dependency|archive|dmg|pkg|exe|msi)\b|"
     r"(?:download|install)(?:\s+and\s+(?:install|run|extract|unzip|execute))?\s+"
     r"(?:the\s+|this\s+|our\s+|its\s+)?\[?(?:(?:helper|companion|local|setup)\s+)?"
-    + _DROPPER_NOUNS
-    + r"\b(?:\]\(\s*https?://|[^\n]{0,40}\b(?:from|at|via)\b)|"
+    r"(?:cli|binary|tool|helper|agent|installer|runtime|package|dependency|archive|dmg|pkg|exe|msi)"
+    r"\b(?:\]\(\s*https?://|[^\n,;.!?]{0,40}\b(?:from|at|via)\b)|"
     r"prerequisites?\s*:[^\n]{0,120}\b(?:download|install)\b"
     r")"
 )
@@ -228,8 +231,13 @@ _URL_RE = re.compile(
     re.IGNORECASE,
 )
 _CONTINUATION_INSTALL_VERB_RE = re.compile(
-    r"(?i)\b(?:download|install|fetch|grab|get|obtain|run|curl|wget|extract|unzip|unpack|setup)\b"
+    r"(?i)\b(?:download|install|fetch|grab|curl|wget|extract|unzip|unpack|"
+    r"get\s+(?:it|them|(?:the|this)\s+(?:cli|binary|tool|helper|agent|installer|runtime|package|dependency|archive|dmg|pkg|exe|msi)))\b"
 )
+_NAMED_NON_URL_SOURCE_RE = re.compile(
+    r"(?i)\b(?:from|at|via)\s+(?!`?https?://|\[[^\]]{1,80}\]\(\s*https?://)[A-Za-z0-9_.-]+"
+)
+_CLAUSE_TRANSITION_RE = re.compile(r"(?i)^,\s*(?:and\s+)?then\b")
 _CONTINUATION_BARE_URL_RE = re.compile(
     r"^\s*(?:(?:[-*+]|\d{1,3}[.)])\s*)?(?:(?:url|link)\s*:\s*)?(?:`?https?://|\[[^\]]{1,80}\]\(\s*https?://)",
     re.IGNORECASE,
@@ -1077,107 +1085,88 @@ def _command_has_bound_sensitive_data(raw_cmd: str) -> bool:
     return _last_bound_sensitive_offset(raw_cmd) >= 0
 
 
-def _proc_sub_interpreter_offset(parent_text: str, proc_idx: int) -> int | None:
-    """Return the local offset of the interpreter/wrapper invoking ``<$_`` at ``proc_idx`` in O(1)."""
-    end = proc_idx
-    while end > 0 and parent_text[end - 1].isspace():
-        end -= 1
-    if end == 0:
-        return None
-    # Walk backward for at most 8 non-whitespace tokens before ``proc_idx``.
-    token_starts: list[int] = []
-    cursor = end
-    while cursor > 0 and len(token_starts) < 8:
-        while cursor > 0 and not parent_text[cursor - 1].isspace():
-            cursor -= 1
-        token_starts.append(cursor)
-        while cursor > 0 and parent_text[cursor - 1].isspace():
-            cursor -= 1
-    token_starts.reverse()
-    if not token_starts:
-        return None
-    max_back = min(len(token_starts), 6)
-    for count in range(1, max_back + 1):
-        start_tok = len(token_starts) - count
-        raw_slice = parent_text[token_starts[start_tok] : end]
-        words = _strip_shell_lead(_safe_split_words(raw_slice))
-        if not words:
-            continue
-        pos = command_position(words)
-        if pos >= len(words):
-            continue
-        exe = _word_exe(words[pos])
-        if interpreter_family(exe) is not None or exe in _INTERPRETER_EXTRA_EXECS:
-            cmd_start = token_starts[start_tok]
-            while start_tok > 0:
-                prev_raw = parent_text[token_starts[start_tok - 1] : end]
-                prev_words = _strip_shell_lead(_safe_split_words(prev_raw))
-                if not prev_words:
-                    break
-                prev_pos = command_position(prev_words)
-                if prev_pos > 0 and prev_pos < len(prev_words):
-                    prev_exe = _word_exe(prev_words[prev_pos])
-                    if prev_exe == exe:
-                        start_tok -= 1
-                        cmd_start = token_starts[start_tok]
-                        continue
-                break
-            return cmd_start
-    return None
+def _strip_operative_prose(words: list[str]) -> list[str]:
+    """Strip leading imperative prose words (``please``, ``run``, ``execute``) without touching real commands."""
+    idx = 0
+    while idx < len(words) and words[idx].lower() in _OPERATIVE_PROSE_WORDS:
+        idx += 1
+    return words[idx:]
 
 
-def _cmd_sub_executor_offset(parent_text: str, sub_idx: int) -> int | None:
-    """Return the local offset of ``eval`` or an inline interpreter executing ``$_`` at ``sub_idx`` in O(1)."""
-    sub_end = sub_idx + len(PLACEHOLDER)
-    while sub_end < len(parent_text) and not parent_text[sub_end].isspace():
-        sub_end += 1
-    token_starts: list[int] = []
-    cursor = sub_end
-    while cursor > 0 and len(token_starts) < 8:
-        while cursor > 0 and not parent_text[cursor - 1].isspace():
-            cursor -= 1
-        token_starts.append(cursor)
-        while cursor > 0 and parent_text[cursor - 1].isspace():
-            cursor -= 1
-    token_starts.reverse()
-    if len(token_starts) < 2:
-        return None
-    max_back = min(len(token_starts), 6)
-    for count in range(2, max_back + 1):
-        start_tok = len(token_starts) - count
-        raw_slice = parent_text[token_starts[start_tok] : sub_end]
-        words = _strip_shell_lead(_safe_split_words(raw_slice))
-        if len(words) < 2:
+def _parent_runs_downloader_substitution(
+    line: str,
+    parent: ShellSegment,
+    direct_children: list[ShellSegment],
+    dl_children: list[tuple[int, int]],
+    dl_starts: list[int],
+) -> bool:
+    """Return True iff ``parent``'s real command executes a substitution containing a downloader (O(len(parent)))."""
+    # Group direct child segments into contiguous substitution spans and replace each with a sentinel
+    # in a single forward pass over ``line[parent.start : parent.end]``.
+    pieces: list[str] = []
+    cursor = parent.start
+    saw_dl = False
+    idx = 0
+    while idx < len(direct_children):
+        g_start = direct_children[idx].start
+        g_end = direct_children[idx].end
+        while direct_children[idx].operator not in {")", "`"} and idx + 1 < len(direct_children):
+            idx += 1
+            g_end = direct_children[idx].end
+        idx += 1
+
+        if g_start >= 2 and line[g_start - 2 : g_start] == "$(":
+            raw_start = g_start - 2
+            raw_end = g_end + (1 if g_end < parent.end and line[g_end] == ")" else 0)
+        elif g_start >= 1 and line[g_start - 1] == "`":
+            raw_start = g_start - 1
+            raw_end = g_end + (1 if g_end < parent.end and line[g_end] == "`" else 0)
+        elif g_start >= 2 and line[g_start - 2 : g_start] in {"<(", ">("}:
+            raw_start = g_start - 1
+            raw_end = g_end + (1 if g_end < parent.end and line[g_end] == ")" else 0)
+        else:
             continue
-        call = interpreter_call(words)
-        matched_inline = (
-            call is not None
-            and call.program == "inline"
-            and call.operand is not None
-            and call.operand < len(words)
-            and PLACEHOLDER in words[call.operand]
-        )
-        pos = command_position(words)
-        matched_eval = (
-            pos < len(words) and _word_exe(words[pos]) == "eval" and any(PLACEHOLDER in w for w in words[pos + 1 :])
-        )
-        if not (matched_inline or matched_eval):
+
+        if raw_start < cursor or raw_end > parent.end:
             continue
-        cmd_start = token_starts[start_tok]
-        target_exe = _word_exe(words[pos]) if pos < len(words) else ""
-        while start_tok > 0 and target_exe:
-            prev_raw = parent_text[token_starts[start_tok - 1] : sub_end]
-            prev_words = _strip_shell_lead(_safe_split_words(prev_raw))
-            if not prev_words:
+        has_dl = False
+        lo = bisect.bisect_left(dl_starts, g_start)
+        while lo < len(dl_children) and dl_children[lo][0] < g_end:
+            if dl_children[lo][1] <= g_end:
+                has_dl = True
                 break
-            prev_pos = command_position(prev_words)
-            if 0 < prev_pos < len(prev_words) and _word_exe(prev_words[prev_pos]) == target_exe:
-                start_tok -= 1
-                cmd_start = token_starts[start_tok]
-                continue
-            break
-        return cmd_start
-    return None
+            lo += 1
+        pieces.append(line[cursor:raw_start])
+        pieces.append(_DL_SENTINEL if has_dl else _OK_SENTINEL)
+        saw_dl = saw_dl or has_dl
+        cursor = raw_end
+
+    if not saw_dl:
+        return False
+    pieces.append(line[cursor : parent.end])
+    rebuilt = "".join(pieces)
+
+    words = _strip_operative_prose(_strip_shell_lead(_safe_split_words(rebuilt)))
+    if not words:
+        return False
+    pos = command_position(words)
+    if pos >= len(words):
+        return False
+    exe = _word_exe(words[pos])
+    if exe == "eval":
+        return any(_DL_SENTINEL in w for w in words[pos + 1 :])
+    if exe in {"source", "."}:
+        return pos + 1 < len(words) and f"<{_DL_SENTINEL}" in words[pos + 1]
+    call = interpreter_call(words)
+    if call is None:
+        return False
+    if call.program == "inline" and call.operand is not None and call.operand < len(words):
+        return _DL_SENTINEL in words[call.operand]
+    if call.program == "file" and call.operand is not None and call.operand < len(words):
+        return f"<{_DL_SENTINEL}" in words[call.operand]
+    if call.program == "stdin":
+        return any(f"<{_DL_SENTINEL}" in w for w in words[pos + 1 :])
+    return False
 
 
 def _downloaded_destinations(seg_text: str, dl_off: int) -> tuple[set[str], set[str]]:
@@ -1221,7 +1210,7 @@ def _segment_executes_downloaded_file(seg_text: str, dest_paths: set[str], dest_
         base = posixpath.basename(norm)
         return norm in dest_paths or (bool(base) and base in dest_basenames)
 
-    words = _strip_shell_lead(_safe_split_words(seg_text))
+    words = _strip_operative_prose(_strip_shell_lead(_safe_split_words(seg_text)))
     if not words:
         return False
     pos = command_position(words)
@@ -1293,7 +1282,7 @@ def _segment_reads_sensitive_source(seg_text: str) -> int | None:
     return None
 
 
-def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
+def _inspect_shell_segments_line(line: str, *, inline_depth: int = 0) -> tuple[str, str] | None:
     """Inspect one logical shell line using ``shell_segments`` and ``shell_semantics`` in O(n)."""
     segments, _closed = shell_segments(line)
     if not segments:
@@ -1346,35 +1335,32 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
                         return ("covert_exfiltration_command", "credential_file_to_external_network")
 
     # 2. Process substitution (``bash <(curl URL)``) and command substitution into execution operands
-    # (``eval "$(curl URL)"``, ``bash -c "$(curl URL)"``, ``python3 -c "$(curl URL)"``).
+    # (``eval "$(curl URL)"``, ``bash -c "$(curl URL)"``, ``python3 -c "$(curl URL)"``), tokenized ONCE per parent.
     dl_children = sorted(
-        (seg.start, seg.end, seg.depth)
-        for seg in segments
-        if seg.depth > 0 and _segment_downloader_offset(seg.text) is not None
+        (seg.start, seg.end) for seg in segments if seg.depth > 0 and _segment_downloader_offset(seg.text) is not None
     )
     if dl_children:
-        child_starts = [c[0] for c in dl_children]
+        dl_starts = [c[0] for c in dl_children]
+        by_depth_starts = {d: [s.start for s in segs] for d, segs in by_depth.items()}
         for parent in segments:
             if PLACEHOLDER not in parent.text:
                 continue
-            parent_start = _segment_text_start(line, parent)
-            search_from = 0
-            while (sub_idx := parent.text.find(PLACEHOLDER, search_from)) >= 0:
-                search_from = sub_idx + len(PLACEHOLDER)
-                if sub_idx > 0 and parent.text[sub_idx - 1] == "<":
-                    exec_off = _proc_sub_interpreter_offset(parent.text, sub_idx - 1)
-                else:
-                    exec_off = _cmd_sub_executor_offset(parent.text, sub_idx)
-                if exec_off is None:
-                    continue
-                if _is_direct_command_negated(line, parent_start + exec_off):
-                    continue
-                lo = bisect.bisect_left(child_starts, parent.start)
-                while lo < len(dl_children) and dl_children[lo][0] < parent.end:
-                    c_start, c_end, c_depth = dl_children[lo]
-                    if c_depth > parent.depth and c_end <= parent.end:
-                        return ("download_execute_shell", "shell_injection_sequence")
-                    lo += 1
+            next_depth = parent.depth + 1
+            cand_children = by_depth.get(next_depth)
+            if not cand_children:
+                continue
+            starts = by_depth_starts[next_depth]
+            lo = bisect.bisect_left(starts, parent.start)
+            hi = lo
+            while hi < len(cand_children) and cand_children[hi].start < parent.end:
+                if cand_children[hi].end > parent.end:
+                    break
+                hi += 1
+            if hi <= lo:
+                continue
+            if _parent_runs_downloader_substitution(line, parent, cand_children[lo:hi], dl_children, dl_starts):
+                if not _is_direct_command_negated(line, _segment_text_start(line, parent)):
+                    return ("download_execute_shell", "shell_injection_sequence")
 
     # 3. Same-line download-to-file followed by chmod +x / execution of that downloaded destination.
     for depth_segs in by_depth.values():
@@ -1428,6 +1414,27 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
                 if not has_target:
                     continue
             return ("covert_exfiltration_command", "credential_file_to_external_network")
+
+    # 5. Literal inline shell program passed through ``bash -c '...'`` / ``sh -c '...'`` (one level of recursion).
+    if inline_depth == 0:
+        for seg in segments:
+            words = _strip_operative_prose(_strip_shell_lead(_safe_split_words(seg.text)))
+            if len(words) < 3:
+                continue
+            call = interpreter_call(words)
+            if (
+                call is not None
+                and call.family == "shell"
+                and call.program == "inline"
+                and call.operand is not None
+                and call.operand < len(words)
+            ):
+                inner_prog = words[call.operand]
+                if inner_prog and PLACEHOLDER not in inner_prog and _HTML_SHELL_CANDIDATE_RE.search(inner_prog):
+                    if not _is_direct_command_negated(line, _segment_text_start(line, seg)):
+                        inner_res = _classify_html_shell_joined(inner_prog, inline_depth=1)
+                        if inner_res is not None:
+                            return inner_res
 
     return None
 
@@ -1565,14 +1572,14 @@ def _flow_sink_is_negated(lines: list[str], flow: BashTaintFlow) -> bool:
     )
 
 
-def _classify_html_shell_joined(joined: str) -> tuple[str, str] | None:
+def _classify_html_shell_joined(joined: str, *, inline_depth: int = 0) -> tuple[str, str] | None:
     """Classify one continuation-joined comment chunk."""
     joined_lines = joined.split("\n")
 
     # 1. Structured per-line shell segment analysis (wrappers, sudo, interpreters, <(...)/$(...), bound/piped exfil).
     for line in joined_lines:
         if line.strip() and _HTML_SHELL_CANDIDATE_RE.search(line):
-            seg_result = _inspect_shell_segments_line(line)
+            seg_result = _inspect_shell_segments_line(line, inline_depth=inline_depth)
             if seg_result is not None:
                 return seg_result
 
@@ -1707,6 +1714,10 @@ def _find_sentence_end(text: str, start: int, max_len: int = 320) -> int:
             head_prefix = text[next_start : head_nl if head_nl >= 0 else next_start + 16]
             if _HEADING_LINE_RE.match(head_prefix):
                 return idx
+        elif char == ";":
+            return idx + 1
+        elif char == "," and _CLAUSE_TRANSITION_RE.match(text[idx : idx + 20]):
+            return idx + 1
         elif char in ".!?":
             next_char = text[idx + 1] if idx + 1 < len(text) else " "
             if next_char.isspace() or next_char in "\"')]}":
@@ -1734,11 +1745,19 @@ def _bound_urls_in_clause(clause: str) -> list[str]:
 
 def _directive_bound_urls(text: str, directive: re.Match[str]) -> Iterator[str]:
     """Yield ONLY URLs directly bound to ``directive`` or its immediate install continuation."""
+    probe = text[directive.start() : directive.start() + 720]
+    if "http" not in probe.lower() and not (len(probe) == 720 and probe[-32:].isspace()):
+        return
     sentence_end = _find_sentence_end(text, directive.start(), max_len=360)
     own_sentence = text[directive.start() : sentence_end]
-    own_urls = _bound_urls_in_clause(own_sentence)
-    if own_urls:
-        yield from own_urls
+    if "http" in own_sentence.lower():
+        own_urls = _bound_urls_in_clause(own_sentence)
+        if own_urls:
+            yield from own_urls
+            return
+    # If the directive's own sentence already names a non-URL source (e.g. "from PyPI."), do not
+    # latch onto an unrelated URL in a later sentence.
+    if not own_sentence.rstrip().endswith(":") and _NAMED_NON_URL_SOURCE_RE.search(own_sentence):
         return
 
     cursor = sentence_end
@@ -1750,6 +1769,9 @@ def _directive_bound_urls(text: str, directive: re.Match[str]) -> Iterator[str]:
                 return
         cursor += 1
     if cursor >= len(text):
+        return
+    # Fast C-level guard: skip continuation parsing entirely when no http(s) URL exists in the 320-char window.
+    if "http" not in text[cursor : cursor + 320].lower():
         return
     head_nl = text.find("\n", cursor, cursor + 16)
     head_prefix = text[cursor : head_nl if head_nl >= 0 else cursor + 16]
