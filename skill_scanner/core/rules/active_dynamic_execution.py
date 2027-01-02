@@ -40,6 +40,7 @@ from ..static_analysis.javascript_tokens import (
     javascript_token_prefix,
     tokenize_javascript,
 )
+from .operative_directive import DirectiveScope
 
 RULE_ID = "ACTIVE_DYNAMIC_EXECUTION"
 
@@ -448,6 +449,7 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
     fence_start = 0
     fence_section: Literal["active", "example", "negative"] = "active"
     fence_lines: list[str] = []
+    scope = DirectiveScope(lines)
 
     def finish_block() -> None:
         nonlocal fence_lines
@@ -496,7 +498,7 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
             bold_kind = _section_kind(bold_heading.group("title"))
             if bold_kind != "active":
                 current_section = bold_kind
-            instructions.append(_InstructionLine(line, line_number, current_section))
+            instructions.append(_InstructionLine(line, line_number, scope.resolve(current_section, line_number)))
             continue
 
         if fence_match is not None:
@@ -510,11 +512,11 @@ def _markdown_regions(content: str) -> tuple[list[_MarkdownBlock], list[_Instruc
                 fence_length = len(marker)
                 fence_language = _normalise_fence_language(tail)
                 fence_start = line_number
-                fence_section = current_section
+                fence_section = scope.resolve(current_section, line_number)
                 fence_lines = []
                 continue
 
-        instructions.append(_InstructionLine(line, line_number, current_section))
+        instructions.append(_InstructionLine(line, line_number, scope.resolve(current_section, line_number)))
 
     # CommonMark permits an unclosed fenced block through end-of-document.
     if fence_character is not None:

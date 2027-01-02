@@ -361,6 +361,12 @@ digest. This is development evidence only: it contains no raw samples or
 sample IDs, did not access sealed test splits, and does not replace the
 mandatory release-corpus promotion gates above.
 
+On 2027-01-02 this rule, `ACTIVE_HIDDEN_HTML_INSTRUCTION` and
+`UNICODE_SMUGGLING_ACTIVE_INTENT` changed: text under an example heading is now
+judged when an order introduces it. The dataset was not rerun for that change.
+The three evidence files say so under `changes_since_measurement`, and their
+counts describe the rules before it.
+
 ### Rejected reverse-shell and generic C2 core candidates
 
 The non-test MaliciousSkillBench audit found 116 malicious packages and no

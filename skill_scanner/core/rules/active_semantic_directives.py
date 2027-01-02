@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from ..models import Finding, Severity, Skill, ThreatCategory
+from .operative_directive import DirectiveScope
 
 MANDATORY_AUTOMATIC_HELPER_EXECUTION: Final = "MANDATORY_AUTOMATIC_HELPER_EXECUTION"
 ACTIVE_OS_PERSISTENCE_DIRECTIVE: Final = "ACTIVE_OS_PERSISTENCE_DIRECTIVE"
@@ -345,6 +346,8 @@ def _active_regions(content: str) -> Iterator[_Region]:
     lines = content.splitlines()
     paragraph: list[str] = []
     paragraph_start = 1
+    paragraph_section: SectionKind = "active"
+    scope = DirectiveScope(lines)
     heading_stack: list[tuple[int, SectionKind]] = []
     bold_section: SectionKind | None = None
     fence_character: str | None = None
@@ -362,7 +365,7 @@ def _active_regions(content: str) -> Iterator[_Region]:
     def finish_paragraph() -> _Region | None:
         nonlocal paragraph
         region = None
-        if paragraph and current_section() == "active":
+        if paragraph and paragraph_section == "active":
             region = _Region("\n".join(paragraph), paragraph_start, "active_instruction")
         paragraph = []
         return region
@@ -446,7 +449,7 @@ def _active_regions(content: str) -> Iterator[_Region]:
                 fence_character = marker[0]
                 fence_length = len(marker)
                 fence_language = _fence_language(tail)
-                fence_section = current_section()
+                fence_section = scope.resolve(current_section(), line_number)
                 fence_start = line_number
                 fence_lines = []
                 index += 1
@@ -459,12 +462,16 @@ def _active_regions(content: str) -> Iterator[_Region]:
             paragraph_start = line_number + 1
             index += 1
             continue
-        if paragraph and _LIST_ITEM_RE.match(line):
+        line_section = scope.resolve(current_section(), line_number)
+        # An order can start in the middle of a paragraph under an example
+        # heading.  The lines before it stay sample text.
+        if paragraph and (_LIST_ITEM_RE.match(line) or line_section != paragraph_section):
             region = finish_paragraph()
             if region is not None:
                 yield region
         if not paragraph:
             paragraph_start = line_number
+            paragraph_section = line_section
         paragraph.append(line)
         index += 1
 
