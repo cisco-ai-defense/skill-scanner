@@ -4,7 +4,15 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "docs-site/**"
+      - "*.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "docs-site/**"
+      - "*.md"
   # The Homebrew workflow dispatches this on its formula branch, because pull
   # requests opened with GITHUB_TOKEN do not trigger pull_request runs.
   workflow_dispatch:
@@ -12,9 +20,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -29,11 +42,21 @@ jobs:
 
       - name: Set up Python for uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Cache pre-commit environments
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            pre-commit-${{ runner.os }}-
 
       - name: Install dependencies
         run: uv sync --all-extras --frozen
@@ -46,11 +69,15 @@ jobs:
           go test ./...
           go vet ./...
 
+      - name: Run mypy type checking
+        run: uv run mypy skill_scanner
+
       - name: Run pre-commit hooks
         run: uv run pre-commit run --all-files
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
@@ -69,6 +96,8 @@ jobs:
 
       - name: Set up Python for uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -78,70 +107,43 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras --frozen
 
+      - name: Run unit tests with coverage
+        if: matrix.python-version == '3.12'
+        run: |
+          uv run pytest tests/ \
+            -n auto -v --tb=short \
+            --cov=skill_scanner --cov-report=xml --cov-report=term-missing
+
       - name: Run unit tests
+        if: matrix.python-version != '3.12'
         run: |
           uv run pytest tests/ \
-            --ignore=tests/test_llm_analyzer.py \
-            -v --tb=short
-
-      - name: Run benchmark
-        run: uv run python evals/runners/benchmark_runner.py --eval-dir evals/skills
-
-  coverage:
-    runs-on: ubuntu-latest
-    needs: [lint, test]
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.1"
-          cache-dependency-path: tools/cel_runtime/go.sum
-
-      - name: Set up Python for uv
-        uses: astral-sh/setup-uv@v6.7.0
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: uv sync --all-extras --frozen
-
-      - name: Run tests with coverage
-        run: |
-          uv run pytest tests/ \
-            --ignore=tests/test_llm_analyzer.py \
-            -v --tb=short --cov=skill_scanner --cov-report=xml
+            -n auto -v --tb=short
 
       - name: Upload coverage to Codecov
+        if: matrix.python-version == '3.12'
         uses: codecov/codecov-action@v4
         with:
           file: ./coverage.xml
           flags: unittests
           name: codecov-umbrella
 
+      - name: Run benchmark
+        run: uv run python evals/runners/benchmark_runner.py --eval-dir evals/skills
+
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.1"
-          cache-dependency-path: tools/cel_runtime/go.sum
-
       - name: Set up Python for uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -149,7 +151,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: uv sync --all-extras --frozen
+        run: uv sync --frozen --no-install-project
 
       # Fails the build on any new CVE in the locked tree.
       # To temporarily allow a known-not-applicable finding, append
@@ -158,9 +160,9 @@ jobs:
       # Note: --strict is intentionally omitted because our own package is
       # always reported as "skipped" (not on PyPI from the local checkout).
       - name: Run pip-audit for vulnerability scanning
-        run: uv run pip-audit
+        run: uv run --no-sync pip-audit
 
       # liccheck currently fails to import pkg_resources on newer setuptools;
       # tracked separately. Soft-fail until the upstream issue is resolved.
       - name: Run liccheck for license compliance
-        run: uv run liccheck -s pyproject.toml || true
+        run: uv run --no-sync liccheck -s pyproject.toml || true

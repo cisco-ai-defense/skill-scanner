@@ -94,6 +94,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -212,6 +214,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

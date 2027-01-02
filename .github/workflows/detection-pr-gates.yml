@@ -2,8 +2,16 @@ name: Detection PR Gates
 
 on:
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "docs-site/**"
+      - "*.md"
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "docs-site/**"
+      - "*.md"
 
 permissions:
   contents: read
@@ -31,6 +39,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

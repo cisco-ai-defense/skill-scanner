@@ -16,6 +16,7 @@ jobs:
   resolve-release:
     name: Resolve exact published release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       release_sha: ${{ steps.release.outputs.release_sha }}
     steps:
@@ -49,6 +50,7 @@ jobs:
     name: Generate formula from exact release sdist
     needs: resolve-release
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -63,6 +65,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Install Python 3.12
         run: uv python install 3.12
@@ -145,6 +149,7 @@ jobs:
             machine: x86_64
             wheel_tag: cp311.cp312.cp313.cp314-none-macosx_13_0_x86_64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - name: Checkout exact release tag
         uses: actions/checkout@v4
@@ -207,6 +212,7 @@ jobs:
       - generate-formula
       - smoke-homebrew
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write

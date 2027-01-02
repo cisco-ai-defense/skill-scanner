@@ -47,6 +47,10 @@ concurrency:
 jobs:
   acquire:
     name: Acquire lock-pinned train/validation and real-skill sample
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      github.event.label.name == 'detection-impact-accepted'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -57,6 +61,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -67,6 +73,7 @@ jobs:
         run: uv sync --frozen --no-install-project --only-group datasets
 
       - name: Resolve what the lock allows a pull request to fetch
+        id: lock
         shell: bash
         run: |
           uv run --no-sync python - <<'PY' > "$RUNNER_TEMP/acquisition.env"
@@ -85,6 +92,21 @@ jobs:
               print(f"{key}_FILES={shlex.quote(' '.join(allowance['files']))}")
           PY
           cat "$RUNNER_TEMP/acquisition.env"
+          source "$RUNNER_TEMP/acquisition.env"
+          {
+            echo "msb_revision=$MSB_REVISION"
+            echo "clawhub_revision=$CLAWHUB_REVISION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Hugging Face dataset cache
+        id: hf-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/msb-source
+            ${{ runner.temp }}/clawhub-source
+            ~/.cache/huggingface
+          key: detection-impact-hf-v1-${{ steps.lock.outputs.msb_revision }}-${{ steps.lock.outputs.clawhub_revision }}-${{ hashFiles('evals/datasets/public-datasets.lock.json') }}
 
       - name: Download only lock-pinned MaliciousSkillBench files
         shell: bash
@@ -129,6 +151,16 @@ jobs:
             --source-dir "$RUNNER_TEMP/clawhub-source" \
             --clean-root "$RUNNER_TEMP/clean" \
             --size 2000
+
+      - name: Save Hugging Face dataset cache
+        if: steps.hf-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/msb-source
+            ${{ runner.temp }}/clawhub-source
+            ~/.cache/huggingface
+          key: ${{ steps.hf-cache.outputs.cache-primary-key }}
 
       - name: Discard sources
         shell: bash
@@ -196,6 +228,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6.7.0
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
