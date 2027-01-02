@@ -21,6 +21,7 @@ analysis through control structures (if/else, loops, functions).
 """
 
 import ast
+from collections import deque
 import logging
 import time
 from typing import Any, Generic, TypeVar
@@ -150,160 +151,139 @@ class DataFlowAnalyzer(Generic[T]):
         self.cfg = cfg
         return cfg
 
-    def _build_python_cfg(self, node: ast.AST, cfg: ControlFlowGraph) -> CFGNode:
-        """Build CFG for Python AST.
+    def _build_stmt_list(
+        self,
+        statements: list[ast.stmt],
+        cfg: ControlFlowGraph,
+        current: CFGNode,
+    ) -> CFGNode:
+        """Chain a sequence of statements from ``current``, returning the final exit node."""
+        for stmt in statements:
+            stmt_entry, stmt_exit = self._build_python_cfg(stmt, cfg)
+            cfg.add_edge(current, stmt_entry)
+            current = stmt_exit
+        return current
 
-        Args:
-            node: Python AST node
-            cfg: Control Flow Graph
-
-        Returns:
-            Last CFG node created
-        """
+    def _build_python_cfg(self, node: ast.AST, cfg: ControlFlowGraph) -> tuple[CFGNode, CFGNode]:
+        """Build CFG for Python AST, returning ``(entry_node, exit_node)``."""
         if isinstance(node, ast.Module):
             entry = cfg.create_node(node, "entry")
             cfg.entry = entry
-
-            current = entry
-            for stmt in node.body:
-                next_node = self._build_python_cfg(stmt, cfg)
-                cfg.add_edge(current, next_node)
-                current = next_node
-
+            current = self._build_stmt_list(node.body, cfg, entry)
             exit_node = cfg.create_node(node, "exit")
             cfg.exit = exit_node
             cfg.add_edge(current, exit_node)
-
-            return exit_node
+            return entry, exit_node
 
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            # Build CFG for function body
             entry = cfg.create_node(node, "func_entry")
             if not cfg.entry:
                 cfg.entry = entry
-
-            current = entry
-            for stmt in node.body:
-                next_node = self._build_python_cfg(stmt, cfg)
-                cfg.add_edge(current, next_node)
-                current = next_node
-
+            current = self._build_stmt_list(node.body, cfg, entry)
             exit_node = cfg.create_node(node, "func_exit")
             if not cfg.exit:
                 cfg.exit = exit_node
             cfg.add_edge(current, exit_node)
-
-            return exit_node
+            return entry, exit_node
 
         elif isinstance(node, ast.If):
             cond_node = cfg.create_node(node.test, "if_cond")
-
             then_entry = cfg.create_node(node, "then_entry")
             cfg.add_edge(cond_node, then_entry)
+            then_exit = self._build_stmt_list(node.body, cfg, then_entry)
 
-            then_current = then_entry
-            for stmt in node.body:
-                next_node = self._build_python_cfg(stmt, cfg)
-                cfg.add_edge(then_current, next_node)
-                then_current = next_node
+            merge = cfg.create_node(node, "if_merge")
+            cfg.add_edge(then_exit, merge)
 
             if node.orelse:
                 else_entry = cfg.create_node(node, "else_entry")
                 cfg.add_edge(cond_node, else_entry)
-
-                else_current = else_entry
-                for stmt in node.orelse:
-                    next_node = self._build_python_cfg(stmt, cfg)
-                    cfg.add_edge(else_current, next_node)
-                    else_current = next_node
-
-                merge = cfg.create_node(node, "if_merge")
-                cfg.add_edge(then_current, merge)
-                cfg.add_edge(else_current, merge)
-                return merge
+                else_exit = self._build_stmt_list(node.orelse, cfg, else_entry)
+                cfg.add_edge(else_exit, merge)
             else:
-                merge = cfg.create_node(node, "if_merge")
-                cfg.add_edge(then_current, merge)
                 cfg.add_edge(cond_node, merge)
-                return merge
+
+            return cond_node, merge
 
         elif isinstance(node, ast.While):
             cond_node = cfg.create_node(node.test, "while_cond")
-
             body_entry = cfg.create_node(node, "while_body")
             cfg.add_edge(cond_node, body_entry)
-
-            body_current = body_entry
-            for stmt in node.body:
-                next_node = self._build_python_cfg(stmt, cfg)
-                cfg.add_edge(body_current, next_node)
-                body_current = next_node
-
-            cfg.add_edge(body_current, cond_node)
+            body_exit = self._build_stmt_list(node.body, cfg, body_entry)
+            cfg.add_edge(body_exit, cond_node)
 
             exit_node = cfg.create_node(node, "while_exit")
-            cfg.add_edge(cond_node, exit_node)
+            if node.orelse:
+                orelse_exit = self._build_stmt_list(node.orelse, cfg, cond_node)
+                cfg.add_edge(orelse_exit, exit_node)
+            else:
+                cfg.add_edge(cond_node, exit_node)
+            return cond_node, exit_node
 
-            return exit_node
-
-        elif isinstance(node, ast.For):
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
             iter_node = cfg.create_node(node.iter, "for_iter")
-
             body_entry = cfg.create_node(node, "for_body")
             cfg.add_edge(iter_node, body_entry)
-
-            body_current = body_entry
-            for stmt in node.body:
-                next_node = self._build_python_cfg(stmt, cfg)
-                cfg.add_edge(body_current, next_node)
-                body_current = next_node
-
-            cfg.add_edge(body_current, iter_node)
+            body_exit = self._build_stmt_list(node.body, cfg, body_entry)
+            cfg.add_edge(body_exit, iter_node)
 
             exit_node = cfg.create_node(node, "for_exit")
-            cfg.add_edge(iter_node, exit_node)
+            if node.orelse:
+                orelse_exit = self._build_stmt_list(node.orelse, cfg, iter_node)
+                cfg.add_edge(orelse_exit, exit_node)
+            else:
+                cfg.add_edge(iter_node, exit_node)
+            return iter_node, exit_node
 
-            return exit_node
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            with_entry = cfg.create_node(node, "with_entry")
+            body_exit = self._build_stmt_list(node.body, cfg, with_entry)
+            return with_entry, body_exit
 
-        elif isinstance(node, ast.Try):
-            # Handle try/except/finally blocks
+        elif isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):
             try_entry = cfg.create_node(node, "try_entry")
-            current = try_entry
+            body_exit = self._build_stmt_list(node.body, cfg, try_entry)
+            if node.orelse:
+                body_exit = self._build_stmt_list(node.orelse, cfg, body_exit)
 
-            # Try block
-            for stmt in node.body:
-                next_node = self._build_python_cfg(stmt, cfg)
-                cfg.add_edge(current, next_node)
-                current = next_node
+            try_merge = cfg.create_node(node, "try_merge")
+            cfg.add_edge(body_exit, try_merge)
 
-            # Exception handlers
-            if node.handlers:
-                for handler in node.handlers:
-                    handler_entry = cfg.create_node(handler, "except_entry")
-                    cfg.add_edge(try_entry, handler_entry)
-                    handler_current = handler_entry
-                    for stmt in handler.body:
-                        next_node = self._build_python_cfg(stmt, cfg)
-                        cfg.add_edge(handler_current, next_node)
-                        handler_current = next_node
-                    # Merge exception handlers back
-                    cfg.add_edge(handler_current, current)
+            for handler in node.handlers:
+                handler_entry = cfg.create_node(handler, "except_entry")
+                cfg.add_edge(try_entry, handler_entry)
+                handler_exit = self._build_stmt_list(handler.body, cfg, handler_entry)
+                cfg.add_edge(handler_exit, try_merge)
 
-            # Finally block
             if node.finalbody:
                 finally_entry = cfg.create_node(node, "finally_entry")
-                cfg.add_edge(current, finally_entry)
-                finally_current = finally_entry
-                for stmt in node.finalbody:
-                    next_node = self._build_python_cfg(stmt, cfg)
-                    cfg.add_edge(finally_current, next_node)
-                    finally_current = next_node
-                return finally_current
+                cfg.add_edge(try_merge, finally_entry)
+                finally_exit = self._build_stmt_list(node.finalbody, cfg, finally_entry)
+                return try_entry, finally_exit
 
-            return current
+            return try_entry, try_merge
+
+        elif isinstance(node, ast.Match):
+            subject_node = cfg.create_node(node.subject, "match_subject")
+            merge = cfg.create_node(node, "match_merge")
+            if not node.cases:
+                cfg.add_edge(subject_node, merge)
+                return subject_node, merge
+            has_wildcard = False
+            for case in node.cases:
+                case_entry = cfg.create_node(case, "match_case")
+                cfg.add_edge(subject_node, case_entry)
+                case_exit = self._build_stmt_list(case.body, cfg, case_entry)
+                cfg.add_edge(case_exit, merge)
+                if isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None and case.guard is None:
+                    has_wildcard = True
+            if not has_wildcard:
+                cfg.add_edge(subject_node, merge)
+            return subject_node, merge
 
         else:
-            return cfg.create_node(node, type(node).__name__)
+            simple = cfg.create_node(node, type(node).__name__)
+            return simple, simple
 
     # Wall-clock budget (seconds) for a single dataflow run. The fixpoint can do a
     # large amount of work on big, deeply-looping functions; this bounds it so the
@@ -339,17 +319,13 @@ class DataFlowAnalyzer(Generic[T]):
             self.in_facts[node.id] = initial_fact
             self.out_facts[node.id] = initial_fact
 
-        worklist = list(self.cfg.nodes)
+        worklist: deque[CFGNode] = deque(self.cfg.nodes)
         in_worklist = {node.id for node in worklist}
 
         iteration_count = 0
         cfg_size = len(self.cfg.nodes)
-        # Adaptive limit: Use higher multiplier for larger CFGs
-        # Very small CFGs (< 20 nodes): 1000x multiplier (10k max iterations)
-        # Small CFGs (20-50 nodes): 800x multiplier
-        # Medium CFGs (50-100 nodes): 600x multiplier
-        # Large CFGs (100-200 nodes): 400x multiplier
-        # Very large CFGs (> 200 nodes): 300x multiplier (but still allows 60k+ iterations)
+        # Adaptive limit: Use higher multiplier for larger CFGs, bounded by a
+        # hard global ceiling so non-convergent loops can never hang.
         if cfg_size < 20:
             effective_multiplier = max_iteration_multiplier  # 1000
         elif cfg_size < 50:
@@ -360,7 +336,7 @@ class DataFlowAnalyzer(Generic[T]):
             effective_multiplier = int(max_iteration_multiplier * 0.4)  # 400
         else:
             effective_multiplier = int(max_iteration_multiplier * 0.3)  # 300
-        max_iterations = cfg_size * effective_multiplier  # Safety limit
+        max_iterations = min(cfg_size * effective_multiplier, 100_000)
         deadline = time.monotonic() + self.max_analysis_seconds
         # Only consult the clock periodically to keep the hot loop cheap.
         time_check_interval = 2048
@@ -396,7 +372,7 @@ class DataFlowAnalyzer(Generic[T]):
                 self.analysis_incomplete = True
                 break
 
-            node = worklist.pop(0)
+            node = worklist.popleft()
             in_worklist.discard(node.id)
 
             if forward:

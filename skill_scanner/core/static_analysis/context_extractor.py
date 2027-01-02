@@ -181,11 +181,11 @@ class ContextExtractor:
             # Return empty context if parsing fails
             return SkillScriptContext(file_path=str(file_path), functions=[], imports=[], dataflows=[])
 
-        # Aggregate security indicators
-        has_network = any(f.has_network_calls for f in parser.functions)
-        has_file_ops = any(f.has_file_operations for f in parser.functions)
-        has_subprocess = any(f.has_subprocess for f in parser.functions)
-        has_eval_exec = any(f.has_eval_exec for f in parser.functions)
+        # Aggregate security indicators across both functions (sync/async) and module-level code
+        has_network = parser.module_has_network or any(f.has_network_calls for f in parser.functions)
+        has_file_ops = parser.module_has_file_ops or any(f.has_file_operations for f in parser.functions)
+        has_subprocess = parser.module_has_subprocess or any(f.has_subprocess for f in parser.functions)
+        has_eval_exec = parser.module_has_eval_exec or any(f.has_eval_exec for f in parser.functions)
 
         # Use CFG-based ForwardDataflowAnalysis for script-level source detection and flow tracking
         dataflow_incomplete = False
@@ -220,13 +220,12 @@ class ContextExtractor:
                 elif flow.parameter_name.startswith("env_var:"):
                     source_type = "env_var"
 
-                # Determine sink type from calls
+                # Determine sink type from calls using exact API matching
+                # (avoid substring "get"/"post" matching dict.get() or os.environ.get()).
                 sink_type = "external"
-                network_calls = ["requests", "urllib", "http", "socket", "post", "get"]
-                eval_calls = ["eval", "exec", "compile"]
-                if any(any(nc in call.lower() for nc in network_calls) for call in flow.reaches_calls):
+                if any(PythonParser._is_network_call(call) for call in flow.reaches_calls):
                     sink_type = "network"
-                elif any(any(ec in call.lower() for ec in eval_calls) for call in flow.reaches_calls):
+                elif any(PythonParser._is_dangerous_builtin_call(call) for call in flow.reaches_calls):
                     sink_type = "eval"
 
                 dangerous_flows.append(
@@ -247,8 +246,8 @@ class ContextExtractor:
             flow.get("source_type") == "parameter" and flow.get("sink_type") == "eval" for flow in dangerous_flows
         )
 
-        # Collect all function calls and strings
-        all_calls = []
+        # Collect all function calls and strings (functions + module-level code)
+        all_calls = list(parser.global_calls)
         all_strings = []
         for func in parser.functions:
             all_calls.extend(func.function_calls)
@@ -600,12 +599,11 @@ class ContextExtractor:
         return False
 
     def _has_network_operations(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        """Check for network operations."""
-        network_patterns = ["requests", "urllib", "http", "socket", "post", "get", "fetch"]
+        """Check for network operations using exact network client/module APIs."""
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
-                call_name = self._get_call_name(child).lower()
-                if any(pattern in call_name for pattern in network_patterns):
+                call_name = self._get_call_name(child)
+                if PythonParser._is_network_call(call_name):
                     return True
         return False
 

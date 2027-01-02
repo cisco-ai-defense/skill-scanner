@@ -34,7 +34,7 @@ class FunctionInfo:
     docstring: str | None
     line_number: int
     source_code: str
-    ast_node: ast.FunctionDef
+    ast_node: ast.FunctionDef | ast.AsyncFunctionDef
 
     # Security indicators
     has_network_calls: bool = False
@@ -53,7 +53,7 @@ class PythonParser:
     """Parse Python source code and extract security-relevant information."""
 
     # Security-relevant patterns
-    NETWORK_MODULES = ["requests", "urllib", "http", "socket", "aiohttp"]
+    NETWORK_MODULES = ["requests", "urllib", "http", "httpx", "socket", "aiohttp"]
     FILE_OPERATIONS = ["open", "read", "write", "Path", "os.remove", "shutil"]
     SUBPROCESS_PATTERNS = ["subprocess", "os.system", "os.popen"]
     DANGEROUS_FUNCTIONS = {"eval", "exec", "compile", "__import__"}
@@ -140,6 +140,10 @@ class PythonParser:
         self.global_calls: list[str] = []
         self.module_strings: list[str] = []  # All strings at module/class level
         self.class_attributes: list[dict[str, str]] = []  # Class-level attributes
+        self.module_has_network: bool = False
+        self.module_has_file_ops: bool = False
+        self.module_has_subprocess: bool = False
+        self.module_has_eval_exec: bool = False
 
     def parse(self) -> bool:
         """
@@ -207,20 +211,20 @@ class PythonParser:
                     self.imports.append(node.module)
 
     def _extract_functions(self) -> None:
-        """Extract all function definitions."""
+        """Extract all sync and async function definitions."""
         if self.tree is None:
             return
         for node in ast.walk(self.tree):
-            if isinstance(node, ast.FunctionDef):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 func_info = self._analyze_function(node)
                 self.functions.append(func_info)
 
-    def _analyze_function(self, node: ast.FunctionDef) -> FunctionInfo:
+    def _analyze_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> FunctionInfo:
         """
         Analyze a function and extract security information.
 
         Args:
-            node: AST FunctionDef node
+            node: AST FunctionDef or AsyncFunctionDef node
 
         Returns:
             FunctionInfo with extracted data
@@ -251,7 +255,7 @@ class PythonParser:
 
         return func_info
 
-    def _analyze_function_body(self, node: ast.FunctionDef, func_info: FunctionInfo):
+    def _analyze_function_body(self, node: ast.FunctionDef | ast.AsyncFunctionDef, func_info: FunctionInfo) -> None:
         """Analyze function body for security patterns."""
 
         for child in ast.walk(node):
@@ -262,7 +266,7 @@ class PythonParser:
                     func_info.function_calls.append(call_name)
 
                     # Check for security-relevant calls
-                    if any(net in call_name for net in self.NETWORK_MODULES):
+                    if self._is_network_call(call_name):
                         func_info.has_network_calls = True
                     if any(file_op in call_name for file_op in self.FILE_OPERATIONS):
                         func_info.has_file_operations = True
@@ -283,15 +287,31 @@ class PythonParser:
                         func_info.assignments.append(target.id)
 
     def _get_call_name(self, node: ast.Call) -> str | None:
-        """Extract function call name from AST node."""
+        """Extract dotted function call name from AST node."""
         if isinstance(node.func, ast.Name):
             return node.func.id
         elif isinstance(node.func, ast.Attribute):
-            # Handle module.function() calls
-            if isinstance(node.func.value, ast.Name):
-                return f"{node.func.value.id}.{node.func.attr}"
-            return node.func.attr
+            parts: list[str] = []
+            current: ast.expr = node.func
+            while isinstance(current, ast.Attribute):
+                parts.append(current.attr)
+                current = current.value
+            if isinstance(current, ast.Name):
+                parts.append(current.id)
+                return ".".join(reversed(parts))
+            return parts[0] if parts else None
         return None
+
+    @classmethod
+    def _is_network_call(cls, call_name: str) -> bool:
+        """Return True when *call_name* invokes a known network client/module API."""
+        lower = call_name.lower()
+        if lower in {"urlopen", "urlretrieve"}:
+            return True
+        return any(
+            lower == mod or lower.startswith(f"{mod}.")
+            for mod in ("requests", "httpx", "urllib", "urllib3", "aiohttp", "http.client", "socket", "smtplib")
+        )
 
     @classmethod
     def _is_dangerous_builtin_call(cls, call_name: str) -> bool:
@@ -308,27 +328,53 @@ class PythonParser:
             return call_name.removeprefix("builtins.") in cls.DANGEROUS_FUNCTIONS
         return False
 
+    def _iter_module_level_nodes(self, node: ast.AST) -> list[ast.AST]:
+        """Collect module-level AST nodes without descending into function or class bodies."""
+        collected: list[ast.AST] = []
+        stack: list[ast.AST] = [node]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            collected.append(current)
+            stack.extend(ast.iter_child_nodes(current))
+        return collected
+
     def _extract_global_code(self) -> None:
-        """Extract code executed at module level (not in functions)."""
+        """Extract calls, strings, and security indicators executed at module level."""
         if self.tree is None:
             return
-        for node in self.tree.body:
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                call_name = self._get_call_name(node.value)
-                if call_name:
-                    self.global_calls.append(call_name)
+        for stmt in self.tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for node in self._iter_module_level_nodes(stmt):
+                if isinstance(node, ast.Call):
+                    call_name = self._get_call_name(node)
+                    if call_name:
+                        self.global_calls.append(call_name)
+                        if self._is_network_call(call_name):
+                            self.module_has_network = True
+                        if any(file_op in call_name for file_op in self.FILE_OPERATIONS):
+                            self.module_has_file_ops = True
+                        if any(sub in call_name for sub in self.SUBPROCESS_PATTERNS):
+                            self.module_has_subprocess = True
+                        if self._is_dangerous_builtin_call(call_name):
+                            self.module_has_eval_exec = True
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if len(node.value) > 5 and node.value not in self.module_strings:
+                        self.module_strings.append(node.value)
 
     def get_functions(self) -> list[FunctionInfo]:
         """Get all analyzed functions."""
         return self.functions
 
     def has_security_indicators(self) -> dict[str, bool]:
-        """Check if code has any security indicators."""
+        """Check if code has any security indicators (across functions and top-level code)."""
         return {
-            "has_network": any(f.has_network_calls for f in self.functions),
-            "has_file_ops": any(f.has_file_operations for f in self.functions),
-            "has_subprocess": any(f.has_subprocess for f in self.functions),
-            "has_eval_exec": any(f.has_eval_exec for f in self.functions),
+            "has_network": self.module_has_network or any(f.has_network_calls for f in self.functions),
+            "has_file_ops": self.module_has_file_ops or any(f.has_file_operations for f in self.functions),
+            "has_subprocess": self.module_has_subprocess or any(f.has_subprocess for f in self.functions),
+            "has_eval_exec": self.module_has_eval_exec or any(f.has_eval_exec for f in self.functions),
             "has_dangerous_imports": any(
                 mod in self.imports for mod in self.NETWORK_MODULES + self.SUBPROCESS_PATTERNS
             ),
@@ -374,6 +420,11 @@ class PythonParser:
         # Check function calls against tool indicators
         for tool, patterns in self.TOOL_INDICATORS.items():
             for call in all_calls:
+                if tool == "Network":
+                    if self._is_network_call(call):
+                        inferred[tool] = True
+                        break
+                    continue
                 # Check both exact match and partial match for method calls
                 for pattern in patterns:
                     if pattern in call or call.endswith(pattern.split(".")[-1] if "." in pattern else pattern):
@@ -383,6 +434,16 @@ class PythonParser:
                     break
 
         # Check for file operations that indicate Read/Write
+        if self.module_has_subprocess:
+            inferred["Bash"] = True
+        if self.module_has_network:
+            inferred["Network"] = True
+        if self.module_has_file_ops:
+            for call in self.global_calls:
+                if any(r in call for r in ["read", "load"]):
+                    inferred["Read"] = True
+                if any(w in call for w in ["write", "dump"]):
+                    inferred["Write"] = True
         for func in self.functions:
             if func.has_file_operations:
                 # Need to check if it's read or write
