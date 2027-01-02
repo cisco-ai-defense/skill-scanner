@@ -38,30 +38,21 @@ from enum import Enum, auto
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..shell_semantics import interpreter_reads_stdin_program
+from ..shell_semantics import command_position, inline_program_runs_stdin, interpreter_call
 
-SHELL_DECOMPRESSORS = frozenset({"gzip", "bzip2", "xz", "zstd"})
-_SHELL_PACKED_DECODERS = SHELL_DECOMPRESSORS | {"base64"}
-
-
-def shell_decompresses_to_stdout(executable: str, arguments: tuple[str, ...]) -> bool:
-    """Recognize supported decompressor modes that write decoded bytes to stdout."""
-    if executable not in SHELL_DECOMPRESSORS:
-        return False
-    flags: set[str] = set()
-    for argument in arguments:
-        if argument == "--":
-            break
-        if argument in {"--decompress", "--uncompress"}:
-            flags.add("d")
-        elif argument == "--stdout":
-            flags.add("c")
-        elif argument.startswith("-") and argument != "-":
-            short = set(argument[1:])
-            if not short <= {"c", "d", "k", "q", "v"}:
-                return False
-            flags.update(short)
-    return {"c", "d"} <= flags
+# Decompressors that need a flag, that always decompress, and that always write to stdout.
+_COMPRESSION_TOOLS = frozenset({"brotli", "bzip2", "gzip", "lz4", "lzma", "pbzip2", "pigz", "xz", "zstd"})
+_IN_PLACE_DECOMPRESSORS = frozenset({"bunzip2", "gunzip", "uncompress", "unlz4", "unlzma", "unpigz", "unxz", "unzstd"})
+_STDOUT_DECOMPRESSORS = frozenset({"bzcat", "gzcat", "lz4cat", "lzcat", "xzcat", "zcat", "zstdcat"})
+_TEXT_DECODERS = frozenset({"base32", "base64", "openssl", "xxd"})
+_COMPRESSED_SUFFIXES = (".gz", ".bz2", ".xz", ".lzma", ".zst", ".br", ".lz4", ".Z", ".z")
+SHELL_DECODERS = (
+    _COMPRESSION_TOOLS
+    | _IN_PLACE_DECOMPRESSORS
+    | _STDOUT_DECOMPRESSORS
+    | _TEXT_DECODERS
+    | frozenset({"bsdtar", "tar", "unzip"})
+)
 
 
 class BashTaintType(Enum):
@@ -251,6 +242,7 @@ class _DownloadRedirections:
     truncated: set[str] = field(default_factory=set)
     stdin_redirected: bool = False
     stdout_redirected: bool = False
+    here_string: str | None = None  # the raw, unexpanded ``<<<`` word
 
 
 def _download_redirects(command: list[str], expansion: _DownloadExpansion) -> _DownloadRedirections:
@@ -276,6 +268,8 @@ def _download_redirects(command: list[str], expansion: _DownloadExpansion) -> _D
         fd = (fd or ("0" if operator and operator.startswith("<") else "1")).lstrip("0") or "0"
         if operator in {"<<", "<<-", "<<<"}:
             descriptors[fd] = unknown
+            if operator == "<<<" and fd == "0":
+                result.here_string = command[index + 1]
         else:
             target = expansion.value(command[index + 1])
             if both or operator in {">", ">>", ">|", "<", "<>"}:
@@ -644,11 +638,102 @@ class _ShellArtifactCommand:
     separator: str
     redirects: _DownloadRedirections
     expansion: _DownloadExpansion
+    assigned: str | None = None  # the variable a lone assignment sets
 
 
-def _iter_shell_artifact_commands(content: str) -> Iterator[_ShellArtifactCommand]:
-    """Resolve leading assignments and file-backed streams without running shell code."""
-    variables: dict[str, str] = {}
+def _mask_substitutions(line: str, masks: dict[str, str]) -> str:
+    """Replace each outermost command or process substitution with one opaque word.
+
+    The word keys the substituted text in ``masks``. Text that never closes is kept
+    as it is, so one pass over the line is enough.
+    """
+
+    parts: list[str] = []
+    copied = index = 0
+    double_quoted = False
+    while index < len(line):
+        char = line[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == '"':
+            double_quoted = not double_quoted
+        elif char == "'" and not double_quoted:
+            closing = line.find("'", index + 1)
+            if closing < 0:
+                break
+            index = closing
+        elif char == "`":
+            end = index + 1
+            while end < len(line) and line[end] != "`":
+                end += 2 if line[end] == "\\" else 1
+            if end >= len(line):
+                break
+            body = line[index + 1 : end]
+        elif line.startswith("$((", index):
+            index += 3
+            continue
+        elif line.startswith("$(", index) or (not double_quoted and line.startswith("<(", index)):
+            closed = _substitution_end(line, index + 2)
+            if closed is None:
+                break
+            end = closed
+            body = line[index + 2 : end]
+        if char == "`" or line.startswith(("$(", "<("), index) and not (char == "<" and double_quoted):
+            key = f"\x00{len(masks)}\x00"
+            masks[key] = body
+            parts.extend((line[copied:index], key))
+            copied = index = end + 1
+            continue
+        index += 1
+    parts.append(line[copied:])
+    return "".join(parts)
+
+
+def _substitution_end(line: str, start: int) -> int | None:
+    """Return the position of the parenthesis that closes a substitution body."""
+
+    contexts = ["("]
+    index = start
+    while index < len(line):
+        char = line[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == '"':
+            if contexts[-1] == '"':
+                contexts.pop()
+            else:
+                contexts.append('"')
+        elif char == "'" and contexts[-1] != '"':
+            index = line.find("'", index + 1)
+            if index < 0:
+                return None
+        elif line.startswith("$(", index):
+            contexts.append("(")
+            index += 1
+        elif char == "(" and contexts[-1] == "(":
+            contexts.append("(")
+        elif char == ")" and contexts[-1] == "(":
+            contexts.pop()
+            if not contexts:
+                return index
+        index += 1
+    return None
+
+
+def _iter_shell_artifact_commands(
+    content: str,
+    variables: dict[str, str] | None = None,
+    masks: dict[str, str] | None = None,
+) -> Iterator[_ShellArtifactCommand]:
+    """Resolve leading assignments and file-backed streams without running shell code.
+
+    With ``masks``, command and process substitutions stay whole instead of being
+    split at the operators inside them.
+    """
+    if variables is None:
+        variables = {}
     pending: list[str] = []
     quote = ""
     in_word = False
@@ -672,6 +757,8 @@ def _iter_shell_artifact_commands(content: str) -> Iterator[_ShellArtifactComman
         line = "".join(pending)
         pending.clear()
         in_word = False
+        if masks is not None and ("(" in line or "`" in line):
+            line = _mask_substitutions(line, masks)
         try:
             tokens = _download_tokens(line)
         except ValueError:
@@ -695,11 +782,13 @@ def _iter_shell_artifact_commands(content: str) -> Iterator[_ShellArtifactComman
             command = redirects.args
             while command and command[0] in {"then", "do", "else", "command", "if", "elif", "while", "until", "!"}:
                 command.pop(0)
+            assigned = None
             assignment_words = command[1:] if len(command) == 2 and command[0] == "export" else command
             if len(assignment_words) == 1 and (assignment := _DOWNLOAD_ASSIGNMENT.fullmatch(assignment_words[0])):
                 variables[assignment[1]] = _download_value(assignment[2], variables)
                 redirects.args = []
-            yield _ShellArtifactCommand(start_line, token, redirects, expansion)
+                assigned = assignment[1]
+            yield _ShellArtifactCommand(start_line, token, redirects, expansion, assigned)
             command = []
 
 
@@ -744,82 +833,402 @@ def analyze_bash_downloads(content: str) -> list[BashDownloadedExecutable]:
 
 @dataclass(frozen=True, order=True)
 class BashDecodedExecution:
-    """A decoder's stdout consumed as code, directly or through a file."""
+    """Decoded or unpacked bytes that are run as code.
+
+    ``origin`` says where the packed bytes came from: ``encoded`` text shipped in the
+    skill, the ``network``, a local ``archive``, or an ``external`` value that the
+    script gets from its caller or from another command.
+    """
 
     decode_line: int
     sink_line: int
+    origin: str = field(default="encoded", compare=False)
 
 
-_STDIN_CODE_INTERPRETERS = frozenset({"bash", "sh", "zsh", "python", "python3", "node", "perl", "ruby"})
-_MAX_DECODED_ARTIFACTS = 256
+@dataclass(frozen=True)
+class _ShellData:
+    """Where the bytes of one stream or file came from. ``file`` is a plain local file."""
+
+    origin: str
+    line: int
+    decoded: bool = False
 
 
-def _known_decoded_destination(path: str) -> bool:
+_MAX_STAGED_FILES = 1024
+_MAX_NESTED_SHELL_DEPTH = 4
+_MAX_NESTED_SHELL_COMMANDS = 20_000
+_MAX_DECODED_EXECUTIONS = 64
+_MASKED_SUBSTITUTION = re.compile(r"\x00\d+\x00")
+_STABLE_PATH_PART = re.compile(r"\$\{\w+\}|\x00\d+\x00|^~(?=/)")
+_SYSTEM_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
+_OWN_SCRIPT_NAMES = frozenset({"$0", "${0}", "$BASH_SOURCE", "${BASH_SOURCE}", "${BASH_SOURCE[0]}"})
+_STREAM_FILTERS = frozenset({"awk", "cat", "cut", "dd", "grep", "head", "pv", "rev", "sed", "tail", "tee", "tr"})
+_DECLARATION_WORDS = frozenset({"declare", "export", "local", "readonly", "typeset"})
+_FUNCTION_NAME = re.compile(r"[\w:.-]+\(\)")
+_PROGRAM_PATH = re.compile(r"[\w./~-]+")
+
+
+def _is_stable_path(path: str) -> bool:
+    """Whether two equal spellings of this path name the same file."""
+    rest = _STABLE_PATH_PART.sub("", path)
     return (
         path not in {".", "..", "/"}
-        and not path.startswith(("../", "/dev/", "/proc/", "/sys/"))
-        and not any(character in path for character in "$`~*?[]{}\x00")
+        and not path.startswith(("/dev/", "/proc/", "/sys/"))
+        and not any(character in rest for character in "$`~*?[]{}\x00")
     )
 
 
-def analyze_bash_decoded_execution(content: str) -> list[BashDecodedExecution]:
-    """Follow supported decoding stdout into interpreter input or a literal staged file."""
-    if not any(decoder in content for decoder in _SHELL_PACKED_DECODERS):
-        return []
-    staged: dict[str, int] = {}
-    decompression_pipe_line: int | None = None
-    findings: set[BashDecodedExecution] = set()
-    for event in _iter_shell_artifact_commands(content):
-        previous_pipe_line, decompression_pipe_line = decompression_pipe_line, None
+class _DecodedExecutionTracker:
+    """Follow packed bytes through pipes, files, variables and substitutions to code execution.
+
+    The pass reads commands in source order. It does not model branches, loops or
+    function calls. Nested shell text shares one command budget, so self-referencing
+    variables cannot multiply the work.
+    """
+
+    def __init__(self) -> None:
+        self.findings: set[BashDecodedExecution] = set()
+        self.variables: dict[str, str] = {}
+        self.masks: dict[str, str] = {}
+        self.outputs: dict[str, _ShellData] = {}
+        self.relative_files: dict[str, _ShellData] = {}
+        self.absolute_files: dict[str, _ShellData] = {}
+        self.nested_commands = 0
+
+    def run(
+        self, content: str, *, depth: int = 0, line: int | None = None, stdin: _ShellData | None = None
+    ) -> _ShellData | None:
+        """Process shell text and return what its last command writes to stdout."""
+        if depth > _MAX_NESTED_SHELL_DEPTH:
+            return None
+        output: _ShellData | None = None
+        piped = False
+        for event in _iter_shell_artifact_commands(content, self.variables, self.masks):
+            if len(self.findings) >= _MAX_DECODED_EXECUTIONS:
+                return None
+            if depth:
+                self.nested_commands += 1
+                if self.nested_commands > _MAX_NESTED_SHELL_COMMANDS:
+                    return None
+            try:
+                if piped and output is None:
+                    output = _ShellData("external", event.line)  # another command's output
+                output = self._command(event, line or event.line, output if piped else stdin, depth)
+            except _DownloadExpansionLimit:
+                output = None
+            piped = event.separator == "|"
+        return output
+
+    def _command(
+        self, event: _ShellArtifactCommand, line: int, stdin: _ShellData | None, depth: int
+    ) -> _ShellData | None:
         redirects = event.redirects
         for path in redirects.truncated:
-            staged.pop(path, None)
-        command = redirects.args
-        if not command:
-            continue
-        expansion = event.expansion
-        try:
-            executable = expansion.value(command[0])
-            name = posixpath.basename(executable)
-            if name in {"cd", "popd", "pushd"}:
-                staged = {path: line for path, line in staged.items() if posixpath.isabs(path)}
-            if name in {"cp", "install", "mv", "rm", "truncate"} and staged:
-                for argument in command[1:]:
-                    path = expansion.value(argument)
-                    if path:
-                        staged.pop(posixpath.normpath(path), None)
-            supported_invocation = executable in {name, "/bin/" + name, "/usr/bin/" + name}
-            writer = name in _SHELL_PACKED_DECODERS and supported_invocation
-            if supported_invocation and name in _STDIN_CODE_INTERPRETERS:
-                source_line = staged.get(redirects.stdin) if redirects.stdin is not None else None
-                if not redirects.stdin_redirected and previous_pipe_line == event.line:
-                    source_line = previous_pipe_line
-                if source_line is not None:
-                    args = tuple(expansion.value(argument) for argument in command[1:])
-                    if interpreter_reads_stdin_program(name, args, allow_inline=False):
-                        findings.add(BashDecodedExecution(source_line, event.line))
-            if name != "chmod" and staged:
-                for destination in _download_sink(command, expansion, redirects.stdin):
-                    if destination in staged:
-                        findings.add(BashDecodedExecution(staged[destination], event.line))
-            if not writer:
-                continue
+            self._store(path, None)
+        words = list(redirects.args)
+        while words and (words[0] in {"{", "(", "function"} or _FUNCTION_NAME.fullmatch(words[0])):
+            words.pop(0)
+        if len(words) > 1 and words[1] == "()":
+            words = [word for word in words[2:] if word != "{"]
+        if words and (words[0].endswith(")") and "(" not in words[0]):
+            words.pop(0)  # a ``case`` label
+        if words and words[0].startswith("("):
+            words[0] = words[0].lstrip("(")
+        if words and words[-1].endswith(")") and "(" not in words[-1]:
+            words[-1] = words[-1].rstrip(")")
 
-            args = tuple(expansion.value(argument) for argument in command[1:])
-            decompresses = shell_decompresses_to_stdout(name, args)
-            if decompresses and event.separator == "|" and not redirects.stdout_redirected:
-                decompression_pipe_line = event.line
-            options = args[: args.index("--")] if "--" in args else args
-            base64_decode = name == "base64" and bool({"-d", "-D", "--decode"} & set(options))
-            if base64_decode and {"--help", "--version"} & set(options):
-                base64_decode = False
-            if (decompresses or base64_decode) and redirects.stdout and _known_decoded_destination(redirects.stdout):
-                if len(staged) >= _MAX_DECODED_ARTIFACTS:
-                    staged.clear()
-                staged[redirects.stdout] = event.line
-        except _DownloadExpansionLimit:
-            continue
-    return sorted(findings)
+        if redirects.stdin_redirected:
+            # Without a path the input is a here-document: text in the script.
+            stdin = self._file(redirects.stdin) if redirects.stdin else _ShellData("encoded", line)
+            if redirects.here_string is not None:
+                self._evaluate_substitutions(redirects.here_string, line, None, depth)
+                stdin = self._literal_data(event.expansion.value(redirects.here_string), line)
+        if event.assigned is not None:
+            self._evaluate_substitutions(self.variables[event.assigned], line, stdin, depth)
+            return None
+        for word in words:
+            self._evaluate_substitutions(word, line, stdin, depth)
+        argv = [event.expansion.value(word) for word in words]
+        if argv and (argv[0] in _DECLARATION_WORDS or all(_DOWNLOAD_ASSIGNMENT.fullmatch(word) for word in words)):
+            for word in words:
+                if assignment := _DOWNLOAD_ASSIGNMENT.fullmatch(word):
+                    self.variables[assignment[1]] = event.expansion.value(assignment[2])
+            return None
+        argv = argv[command_position(argv) :]
+        if not argv or not argv[0]:
+            return None
+
+        self._check_execution(argv, line, stdin, depth)
+        output = self._output(argv, line, stdin, redirects.stdout)
+        if redirects.stdout_redirected:
+            if redirects.stdout and output is not None:
+                self._store(redirects.stdout, output)
+            return None
+        return output
+
+    def _evaluate_substitutions(self, word: str, line: int, stdin: _ShellData | None, depth: int) -> None:
+        for match in _MASKED_SUBSTITUTION.finditer(word):
+            text = self.masks.pop(match[0], None)
+            if text is not None and (output := self.run(text, depth=depth + 1, line=line, stdin=stdin)):
+                self.outputs[match[0]] = output
+
+    def _carried(self, value: str) -> _ShellData | None:
+        """Return the data a word gets from the substitutions inside it."""
+        return next(
+            (self.outputs[match[0]] for match in _MASKED_SUBSTITUTION.finditer(value) if match[0] in self.outputs),
+            None,
+        )
+
+    def _file(self, path: str) -> _ShellData | None:
+        if path in _OWN_SCRIPT_NAMES:
+            return _ShellData("encoded", 0)  # bytes appended to the script itself
+        if carried := self._carried(path):
+            return carried  # ``<(...)``
+        path = posixpath.normpath(path) if path else path
+        return self.relative_files.get(path) or self.absolute_files.get(path)
+
+    def _store(self, path: str, data: _ShellData | None) -> None:
+        path = posixpath.normpath(path) if path else path
+        files = self.absolute_files if path.startswith(("/", "~", "$", "\x00")) else self.relative_files
+        files.pop(path, None)
+        if data is not None and _is_stable_path(path):
+            if len(files) >= _MAX_STAGED_FILES:
+                files.pop(next(iter(files)))
+            files[path] = data
+
+    def _literal_data(self, value: str, line: int) -> _ShellData:
+        """Classify printed text: substituted bytes, a caller's variable, or text in the script."""
+        if carried := self._carried(value):
+            return carried
+        return _ShellData("external" if "$" in value else "encoded", line)
+
+    def _report(self, data: _ShellData | None, line: int) -> None:
+        if data is not None and data.decoded:
+            self.findings.add(BashDecodedExecution(data.line, line, data.origin))
+
+    def _check_execution(self, argv: list[str], line: int, stdin: _ShellData | None, depth: int) -> None:
+        name = posixpath.basename(argv[0])
+        if name == "eval":
+            text = " ".join(argv[1:])
+            carried = self._carried(text)
+            self._report(carried, line)
+            if carried is None:
+                self.run(text, depth=depth + 1, line=line, stdin=stdin)
+            return
+        if name in {"source", "."} and len(argv) > 1:
+            data = stdin if argv[1] in {"/dev/stdin", "/dev/fd/0", "-"} else self._file(argv[1])
+            # ``echo "$ENV_B64" | base64 -d > .env; source .env`` loads the caller's own settings.
+            if data is not None and data.origin != "external":
+                self._report(data, line)
+            return
+        call = interpreter_call(argv)
+        if call is None:
+            data = self._file(argv[0]) if "/" in argv[0] or self._is_stored_name(argv[0]) else None
+            # Unpacking a bundled tool and starting it is a normal install step. A script
+            # interpreter that reads the unpacked bytes is not, and is handled below.
+            if data is not None and data.origin != "archive":
+                self._report(data, line)
+            return
+        if call.program == "stdin":
+            self._report(stdin, line)
+        elif call.program == "file" and call.operand is not None:
+            self._report(self._file(argv[call.operand]), line)
+        elif call.program == "inline" and call.operand is not None:
+            program = argv[call.operand]
+            carried = self._carried(program)
+            if carried is None and call.runs_arguments:
+                carried = next(filter(None, map(self._carried, argv[call.operand + 1 :])), None)
+            self._report(carried, line)
+            if carried is not None:
+                return
+            if call.family == "shell":
+                self.run(program, depth=depth + 1, line=line, stdin=stdin)
+            elif inline_program_runs_stdin(program):
+                self._report(stdin, line)
+            elif "exec" in program or "eval" in program or "require" in program:
+                for match in _PROGRAM_PATH.finditer(program):
+                    self._report(self._file(match[0]), line)
+
+    @staticmethod
+    def _is_stored_name(name: str) -> bool:
+        return name.startswith(("$", "~", "\x00"))
+
+    def _output(self, argv: list[str], line: int, stdin: _ShellData | None, stdout: str | None) -> _ShellData | None:
+        """Apply one command's file effects and return what it writes to stdout."""
+        directory, name = posixpath.split(argv[0])
+        if directory and directory not in _SYSTEM_BIN_DIRS:
+            return None  # a local script may share a tool's name
+        args = argv[1:]
+        if name in {"cd", "popd", "pushd"}:
+            self.relative_files.clear()
+        elif name in {"rm", "truncate"}:
+            for path in args:
+                self._store(path, None)
+        elif name in {"cp", "install", "ln", "mv"}:
+            self._copy(name, args)
+        elif name in {"echo", "printf"}:
+            return self._literal_data(" ".join(args), line)
+        elif name in _STREAM_FILTERS:
+            if name == "tee":
+                for path in args:
+                    if not path.startswith("-"):
+                        self._store(path, stdin)
+                return stdin
+            if data := next(filter(None, map(self._file, args)), None) or stdin:
+                return data
+            return _ShellData("file", line) if any(not arg.startswith("-") for arg in args) else None
+        elif name in {"curl", "wget"}:
+            return self._fetch(name, args, line)
+        elif name in _TEXT_DECODERS:
+            return self._decode_text(name, args, line, stdin)
+        elif name in {"bsdtar", "tar", "unzip"}:
+            flags = "".join(arg.lstrip("-") for arg in args[:3] if not arg.startswith("--"))
+            to_stdout = "-p" in args if name == "unzip" else "x" in flags and ("O" in flags or "--to-stdout" in args)
+            if to_stdout:
+                return self._unpacked(next(filter(None, map(self._file, args)), None) or stdin, line)
+        elif name in _COMPRESSION_TOOLS | _IN_PLACE_DECOMPRESSORS | _STDOUT_DECOMPRESSORS:
+            return self._decompress(name, args, line, stdin)
+        return None
+
+    @staticmethod
+    def _unpacked(data: _ShellData | None, line: int) -> _ShellData:
+        origin = data.origin if data is not None else "archive"
+        return _ShellData("archive" if origin == "file" else origin, line, decoded=True)
+
+    def _copy(self, name: str, args: list[str]) -> None:
+        operands: list[str] = []
+        index = 0
+        while index < len(args):
+            if args[index] in {"-m", "-o", "-g", "-S", "-t"} and (name == "install" or args[index] in {"-S", "-t"}):
+                index += 2
+                continue
+            if not args[index].startswith("-"):
+                operands.append(args[index])
+            index += 1
+        if len(operands) < 2:
+            return
+        destination = operands[-1]
+        copied = [(path, self._file(path)) for path in operands[:-1]]
+        self._store(destination, copied[0][1] if len(copied) == 1 else None)
+        for path, data in copied:
+            self._store(posixpath.join(destination, posixpath.basename(path)), data)
+            if name == "mv":
+                self._store(path, None)
+
+    def _fetch(self, name: str, args: list[str], line: int) -> _ShellData | None:
+        """Record a downloaded file, or return the response a downloader prints."""
+        data = _ShellData("network", line)
+        flag, long_option = ("O", "--output-document") if name == "wget" else ("o", "--output")
+        url_name = next((posixpath.basename(arg.partition("?")[0]) for arg in reversed(args) if "://" in arg), "")
+        target = url_name if name == "wget" else None
+        for index, arg in enumerate(args):
+            following = args[index + 1] if index + 1 < len(args) else ""
+            if arg == long_option:
+                target = following
+            elif arg.startswith(long_option + "="):
+                target = arg.partition("=")[2]
+            elif arg.startswith("-") and not arg.startswith("--"):
+                if flag in arg:
+                    target = arg.partition(flag)[2] or following
+                elif name == "curl" and "O" in arg:
+                    target = url_name
+            elif name == "curl" and arg == "--remote-name":
+                target = url_name
+        if target is None or target == "-":
+            return data
+        self._store(target, data)
+        return None
+
+    def _decode_text(self, name: str, args: list[str], line: int, stdin: _ShellData | None) -> _ShellData | None:
+        options = set(args[: args.index("--")] if "--" in args else args)
+        if options & {"--help", "--version"}:
+            return None
+        if name in {"base32", "base64"}:
+            decodes = bool(options & {"-d", "-D", "--decode"}) or any(
+                re.fullmatch(r"-[a-zA-Z]*[dD][a-zA-Z]*", option) for option in options
+            )
+        elif name == "xxd":
+            decodes = bool(options & {"-r", "-revert", "--revert"}) or any(
+                re.fullmatch(r"-(?:r|p|ps|rp|pr)", option) and "r" in option for option in options
+            )
+        else:
+            decodes = bool(options & {"-d", "--decrypt"}) and bool(
+                options & {"base64", "enc"} or any(option.startswith("-") and "base64" in option for option in options)
+            )
+        if not decodes:
+            return None
+        external = stdin is not None and stdin.origin == "external"
+        data = _ShellData("external" if external else "encoded", line, decoded=True)
+        output = {"openssl": ("-out",), "base64": ("-o", "--output")}.get(name, ())
+        for option, value in zip(args, args[1:], strict=False):
+            if option in output:
+                self._store(value, data)
+                return None
+        operands = [arg for arg in args if not arg.startswith("-")]
+        if name == "xxd" and len(operands) == 2:
+            self._store(operands[1], data)
+            return None
+        return data
+
+    def _decompress(self, name: str, args: list[str], line: int, stdin: _ShellData | None) -> _ShellData | None:
+        decompresses = name not in _COMPRESSION_TOOLS
+        to_stdout = name in _STDOUT_DECOMPRESSORS
+        keep = False
+        output = ""
+        operands: list[str] = []
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            index += 1
+            if arg == "--":
+                operands.extend(args[index:])
+                break
+            if arg in {"-o", "--output", "-S", "--suffix", "-T", "-p"}:
+                if arg in {"-o", "--output"} and index < len(args):
+                    output = args[index]
+                index += 1
+            elif arg.startswith("--"):
+                if arg in {"--list", "--test", "--compress", "--help", "--version"}:
+                    return None
+                decompresses = decompresses or arg in {"--decompress", "--uncompress"}
+                to_stdout = to_stdout or arg in {"--stdout", "--to-stdout"}
+                keep = keep or arg == "--keep"
+                output = arg.partition("=")[2] if arg.startswith("--output=") else output
+            elif arg.startswith("-") and arg != "-":
+                if set(arg) & {"l", "t", "z"}:
+                    return None
+                decompresses = decompresses or "d" in arg
+                to_stdout = to_stdout or "c" in arg
+                keep = keep or "k" in arg
+            elif arg != "-":
+                operands.append(arg)
+        if not decompresses:
+            return None
+        if not operands or to_stdout or output:
+            source = next(filter(None, map(self._file, operands)), None) if operands else stdin
+            data = self._unpacked(source, line)
+            if not output or output == "-":
+                return data
+            self._store(output, data)
+            return None
+        for path in operands:
+            source = self._file(path)
+            suffix = next((item for item in _COMPRESSED_SUFFIXES if path.endswith(item)), "")
+            if source is None or not suffix:
+                continue  # an archive shipped with the skill, unpacked in place
+            self._store(path.removesuffix(suffix), self._unpacked(source, line))
+            if not keep:
+                self._store(path, None)
+        return None
+
+
+def analyze_bash_decoded_execution(content: str) -> list[BashDecodedExecution]:
+    """Find decoded or unpacked bytes that a script runs as code."""
+    if not any(decoder in content for decoder in SHELL_DECODERS):
+        return []
+    tracker = _DecodedExecutionTracker()
+    tracker.run(content.replace("\x00", ""))
+    return sorted(tracker.findings)
 
 
 # Patterns that introduce taint via command substitution
