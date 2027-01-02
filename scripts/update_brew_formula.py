@@ -51,8 +51,8 @@ PYPI_PACKAGE = "cisco-ai-skill-scanner"
 FORMULA_PATH = Path(__file__).resolve().parent.parent / "Formula" / "skill-scanner.rb"
 VERSION_PATH = Path(__file__).resolve().parent.parent / "skill_scanner" / "_version.py"
 CEL_WHEEL_TAGS = {
-    "darwin-amd64": "cp311.cp312.cp313.cp314-none-macosx_13_0_x86_64",
-    "darwin-arm64": "cp311.cp312.cp313.cp314-none-macosx_13_0_arm64",
+    "darwin-amd64": "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_x86_64",
+    "darwin-arm64": "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_arm64",
 }
 HOMEBREW_PYTHON_PLATFORMS = {
     "darwin-amd64": "x86_64-apple-darwin",

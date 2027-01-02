@@ -1067,6 +1067,53 @@ def test_meta_schema_and_parser_accept_chain_delta() -> None:
     assert len(result.correlations) == 1
 
 
+@pytest.mark.parametrize("correlations", [[], [[0, 0]], [[0]]])
+@pytest.mark.parametrize("delta", ["CHAIN_VALIDATED", "NONE_SUPPORTED"])
+def test_single_finding_with_its_own_chain_is_accepted(delta: str, correlations: list[list[int]]) -> None:
+    """One finding can be a multi-stage chain and has nothing to correlate with (#328)."""
+
+    analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="test-key")
+    finding = _finding()
+    evidence_id = _meta_evidence_id(finding)
+    value = _valid_meta(0, evidence_id)
+    value["validated_findings"][0]["chain"] = ["download", "execute", "persist via cron"]  # type: ignore[index]
+    value["correlations"] = [
+        {
+            "finding_indices": indices,
+            "relationship": "The finding downloads, runs and persists a script.",
+            "combined_severity": "HIGH",
+            "evidence_ids": [evidence_id],
+        }
+        for indices in correlations
+    ]
+    value["overall_risk_assessment"]["meta_delta"] = delta  # type: ignore[index]
+
+    result = analyzer._parse_response(
+        json.dumps(value),
+        [finding],
+        original_indices=[0],
+        fallback_on_error=False,
+        allowed_evidence_ids={evidence_id},
+    )
+
+    assert result.overall_risk_assessment["meta_delta"] == "CHAIN_VALIDATED"
+    assert result.correlations == []
+    assert len(result.validated_findings) == 1
+    assert result.overall_risk_assessment.get("error_code") is None
+
+
+def test_several_findings_still_need_a_correlation_for_a_chain() -> None:
+    analyzer = MetaAnalyzer(model="ollama/test", base_url="http://127.0.0.1:11434")
+    findings = [_finding(index=0), _finding(index=1)]
+    evidence_ids = [_meta_evidence_id(finding) for finding in findings]
+    analyzer._allowed_evidence_ids = set(evidence_ids)
+    value = _chain_meta(*evidence_ids)
+    value["correlations"] = []
+
+    with pytest.raises(MetaAnalysisParseError, match="concrete correlation"):
+        analyzer._parse_response(json.dumps(value), findings, original_indices=[0, 1], fallback_on_error=False)
+
+
 def test_meta_contract_rejects_missing_required_assessment_fields() -> None:
     analyzer = MetaAnalyzer(
         model="ollama/test",
@@ -1188,12 +1235,12 @@ def test_meta_static_and_dynamic_prompts_freeze_exact_ollama_contract(tmp_path: 
         assert "`SAFE` is forbidden" in prompt
 
     assert hashlib.sha256(analyzer.system_prompt.encode()).hexdigest() == (
-        "d6a5e9a9c24a573cd3a7ca0eec71848b14ba6ab62b23c65ffb0a18b57305f4a5"
+        "58281c0328d9bd2624c528b1d1e1ec8d7b7f1899369087fd0de4f259c4e605e9"
     )
     assert "<!---UNTRUSTED_FINDINGS_START_" in user_prompt
     assert "<!---UNTRUSTED_FINDINGS_END_" in user_prompt
     assert hashlib.sha256(user_prompt.encode()).hexdigest() == (
-        "caa13ae874de247061c2d5e373ed58e9227102d5297ffeb52e9b318b66e07424"
+        "d74a4732bd9a3cdc3c9e4c2137e31854ea0fde07e3722e3550fd995fb0a5b839"
     )
 
 

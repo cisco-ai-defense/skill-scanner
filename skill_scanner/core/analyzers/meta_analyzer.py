@@ -243,8 +243,19 @@ _BEDROCK_META_ALLOWED_KEYWORDS = frozenset(
 )
 
 
-def _bedrock_meta_schema_subset(schema: dict[str, Any]) -> dict[str, Any]:
-    """Keep only the Bedrock-supported Meta schema subset, checking every nested schema."""
+# Gemini on Vertex AI also takes these. ``minItems`` matters most: without it the
+# model often returns a correlation that names a single finding (#327). Vertex
+# rejects the schema as too complex when ``maxItems`` stays in.
+_VERTEX_META_EXTRA_KEYWORDS = frozenset({"minItems", "minimum", "maximum"})
+
+
+def _bedrock_meta_schema_subset(
+    schema: dict[str, Any], *, extra_keywords: frozenset[str] = frozenset()
+) -> dict[str, Any]:
+    """Keep only the Bedrock-supported Meta schema subset, checking every nested schema.
+
+    ``extra_keywords`` names omitted keywords that another provider does support.
+    """
 
     unexpected = schema.keys() - _BEDROCK_META_ALLOWED_KEYWORDS - _BEDROCK_META_OMIT_KEYWORDS
     if unexpected:
@@ -252,14 +263,16 @@ def _bedrock_meta_schema_subset(schema: dict[str, Any]) -> dict[str, Any]:
 
     result: dict[str, Any] = {}
     for key, value in schema.items():
-        if key in _BEDROCK_META_OMIT_KEYWORDS:
+        if key in _BEDROCK_META_OMIT_KEYWORDS and key not in extra_keywords:
             continue
         if key == "properties":
-            result[key] = {name: _bedrock_meta_schema_subset(child) for name, child in value.items()}
+            result[key] = {
+                name: _bedrock_meta_schema_subset(child, extra_keywords=extra_keywords) for name, child in value.items()
+            }
         elif key == "items":
-            result[key] = _bedrock_meta_schema_subset(value)
+            result[key] = _bedrock_meta_schema_subset(value, extra_keywords=extra_keywords)
         elif key == "anyOf":
-            result[key] = [_bedrock_meta_schema_subset(child) for child in value]
+            result[key] = [_bedrock_meta_schema_subset(child, extra_keywords=extra_keywords) for child in value]
         else:
             result[key] = value
 
@@ -277,6 +290,16 @@ def _bedrock_meta_response_format() -> dict[str, Any]:
 
     fmt = _ollama_meta_response_format()
     fmt["json_schema"]["schema"] = _bedrock_meta_schema_subset(fmt["json_schema"]["schema"])
+    return fmt
+
+
+def _vertex_meta_response_format() -> dict[str, Any]:
+    """Return a copy of Meta's response schema that Gemini on Vertex AI accepts."""
+
+    fmt = _ollama_meta_response_format()
+    fmt["json_schema"]["schema"] = _bedrock_meta_schema_subset(
+        fmt["json_schema"]["schema"], extra_keywords=_VERTEX_META_EXTRA_KEYWORDS
+    )
     return fmt
 
 
@@ -989,7 +1012,7 @@ class MetaAnalyzer(BaseAnalyzer):
         )
         # A model/region that rejects the Meta schema will reject it again for
         # every batch, so remember the fallback for this analyzer instance.
-        self._bedrock_meta_schema_supported = True
+        self._meta_schema_supported = True
         self.is_ollama = bool(self.model and self.model.lower().startswith("ollama/"))
         if self.is_ollama:
             self.base_url = resolve_ollama_base_url(self.base_url)
@@ -2109,7 +2132,7 @@ Return only compact JSON with exactly these seven top-level keys: `overall_risk_
 
 Missed-threat severity must be exactly `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `INFO`; `SAFE` is forbidden.
 
-The `meta_delta` and output arrays must agree. `CHAIN_VALIDATED` requires at least one correlation and at least one non-null validated `chain`. `FALSE_POSITIVE_SUPPRESSED` requires at least one `false_positives` entry. `MISSED_THREAT_NAMED` requires at least one `missed_threats` entry. `NONE_SUPPORTED` requires empty `correlations`, `false_positives`, and `missed_threats` arrays and JSON `null` for every validated `chain`. Never use `NONE_SUPPORTED` when any substantive delta is present.
+The `meta_delta` and output arrays must agree. `CHAIN_VALIDATED` requires at least one correlation and at least one non-null validated `chain`; when only one finding is supplied, leave `correlations` empty and the `chain` alone is enough. `FALSE_POSITIVE_SUPPRESSED` requires at least one `false_positives` entry. `MISSED_THREAT_NAMED` requires at least one `missed_threats` entry. `NONE_SUPPORTED` requires empty `correlations`, `false_positives`, and `missed_threats` arrays and JSON `null` for every validated `chain`. Never use `NONE_SUPPORTED` when any substantive delta is present.
 
 Each recommendation, if any, must contain exactly `priority` (integer 1–3), `title`, `effort` (`LOW`, `MEDIUM`, or `HIGH`), `fix`, `affected_findings`, and `evidence_ids`. Return an empty array when no evidence-backed recommendation is needed."""
 
@@ -2179,11 +2202,13 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         elif (
             str(self.model).lower().startswith("bedrock/")
             and not self.is_bedrock_mantle
-            and self._bedrock_meta_schema_supported
+            and self._meta_schema_supported
         ):
             # Without a schema Bedrock models often return malformed ``missed_threats``
             # entries, which the contract check rejects and (non-Ollama) never repairs.
             api_params["response_format"] = _bedrock_meta_response_format()
+        elif str(self.model).lower().startswith("vertex_ai/gemini") and self._meta_schema_supported:
+            api_params["response_format"] = _vertex_meta_response_format()
 
         if self.llm_user and supports_openai_user_param(self.model, self.provider):
             api_params["user"] = self.llm_user
@@ -2284,7 +2309,15 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                 if (
                     api_params.get("response_format") is not None
                     and not self.is_ollama
-                    and ("output_config.format" in error_msg or "response_format" in error_msg)
+                    and (
+                        "output_config.format" in error_msg
+                        or "response_format" in error_msg
+                        # Vertex reports a schema it cannot serve only as an invalid argument.
+                        or (
+                            str(self.model).lower().startswith("vertex_ai/")
+                            and ("invalid_argument" in error_msg or "invalid argument" in error_msg)
+                        )
+                    )
                 ):
                     # This model/region rejects structured output: degrade to the
                     # previous unconstrained request instead of failing the batch.
@@ -2293,7 +2326,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                         type(e).__name__,
                     )
                     api_params.pop("response_format", None)
-                    self._bedrock_meta_schema_supported = False
+                    self._meta_schema_supported = False
                     continue
 
                 is_retryable = any(
@@ -2357,12 +2390,13 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                     allowed_evidence_ids=allowed_evidence_ids,
                 )
             except ValueError:
-                if not fallback_on_error:
+                # Ollama gets one repair request instead (see ``_build_contract_repair_prompt``).
+                if self.is_ollama and not fallback_on_error:
                     raise
                 # Repair minor derived/defaultable assessment slips (missing summary or
                 # mismatched meta_delta, issues #327/#328) rather than discarding an
                 # otherwise valid meta batch.
-                self._repair_meta_assessment_defaults(json_data)
+                self._repair_meta_assessment_defaults(json_data, single_finding=len(set(original_indices)) == 1)
                 self._validate_meta_contract(
                     json_data,
                     expected_indices=set(original_indices),
@@ -2490,8 +2524,12 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         raise ValueError("No valid JSON found in response")
 
     @staticmethod
-    def _repair_meta_assessment_defaults(value: dict[str, Any]) -> None:
-        """Derive ``meta_delta`` and default ``summary`` when otherwise valid."""
+    def _repair_meta_assessment_defaults(value: dict[str, Any], *, single_finding: bool = False) -> None:
+        """Derive ``meta_delta`` and default ``summary`` when otherwise valid.
+
+        With a ``single_finding`` there is nothing to correlate, so its own
+        multi-stage chain is the delta (#328).
+        """
         assessment = value.get("overall_risk_assessment")
         if not isinstance(assessment, dict):
             return
@@ -2508,7 +2546,19 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
         has_chain = isinstance(validated, list) and any(
             isinstance(item, dict) and item.get("chain") is not None for item in validated
         )
-        if isinstance(correlations, list) and correlations and has_chain:
+        if single_finding and isinstance(correlations, list):
+            # Models repeat the one index ([0, 0]) to satisfy the correlation rule.
+            correlations = value["correlations"] = [
+                item
+                for item in correlations
+                if not (
+                    isinstance(item, dict)
+                    and isinstance(item.get("finding_indices"), list)
+                    and all(type(index) is int for index in item["finding_indices"])
+                    and len(set(item["finding_indices"])) < 2
+                )
+            ]
+        if isinstance(correlations, list) and (correlations or single_finding) and has_chain:
             derived = "CHAIN_VALIDATED"
         elif isinstance(false_positives, list) and false_positives:
             derived = "FALSE_POSITIVE_SUPPRESSED"
@@ -2697,7 +2747,7 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
             self._validate_meta_evidence_ids(missed.get("evidence_ids"), allowed_evidence_ids=allowed_evidence_ids)
 
         has_chain = any(item.get("chain") is not None for item in value["validated_findings"])
-        if delta == "CHAIN_VALIDATED" and (not value["correlations"] or not has_chain):
+        if delta == "CHAIN_VALIDATED" and (not has_chain or (not value["correlations"] and len(expected_indices) > 1)):
             raise ValueError("CHAIN_VALIDATED requires a concrete correlation")
         if delta == "FALSE_POSITIVE_SUPPRESSED" and not value["false_positives"]:
             raise ValueError("FALSE_POSITIVE_SUPPRESSED requires a named false positive")

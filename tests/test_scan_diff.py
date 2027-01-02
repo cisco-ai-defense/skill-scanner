@@ -364,6 +364,30 @@ def _edited(**changes) -> str:
         json.dumps({"summary": {}, "results": [json.loads(_edited())] * 2}),
         json.dumps({"results": [json.loads(_edited())]}),
     ],
+    # The reports contain the time. Parallel workers need the same test names.
+    ids=[
+        "empty",
+        "not-json",
+        "list",
+        "object",
+        "null",
+        "no-results",
+        "results-object",
+        "results-number",
+        "sarif",
+        "deep-nesting",
+        "cut-off",
+        "findings-null",
+        "no-scan-complete",
+        "no-skill-path",
+        "no-analyzers",
+        "results-and-findings",
+        "severity-safe",
+        "severity-null",
+        "rule-null",
+        "duplicate-skill",
+        "no-summary",
+    ],
 )
 @pytest.mark.parametrize("bad_side", ["old", "new"])
 def test_malformed_input_is_an_error(tmp_path, save, run, content, bad_side):

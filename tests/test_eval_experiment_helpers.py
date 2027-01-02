@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -70,12 +71,18 @@ class TestPromptGuardLabels:
         assert metrics["false_positive_rate"] is None
 
 
+# numpy is not a dependency. Magika 1 installs it on Python 3.11 to 3.14, Magika 2 does not.
+_needs_numpy = pytest.mark.skipif(importlib.util.find_spec("numpy") is None, reason="numpy is not installed")
+
+
 class TestOpenJevScreen:
+    @_needs_numpy
     def test_auc_orders_ties_by_average_rank(self) -> None:
         assert auc([0.1, 0.2, 0.8, 0.9], [False, False, True, True]) == 1.0
         assert auc([0.5, 0.5], [False, True]) == 0.5
         assert auc([0.1, 0.2], [True, True]) is None
 
+    @_needs_numpy
     def test_logistic_fit_separates_a_separable_toy_set(self) -> None:
         import numpy as np
 
@@ -103,6 +110,7 @@ class TestOpenJevScreen:
         assert load_judge(path, "low-confidence")["b"][1] is False
         assert load_judge(path, "low-confidence")["c"][1] is False
 
+    @_needs_numpy
     def test_the_threshold_keeps_the_recall_floor_at_the_lowest_fpr(self) -> None:
         import numpy as np
 

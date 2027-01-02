@@ -1078,6 +1078,56 @@ class TestBedrockStructuredOutput:
         check_subset(schema)
         assert "allOf" in _ollama_meta_response_format()["json_schema"]["schema"]
 
+    @pytest.mark.asyncio
+    async def test_vertex_gemini_request_sends_the_schema_it_supports(self):
+        """Without a schema, most Gemini batches failed the contract (#327)."""
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="test-key")
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.return_value = self._response()
+            await analyzer._make_llm_request("system prompt", "user prompt")
+
+        schema = mock_acompletion.call_args.kwargs["response_format"]["json_schema"]["schema"]
+        properties = schema["properties"]
+        assert "summary" in properties["overall_risk_assessment"]["required"]
+        assert properties["correlations"]["items"]["properties"]["finding_indices"]["minItems"] == 2
+        # Vertex answers 400 INVALID_ARGUMENT when these stay in.
+        text = json.dumps(schema)
+        for keyword in ("maxItems", "uniqueItems", "allOf", '"if"', '"then"'):
+            assert keyword not in text
+
+    @pytest.mark.asyncio
+    async def test_vertex_schema_rejection_falls_back_to_unconstrained(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="vertex_ai/gemini-2.5-flash", api_key="test-key", max_retries=1)
+        rejected = RuntimeError('VertexAIException BadRequestError: {"code": 400, "status": "INVALID_ARGUMENT"}')
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.side_effect = [rejected, self._response()]
+            content = await analyzer._make_llm_request("system prompt", "user prompt")
+
+        assert "validated_findings" in content
+        assert "response_format" in mock_acompletion.call_args_list[0].kwargs
+        assert "response_format" not in mock_acompletion.call_args_list[1].kwargs
+
+    @pytest.mark.asyncio
+    async def test_other_models_on_vertex_get_no_schema(self):
+        from skill_scanner.core.analyzers.meta_analyzer import MetaAnalyzer
+
+        analyzer = MetaAnalyzer(model="vertex_ai/claude-sonnet-5-6", api_key="test-key")
+        with patch(
+            "skill_scanner.core.analyzers.meta_analyzer.acompletion", new_callable=AsyncMock
+        ) as mock_acompletion:
+            mock_acompletion.return_value = self._response()
+            await analyzer._make_llm_request("system prompt", "user prompt")
+
+        assert "response_format" not in mock_acompletion.call_args.kwargs
+
     def test_bedrock_schema_rejects_unknown_nested_keyword(self):
         from skill_scanner.core.analyzers.meta_analyzer import (
             _bedrock_meta_schema_subset,

@@ -389,11 +389,11 @@ def _packaged_manifest(binary: Path) -> dict[str, Any]:
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     goos, goarch, _suffix = _target_name()
     packaging = {
-        ("linux", "amd64"): ("elf", "cp311.cp312.cp313.cp314-none-manylinux_2_17_x86_64", None),
-        ("linux", "arm64"): ("elf", "cp311.cp312.cp313.cp314-none-manylinux_2_17_aarch64", None),
-        ("darwin", "amd64"): ("macho", "cp311.cp312.cp313.cp314-none-macosx_13_0_x86_64", "13.0"),
-        ("darwin", "arm64"): ("macho", "cp311.cp312.cp313.cp314-none-macosx_13_0_arm64", "13.0"),
-        ("windows", "amd64"): ("pe", "cp311.cp312.cp313.cp314-none-win_amd64", None),
+        ("linux", "amd64"): ("elf", "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_x86_64", None),
+        ("linux", "arm64"): ("elf", "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_aarch64", None),
+        ("darwin", "amd64"): ("macho", "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_x86_64", "13.0"),
+        ("darwin", "arm64"): ("macho", "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_arm64", "13.0"),
+        ("windows", "amd64"): ("pe", "cp311.cp312.cp313.cp314.cp315-none-win_amd64", None),
     }
     binary_format, wheel_tag, macos_minimum = packaging[(goos, goarch)]
     helper = {

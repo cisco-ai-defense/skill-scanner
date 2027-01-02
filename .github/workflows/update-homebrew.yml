@@ -141,11 +141,11 @@ jobs:
           - target: darwin-arm64
             runner: macos-26
             machine: arm64
-            wheel_tag: cp311.cp312.cp313.cp314-none-macosx_13_0_arm64
+            wheel_tag: cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_arm64
           - target: darwin-amd64
             runner: macos-26-intel
             machine: x86_64
-            wheel_tag: cp311.cp312.cp313.cp314-none-macosx_13_0_x86_64
+            wheel_tag: cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
