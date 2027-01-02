@@ -146,7 +146,7 @@ class _SuccessfulMetaAnalyzer:
             "instruction_set_sha256": "d" * 64,
         }
         self.response_schema_sha256 = "e" * 64
-        self.request_options_sha256 = "9aae3bd8903f3ad47e7c97d77539c4277882883bcf2b6a200abbd3aca1952c8d"
+        self.request_options_sha256 = "1f163b70286093008d93d2d5b6f3794fd3010c0367e81660abbbc38820732481"
         self.contract_repair_telemetry = {
             "attempted": 0,
             "succeeded": 0,
@@ -364,7 +364,7 @@ def test_successful_meta_run_records_config_and_seed_limitation(tmp_path, monkey
             "instruction_set_sha256": "d" * 64,
         },
         "response_schema_sha256": "e" * 64,
-        "request_options_sha256": "9aae3bd8903f3ad47e7c97d77539c4277882883bcf2b6a200abbd3aca1952c8d",
+        "request_options_sha256": "1f163b70286093008d93d2d5b6f3794fd3010c0367e81660abbbc38820732481",
         "contract_repair_telemetry": {
             "attempted": 0,
             "succeeded": 0,
@@ -381,7 +381,7 @@ def test_successful_meta_run_records_config_and_seed_limitation(tmp_path, monkey
     assert results["provenance"]["meta_response_schema_sha256"] == "e" * 64
     assert (
         results["provenance"]["meta_request_options_sha256"]
-        == "9aae3bd8903f3ad47e7c97d77539c4277882883bcf2b6a200abbd3aca1952c8d"
+        == "1f163b70286093008d93d2d5b6f3794fd3010c0367e81660abbbc38820732481"
     )
     assert results["provenance"]["ollama_model_digest"] == "b" * 64
     assert results["provenance"]["ollama_model_digest_status"] == "supplied"

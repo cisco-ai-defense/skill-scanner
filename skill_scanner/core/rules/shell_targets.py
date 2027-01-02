@@ -206,7 +206,7 @@ def only_reads_account_list(line: str) -> bool:
     if len(line) > _MAX_LINE_CHARS:
         return False
     try:
-        commands = _commands(line)
+        commands = _commands(re.sub(r"/etc/{2,}passwd", _ACCOUNT_LIST, line))  # the same file
     except _Unclear:
         return False
     mentioned = False

@@ -18,6 +18,7 @@
 Skill package loader and SKILL.md parser.
 """
 
+import ast
 import codecs
 import json
 import logging
@@ -26,6 +27,7 @@ import re
 import shlex
 import stat
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -207,6 +209,39 @@ def _read_utf16_bom_text(
     return text
 
 
+_MAX_NOTEBOOK_PARSES = 20
+
+
+def _quoted_notebook_lines(lines: list[str]) -> set[int]:
+    """Numbers of the lines of a code cell that start with ``!`` or ``%`` inside a multi-line string.
+
+    Jupyter hands only the other ones to a shell. A cell without them is plain Python, so
+    the lines where Python stops reading are taken out one by one until it reads the rest.
+    Empty when that does not work: the lines then count as commands.
+    """
+    escapes = {index for index, line in enumerate(lines) if line.lstrip().startswith(("!", "%"))}
+    if not escapes or not any(quote in line for line in lines for quote in ('"""', "'''")):
+        return set()
+    python = list(lines)
+    quoted = set(escapes)
+    for _ in range(_MAX_NOTEBOOK_PARSES):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                ast.parse("\n".join(python))
+            return quoted
+        except SyntaxError as exc:
+            index = (exc.lineno or 0) - 1
+            if index not in quoted:
+                return set()
+            quoted.discard(index)
+            indent = python[index][: len(python[index]) - len(python[index].lstrip())]
+            python[index] = f"{indent}pass"
+        except (ValueError, RecursionError, MemoryError):
+            return set()
+    return set()
+
+
 def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | None]:
     """Extract executable code cells from a Jupyter notebook (.ipynb).
 
@@ -239,9 +274,13 @@ def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | Non
             continue
 
         cleaned_lines: list[str] = []
-        for raw_line in cell_text.splitlines():
+        cell_lines = cell_text.splitlines()
+        quoted_lines = _quoted_notebook_lines(cell_lines)
+        for line_index, raw_line in enumerate(cell_lines):
             stripped = raw_line.lstrip()
-            if stripped.startswith("!"):
+            if line_index in quoted_lines:
+                cleaned_lines.append(raw_line)
+            elif stripped.startswith("!"):
                 cmd = stripped[1:].strip()
                 if cmd:
                     sh_lines.append(cmd)

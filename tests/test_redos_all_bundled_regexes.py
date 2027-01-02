@@ -27,9 +27,13 @@ without any pattern being at fault.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import re
+import signal
+import threading
 import time
+from collections.abc import Iterator
 
 import pytest
 
@@ -66,6 +70,25 @@ ADVERSARIAL_PAYLOADS: dict[str, str] = {
 @functools.cache
 def _limit_ms() -> float:
     return max(MIN_LIMIT_MS, MAX_TIMES_REFERENCE * _search_ms(REFERENCE, "a" * 2000 + "!", enough=0.0))
+
+
+@contextlib.contextmanager
+def _stopped_after(seconds: float, name: str) -> Iterator[None]:
+    """Stop a search that would never end, and say which one it was. ``re`` looks for signals while it searches."""
+
+    def stop(_signal: int, _frame: object) -> None:
+        raise AssertionError(f"{name} did not finish within {seconds:.0f} s")
+
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _search_ms(pattern, payload: str, enough: float) -> float:
@@ -118,7 +141,8 @@ def test_bundled_pack_regexes_stay_cheap(pack_name: str) -> None:
         for kind, compiled_list in pattern_groups:
             for idx, pattern in enumerate(compiled_list):
                 for payload_name, payload in ADVERSARIAL_PAYLOADS.items():
-                    elapsed_ms = _search_ms(pattern, payload, enough=limit)
+                    with _stopped_after(60, f"{pack_name}:{rule.id} {kind}[{idx}] on {payload_name!r}"):
+                        elapsed_ms = _search_ms(pattern, payload, enough=limit)
                     if elapsed_ms >= limit:
                         slow_findings.append(
                             f"{pack_name}:{rule.id} {kind}[{idx}] took {elapsed_ms:.2f} ms "
@@ -131,3 +155,9 @@ def test_bundled_pack_regexes_stay_cheap(pack_name: str) -> None:
 @pytest.mark.parametrize("pattern,length", [(r"(?:a|a)*b", 23), (r"(?:\w+\s?)+:", 23), (r"\w+\w+\s", 800)])
 def test_the_limit_catches_a_pattern_that_backtracks(pattern: str, length: int) -> None:
     assert _search_ms(re.compile(pattern), "a" * length + "!", enough=_limit_ms()) > _limit_ms()
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs interval timers")
+def test_a_search_that_never_ends_is_stopped() -> None:
+    with pytest.raises(AssertionError, match="the slow one did not finish"), _stopped_after(0.2, "the slow one"):
+        re.search(r"(?:a|a)*b", "a" * 60)

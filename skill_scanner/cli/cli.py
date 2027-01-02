@@ -1603,8 +1603,8 @@ Examples:
             "Reports new, resolved and unchanged findings, and findings whose severity changed."
         ),
         epilog=(
-            "Exit codes: 0 when no gate option is set or the gate passes, 1 when the gate fails, "
-            "2 when a file is not a usable scan result."
+            "Exit codes: 0 when no gate option is set or the gate passes, 1 when the gate fails "
+            "or the output cannot be written, 2 when a file is not a usable scan result."
         ),
     )
     diff_p.add_argument("old", metavar="OLD.json", help="Saved result with the accepted findings")

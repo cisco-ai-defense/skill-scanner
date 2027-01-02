@@ -564,6 +564,8 @@ def lines_that_always_run(content: str) -> list[bool]:
         elif text in _LEAVES_FUNCTION and body is not None:
             # What follows in this body may be skipped.
             body = ("", [])
+        elif text in {"exit", "return"} and len(scopes) == 1 and not scope.compounds and not behind_list:
+            poisoned = True  # The script ends here
 
     def next_line() -> None:
         nonlocal line

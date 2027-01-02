@@ -504,12 +504,18 @@ def _deps_from_package_lock_json(path: str, content: str) -> Iterator[ResolvedDe
         for name, meta in stack[-1]:
             if not isinstance(name, str) or not isinstance(meta, dict):
                 continue
-            version = exact_version(meta.get("version"))
-            if version is not None:
+            raw_version = meta.get("version")
+            if isinstance(raw_version, str) and raw_version.startswith("npm:"):
+                # An alias names the package that is really installed: ``npm:lodash@4.17.20``.
+                coordinate = _split_npm_name_version(raw_version.removeprefix("npm:"))
+            else:
+                version = exact_version(raw_version)
+                coordinate = (name, version) if version is not None else None
+            if coordinate is not None:
                 yield ResolvedDependency(
                     ecosystem=NPM_ECOSYSTEM,
-                    name=name,
-                    version=version,
+                    name=coordinate[0],
+                    version=coordinate[1],
                     source=path,
                     line_number=lines.find(name),
                     dev=bool(meta.get("dev")),
@@ -564,18 +570,24 @@ def _deps_from_pnpm_lock_yaml(path: str, content: str) -> Iterator[ResolvedDepen
 
 
 def _yarn_package_name_from_selector(selector: str) -> str | None:
-    """Extract the npm package name from a yarn.lock selector header."""
-    first = selector.split(",", 1)[0].strip().strip('"').strip("'").rstrip(":")
-    if not first:
+    """Extract the npm package name from a yarn.lock selector header.
+
+    ``None`` for a package that does not come from the registry (a folder, an archive, a
+    Git repository): the registry can have another package of the same name.
+    """
+    first = selector.split(",", 1)[0].strip().rstrip(":").strip("\"'")
+    name, separator, source = first[1:].partition("@")
+    if not separator or not name.strip():
         return None
-    for marker in ("@npm:", "@patch:", "@yarnpkg:", "@workspace:"):
-        if marker in first:
-            if marker == "@workspace:":
-                return None
-            return first.split(marker, 1)[0].strip() or None
-    if "@" in first[1:]:
-        return first[: first.rfind("@")].strip() or None
-    return None
+    name = (first[0] + name).strip()
+    if source.startswith("npm:"):
+        # ``helper@npm:lodash@^4.17.0`` installs lodash, ``lodash@npm:^4.17.0`` is no alias.
+        target = source.removeprefix("npm:")
+        alias, has_range, _range = target[1:].partition("@")
+        return target[0] + alias if has_range or target.startswith("@") else name
+    if source.startswith(("patch:", "yarnpkg:")):
+        return name
+    return None if ":" in source or "/" in source else name
 
 
 def _deps_from_yarn_lock(path: str, content: str) -> Iterator[ResolvedDependency]:

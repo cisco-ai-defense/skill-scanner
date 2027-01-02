@@ -323,18 +323,24 @@ class ContextExtractor:
 
         # Extract module-level imports
         imports = parser.imports
+        imported_names = self._imported_names(tree)
 
         # Process each function
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                context = self._extract_function_context(node, imports, source_code, file_path)
+                context = self._extract_function_context(node, imports, source_code, file_path, imported_names)
                 if context:
                     contexts.append(context)
 
         return contexts
 
     def _extract_function_context(
-        self, node: ast.FunctionDef | ast.AsyncFunctionDef, imports: list[str], source_code: str, file_path: Path
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        imports: list[str],
+        source_code: str,
+        file_path: Path,
+        imported_names: dict[str, str],
     ) -> SkillFunctionContext:
         """Extract detailed context for a single function.
 
@@ -343,6 +349,7 @@ class ContextExtractor:
             imports: Module-level imports
             source_code: Full source code
             file_path: Path to the file
+            imported_names: What each imported name of the file stands for
 
         Returns:
             SkillFunctionContext with extracted information
@@ -370,7 +377,7 @@ class ContextExtractor:
 
         # Behavioral patterns
         has_file_ops = self._has_file_operations(node)
-        has_network_ops = self._has_network_operations(node)
+        has_network_ops = self._has_network_operations(node, imported_names)
         has_subprocess = self._has_subprocess_calls(node)
         has_eval_exec = self._has_eval_exec(node)
 
@@ -600,12 +607,26 @@ class ContextExtractor:
                     return True
         return False
 
-    def _has_network_operations(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    @staticmethod
+    def _imported_names(tree: ast.AST) -> dict[str, str]:
+        """Map each name that an import binds to what it stands for."""
+        names: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names.update({item.asname or item.name: f"{node.module}.{item.name}" for item in node.names})
+            elif isinstance(node, ast.Import):
+                names.update({item.asname: item.name for item in node.names if item.asname})
+        return names
+
+    def _has_network_operations(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef, imported_names: dict[str, str]
+    ) -> bool:
         """Check for network operations using exact network client/module APIs."""
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
-                call_name = self._get_call_name(child)
-                if PythonParser._is_network_call(call_name):
+                first, dot, rest = self._get_call_name(child).partition(".")
+                # ``post(...)`` after ``from requests import post`` is ``requests.post(...)``.
+                if PythonParser._is_network_call(imported_names.get(first, first) + dot + rest):
                     return True
         return False
 

@@ -94,6 +94,23 @@ class TestPassOrchestration:
         assert analyzer.prompt_builder.threat_analysis_prompt == base
         assert len(findings) == len(seen)
 
+    def test_each_request_holds_its_focus_and_the_shared_prompt(self, make_skill) -> None:
+        analyzer = _analyzer(decompose=True)
+        prompts: list[str] = []
+
+        async def answer(messages: list[dict[str, str]], context: str = "") -> str:
+            prompts.append(messages[-1]["content"])
+            return json.dumps({"findings": [], "overall_assessment": "", "verdict": "SAFE", "primary_threats": []})
+
+        analyzer.request_handler.make_request = answer  # type: ignore[method-assign]
+        asyncio.run(analyzer._analyze_decomposed(make_skill({"helper.py": "print('shared text')\n"})))
+
+        focuses = analyzer.prompt_builder.decomposed_focuses
+        assert len(prompts) == len(focuses) >= 2
+        for focus in focuses:
+            assert sum(focus.strip() in prompt for prompt in prompts) == 1
+        assert all("shared text" in prompt for prompt in prompts)
+
     def test_findings_are_unioned_on_rule_and_category(self, monkeypatch: pytest.MonkeyPatch) -> None:
         analyzer = _analyzer(decompose=True)
 

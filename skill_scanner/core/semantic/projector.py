@@ -11,7 +11,6 @@ evaluation separate from detection and avoids placing secrets in CEL inputs.
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -1057,20 +1056,10 @@ class ScanFactProjector:
             return "documentation"
         if "assets" in parts:
             return "asset"
-        if rule_scoping is not None:
-            compiled_patterns = getattr(rule_scoping, "compiled_doc_filename_patterns", None)
-            if compiled_patterns:
-                if any(pat.search(lowered.name) for pat in compiled_patterns):
-                    return "documentation"
-            else:
-                raw_patterns = getattr(rule_scoping, "doc_filename_patterns", None)
-                if raw_patterns:
-                    for raw_pat in raw_patterns:
-                        try:
-                            if re.search(str(raw_pat), lowered.name, re.IGNORECASE):
-                                return "documentation"
-                        except re.error:
-                            continue
+        # The policy compiles these within its own limit for the length of a pattern.
+        doc_filename_re = policy._compiled_doc_filename_re if policy is not None else None
+        if doc_filename_re is not None and doc_filename_re.search(lowered.name):
+            return "documentation"
         return "package"
 
     @staticmethod

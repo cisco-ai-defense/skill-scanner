@@ -1124,6 +1124,10 @@ def test_single_finding_with_its_own_chain_is_accepted(delta: str, correlations:
         for indices in correlations
     ]
     value["overall_risk_assessment"]["meta_delta"] = delta  # type: ignore[index]
+    if delta == "CHAIN_VALIDATED" and not correlations:
+        # A model that is held to the schema can give this answer as well.
+        schema = _ollama_meta_response_format()["json_schema"]["schema"]
+        assert list(Draft202012Validator(schema).iter_errors(value)) == []
 
     result = analyzer._parse_response(
         json.dumps(value),
@@ -1228,7 +1232,7 @@ def test_ollama_meta_schema_is_closed_strict_and_frozen() -> None:
     }
     assert delta_rules[3]["then"]["properties"]["validated_findings"]["items"]["properties"]["chain"] == {"const": None}
     canonical = json.dumps(response_format, sort_keys=True, separators=(",", ":")).encode()
-    expected_sha256 = "d49aee837fef7937404cf7a73b9cebb7989ac1a7f519adffbd3fd8b0e7ea1a10"
+    expected_sha256 = "a58ba5e4ce7f5c470a1db786dadb13de5787d3d01b8edb73795e1a4e8867940a"
     assert hashlib.sha256(canonical).hexdigest() == expected_sha256
     assert ollama_meta_response_schema_sha256() == expected_sha256
 
@@ -1291,7 +1295,7 @@ def test_ollama_meta_request_options_identity_is_frozen() -> None:
         max_retries=3,
     )
 
-    assert analyzer.request_options_sha256 == "9aae3bd8903f3ad47e7c97d77539c4277882883bcf2b6a200abbd3aca1952c8d"
+    assert analyzer.request_options_sha256 == "1f163b70286093008d93d2d5b6f3794fd3010c0367e81660abbbc38820732481"
 
 
 def test_ollama_meta_request_passes_exact_json_schema(monkeypatch) -> None:

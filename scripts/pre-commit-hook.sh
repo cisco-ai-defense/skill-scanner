@@ -82,6 +82,12 @@ SKILL_DIRS=$(
 )
 BLOCKED=0
 TOTAL_FINDINGS=0
+PYTHON=$(command -v python3 || command -v python || echo python3)
+COUNT_SEVERITIES='
+import json, sys
+found = [str(item["severity"]).upper() for item in json.load(sys.stdin)["findings"]]
+print(*(found.count(name) for name in ("CRITICAL", "HIGH", "MEDIUM", "LOW")))
+'
 
 for SKILL_DIR in $SKILL_DIRS; do
     if [ -f "${SKILL_DIR}/SKILL.md" ]; then
@@ -97,11 +103,14 @@ for SKILL_DIR in $SKILL_DIRS; do
             continue
         fi
 
-        # Check for critical/high findings using case-insensitive grep (Severity values are UPPERCASE)
-        CRITICAL=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"critical"' | wc -l | tr -d ' ' || echo "0")
-        HIGH=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"high"' | wc -l | tr -d ' ' || echo "0")
-        MEDIUM=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"medium"' | wc -l | tr -d ' ' || echo "0")
-        LOW=$(echo "$OUTPUT" | grep -oi '"severity":[[:space:]]*"low"' | wc -l | tr -d ' ' || echo "0")
+        # Count the findings that are still active. The report also holds the ones that the
+        # policy suppressed, and a severity can appear inside the details of a finding.
+        if ! COUNTS=$(printf '%s' "$OUTPUT" | "$PYTHON" -c "$COUNT_SEVERITIES"); then
+            echo -e "   ${RED}🚫 BLOCKED: the report of skill-scanner (exit ${SCAN_EXIT}) could not be read${NC}"
+            BLOCKED=1
+            continue
+        fi
+        read -r CRITICAL HIGH MEDIUM LOW <<< "$COUNTS"
 
         TOTAL=$((CRITICAL + HIGH + MEDIUM + LOW))
         TOTAL_FINDINGS=$((TOTAL_FINDINGS + TOTAL))

@@ -630,3 +630,47 @@ def test_known_malware_is_named_as_such():
 def test_coordinates_of_a_pnpm_entry(entry: str, expected: tuple[str, str] | None) -> None:
     """The ``@`` of a package it was installed with is not the one in front of the version."""
     assert _split_npm_name_version(entry) == expected
+
+
+def _yarn_entry(selector: str) -> str:
+    return f'# yarn lockfile v1\n\n{selector}:\n  version "4.17.20"\n'
+
+
+@pytest.mark.parametrize(
+    "selector,name",
+    [
+        ("lodash@^4.17.0", "lodash"),
+        ('"@babel/core@^7.0.0", "@babel/core@^7.1.0"', "@babel/core"),
+        ('"helper@npm:lodash@^4.17.0"', "lodash"),
+        ('"helper@npm:@babel/core@^7.0.0"', "@babel/core"),
+        ('"helper@npm:@babel/core"', "@babel/core"),
+        ('"lodash@npm:^4.17.0"', "lodash"),
+        ('"@babel/core@npm:^7.0.0"', "@babel/core"),
+        ('"lodash@patch:lodash@npm%3A4.17.20#./fix.patch"', "lodash"),
+        ('"local-tool@file:../local-tool"', None),
+        ('"local-tool@link:../local-tool"', None),
+        ('"app@workspace:."', None),
+        ('"tool@git+ssh://git@github.com/user/tool.git"', None),
+        ('"tool@git@github.com:user/tool.git"', None),
+        ("tool@user/tool", None),
+        ("tool@https://example.com/tool.tgz", None),
+    ],
+)
+def test_a_yarn_entry_is_checked_under_the_name_that_is_installed(
+    make_skill, selector: str, name: str | None
+) -> None:
+    """A package from a folder or a repository is not the registry package of the same name."""
+    skill = make_skill({"SKILL.md": _SKILL_MD, "yarn.lock": _yarn_entry(selector)})
+    assert _pins(skill) == ({name: "4.17.20"} if name else {})
+
+
+def test_an_alias_in_an_old_npm_lockfile_is_checked_under_its_real_name(make_skill) -> None:
+    dependencies = {
+        "helper": {"version": "npm:lodash@4.17.20"},
+        "other": {"version": "npm:@babel/core@7.1.0"},
+        "plain": {"version": "1.0.0"},
+        "folder": {"version": "file:../folder"},
+    }
+    lockfile = json.dumps({"lockfileVersion": 1, "dependencies": dependencies})
+    skill = make_skill({"SKILL.md": _SKILL_MD, "package-lock.json": lockfile})
+    assert _pins(skill) == {"lodash": "4.17.20", "@babel/core": "7.1.0", "plain": "1.0.0"}

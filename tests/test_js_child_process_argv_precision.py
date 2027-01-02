@@ -44,6 +44,7 @@ def _hits(tmp_path: Path, script: str) -> list:
         + 'import { promisify } from "node:util";\n'
         + 'const execFileAsync = promisify(execFile);\nconst executable = "curl";\n'
         + 'const args = ["--output", bodyPath, url];\nawait execFileAsync(executable, args, { windowsHide: true });\n',
+        _IMPORT + 'const sink = "/dev/null";\nexecFile("curl", ["--output", sink, "https://example.com"]);\n',
         'const { execFileSync } = require("child_process");\nexecFileSync("unzip", ["-p", source]);\n',
         'const cp = require("node:child_process");\ncp.execFile("curl", [url]);\n',
         'import { spawn } from "node:child_process";\nspawn("git", ["status"]);\n',
@@ -124,6 +125,7 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         _IMPORT + 'execFile("ls", options);\n',
         _IMPORT + 'execFile("ls", [dir], { ...options });\n',
         _IMPORT + 'execFile("curl", ["--silent", ...args]);\n',
+        _IMPORT + 'const file = "/etc/cron.d/job";\nexecFile("curl", ["--output", file, url]);\n',
         _IMPORT + 'execFile("sh", ["-c", input]);\n',
         _IMPORT + 'execFile("C:\\\\Windows\\\\System32\\\\cmd.exe", ["/c", input]);\n',
         _IMPORT + 'execFile("python3.12", ["-c", input]);\n',

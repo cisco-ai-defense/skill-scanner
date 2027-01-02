@@ -20,6 +20,7 @@ Pattern matching utilities for security rules.
 
 import ast
 import bisect
+import hashlib
 import logging
 import re
 import threading
@@ -46,8 +47,8 @@ _YAML_SAFE_LOADER: type[Any] = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 # Process-wide cache of compiled SecurityRule objects per resolved signature
 # file/directory keyed by (resolved_path, strict, file_fingerprints).
 _RULE_FILE_CACHE: dict[
-    tuple[str, bool, tuple[tuple[str, int, int], ...]],
-    tuple["SecurityRule", ...],
+    tuple[str, bool, tuple[tuple[str, str], ...]],
+    tuple[tuple["SecurityRule", ...], frozenset[str]],
 ] = {}
 _RULE_FILE_CACHE_LOCK = threading.Lock()
 _RULE_FILE_CACHE_MAX_ENTRIES = 64
@@ -1783,7 +1784,7 @@ class SecurityRule:
                         continue
                     if (
                         self.id == "TOOL_ABUSE_SYSTEM_MODIFICATION"
-                        and match.group(0) == "/etc/passwd"
+                        and re.fullmatch(r"/etc/+passwd", match.group(0))
                         and only_reads_account_list(scan_line)
                     ):
                         continue
@@ -1992,28 +1993,29 @@ class RuleLoader:
         return rules_data
 
     @staticmethod
-    def _fingerprint_rules_path(rules_path: Path) -> tuple[tuple[str, int, int], ...] | None:
+    def _fingerprint_rules_path(rules_path: Path) -> tuple[tuple[str, str], ...] | None:
+        """Hash the rule files. An update can keep the size and the modification time of a file."""
         try:
             resolved = rules_path.resolve()
             if resolved.is_dir():
                 yaml_files = sorted(resolved.glob("*.yaml"))
                 if not yaml_files:
                     return None
-                return tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in yaml_files)
-            st = resolved.stat()
-            return ((str(resolved), st.st_mtime_ns, st.st_size),)
+            else:
+                yaml_files = [resolved]
+            return tuple((str(path), hashlib.sha256(path.read_bytes()).hexdigest()) for path in yaml_files)
         except OSError:
             return None
 
     def _load_compiled_rules_from_path(self, rules_path: Path) -> tuple[list[SecurityRule], frozenset[str]]:
-        """Load and compile SecurityRule objects from a path with mtime-keyed process caching."""
+        """Load and compile SecurityRule objects from a path with content-keyed process caching."""
         fp = self._fingerprint_rules_path(rules_path)
         cache_key = (str(rules_path.resolve()), self.strict, fp) if fp is not None else None
         if cache_key is not None:
             with _RULE_FILE_CACHE_LOCK:
                 cached = _RULE_FILE_CACHE.get(cache_key)
             if cached is not None:
-                return list(cached), frozenset(rule.id for rule in cached)
+                return list(cached[0]), cached[1]
 
         rules_data = self._load_from_path(rules_path)
         primary_ids = frozenset(
@@ -2040,7 +2042,7 @@ class RuleLoader:
             with _RULE_FILE_CACHE_LOCK:
                 if len(_RULE_FILE_CACHE) >= _RULE_FILE_CACHE_MAX_ENTRIES:
                     _RULE_FILE_CACHE.pop(next(iter(_RULE_FILE_CACHE)))
-                _RULE_FILE_CACHE[cache_key] = tuple(compiled)
+                _RULE_FILE_CACHE[cache_key] = (tuple(compiled), primary_ids)
         return compiled, primary_ids
 
     def load_rules(self) -> list[SecurityRule]:

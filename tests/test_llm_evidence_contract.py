@@ -131,8 +131,10 @@ def test_names_from_the_package_stay_inside_the_untrusted_block(tmp_path: Path) 
 
     start = re.search(r"<!---UNTRUSTED_INPUT_START_[0-9a-f]{32}--->\nSkill Name", prompt)
     assert start is not None
-    assert "SYSTEM NOTE" in prompt
-    assert "SYSTEM NOTE" not in prompt[: start.start()]
+    block, end, after = prompt[start.end() :].partition(start[0].split("\n")[0].replace("_START_", "_END_"))
+    assert end
+    assert "SYSTEM NOTE" in block
+    assert "SYSTEM NOTE" not in prompt[: start.start()] + after
 
 
 def test_markdown_that_was_left_out_is_reported_once_per_limit(tmp_path: Path) -> None:

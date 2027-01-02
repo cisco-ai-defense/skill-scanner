@@ -431,8 +431,11 @@ class TestScannerDedupAndAttribution:
         assert len(winner.metadata["deduped_rule_ids"]) == 1
         assert len(winner.metadata["cel_decisions"]) == 2
 
-    def test_det_evidence_id_links_an_llm_finding_without_merging_it(self) -> None:
+    @pytest.mark.parametrize("exact,same_issue", [(True, True), (True, False), (False, False)])
+    def test_det_evidence_id_links_an_llm_finding_without_merging_it(self, exact: bool, same_issue: bool) -> None:
         policy = ScanPolicy.default()
+        policy.finding_output.dedupe_exact_findings = exact
+        policy.finding_output.dedupe_same_issue_per_location = same_issue
         scanner = SkillScanner(analyzers=[], policy=policy)
         det = Finding(
             id="det-1",

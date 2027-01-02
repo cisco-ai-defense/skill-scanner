@@ -428,7 +428,7 @@ class BehavioralAnalyzer(BaseAnalyzer):
         """
         try:
             raw_threat_name = str(analysis.get("threat_name") or "").strip().upper()
-            severity_str = str(analysis.get("severity") or "MEDIUM").upper()
+            severity_str = str(analysis.get("severity") or "").strip().upper()
 
             # Map severity
             severity_map = {
@@ -438,7 +438,9 @@ class BehavioralAnalyzer(BaseAnalyzer):
                 "LOW": Severity.LOW,
                 "INFO": Severity.LOW,
             }
-            severity = severity_map.get(severity_str, Severity.MEDIUM)
+            # A named threat without a readable severity must not pass a gate because of that.
+            general = raw_threat_name in {"", "GENERAL DESCRIPTION-CODE MISMATCH"}
+            severity = severity_map.get(severity_str, Severity.MEDIUM if general else Severity.HIGH)
 
             # The model chooses the name, so one outside the declared set (or an
             # empty one) is reported under ALIGNMENT_MISMATCH: the rule id must be

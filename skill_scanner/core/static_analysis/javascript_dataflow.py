@@ -1144,6 +1144,12 @@ class _JavascriptDataflowExtractor:
             colon = self._top_level_token(part_start, part_end, ":")
             if colon is not None and colon > part_start:
                 key_token = self.tokens[part_start]
+                if (
+                    self.texts[part_start] == "shell"
+                    and colon + 2 == part_end
+                    and self.tokens[colon + 1].value == "false"
+                ):
+                    continue  # The default of a process call, so it says nothing
                 if key_token.kind in {"identifier", "string"}:
                     item = self._eval_span(colon + 1, part_end, scope, depth + 1)
                     properties.append((self.texts[part_start], item))
@@ -1224,7 +1230,11 @@ class _JavascriptDataflowExtractor:
             self._record_execution(f"Bun.{method}", line, consumed)
             return _Value()
         if "deno:Command" in identities:
-            consumed = self._process_code("spawn", args, self._merge(args[:2]))
+            # ``new Deno.Command(program, { args: [...], env: {...} })``
+            options = args[1] if len(args) > 1 else _Value()
+            argv = (options.property("args") or _Value()) if options.properties else options
+            args = [*args[:1], argv]
+            consumed = self._process_code("spawn", args, self._merge(args))
             self._record_execution("Deno.Command", line, consumed)
             return _Value()
         child_methods = sorted(
@@ -1232,7 +1242,13 @@ class _JavascriptDataflowExtractor:
         )
         if child_methods:
             method = child_methods[0]
-            consumed = self._merge(args[:2] if method.startswith(("spawn", "execFile")) else args[:1])
+            takes_arguments = method.startswith(("spawn", "execFile"))
+            if takes_arguments and len(args) > 1 and args[1].properties:
+                # The options can follow the program directly: ``spawn("npm", { env: process.env })``.
+                in_options = {origin for _, option in args[1].properties for origin in option.origins}
+                rest = tuple(origin for origin in args[1].origins if origin not in in_options)
+                args = [args[0], _Value(origins=rest), args[1], *args[2:]]
+            consumed = self._merge(args[:2] if takes_arguments else args[:1])
             consumed = self._process_code(method, args, consumed)
             self._record_execution(f"child_process.{method}", line, consumed)
             return _Value()
@@ -1319,10 +1335,9 @@ class _JavascriptDataflowExtractor:
                 options = args[1]
                 authentication = self._authentication_value(options.property("headers"))
             elif axios_method == "request" and args:
-                url_value = args[0].property("url") or _Value()
-                payload = self._properties_value(args[0], _PAYLOAD_PROPERTIES)
-                authentication = self._authentication_value(args[0].property("headers"))
-                options = args[0]
+                url_value, options = self._axios_request(args)
+                payload = self._properties_value(options, _PAYLOAD_PROPERTIES)
+                authentication = self._authentication_value(options.property("headers"))
         if "ambiguous_object_shape" in options.identities and self._sensitive_classes(options):
             raise _AnalysisLimit("JS_DATAFLOW_AMBIGUOUS_NETWORK_PAYLOAD")
         payload = self._merge([payload, self._sensitive_only(url_value)])
@@ -1385,6 +1400,13 @@ class _JavascriptDataflowExtractor:
                 )
         return _Value(origins=(_Origin("network", line),), identities=frozenset({"network_response"}))
 
+    @staticmethod
+    def _axios_request(args: list[_Value]) -> tuple[_Value, _Value]:
+        """URL and options of ``axios({ url, ... })`` and of ``axios(url, { ... })``."""
+        if not args[0].properties and (args[0].strings or len(args) > 1):
+            return args[0], args[1] if len(args) > 1 else _Value()
+        return args[0].property("url") or _Value(), args[0]
+
     def _network_api_method(self, identity: str, args: list[_Value]) -> tuple[str, str]:
         if identity == "fetch":
             method = "get"
@@ -1406,7 +1428,7 @@ class _JavascriptDataflowExtractor:
             return "navigator.sendBeacon", "post"
         method = identity.removeprefix("axios.")
         if method == "request" and args:
-            method_value = args[0].property("method")
+            method_value = self._axios_request(args)[1].property("method")
             method = method_value.strings[0].lower() if method_value and method_value.strings else "get"
         return identity, method
 
@@ -2152,15 +2174,20 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
             return _Value(identities=frozenset({"zlib_unpack"})) if unpacks else _Value()
         elif args and ("zlib_unpack" in identities or ("json_parse" in identities and len(args) == 1)):
             # Parsed or unpacked bytes retain their origin, not the input literal or API identity.
-            origins = args[0].origins
-            if "zlib_unpack" in identities and origins and not self._decoded_origins(args[0]):
-                origins = (*origins, _Origin("obfuscation", line))
-            return _Value(origins=origins)
+            return self._unpacked(args[0], line) if "zlib_unpack" in identities else _Value(origins=args[0].origins)
         elif any(identity.startswith(("child_process:", "bun:")) for identity in identities) and args:
             self._record_staged_command(identities, args, line)
         elif not identities and callee.origins and canonical and "." not in canonical:
             return _Value(origins=callee.origins)  # a local helper that returns decoded data
         return super()._call_value(callee, canonical, args, line)
+
+    def _unpacked(self, packed: _Value, line: int) -> _Value:
+        """What ``zlib`` returns for *packed*: the same data, and decoded."""
+
+        origins = packed.origins
+        if origins and not self._decoded_origins(packed):
+            origins = (*origins, _Origin("obfuscation", line))
+        return _Value(origins=origins)
 
     def _bind_callback(self, callee: _Value, args: list[_Value], start: int, end: int) -> None:
         """Give ``zlib.gunzip(data, (error, result) => {...})`` its second parameter."""
@@ -2174,7 +2201,9 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         parameters = self._parameter_names(opening + 1, self.pairs[opening])
         body = next((index for index in range(self.pairs[opening], last) if index in self.block_set), None)
         if len(parameters) > 1 and body is not None:
-            self._set_binding(self.brace_scope[body], parameters[1], _Value(origins=self._decoded_origins(args[0])))
+            self._set_binding(
+                self.brace_scope[body], parameters[1], self._unpacked(args[0], self.tokens[opening].line)
+            )
 
     def _record_filesystem_write(self, method: str, line: int, args: list[_Value]) -> None:
         if len(args) < 2 or not args[0].strings:

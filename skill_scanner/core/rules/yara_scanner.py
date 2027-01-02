@@ -18,6 +18,7 @@
 YARA rule scanner for detecting malicious patterns in agent skills.
 """
 
+import hashlib
 import logging
 import re
 import threading
@@ -34,10 +35,10 @@ _MAX_MATCHES_PER_PATTERN = 512
 _NAMESPACE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 
 # Process-wide cache of immutable compiled YARA-X rules generations, keyed by
-# resolved file paths, mtimes, sizes, and namespaces so any on-disk edit or
+# resolved file paths, content hashes, and namespaces so any on-disk edit or
 # temporary test directory automatically invalidates the entry.
 _YARA_RULES_CACHE: dict[
-    tuple[tuple[str, int, int, str], ...],
+    tuple[tuple[str, str, str], ...],
     tuple[yara_x.Rules, dict[str, str], frozenset[str]],
 ] = {}
 _YARA_RULES_CACHE_LOCK = threading.Lock()
@@ -131,12 +132,12 @@ class YaraScanner:
                 if directory_index > 0 or (not multiple_directories and self._metadata_overrides):
                     authoritative_namespaces.add(namespace)
 
-        cache_key_parts: list[tuple[str, int, int, str]] = []
-        for yara_file, namespace in sources:
-            resolved = yara_file.resolve()
-            st = resolved.stat()
-            cache_key_parts.append((str(resolved), st.st_mtime_ns, st.st_size, namespace))
-        cache_key = tuple(cache_key_parts)
+        # The content is part of the key: an update can keep the size and the modification time.
+        texts = [yara_file.read_bytes() for yara_file, _ in sources]
+        cache_key = tuple(
+            (str(yara_file.resolve()), hashlib.sha256(text).hexdigest(), namespace)
+            for (yara_file, namespace), text in zip(sources, texts, strict=True)
+        )
 
         with _YARA_RULES_CACHE_LOCK:
             cached = _YARA_RULES_CACHE.get(cache_key)
@@ -155,10 +156,9 @@ class YaraScanner:
             # can turn package-controlled bytes into unbounded scan work.
             compiler = yara_x.Compiler(error_on_slow_pattern=True, includes_enabled=False)
             try:
-                for yara_file, namespace in sources:
+                for (yara_file, namespace), text in zip(sources, texts, strict=True):
                     compiler.new_namespace(namespace)
-                    source = yara_file.read_text(encoding="utf-8")
-                    compiler.add_source(source, origin=str(yara_file))
+                    compiler.add_source(text.decode("utf-8"), origin=str(yara_file))
                 rules = compiler.build()
             except yara_x.CompileError as e:
                 raise RuntimeError(f"Failed to compile YARA rules: {e}") from e

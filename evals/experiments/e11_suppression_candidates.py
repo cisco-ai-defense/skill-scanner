@@ -57,9 +57,9 @@ def _severity(finding: Any) -> str:
     return str(name or getattr(finding, "severity", "")).upper()
 
 
-def _file_role(finding: Any) -> str:
+def _file_role(finding: Any, policy: ScanPolicy) -> str:
     path = str(getattr(finding, "file_path", "") or "")
-    return ScanFactProjector._file_role(path)
+    return ScanFactProjector._file_role(path, policy=policy)
 
 
 def observe(
@@ -97,7 +97,7 @@ def observe(
                         "label": label,
                         "rule_id": str(metadata.get("rule_id") or getattr(finding, "rule_id", "") or "unknown"),
                         "severity": _severity(finding),
-                        "file_role": _file_role(finding),
+                        "file_role": _file_role(finding, policy),
                     }
                 )
     return rows

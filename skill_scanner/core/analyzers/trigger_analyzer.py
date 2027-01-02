@@ -308,7 +308,7 @@ class TriggerAnalyzer(BaseAnalyzer):
                 return findings
 
             # Check for repetitive words in the list
-            words = [w.strip().lower() for w in keyword_lists[0].split(",")]
+            words = [w.strip().lower() for w in re.split("[,،、]", keyword_lists[0])]
             unique_ratio = len(set(words)) / len(words) if words else 1
 
             # Only flag if many repeated words (ratio < 0.7) or list is at very start

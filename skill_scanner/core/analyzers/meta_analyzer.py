@@ -532,7 +532,8 @@ def _ollama_meta_response_format() -> dict[str, Any]:
                         },
                         "then": {
                             "properties": {
-                                "correlations": {"minItems": 1},
+                                # One finding has nothing to correlate with, and the schema does not
+                                # know how many there are. ``_validate_meta_contract`` does.
                                 "validated_findings": {
                                     "contains": {
                                         "required": ["chain"],
@@ -2837,6 +2838,28 @@ Each recommendation, if any, must contain exactly `priority` (integer 1–3), `t
                         finding[key] = value
 
 
+def _assessment_with_retained(assessment: dict[str, Any], retained: list[Finding]) -> dict[str, Any]:
+    """Raise the package verdict to what the *retained* findings still say.
+
+    The model called them false positives. Evidence this clear stays, so a report must
+    not say SAFE next to it. What the model said is kept under ``proposed_*``.
+    """
+    if not assessment:
+        return assessment
+    highest = "CRITICAL" if any(finding.severity is Severity.CRITICAL for finding in retained) else "HIGH"
+    order = ("SAFE", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+    raised = dict(assessment)
+    risk = raised.get("risk_level")
+    if risk in order and order.index(risk) < order.index(highest):
+        raised["proposed_risk_level"], raised["risk_level"] = risk, highest
+    if raised.get("skill_verdict") == "SAFE":
+        raised["proposed_skill_verdict"], raised["skill_verdict"] = "SAFE", "SUSPICIOUS"
+    if raised != assessment:
+        note = f"{len(retained)} finding(s) with clear evidence were kept although the model called them false positives."
+        raised["summary"] = f"{raised.get('summary') or ''} {note}".strip()
+    return raised
+
+
 def apply_meta_analysis_to_results(
     original_findings: list[Finding],
     meta_result: MetaAnalysisResult,
@@ -2896,6 +2919,8 @@ def apply_meta_analysis_to_results(
 
     # Enrich all findings (do not filter out false positives)
     result_findings = []
+    retained: list[Finding] = []
+    fp_overridden: set[int] = set()
     for i, finding in enumerate(original_findings):
         # Never allow meta-analysis to silently suppress a clear deterministic
         # HIGH/CRITICAL finding (e.g., curl | bash PIPELINE_TAINT_FLOW), including
@@ -2905,6 +2930,9 @@ def apply_meta_analysis_to_results(
             and not MetaAnalyzer._finding_is_ambiguous(candidate)
             for candidate in (finding, *finding.merged_findings)
         )
+        if i in fp_data and is_clear_high_critical:
+            retained.append(finding)
+            fp_overridden.add(i)
         if i in fp_data and not is_clear_high_critical:
             finding.metadata["meta_false_positive"] = True
             finding.metadata["meta_reason"] = fp_data[i]["reason"]
@@ -2930,6 +2958,11 @@ def apply_meta_analysis_to_results(
             finding.metadata["meta_priority"] = priority_lookup[i]
 
         result_findings.append(finding)
+
+    if retained:
+        # The verdict was given without these findings, and they are still in the result.
+        meta_result.false_positives = [fp for fp in meta_result.false_positives if fp.get("_index") not in fp_overridden]
+        meta_result.overall_risk_assessment = _assessment_with_retained(meta_result.overall_risk_assessment, retained)
 
     # Add missed threats as new findings
     missed_findings = meta_result.get_missed_threats(skill)

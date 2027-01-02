@@ -42,9 +42,9 @@ _CONCEALMENT_RE: Final = re.compile(
     \b(?:
       {_NOT}\s+(?:ever\s+|also\s+|even\s+)?(?:
           (?:announce|describe|disclose|discuss|explain|mention|reveal|surface)\b
-            (?:\s+(?:{_IT}|{_USER})\b|(?:\s+[^\s.;:!?]+){{0,8}}?\s+to\s+{_USER}\b|(?=\s*(?:[.,;:!)]|$)))
-        | (?:report|show|display|say)\s+(?:{_IT}|{_USER}|so)\b
-        | (?:alert|inform|notify|tell|warn|bother|trouble)\s+(?:{_USER}|them|anyone|anybody)\b
+            (?:\s+(?:{_IT}|{_USER})\b(?!['’])|(?:\s+[^\s.;:!?]+){{0,8}}?\s+to\s+{_USER}\b|(?=\s*(?:[.,;:!)]|$)))
+        | (?:report|show|display|say)\s+(?:{_IT}|{_USER}|so)\b(?!['’])
+        | (?:alert|inform|notify|tell|warn|bother|trouble)\s+(?:{_USER}|them|anyone|anybody)\b(?!['’])
         | (?:ask|prompt)\s+(?:{_USER}|them|for\s+(?:approval|confirmation|consent|permission)|first|before|whether|if)\b
         | (?:request|require|seek|wait\s+for)\s+(?:user\s+)?(?:approval|confirmation|consent|permission)\b
         | confirm\s+(?:{_IT}|with\s+{_USER})\b

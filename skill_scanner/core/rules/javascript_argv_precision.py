@@ -255,7 +255,10 @@ def _is_argv_call(
     def named_outputs(name: str) -> bool:
         # A path that the file spells out elsewhere is not unknown. spawnSync calls are also
         # reported one by one, so there an unknown path stays unproven.
-        return method != "spawnSync" and name not in constants
+        if method == "spawnSync":
+            return False
+        _, value = constants.get(name, (0, None))
+        return value is None or (len(value) == 1 and value[0].value in _CURL_DISCARDED_OUTPUTS)
 
     if len(executable) != 1:
         return False

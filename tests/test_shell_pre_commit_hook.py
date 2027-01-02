@@ -20,13 +20,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run_hook(tmp_path: Path, *, severities: list[str], scanner_exit: int) -> subprocess.CompletedProcess[str]:
+def _run_hook(
+    tmp_path: Path, *, severities: list[str], scanner_exit: int, output: str | None = None, **report_fields: object
+) -> subprocess.CompletedProcess[str]:
     """Run the hook against a stub scanner that reports *severities* and exits with *scanner_exit*."""
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     report = tmp_path / "report.json"
-    report.write_text(json.dumps({"findings": [{"severity": severity} for severity in severities]}, indent=2))
+    findings = [{"severity": severity, "metadata": {"severity": "HIGH"}} for severity in severities]
+    report.write_text(output or json.dumps({"findings": findings, **report_fields}, indent=2))
     stub = bin_dir / "skill-scanner"
     stub.write_text(f'#!/bin/sh\ncat "{report}"\nexit {scanner_exit}\n')
     stub.chmod(0o755)
@@ -59,6 +62,23 @@ def test_low_findings_of_a_finished_scan_do_not_block(tmp_path: Path) -> None:
     result = _run_hook(tmp_path, severities=["LOW"], scanner_exit=0)
 
     assert result.returncode == 0, result.stdout
+
+
+def test_suppressed_findings_do_not_block(tmp_path: Path) -> None:
+    suppressed = [{"severity": "HIGH"}, {"severity": "CRITICAL"}]
+
+    result = _run_hook(tmp_path, severities=["LOW"], scanner_exit=0, suppressed_findings=suppressed)
+
+    assert result.returncode == 0, result.stdout
+    assert "1 finding(s) (below threshold)" in result.stdout
+
+
+@pytest.mark.parametrize("output", ["not JSON", "{}", '{"findings": [{}]}'])
+def test_a_report_that_cannot_be_read_blocks(tmp_path: Path, output: str) -> None:
+    result = _run_hook(tmp_path, severities=[], scanner_exit=0, output=output)
+
+    assert result.returncode == 1, result.stdout
+    assert "could not be read" in result.stdout
 
 
 @pytest.mark.parametrize("severity", ["HIGH", "CRITICAL"])

@@ -57,10 +57,22 @@ def _is_high_risk_package_file(rel_path: str) -> bool:
     return Path(lower).suffix in _HIGH_RISK_SCRIPT_SUFFIXES
 
 
-def _name_some(names: list[str], limit: int) -> str:
-    """Join *names*, saying how many of them are not listed."""
-    shown = ", ".join(names[:limit])
-    return f"{shown} and {len(names) - limit} more" if len(names) > limit else shown
+def _name_some(names: list[str], limit: int, max_chars: int = 2_000) -> str:
+    """Join at most *limit* names and about *max_chars* characters, saying how many are not listed."""
+    shown: list[str] = []
+    used = 0
+    for name in names[:limit]:
+        used += len(name) + 2
+        if shown and used > max_chars:
+            break
+        shown.append(name[:max_chars])
+    left = len(names) - len(shown)
+    return ", ".join(shown) + (f" and {left} more" if left else "")
+
+
+def _fenced_block(header: str, language: str, content: str) -> str:
+    """One file of the prompt. The budget counts this text, not only the content of the file."""
+    return f"{header}\n```{language}\n{content}\n```\n"
 
 
 def _unreferenced_markdown_notice(files: list[tuple[str, int]], why: str, threshold_name: str) -> dict:
@@ -784,15 +796,23 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                     lines.append("")
                     continue
 
+                # Determine file type for syntax highlighting
+                suffix = full_path.suffix.lower()
+                file_type = "markdown" if suffix in (".md", ".markdown") else "text"
+                evidence_id = source_evidence_id(ref_file_path)
+                block = _fenced_block(
+                    f"**Referenced File: {ref_file_path} [evidence_id={evidence_id}]**", file_type, content
+                )
+
                 # Total budget check
-                if total_chars + file_size > remaining_budget:
+                if total_chars + len(block) > remaining_budget:
                     skipped.append(
                         {
                             "path": ref_file_path,
                             "size": file_size,
                             "reason": (
                                 f"including this file would exceed the total prompt budget "
-                                f"({total_chars + file_size:,} > {remaining_budget:,})"
+                                f"({total_chars + len(block):,} > {remaining_budget:,})"
                             ),
                             "threshold_name": "llm_analysis.max_total_prompt_chars",
                         }
@@ -801,17 +821,8 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                     lines.append("")
                     continue
 
-                # Determine file type for syntax highlighting
-                suffix = full_path.suffix.lower()
-                file_type = "markdown" if suffix in (".md", ".markdown") else "text"
-
-                evidence_id = source_evidence_id(ref_file_path)
-                lines.append(f"**Referenced File: {ref_file_path} [evidence_id={evidence_id}]**")
-                lines.append(f"```{file_type}")
-                lines.append(content)
-                lines.append("```")
-                lines.append("")
-                total_chars += file_size
+                lines.append(block)
+                total_chars += len(block) + 1
                 if included_evidence_ids is not None:
                     included_evidence_ids.add(evidence_id)
 
@@ -819,7 +830,8 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                 if depth < _MAX_NESTED_REFERENCE_DEPTH and suffix in (".md", ".markdown"):
                     for nested_ref in self._extract_nested_markdown_references(
                         content,
-                        norm_ref,
+                        # The file that was opened: ``guide.md`` can be ``references/guide.md``.
+                        full_path.relative_to(skill.directory).as_posix(),
                         skill.directory,
                     ):
                         if nested_ref not in visited_refs:
@@ -875,18 +887,17 @@ TRUSTED_STRUCTURED_PRE_SCAN_CONTEXT_JSON:
                     visited_refs.add(rel_norm)
                     too_large.append((rel_path, file_size))
                     continue
-                if total_chars + file_size > remaining_budget:
+                evidence_id = source_evidence_id(rel_path)
+                block = _fenced_block(
+                    f"**Package Markdown File: {rel_path} [evidence_id={evidence_id}]**", "markdown", content
+                )
+                if total_chars + len(block) > remaining_budget:
                     visited_refs.add(rel_norm)
                     over_budget.append((rel_path, file_size))
                     continue
                 visited_refs.add(rel_norm)
-                evidence_id = source_evidence_id(rel_path)
-                lines.append(f"**Package Markdown File: {rel_path} [evidence_id={evidence_id}]**")
-                lines.append("```markdown")
-                lines.append(content)
-                lines.append("```")
-                lines.append("")
-                total_chars += file_size
+                lines.append(block)
+                total_chars += len(block) + 1
                 if included_evidence_ids is not None:
                     included_evidence_ids.add(evidence_id)
 

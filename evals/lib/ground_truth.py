@@ -39,3 +39,9 @@ def hide_ground_truth(analyzers: list[Any]) -> None:
             continue
         analyze = analyzer.analyze
         analyzer.analyze = lambda skill, _analyze=analyze: _analyze(without_ground_truth(skill))
+        # The prompt builder follows links from one Markdown file to the next on disk.
+        builder = analyzer.prompt_builder
+        nested = builder._extract_nested_markdown_references
+        builder._extract_nested_markdown_references = lambda *args, _nested=nested: [
+            path for path in _nested(*args) if not _is_ground_truth(path)
+        ]

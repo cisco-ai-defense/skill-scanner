@@ -1415,7 +1415,7 @@ class PackLoader:
             promotion_blockers=tuple(blockers),
         )
 
-    def load_bundled_pack(self, path: Path | str) -> RulePack:
+    def load_bundled_pack(self, path: Path | str, *, fresh: bool = False) -> RulePack:
         """Load one release-owned schema-v2 pack with strict validation.
 
         Bundled packs may declare Python implementations and reviewed tuning
@@ -1423,6 +1423,9 @@ class PackLoader:
         packs: local packs continue to reject imported Python code.  Both
         paths reject unknown fields, unknown enums, malformed implementations,
         duplicate IDs, and manifest/implementation metadata drift.
+
+        A built-in pack is validated once per process. ``fresh`` reads and
+        validates the files again.
         """
 
         requested_path = Path(path)
@@ -1435,7 +1438,7 @@ class PackLoader:
 
         built_in_root = self._BUILT_IN_PACKS_DIR.resolve()
         is_built_in = pack_path.parent == built_in_root
-        if is_built_in:
+        if is_built_in and not fresh:
             with _BUILT_IN_PACK_SNAPSHOT_LOCK:
                 cached_pack = _BUILT_IN_PACK_BY_PATH.get(pack_path)
             if cached_pack is not None:
@@ -1592,7 +1595,7 @@ class PackLoader:
                 python_implementation_count=python_implementation_count,
             ),
         )
-        if is_built_in:
+        if is_built_in and not fresh:
             with _BUILT_IN_PACK_SNAPSHOT_LOCK:
                 _BUILT_IN_PACK_BY_PATH[pack_path] = pack
             return copy.deepcopy(pack)
@@ -1933,7 +1936,7 @@ class PackLoader:
                     # An explicit directory is commonly used by tests and
                     # development tools, so validate it fresh instead of
                     # mixing it into the installed-artifact process cache.
-                    packs.append(self.load_bundled_pack(child))
+                    packs.append(self.load_bundled_pack(child, fresh=True))
 
         for extra in extra_dirs or []:
             extra = Path(extra)

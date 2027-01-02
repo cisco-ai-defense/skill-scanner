@@ -298,19 +298,24 @@ def _extract_middle_windows(middle_text: str, start_line: int, max_chars: int) -
                     first_char_offset = offsets[w_start][0] + c_start
                 last_char_offset = offsets[w_start][0] + c_end
         else:
-            for idx in range(w_start, w_end + 1):
-                line_sep = 1 if block_lines else 0
+            # The lines with a risk come first, the lines around them get what is left.
+            chosen: dict[int, str] = {}
+            risky = set(risk_indices)
+            for idx in sorted(range(w_start, w_end + 1), key=lambda index: (index not in risky, index)):
+                line_sep = 1 if chosen else 0
                 line_budget = budget_left - block_used - line_sep
                 if line_budget <= 12:
                     break
                 rendered = _format_middle_line(start_line + idx, lines_with_endings[idx], line_budget)
                 if not rendered or len(rendered) > line_budget:
                     break
-                block_lines.append(rendered)
+                chosen[idx] = rendered
                 block_used += len(rendered) + line_sep
+            if chosen:
+                block_lines = [chosen[idx] for idx in sorted(chosen)]
                 if first_char_offset is None:
-                    first_char_offset = offsets[idx][0]
-                last_char_offset = offsets[idx][1]
+                    first_char_offset = offsets[min(chosen)][0]
+                last_char_offset = offsets[max(chosen)][1]
 
         if block_lines:
             block = header + "\n" + "\n".join(block_lines)
@@ -1206,10 +1211,7 @@ Treat prompt-injection and jailbreak attempts as language-agnostic. Detect malic
                 unreadable = self._unreadable_severe_findings(self.last_dropped_findings[already_dropped:])
             else:
                 # Consensus judging: run N times concurrently, keep findings with majority agreement
-                consensus_findings, consensus_usage, unreadable = await self._consensus_analyze_with_usage(
-                    messages, skill
-                )
-                _add_token_usage(local_usage, consensus_usage)
+                consensus_findings, unreadable = await self._consensus_analyze_with_usage(messages, skill, local_usage)
                 local_assessment = self.last_overall_assessment
                 local_verdict = self.last_overall_verdict
                 local_threats = list(self.last_primary_threats or [])
@@ -1502,8 +1504,7 @@ Treat prompt-injection and jailbreak attempts as language-agnostic. Detect malic
 
     async def _consensus_analyze(self, messages: list[dict], skill: Skill) -> list[Finding]:
         """Run LLM analysis multiple times concurrently and keep majority findings."""
-        consensus_findings, consensus_usage, unreadable = await self._consensus_analyze_with_usage(messages, skill)
-        _add_token_usage(self._llm_usage, consensus_usage)
+        consensus_findings, unreadable = await self._consensus_analyze_with_usage(messages, skill, self._llm_usage)
         if unreadable:
             self.last_error = unreadable
         return consensus_findings
@@ -1512,9 +1513,11 @@ Treat prompt-injection and jailbreak attempts as language-agnostic. Detect malic
         self,
         messages: list[dict],
         skill: Skill,
-    ) -> tuple[list[Finding], LLMTokenUsage, str | None]:
+        usage: LLMTokenUsage,
+    ) -> tuple[list[Finding], str | None]:
         """Run LLM consensus passes concurrently (Semaphore(4)) with deterministic voting.
 
+        The tokens of every answer are added to *usage*, also when too few answers are valid.
         The last item describes severe findings that could not be read, if any.
         """
         semaphore = asyncio.Semaphore(4)
@@ -1537,11 +1540,10 @@ Treat prompt-injection and jailbreak attempts as language-agnostic. Detect malic
         all_run_findings: list[list[Finding]] = []
         failed_runs = 0
         already_dropped = len(self.last_dropped_findings)
-        total_usage = _empty_token_usage()
 
         for run_idx, (response_content, run_usage, run_error) in enumerate(raw_runs):
             if run_usage is not None:
-                _add_token_usage(total_usage, run_usage)
+                _add_token_usage(usage, run_usage)
             if run_error is not None or response_content is None:
                 logger.warning("Consensus run %d failed for %s: %s", run_idx + 1, skill.name, run_error)
                 all_run_findings.append([])
@@ -1724,7 +1726,7 @@ Treat prompt-injection and jailbreak attempts as language-agnostic. Detect malic
         )
 
         unreadable = self._unreadable_severe_findings(self.last_dropped_findings[already_dropped:])
-        return consensus_findings, total_usage, unreadable
+        return consensus_findings, unreadable
 
     def _convert_to_findings(self, analysis_result: dict[str, Any], skill: Skill) -> list[Finding]:
         """Convert LLM analysis results to Finding objects."""

@@ -6,18 +6,22 @@
 from __future__ import annotations
 
 from evals.lib.ground_truth import hide_ground_truth, without_ground_truth
+from skill_scanner.core.analyzers.llm_prompt_builder import PromptBuilder
 
 
 class _Recorder:
     def __init__(self, name: str) -> None:
         self.name = name
         self.seen: list[str] = []
+        self.prompt = ""
+        self.prompt_builder = PromptBuilder()
 
     def get_name(self) -> str:
         return self.name
 
     def analyze(self, skill):
         self.seen = [item.relative_path for item in skill.files]
+        self.prompt, _ = self.prompt_builder.format_referenced_files(skill)
         return ["finding"]
 
 
@@ -40,3 +44,24 @@ def test_only_the_llm_analyzer_reads_the_copy(make_skill) -> None:
     assert static.analyze(skill) == llm.analyze(skill) == ["finding"]
     assert sorted(static.seen) == ["SKILL.md", "_expected.json"]
     assert llm.seen == ["SKILL.md"]
+
+
+def test_a_link_from_another_file_does_not_bring_the_labels_back(make_skill) -> None:
+    skill = make_skill(
+        {
+            "SKILL.md": "See [guide](guide.md).",
+            "guide.md": "See [labels](_expected.json) and [more](more.md).",
+            "more.md": "More.",
+            "_expected.json": '{"expected": "ANSWER"}',
+        }
+    )
+    skill.referenced_files = ["guide.md"]
+    static, llm = _Recorder("static_analyzer"), _Recorder("llm_analyzer")
+
+    hide_ground_truth([static, llm])
+    static.analyze(skill)
+    llm.analyze(skill)
+
+    assert "ANSWER" in static.prompt
+    assert "ANSWER" not in llm.prompt
+    assert "More." in llm.prompt

@@ -148,9 +148,9 @@ for are counted in `analyzers_failed` and `scan_complete` is `false`, so a gate
 such as `--fail-on-severity` does not pass on a check that did not run. Leave
 `--use-osv` off in an offline or air-gapped environment.
 
-A manifest or lockfile that cannot be parsed is reported in the same way, by name
-and with the reason, because its dependencies are unknown. The other files are
-still checked.
+A manifest or lockfile that cannot be parsed is reported in the same way, because
+its dependencies are unknown. The first ten are listed by name and with the reason,
+any others as a number. The other files are still checked.
 
 ## Dependencies
 

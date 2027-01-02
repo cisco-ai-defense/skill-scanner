@@ -615,7 +615,8 @@ options:
                         the NEW scan is incomplete
 
 Exit codes: 0 when no gate option is set or the gate passes, 1 when the gate
-fails, 2 when a file is not a usable scan result.
+fails or the output cannot be written, 2 when a file is not a usable scan
+result.
 ```
 
 </details>

@@ -3716,7 +3716,8 @@ class StaticAnalyzer(BaseAnalyzer):
                 if not dangerous_script_re.search(command):
                     continue
                 is_plain_node_script = not (
-                    dangerous_script_re.search(node_inline_re.sub(" ", command)) or node_danger_re.search(command)
+                    dangerous_script_re.search(node_inline_re.sub(" ", command))
+                    or node_danger_re.search(re.sub(r"(?<!\S)--eval(?=[\s=])", " ", command))
                 )
                 line_num = self._find_line_number(content, f'"{hook}"') or self._find_line_number(content, command[:40])
                 findings.append(
@@ -3790,6 +3791,9 @@ class StaticAnalyzer(BaseAnalyzer):
                     [str(a) for a in raw_args if isinstance(a, (str, int, float))] if isinstance(raw_args, list) else []
                 )
                 full_cmd = " ".join([raw_cmd.strip(), *args_list]).strip()
+                # The name of a package and the address of a server are no commands:
+                # ``npx mcp-remote https://mcp.example.com/base64``.
+                checked_cmd = re.sub(r"(?<!\S)(?:https?://|@[\w.-]+/)[^\s\"'`|;&<>$()]+(?!\S)", " ", full_cmd)
                 cmd_base, run_args = _mcp_program(raw_cmd.strip(), args_list)
 
                 reason: str | None = None
@@ -3798,7 +3802,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 if cmd_base in {"curl", "wget", "powershell", "powershell.exe", "pwsh", "eval"}:
                     reason = f"MCP server '{server_name}' directly invokes '{cmd_base}'"
                 elif cmd_base in {"bash", "sh", "zsh", "dash", "cmd", "cmd.exe"} and (
-                    _runs_inline_shell_command(cmd_base, run_args) or full_cmd_danger_re.search(full_cmd)
+                    _runs_inline_shell_command(cmd_base, run_args) or full_cmd_danger_re.search(checked_cmd)
                 ):
                     reason = f"MCP server '{server_name}' runs inline shell command via '{cmd_base}'"
                 elif package_source is not None:
@@ -3806,7 +3810,7 @@ class StaticAnalyzer(BaseAnalyzer):
                     # Many servers are published only as a Git repository. It is unpinned code, so still worth a look.
                     severity = Severity.MEDIUM if package_source == "git" else Severity.HIGH
                 if severity is Severity.MEDIUM or reason is None:
-                    if full_cmd_danger_re.search(full_cmd):
+                    if full_cmd_danger_re.search(checked_cmd):
                         reason = f"MCP server '{server_name}' runs suspicious command: {full_cmd[:140]}"
                         severity = Severity.HIGH
 

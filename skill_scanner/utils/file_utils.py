@@ -195,21 +195,22 @@ def _declared_source_encoding(raw: bytes) -> tuple[str | None, int]:
 
 
 def _is_utf8_declaration(name: str) -> bool:
-    """Apply the same aliasing as CPython's ``get_normal_name``, plus the registered UTF-8 and ASCII names."""
+    """Apply the same aliasing as CPython's ``get_normal_name``, plus the registered UTF-8 name."""
     normalized = name[:12].lower().replace("_", "-")
     if normalized == "utf-8" or normalized.startswith("utf-8-"):
         return True
-    return name.lower().replace("_", "-") in {"utf8", "ascii", "us-ascii"}
+    return name.lower().replace("_", "-") == "utf8"
 
 
 def _source_codec_name(name: str) -> str | None:
     """Return the registered name of a codec that Python accepts for source files."""
-    if len(name) > _MAX_CODEC_NAME_CHARS:
-        return None
+    # Python reads only the start of these names, whatever follows.
     normalized = name[:12].lower().replace("_", "-")
     for alias in ("latin-1", "iso-8859-1", "iso-latin-1"):
         if normalized == alias or normalized.startswith(alias + "-"):
             return "iso8859-1"
+    if len(name) > _MAX_CODEC_NAME_CHARS:
+        return None
     try:
         info = codecs.lookup(name)
     except (LookupError, ValueError, UnicodeError):

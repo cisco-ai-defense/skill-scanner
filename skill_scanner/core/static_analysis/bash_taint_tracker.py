@@ -1388,13 +1388,13 @@ _RSYNC_VALUE_OPTS = frozenset(
         "--debug",
     }
 )
+# ``--data-raw`` is not among them: curl sends its ``@`` as it stands.
 _CURL_DATA_FILE_OPTS = frozenset(
     {
         "-d",
         "--data",
         "--data-ascii",
         "--data-binary",
-        "--data-raw",
         "--data-urlencode",
         "--json",
     }

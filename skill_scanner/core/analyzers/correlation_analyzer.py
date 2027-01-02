@@ -621,6 +621,7 @@ class _FileSignals:
     flows: list[_Flow] = field(default_factory=list)
     analysis_truncated: bool = False
     behavior_facts: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    javascript_partial: bool = False  # the analysis stopped early, but found facts before that
     javascript_gap: str = ""  # why the JavaScript analysis gave up: a limit, or text it could not read
     shell_limit_reached: bool = False  # nested shell text went past the limits of the packed-code pass
 
@@ -3583,12 +3584,14 @@ class CorrelationAnalyzer(BaseAnalyzer):
         """Adapt complete bounded JS/TS facts to the correlation model.
 
         Lexical, structural, and resource-limit failures deliberately add no
-        partial signal. Broad static and YARA candidates remain untouched as
+        partial signal, except when one pass stopped and another one finished. Broad static and YARA candidates remain untouched as
         fail-open coverage.
         """
 
-        if not result.complete:
+        if result.error_codes or not result.complete:
             signals.javascript_gap = next(iter(result.error_codes), "JS_DATAFLOW_INCOMPLETE")
+            signals.javascript_partial = result.complete
+        if not result.complete:
             return
 
         for source in result.sources:
@@ -4603,6 +4606,12 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 description = (
                     f"{item.path} builds shell commands inside shell commands past the limits of the analysis, "
                     "so unpacked code that it runs may be missing."
+                )
+            elif item.javascript_partial:
+                title = "Correlation analysis incomplete (JavaScript only partly read)"
+                description = (
+                    f"The JavaScript analysis of {item.path} stopped early, so only a part of it was correlated. "
+                    "The other analyzers still read it."
                 )
             elif item.javascript_gap and not item.javascript_gap.endswith("_LIMIT"):
                 title = "Correlation analysis incomplete (JavaScript could not be read)"

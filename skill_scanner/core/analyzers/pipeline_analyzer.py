@@ -608,6 +608,18 @@ def _is_remote_copy_target(token: str) -> bool:
     return bool(_REMOTE_SCP_TARGET_RE.match(token))
 
 
+_COMMENT_NEXT_RE = re.compile(r"\s*#")
+
+
+def _last_visible(line: str, start: int, end: int) -> str:
+    """The last character of ``line[start:end]`` that is no space. A line can hold thousands of ``&``."""
+    while end > start:
+        end -= 1
+        if not line[end].isspace():
+            return line[end]
+    return ""
+
+
 def _command_list(line: str) -> list[str]:
     """Split a line at top-level ``;``, ``&&``, ``||`` and ``&`` and drop what stands in front of each command."""
     line = CASE_PATTERN.sub("", line)
@@ -635,11 +647,10 @@ def _command_list(line: str) -> list[str]:
             # trailing comment text on the current command.
             break
         elif depth <= 0 and (
-            (char == ";" and not line[index + 1 :].lstrip().startswith("#"))
+            (char == ";" and not _COMMENT_NEXT_RE.match(line, index + 1))
             or (
                 char == "&"
-                and line[start:index].strip()
-                and not line[start:index].rstrip().endswith((">", "<", "|"))
+                and _last_visible(line, start, index) not in {"", ">", "<", "|"}
                 and line[index + 1 : index + 2] != ">"
             )
             or line.startswith("||", index)
@@ -1999,9 +2010,9 @@ class PipelineAnalyzer(BaseAnalyzer):
                         )
 
                     finding_context = f"{chain.source_file}:{chain.line_number}:{i}"
-                    if chain.analysis_basis is not None:
+                    if chain.analysis_basis is not None or chain.from_hook:
                         # Multiple decoded command lines share the outer call
-                        # location.  Bind their stable IDs to the recovered
+                        # location, and every hook of a file starts at line 1.  Bind their stable IDs to the recovered
                         # runtime pipeline without changing legacy IDs.
                         finding_context = f"{finding_context}:{chain.raw}"
 

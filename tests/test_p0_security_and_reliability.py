@@ -364,6 +364,43 @@ def test_meta_protects_clear_high_pipeline_and_records_suppressions(tmp_path: Pa
     assert scan_result.scan_metadata["meta_suppressed_findings"][0]["rule_id"] == "SOME_STATIC_RULE"
 
 
+@pytest.mark.parametrize(
+    "severity,proposed,expected",
+    [
+        (Severity.HIGH, ("SAFE", "SAFE"), ("HIGH", "SUSPICIOUS")),
+        (Severity.CRITICAL, ("LOW", "SAFE"), ("CRITICAL", "SUSPICIOUS")),
+        (Severity.HIGH, ("CRITICAL", "MALICIOUS"), ("CRITICAL", "MALICIOUS")),
+        (Severity.HIGH, ("UNKNOWN", "UNKNOWN"), ("UNKNOWN", "UNKNOWN")),
+    ],
+)
+def test_the_package_verdict_counts_findings_that_were_kept(
+    tmp_path: Path, severity: Severity, proposed: tuple[str, str], expected: tuple[str, str]
+) -> None:
+    """A report must not say SAFE next to a finding that the model could not remove."""
+    clear = Finding(
+        id="p-1",
+        rule_id="PIPELINE_TAINT_FLOW",
+        category=ThreatCategory.COMMAND_INJECTION,
+        severity=severity,
+        title="Remote script piped to bash",
+        description="curl | bash",
+        file_path="SKILL.md",
+        line_number=5,
+        analyzer="pipeline",
+    )
+    meta_result = MetaAnalysisResult(
+        false_positives=[{"_index": 0, "false_positive_reason": "An example"}],
+        overall_risk_assessment={"risk_level": proposed[0], "skill_verdict": proposed[1], "summary": "Fine."},
+    )
+
+    apply_meta_analysis_to_results([clear], meta_result, _make_skill(tmp_path))
+
+    assessment = meta_result.overall_risk_assessment
+    assert (assessment["risk_level"], assessment["skill_verdict"]) == expected
+    assert ("were kept" in assessment["summary"]) is (proposed != expected)
+    assert meta_result.false_positives == []
+
+
 def test_meta_repairs_missing_summary_and_mismatched_delta() -> None:
     analyzer = MetaAnalyzer(api_key="test-key")
     finding = Finding(

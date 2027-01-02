@@ -103,6 +103,7 @@ def _scanner_source_sha256(repository_root: Path) -> str:
         if path.is_file() and path.suffix in _SOURCE_DIGEST_SUFFIXES and "__pycache__" not in path.parts
     ]
     candidates.append(Path(__file__).resolve())
+    candidates.append(repository_root / "evals" / "lib" / "ground_truth.py")
     digest = hashlib.sha256()
     for path in sorted(set(candidates), key=lambda item: item.relative_to(repository_root).as_posix()):
         relative = path.relative_to(repository_root).as_posix().encode("utf-8")

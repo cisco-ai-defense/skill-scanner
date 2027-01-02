@@ -26,6 +26,7 @@ import hashlib
 import importlib.util
 import logging
 import marshal
+import re
 import struct
 import types
 from pathlib import Path
@@ -41,7 +42,8 @@ logger = logging.getLogger(__name__)
 # adversarial/corrupted multi-hundred-MB .pyc cannot OOM or stall the scanner.
 _MAX_PYC_BYTES = 10 * 1024 * 1024
 
-# Dangerous symbol names worth surfacing on source-less bytecode.
+# Dangerous symbol names worth surfacing on source-less bytecode. All are shorter than 32
+# characters: ``_SUSPICIOUS_NAME_RE`` below relies on it.
 _SUSPICIOUS_BYTECODE_NAMES = frozenset(
     {
         "eval",
@@ -62,6 +64,13 @@ _SUSPICIOUS_BYTECODE_NAMES = frozenset(
         "base64",
         "b64decode",
     }
+)
+# A name as marshal writes it: a type byte for a short ASCII string (``z`` or ``Z``, with the
+# high bit set when the string is referred to again), the length, then the characters.
+_SUSPICIOUS_NAME_RE = re.compile(
+    b"[zZ\xfa\xda](?:"
+    + b"|".join(re.escape(bytes([len(name)]) + name.encode()) for name in sorted(_SUSPICIOUS_BYTECODE_NAMES))
+    + b")"
 )
 
 
@@ -273,26 +282,20 @@ class BytecodeAnalyzer(BaseAnalyzer):
 
         return findings
 
-    @classmethod
-    def _extract_suspicious_symbols(cls, pyc_path: Path) -> list[str]:
-        """Best-effort extraction of suspicious symbol names from source-less bytecode."""
+    @staticmethod
+    def _extract_suspicious_symbols(pyc_path: Path) -> list[str]:
+        """Best-effort extraction of suspicious symbol names from source-less bytecode.
+
+        The bytes are searched, not unmarshalled: a small file can declare a tuple of two
+        billion elements, which Python allocates before it reads the first one. It also works
+        for bytecode of another Python version.
+        """
         try:
-            code = cls._load_pyc_code(pyc_path)
-        except Exception:
+            with open(pyc_path, "rb") as f:
+                payload = f.read(_MAX_PYC_BYTES)
+        except OSError:
             return []
-        found: set[str] = set()
-        stack = [code]
-        visited = 0
-        while stack and visited < 256:
-            current = stack.pop()
-            visited += 1
-            for name in current.co_names:
-                if name in _SUSPICIOUS_BYTECODE_NAMES:
-                    found.add(name)
-            for const in current.co_consts:
-                if isinstance(const, types.CodeType):
-                    stack.append(const)
-        return sorted(found)
+        return sorted({match[2:].decode("ascii") for match in _SUSPICIOUS_NAME_RE.findall(payload)})
 
     @staticmethod
     def _load_pyc_code(pyc_path: Path) -> types.CodeType:

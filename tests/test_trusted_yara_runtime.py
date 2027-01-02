@@ -26,6 +26,7 @@ import yaml
 from skill_scanner.core.analyzer_factory import build_core_analyzers
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.models import Severity, ThreatCategory
+from skill_scanner.core.rules import yara_scanner
 from skill_scanner.core.rules.yara_scanner import YaraScanner
 from skill_scanner.core.scan_policy import ScanPolicy
 
@@ -208,7 +209,10 @@ def test_trusted_yara_manifest_category_and_severity_are_authoritative(tmp_path:
     )
 
 
-def test_trusted_pack_edits_are_not_hidden_by_the_rule_cache(tmp_path: Path) -> None:
+def test_trusted_pack_edits_are_not_hidden_by_the_rule_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Other tests can fill the cache, and a full cache drops its oldest entry.
+    monkeypatch.setattr(yara_scanner, "_YARA_RULES_CACHE", {})
+
     def scanner_for(*packs: Path) -> YaraScanner:
         analyzers = build_core_analyzers(ScanPolicy(), trusted_pack_dirs=list(packs))
         return analyzers[0].yara_scanner

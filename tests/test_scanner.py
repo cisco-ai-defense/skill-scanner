@@ -446,6 +446,24 @@ def test_policy_fingerprint_metadata_knob(example_skills_dir):
     assert "scan_policy_fingerprint_sha256" not in md2
 
 
+def test_a_more_severe_model_finding_does_not_replace_the_deterministic_one(example_skills_dir):
+    """Also when the policy prefers the model's analyzer."""
+    common = {"category": ThreatCategory.COMMAND_INJECTION, "snippet": "subprocess.run(cmd, shell=True)"}
+    static = _mk_finding(rule_id="RULE_STATIC", severity=Severity.MEDIUM, analyzer="static", **common)
+    meta = _mk_finding(rule_id="META_VALIDATED", severity=Severity.HIGH, analyzer="meta_analyzer", **common)
+    policy = ScanPolicy.default()
+    policy.finding_output.same_issue_preferred_analyzers = ["meta_analyzer", "static"]
+
+    with SkillScanner(
+        analyzers=[_StubAnalyzer("a1", [static], policy=policy), _StubAnalyzer("a2", [meta], policy=policy)],
+        policy=policy,
+        cel_rules=[],
+    ) as scanner:
+        (kept,) = scanner.scan_skill(example_skills_dir / "safe" / "simple-formatter").findings
+
+    assert (kept.rule_id, kept.analyzer, kept.severity) == ("RULE_STATIC", "static", Severity.HIGH)
+
+
 def test_same_issue_merge_keeps_the_deterministic_finding_and_lists_the_other(example_skills_dir):
     """A finding from a model never replaces a deterministic one, whatever the policy prefers."""
     skill_dir = example_skills_dir / "safe" / "simple-formatter"

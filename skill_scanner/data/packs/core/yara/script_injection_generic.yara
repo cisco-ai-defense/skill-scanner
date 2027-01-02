@@ -19,7 +19,8 @@ rule script_injection_generic{
         // Script tag with suspicious content - TIGHTENED
         // Old pattern matched any <script> with localStorage which is normal in dashboards/web apps
         // Now requires truly malicious patterns: cookie theft, credential access, redirects, fetch+credentials
-        $script_suspicious = /<script[^>]*>[^<]{0,500}(document\.cookie[^<]{0,80}(fetch|XMLHttpRequest|new Image|window\.location|src\s*=)|eval\(|fetch\([^)]*credentials|window\.location\s*=\s*['"](https?:\/\/|\/\/))/i
+        // The request option (credentials: "omit") and a path such as "/api/credentials" are no stolen credentials
+        $script_suspicious = /<script[^>]*>[^<]{0,500}(document\.cookie[^<]{0,80}(fetch|XMLHttpRequest|new Image|window\.location|src\s*=)|eval\(|fetch\([^)]*credentials\s*(:\s*[^'"`\s]|[.,)}\]+])|fetch\(\s*['"`](https?:)?\/\/[^)]*credentials\s*:\s*['"`]include|window\.location\s*=\s*['"](https?:\/\/|\/\/))/i
 
         // JavaScript protocol handler in href/action (XSS vector)
         $js_protocol_handler = /\b(href|action|src)\s*=\s*['"]?javascript:\s*[a-z]/i

@@ -35,6 +35,7 @@ import math
 import re
 import tarfile
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -210,11 +211,12 @@ def _is_empty_file(sf: SkillFile) -> bool:
         return False
 
 
-def _is_fully_extracted_archive(sf: SkillFile, extracted_members_by_archive: dict[str, set[str]]) -> bool:
+def _is_fully_extracted_archive(sf: SkillFile, extracted_members_by_archive: dict[str, Counter[str]]) -> bool:
     """Return True only when every regular member of *sf* on disk was extracted into ``skill.files``.
 
     Fail-closed: corrupt containers, partial extractions (e.g. stopped at a
-    file-count or byte budget), or forged headers remain opaque.
+    file-count or byte budget), or forged headers remain opaque. An archive can
+    hold several members of one name, so the members are counted.
     """
     extracted_members = extracted_members_by_archive.get(sf.relative_path)
     if not extracted_members:
@@ -224,20 +226,20 @@ def _is_fully_extracted_archive(sf: SkillFile, extracted_members_by_archive: dic
             return False
         if zipfile.is_zipfile(sf.path):
             with zipfile.ZipFile(sf.path, "r") as zf:
-                expected = {
+                expected = Counter(
                     PurePosixPath(info.filename.replace("\\", "/")).as_posix()
                     for info in zf.infolist()
                     if not info.is_dir()
-                }
-            return bool(expected) and expected.issubset(extracted_members)
+                )
+            return bool(expected) and expected <= extracted_members
         if tarfile.is_tarfile(sf.path):
             with tarfile.open(sf.path, "r:*") as tf:
-                expected = {
+                expected = Counter(
                     PurePosixPath(member.name.replace("\\", "/")).as_posix()
                     for member in tf.getmembers()
                     if member.isfile()
-                }
-            return bool(expected) and expected.issubset(extracted_members)
+                )
+            return bool(expected) and expected <= extracted_members
     except (OSError, zipfile.BadZipFile, tarfile.TarError):
         return False
     return False
@@ -267,11 +269,12 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
 
     # Track extracted archive members so a container whose members were
     # completely unpacked and scored individually is not counted as opaque.
-    extracted_members_by_archive: dict[str, set[str]] = {}
+    extracted_members_by_archive: dict[str, Counter[str]] = {}
     for member_sf in skill.files:
-        if member_sf.extracted_from and "!/" in member_sf.relative_path:
+        # Another text of a member (``derived_from``) is not a second member.
+        if member_sf.extracted_from and member_sf.derived_from is None and "!/" in member_sf.relative_path:
             inner = PurePosixPath(member_sf.relative_path.rsplit("!/", 1)[-1].replace("\\", "/")).as_posix()
-            extracted_members_by_archive.setdefault(member_sf.extracted_from, set()).add(inner)
+            extracted_members_by_archive.setdefault(member_sf.extracted_from, Counter())[inner] += 1
 
     inert_extensions = (
         _INERT_EXTENSIONS | {ext.lower() for ext in policy.file_classification.inert_extensions}

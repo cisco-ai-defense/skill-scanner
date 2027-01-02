@@ -1736,11 +1736,13 @@ class SkillScanner:
 
         fo = self.policy.finding_output
         if not fo.dedupe_exact_findings and not fo.dedupe_same_issue_per_location:
+            self._link_cited_findings(findings, det_ids_by_obj)
             return findings
 
         normalized = self._dedupe_exact_findings(findings)
 
         if not fo.dedupe_same_issue_per_location:
+            self._link_cited_findings(normalized, det_ids_by_obj)
             return normalized
 
         def carry_evidence_ids(winner: Finding, group: list[Finding]) -> None:

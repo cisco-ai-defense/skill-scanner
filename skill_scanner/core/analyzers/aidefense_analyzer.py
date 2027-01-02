@@ -321,15 +321,17 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                     _bounded(self._analyze_prompt_content(frontmatter, skill.name, "SKILL.md", "skill_manifest"))
                 )
 
-            # 3. Analyze each additional markdown file (exclude SKILL.md already scanned above)
+            # 3. Analyze each additional markdown file, without the instruction file scanned above.
+            # That is not SKILL.md when another file was selected with --skill-file.
             skill_md_resolved = Path(skill.skill_md_path).resolve() if getattr(skill, "skill_md_path", None) else None
             for md_file in skill.get_markdown_files():
-                rel_norm = (md_file.relative_path or "").replace("\\", "/").lstrip("/")
-                if rel_norm == "SKILL.md" or (
-                    skill_md_resolved is not None
-                    and getattr(md_file, "path", None) is not None
-                    and Path(md_file.path).resolve() == skill_md_resolved
-                ):
+                md_path = getattr(md_file, "path", None)
+                if skill_md_resolved is not None and md_path is not None:
+                    is_instruction_file = Path(md_path).resolve() == skill_md_resolved
+                else:
+                    rel_norm = (md_file.relative_path or "").replace("\\", "/").lstrip("/")
+                    is_instruction_file = rel_norm == "SKILL.md"
+                if is_instruction_file:
                     continue
                 content = md_file.read_content()
                 if content:
