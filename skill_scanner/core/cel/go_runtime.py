@@ -155,11 +155,11 @@ _DISCOVERY_CONTEXTS: dict[str, _DiscoveryContext] = {}
 _DISCOVERY_CONTEXTS_LOCK = threading.Lock()
 
 _PACKAGED_TARGETS: dict[tuple[str, str], tuple[str, str, str | None]] = {
-    ("linux", "amd64"): ("elf", "cp311.cp312.cp313.cp314-none-manylinux_2_17_x86_64", None),
-    ("linux", "arm64"): ("elf", "cp311.cp312.cp313.cp314-none-manylinux_2_17_aarch64", None),
-    ("darwin", "amd64"): ("macho", "cp311.cp312.cp313.cp314-none-macosx_13_0_x86_64", "13.0"),
-    ("darwin", "arm64"): ("macho", "cp311.cp312.cp313.cp314-none-macosx_13_0_arm64", "13.0"),
-    ("windows", "amd64"): ("pe", "cp311.cp312.cp313.cp314-none-win_amd64", None),
+    ("linux", "amd64"): ("elf", "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_x86_64", None),
+    ("linux", "arm64"): ("elf", "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_aarch64", None),
+    ("darwin", "amd64"): ("macho", "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_x86_64", "13.0"),
+    ("darwin", "arm64"): ("macho", "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_arm64", "13.0"),
+    ("windows", "amd64"): ("pe", "cp311.cp312.cp313.cp314.cp315-none-win_amd64", None),
 }
 _PACKAGED_HELPER_FIELDS = frozenset(
     {

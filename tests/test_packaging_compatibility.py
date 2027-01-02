@@ -42,12 +42,12 @@ def test_python_range_classifiers_and_tool_targets_are_aligned() -> None:
     classifiers = set(document["project"]["classifiers"])
 
     requires_python = document["project"]["requires-python"]
-    assert requires_python == ">=3.11,<3.15"
+    assert requires_python == ">=3.11,<3.16"
     supported_python = SpecifierSet(requires_python)
     assert Version("3.10") not in supported_python
-    assert all(Version(version) in supported_python for version in ("3.11", "3.12", "3.13", "3.14"))
-    assert Version("3.15.0a1") not in supported_python
-    assert Version("3.15") not in supported_python
+    assert all(Version(version) in supported_python for version in ("3.11", "3.12", "3.13", "3.14", "3.15"))
+    assert Version("3.16.0a1") not in supported_python
+    assert Version("3.16") not in supported_python
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     assert SpecifierSet(lock["requires-python"]) == supported_python
     assert "Programming Language :: Python :: 3.10" not in classifiers
@@ -56,6 +56,7 @@ def test_python_range_classifiers_and_tool_targets_are_aligned() -> None:
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
         "Programming Language :: Python :: 3.14",
+        "Programming Language :: Python :: 3.15",
     } <= classifiers
     assert "Programming Language :: Python :: Implementation :: CPython" in classifiers
     assert "Operating System :: OS Independent" not in classifiers
@@ -85,7 +86,7 @@ def test_unit_test_matrix_covers_every_supported_minor() -> None:
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8"))
     versions = workflow["jobs"]["test"]["strategy"]["matrix"]["python-version"]
 
-    assert versions == ["3.11", "3.12", "3.13", "3.14"]
+    assert versions == ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
 
 def _reusable_workflow_python_validation() -> tuple[str, str]:
@@ -104,9 +105,9 @@ def test_reusable_workflow_validates_supported_python_before_setup() -> None:
     python_setup = workflow.index("- name: Set up Python", range_check)
     assert range_check < python_setup
     assert "python_version must be 3.11 or newer" in workflow
-    assert "python_version must be 3.14 or older" in workflow
+    assert "python_version must be 3.15 or older" in workflow
     assert "10#${BASH_REMATCH[1]} < 11" in validation
-    assert "10#${BASH_REMATCH[1]} > 14" in validation
+    assert "10#${BASH_REMATCH[1]} > 15" in validation
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the reusable workflow validation runs in Bash")
@@ -114,7 +115,7 @@ def test_reusable_workflow_validates_supported_python_before_setup() -> None:
     ("version", "expected_error"),
     [
         ("3.10", "python_version must be 3.11 or newer"),
-        ("3.15", "python_version must be 3.14 or older"),
+        ("3.16", "python_version must be 3.15 or older"),
     ],
 )
 def test_reusable_workflow_rejects_unsupported_python(version: str, expected_error: str) -> None:
@@ -135,7 +136,7 @@ def test_reusable_workflow_rejects_unsupported_python(version: str, expected_err
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the reusable workflow validation runs in Bash")
-@pytest.mark.parametrize("version", ["3.11", "3.12.9", "3.13", "3.14.1"])
+@pytest.mark.parametrize("version", ["3.11", "3.12.9", "3.13", "3.14.1", "3.15"])
 def test_reusable_workflow_accepts_supported_python(version: str) -> None:
     _, validation = _reusable_workflow_python_validation()
     environment = {**os.environ, "INPUT_PYTHON_VERSION": version}
@@ -197,8 +198,8 @@ def test_release_builds_and_records_every_native_cel_target() -> None:
     upload = workflow.index("- name: Upload platform wheel", installed_smoke)
     assert native_smoke < installed_smoke < upload
     wheel_smoke_block = workflow[wheel_smoke_start:upload]
-    assert wheel_smoke_block.count("scripts/smoke_cel_wheel_install.py") == 4
-    for python_version in ("3.11", "3.12", "3.13", "3.14"):
+    assert wheel_smoke_block.count("scripts/smoke_cel_wheel_install.py") == 5
+    for python_version in ("3.11", "3.12", "3.13", "3.14", "3.15"):
         assert (
             f"uv run --no-project --python {python_version} python scripts/smoke_cel_wheel_install.py"
             in wheel_smoke_block
@@ -212,9 +213,9 @@ def test_release_builds_and_records_every_native_cel_target() -> None:
     publish = workflow.index("Publish package distributions to PyPI", sdist_smoke)
     assert sdist_build < sdist_smoke < publish
     sdist_smoke_block = workflow[sdist_smoke_start:publish]
-    assert sdist_smoke_block.count("scripts/smoke_cel_sdist_install.py") == 4
-    assert sdist_smoke_block.count("--target linux-amd64") == 4
-    for python_version in ("3.11", "3.12", "3.13", "3.14"):
+    assert sdist_smoke_block.count("scripts/smoke_cel_sdist_install.py") == 5
+    assert sdist_smoke_block.count("--target linux-amd64") == 5
+    for python_version in ("3.11", "3.12", "3.13", "3.14", "3.15"):
         assert (
             f"uv run --no-project --python {python_version} python scripts/smoke_cel_sdist_install.py"
             in sdist_smoke_block

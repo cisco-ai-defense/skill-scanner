@@ -12,8 +12,13 @@
 
 ## Installation
 
-Skill Scanner supports CPython 3.11, 3.12, 3.13 and 3.14. It rejects Python 3.10
-and Python 3.15+.
+Skill Scanner supports CPython 3.11, 3.12, 3.13, 3.14 and 3.15. It rejects Python
+3.10 and Python 3.16+.
+
+Python 3.15 uses a release candidate of Magika, the file type detector. Install
+with pip, or with uv 0.12 or newer. Older uv versions refuse the release
+candidate. They also cannot lock a project that depends on Skill Scanner and
+whose `requires-python` allows 3.15. Limit it to `<3.15` or update uv.
 
 Releases ship wheels for glibc Linux x86-64/ARM64, macOS x86-64/ARM64 and
 Windows x86-64. The CEL helper supports macOS 13+, but the complete scanner

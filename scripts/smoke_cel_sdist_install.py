@@ -27,8 +27,8 @@ def _parse_expected_python(value: str) -> tuple[int, int]:
     if len(parts) != 2 or not all(part.isdigit() for part in parts):
         raise argparse.ArgumentTypeError("expected a Python major.minor version")
     parsed = int(parts[0]), int(parts[1])
-    if parsed not in {(3, 11), (3, 12), (3, 13), (3, 14)}:
-        raise argparse.ArgumentTypeError("expected one of CPython 3.11, 3.12, 3.13, or 3.14")
+    if parsed not in {(3, 11), (3, 12), (3, 13), (3, 14), (3, 15)}:
+        raise argparse.ArgumentTypeError("expected one of CPython 3.11, 3.12, 3.13, 3.14, or 3.15")
     return parsed
 
 

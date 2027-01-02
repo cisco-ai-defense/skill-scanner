@@ -48,7 +48,7 @@ on:
         type: string
         default: "high"
       python_version:
-        description: "CPython version to use (3.11 through 3.14, numeric versions only)"
+        description: "CPython version to use (3.11 through 3.15, numeric versions only)"
         required: false
         type: string
         default: "3.12"
@@ -134,8 +134,8 @@ jobs:
             echo "::error::python_version must be 3.11 or newer"
             exit 1
           fi
-          if (( 10#${BASH_REMATCH[1]} > 14 )); then
-            echo "::error::python_version must be 3.14 or older (supported range: 3.11 through 3.14)"
+          if (( 10#${BASH_REMATCH[1]} > 15 )); then
+            echo "::error::python_version must be 3.15 or older (supported range: 3.11 through 3.15)"
             exit 1
           fi
 

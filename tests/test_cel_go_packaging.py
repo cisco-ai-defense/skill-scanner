@@ -82,11 +82,11 @@ def test_release_target_matrix_is_exact_and_cpython_abi_stable() -> None:
         "windows-amd64",
     }
     assert {target.wheel_tag for target in SUPPORTED_TARGETS.values()} == {
-        "cp311.cp312.cp313.cp314-none-manylinux_2_17_x86_64",
-        "cp311.cp312.cp313.cp314-none-manylinux_2_17_aarch64",
-        "cp311.cp312.cp313.cp314-none-macosx_13_0_x86_64",
-        "cp311.cp312.cp313.cp314-none-macosx_13_0_arm64",
-        "cp311.cp312.cp313.cp314-none-win_amd64",
+        "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_x86_64",
+        "cp311.cp312.cp313.cp314.cp315-none-manylinux_2_17_aarch64",
+        "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_x86_64",
+        "cp311.cp312.cp313.cp314.cp315-none-macosx_13_0_arm64",
+        "cp311.cp312.cp313.cp314.cp315-none-win_amd64",
     }
 
 

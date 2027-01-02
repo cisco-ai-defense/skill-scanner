@@ -10,7 +10,7 @@ order: 2
 
 | Dependency | Version | Notes |
 |------------|---------|-------|
-| **Python** | CPython 3.11–3.14 | Required for the CLI and all analyzers |
+| **Python** | CPython 3.11–3.15 | Required for the CLI and all analyzers |
 | **uv** | Latest | Recommended package manager ([install](https://docs.astral.sh/uv/)) |
 | **pip** | Latest | Alternative to uv |
 
@@ -25,7 +25,10 @@ Prebuilt wheels cover:
 - Windows x86-64
 
 On other platforms pip falls back to the source distribution, which needs Go 1.27.1+ to build the
-CEL helper. Alpine/musl, PyPy, Windows ARM, Python 3.10 and Python 3.15+ are unsupported.
+CEL helper. Alpine/musl, PyPy, Windows ARM, Python 3.10 and Python 3.16+ are unsupported.
+
+Python 3.15 uses a release candidate of Magika, the file type detector. Install with pip, or with uv
+0.12 or newer. Older uv versions refuse the release candidate.
 
 ---
 
