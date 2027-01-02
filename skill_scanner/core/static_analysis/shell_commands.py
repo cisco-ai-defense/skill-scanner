@@ -487,7 +487,7 @@ def lines_that_always_run(content: str) -> list[bool]:
         return runs
     scopes = [_Scope("top")]
     line = 0
-    joined = poisoned = False
+    joined = poisoned = leaving = False
     heredocs: list[tuple[str, bool]] = []
     function_name = ""
     reading_function = False
@@ -509,7 +509,7 @@ def lines_that_always_run(content: str) -> list[bool]:
             body[1].append(line)
 
     def finish_word() -> None:
-        nonlocal poisoned, joined, function_name, reading_function, in_test, body, waiting, called
+        nonlocal poisoned, joined, leaving, function_name, reading_function, in_test, body, waiting, called
         scope = scopes[-1]
         if not scope.word and not scope.word_quoted:
             return
@@ -578,7 +578,7 @@ def lines_that_always_run(content: str) -> list[bool]:
             # What follows in this body may be skipped.
             body = ("", [])
         elif text in {"exit", "return"} and len(scopes) == 1 and not scope.compounds and not behind_list:
-            poisoned = True  # The script ends here
+            leaving = True  # The script ends here, unless this runs in the background or in a pipe
 
     def next_line() -> None:
         nonlocal line
@@ -695,6 +695,7 @@ def lines_that_always_run(content: str) -> list[bool]:
             continue
         if char == "\n":
             finish_word()
+            poisoned = poisoned or leaving
             finish_call(True)
             next_line()
             index += 1
@@ -724,6 +725,8 @@ def lines_that_always_run(content: str) -> list[bool]:
                 index += 1
                 continue
             doubled = following == char
+            poisoned = poisoned or (leaving and (doubled or char == ";"))
+            leaving = False
             finish_call(doubled or char == ";")
             if scope.case_pattern and char == "|":
                 index += 1

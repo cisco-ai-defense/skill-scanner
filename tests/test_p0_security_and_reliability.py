@@ -348,6 +348,8 @@ def test_meta_protects_clear_high_pipeline_and_records_suppressions(tmp_path: Pa
     enriched = apply_meta_analysis_to_results([clear_high, ambiguous_med], meta_result, skill)
     assert enriched[0].metadata["meta_false_positive"] is False
     assert enriched[0].metadata["meta_fp_override"] == "retained_clear_high_critical"
+    summary = meta_result.to_dict()["summary"]
+    assert (summary["total_original"], summary["false_positive_count"]) == (2, 1)
     assert enriched[1].metadata["meta_false_positive"] is True
 
     scan_result = ScanResult(

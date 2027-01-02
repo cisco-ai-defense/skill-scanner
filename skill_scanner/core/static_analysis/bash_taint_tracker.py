@@ -126,6 +126,9 @@ class BashDownloadedExecutable:
     download_index: int = 0
 
 
+_MAX_WORD_CHARS = 4096
+
+
 class _DownloadExpansionLimit(ValueError):
     """The current command exhausted its shell-value expansion budget."""
 
@@ -151,7 +154,7 @@ class _DownloadExpansion:
 def _download_value(token: str, variables: dict[str, str], *, expand: bool = True) -> str:
     """Resolve adjacent shell fragments, preserving single quotes and escapes."""
     # Expansion is bounded because the input is untrusted shell source.
-    limit = 4096
+    limit = _MAX_WORD_CHARS
     if len(token) > limit:
         return ""
     parts: list[str] = []
@@ -882,6 +885,19 @@ class _DecodedExecutionTracker:
             piped = event.separator == "|"
         return _worst(output, groups[0][1])
 
+    @staticmethod
+    def _cuts_program(argv: list[str], words: list[str]) -> bool:
+        """Whether the shell text that a command runs is too long to be read."""
+        if all(len(word) <= _MAX_WORD_CHARS for word in words):
+            return False
+        call = interpreter_call(argv)
+        if call is None:
+            return argv[0] == "eval" or command_text(argv) is not None
+        if call.family != "shell" or call.program != "inline" or call.operand is None:
+            return False
+        last = len(words) if call.runs_arguments else call.operand + 1
+        return any(len(word) > _MAX_WORD_CHARS for word in words[call.operand : last])
+
     def _group_output(
         self, event: _ShellArtifactCommand, groups: list[tuple[str, _ShellData | None]], output: _ShellData | None
     ) -> _ShellData | None:
@@ -951,6 +967,8 @@ class _DecodedExecutionTracker:
         if not argv or not argv[0]:
             return None
 
+        if self._cuts_program(argv, words[start:]):
+            self.incomplete = True
         if reads_arguments and self._runs_argument_text(argv):
             self._report(stdin, line)
         if (text := command_text(argv)) is not None:

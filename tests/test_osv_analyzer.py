@@ -640,6 +640,9 @@ def _yarn_entry(selector: str) -> str:
     "selector,name",
     [
         ("lodash@^4.17.0", "lodash"),
+        ("q@^1.0.0", "q"),
+        ('"x@npm:lodash@^4.17.0"', "lodash"),
+        ('"helper@npm:q@^1.0.0"', "q"),
         ('"@babel/core@^7.0.0", "@babel/core@^7.1.0"', "@babel/core"),
         ('"helper@npm:lodash@^4.17.0"', "lodash"),
         ('"helper@npm:@babel/core@^7.0.0"', "@babel/core"),

@@ -87,6 +87,8 @@ def observe(
                 result = scanner.scan_skill(root)
             except Exception:  # noqa: BLE001 - one bad skill must not end the sweep
                 continue
+            if getattr(result, "analyzers_failed", None):
+                continue  # A crash is reported as a finding. It says nothing about the rules
             if scanned_packages is not None:
                 scanned_packages[directory.name] = label
             for finding in getattr(result, "findings", None) or []:

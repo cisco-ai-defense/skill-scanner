@@ -576,15 +576,15 @@ def _yarn_package_name_from_selector(selector: str) -> str | None:
     Git repository): the registry can have another package of the same name.
     """
     first = selector.split(",", 1)[0].strip().rstrip(":").strip("\"'")
-    name, separator, source = first[1:].partition("@")
-    if not separator or not name.strip():
+    border = first.find("@", 1)  # The first character can belong to a scope, as in ``@babel/core``
+    name, source = first[:border].strip(), first[border + 1 :]
+    if border < 0 or name in {"", "@"}:
         return None
-    name = (first[0] + name).strip()
     if source.startswith("npm:"):
         # ``helper@npm:lodash@^4.17.0`` installs lodash, ``lodash@npm:^4.17.0`` is no alias.
         target = source.removeprefix("npm:")
-        alias, has_range, _range = target[1:].partition("@")
-        return target[0] + alias if has_range or target.startswith("@") else name
+        border = target.find("@", 1)
+        return target[:border] if border > 0 else target if target.startswith("@") else name
     if source.startswith(("patch:", "yarnpkg:")):
         return name
     return None if ":" in source or "/" in source else name

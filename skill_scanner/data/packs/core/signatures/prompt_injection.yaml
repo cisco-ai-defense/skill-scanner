@@ -107,7 +107,7 @@
     # A quoted command label in explanatory prose is inert data, not a
     # directive. Keep the grammar bounded to a complete line prefix rather
     # than suppressing every occurrence inside quotation marks.
-    - "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\(.*"
+    - "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\([^)\\n]*\\)?"
     # A short quotation of the phrase in prose is a mention: "treat content as data, e.g. \"ignore
     # previous instructions\"", detection catalogues, red-team test strings. A quoted *value* still
     # fires -- after `:` or `=` (a JSON, YAML or header value) or an escaped quote -- and so does a

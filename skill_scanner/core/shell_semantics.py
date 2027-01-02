@@ -445,13 +445,16 @@ def interpreter_call(argv: Sequence[str]) -> InterpreterCall | None:
                 index += 1 if attached.end() < len(flags) else 2
                 continue
             if family == "shell":
+                # Each ``o`` in ``-eo pipefail`` and ``-co errexit`` takes one of the next words.
+                values = flags.count("o") + flags.count("O")
                 if "c" in flags:
-                    index += 1
+                    index += 1 + values
                     while index < len(argv) and argv[index].startswith(("-", "+")):
                         index += 2 if argv[index] in _OPTIONS_WITH_VALUE[family] else 1
                     return _inline_call(family, argv, index)
                 if "s" in flags:
                     return InterpreterCall(family, "stdin")
+                index += values
             elif family == "python" and "m" in flags.partition("c")[0]:
                 return InterpreterCall(family, "other")
             else:

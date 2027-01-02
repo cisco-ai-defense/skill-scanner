@@ -125,7 +125,7 @@ _GIT_ALIAS_RE = re.compile(
 )
 # ``rebase --exec ./x`` and ``submodule foreach ./x`` start a program without an exclamation mark.
 _ALIAS_STARTS_FILE_RE = re.compile(
-    r"(?:(?<!\S)(?:-x|--(?:ex|rece|up)[\w-]*)|\bforeach|\bbisect\s+run)[\s=]+[\"']*(?:\w+\s+)?[\w.~-]*/"
+    r"(?:(?<!\S)(?:-x[\s=]*|--(?:ex|rece|up)[\w-]*[\s=]+)|\bforeach\s+|\bbisect\s+run\s+)[\"']*(?:\w+\s+)?[\w.~-]*/"
 )
 _GIT_LFS_RE = re.compile(r"git-lfs (?:(?:clean|smudge)(?: --skip)? -- %f|filter-process(?: --skip)?)")
 _GIT_LFS_MERGE_RE = re.compile(r"git lfs merge-driver [\w%. -]+")

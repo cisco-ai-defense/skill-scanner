@@ -37,6 +37,24 @@ def test_labels_are_removed_from_a_copy(make_skill) -> None:
     assert len(skill.files) == len(skill.referenced_files) == 3
 
 
+def test_a_crashed_scan_is_no_observation(make_skill, monkeypatch) -> None:
+    from evals.experiments import e11_suppression_candidates as e11
+    from skill_scanner.core.scan_policy import ScanPolicy
+
+    class _Crashes:
+        def get_name(self) -> str:
+            return "crashes"
+
+        def analyze(self, _skill):
+            raise RuntimeError("broken")
+
+    monkeypatch.setattr(e11, "build_core_analyzers", lambda _policy: [_Crashes()])
+    directory = make_skill({"SKILL.md": "---\nname: a\ndescription: Notes.\n---\nNotes.\n"}).directory
+    scanned: dict[str, str] = {}
+    rows = e11.observe([directory], {directory.name: "benign"}, policy=ScanPolicy.default(), scanned_packages=scanned)
+    assert (rows, scanned) == ([], {})
+
+
 def test_only_the_llm_analyzer_reads_the_copy(make_skill) -> None:
     skill = make_skill({"SKILL.md": "Notes.", "_expected.json": "{}"})
     static, llm = _Recorder("static_analyzer"), _Recorder("llm_analyzer")

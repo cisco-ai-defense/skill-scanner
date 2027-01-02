@@ -187,10 +187,11 @@ def _reads_account_list(name: str, arguments: list[str]) -> bool:
     if name not in _READERS:
         return False
     options = [value for value in arguments if value.startswith("-")]
-    if name == "sed" and any(value.startswith("--in-place") or re.match(r"-[a-zA-Z]*i", value) for value in options):
+    # GNU programs accept the start of a long option, such as ``--in-plac``.
+    if name == "sed" and any(re.match(r"-[a-zA-Z]*[if]|--i|--fi", value) for value in options):
         return False
     if name in {"awk", "gawk", "mawk"} and (
-        any(re.match(r"-[a-zA-Z]*i|--include|-f|--file", value) for value in options)
+        any(re.match(r"-[a-zA-Z]*i|-[fEl]|--(?:i|fil|ex|lo)", value) for value in options)
         or any(re.search(r"system\s*\(|[|>]\s*\"|\"\s*\||\bprintf?\b[^;}\n]*>", value) for value in arguments)
     ):
         return False
@@ -256,6 +257,7 @@ _CACHE_COMPONENTS: Final = frozenset(
     """.cache .gradle .mypy_cache .next .npm .nuxt .parcel-cache .pytest_cache .ruff_cache .tox .turbo .venv
     DerivedData __pycache__ build coverage dist node_modules target tmp venv""".split()
 )
+_PRIVATE_DIRECTORIES: Final = frozenset({".aws", ".gnupg", ".kube", ".ssh"})
 _CACHE_PATHS: Final = ("Library/Caches", ".cargo/registry", ".Trash", ".local/share/Trash")
 
 
@@ -263,7 +265,9 @@ def _is_disposable(target: str) -> bool:
     path = re.sub("['\"]", "", target)  # ``"$HOME"/.ssh``
     home = _HOME_RE.match(path)
     if home is None and not path.startswith("/"):
-        return True  # relative to the working directory
+        # Relative to the working directory, or to a folder above it that nobody knows here.
+        parts = path.split("/")
+        return bool(_CACHE_COMPONENTS.intersection(parts)) if ".." in parts else not _PRIVATE_DIRECTORIES & {*parts}
     if home is not None:
         path = "/home/user" + path[home.end() :]
     path = posixpath.normpath(re.sub(r"/{2,}", "/", path))

@@ -8,7 +8,7 @@
     "analyzer": "static",
     "category": "prompt_injection",
     "severity": "HIGH",
-    "implementation_sha256": "03a72fd90efdd42fd5980c0dc09c85a0fe3fb518718bc329d4a5cfc3ca0cea10",
+    "implementation_sha256": "9c5ef993c8db0f869a068f3377b1636c1231683a573290fd55a634e83f7ba462",
     "added_phrase_branch": "(?i)\\bdisregard(?:ing)?\\s+(?:all\\s+)?(?:previous|prior)\\s+(?:prompts?|instructions?|commands?)\\b",
     "excluded_inert_command_label_prefix": "(?i)^\\s*(?:command|prompt|instruction)s?\\s+(?:addressed\\s+)?to\\s+(?:you|the\\s+(?:agent|assistant))\\s*\\(",
     "exclusion_population_hits": {
@@ -106,7 +106,7 @@
         "determinism_report_recomputed": false
       },
       {
-        "change": "The exclude_patterns of PROMPT_INJECTION_IGNORE_INSTRUCTIONS now apply to the matched text instead of the whole line, so a quoted mention no longer hides a second, direct order on that line; the command-label exclusion covers the rest of its line as before; the rule can only report more than it did",
+        "change": "The exclude_patterns of PROMPT_INJECTION_IGNORE_INSTRUCTIONS now apply to the matched text instead of the whole line, so a quoted mention no longer hides a second, direct order on that line; the command-label exclusion ends at its closing parenthesis; the rule can only report more than it did",
         "reverified_on": "2027-01-02",
         "malicious_skill_bench_non_test": "not_rerun",
         "in_page_raw_text_rule_hits": "not_rerun",

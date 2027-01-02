@@ -349,14 +349,36 @@ class PythonParser:
                 targets, value = [node.optional_vars], node.context_expr
             elif isinstance(node, ast.arg) and _dotted_name(node.annotation) in _NETWORK_CLIENTS:
                 names.add(node.arg)
-            if network_client(value) is not None:
+            call = value.value if isinstance(value, ast.Await) else value
+            if isinstance(call, ast.Call) and not _NETWORK_CLIENTS.isdisjoint(self.meanings(_dotted_name(call.func))):
                 names.update(filter(None, map(_dotted_name, targets)))
         return frozenset(names)
 
+    @cached_property
+    def import_targets(self) -> dict[str, set[str]]:
+        """What the imports of the file, also those inside functions, can make a name stand for."""
+        targets: dict[str, set[str]] = {}
+        for node in ast.walk(self.tree) if self.tree is not None else ():
+            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                for item in node.names:
+                    targets.setdefault(item.asname or item.name, set()).add(f"{node.module}.{item.name}")
+            elif isinstance(node, ast.Import):
+                for item in node.names:
+                    if item.asname:
+                        targets.setdefault(item.asname, set()).add(item.name)
+        return targets
+
+    def meanings(self, name: str | None) -> set[str]:
+        """A dotted name as it stands and with its import written out: ``post`` can be ``requests.post``."""
+        if not name:
+            return set()
+        first, dot, rest = name.partition(".")
+        return {name, *(target + dot + rest for target in self.import_targets.get(first, ()))}
+
     def is_network_call(self, call_name: str) -> bool:
-        """Like :meth:`_is_network_call`, but a client object of this file sends data too."""
+        """Like :meth:`_is_network_call`, with imported names and the client objects of this file."""
         receiver, _, method = call_name.rpartition(".")
-        return self._is_network_call(call_name) or (
+        return any(map(self._is_network_call, self.meanings(call_name))) or (
             method in _CLIENT_SENDS and bool(receiver) and receiver in self.network_clients
         )
 

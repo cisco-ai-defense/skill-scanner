@@ -300,6 +300,8 @@ class BytecodeAnalyzer(BaseAnalyzer):
     @staticmethod
     def _load_pyc_code(pyc_path: Path) -> types.CodeType:
         """Load a current-interpreter code object from a validated PYC file."""
+        if pyc_path.suffix.lower() == ".pyo":
+            raise ValueError("Python 3.5 and later neither write nor import .pyo files")
         file_size = pyc_path.stat().st_size
         if file_size > _MAX_PYC_BYTES:
             raise ValueError(f"bytecode file exceeds {_MAX_PYC_BYTES}-byte safety limit ({file_size} bytes)")

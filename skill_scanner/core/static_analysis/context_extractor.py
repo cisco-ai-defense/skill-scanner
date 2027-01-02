@@ -323,12 +323,11 @@ class ContextExtractor:
 
         # Extract module-level imports
         imports = parser.imports
-        imported_names = self._imported_names(tree)
 
         # Process each function
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                context = self._extract_function_context(node, imports, source_code, file_path, imported_names, parser)
+                context = self._extract_function_context(node, imports, source_code, file_path, parser)
                 if context:
                     contexts.append(context)
 
@@ -340,7 +339,6 @@ class ContextExtractor:
         imports: list[str],
         source_code: str,
         file_path: Path,
-        imported_names: dict[str, str],
         file_parser: PythonParser,
     ) -> SkillFunctionContext:
         """Extract detailed context for a single function.
@@ -368,9 +366,7 @@ class ContextExtractor:
         control_flow = self._analyze_control_flow(node)
 
         # Parameter flow analysis
-        parameter_flows, dataflow_incomplete = self._analyze_parameter_flows(
-            node, parameters, file_parser.network_clients
-        )
+        parameter_flows, dataflow_incomplete = self._analyze_parameter_flows(node, parameters, file_parser)
 
         # Constants
         constants = self._extract_constants(node)
@@ -380,7 +376,7 @@ class ContextExtractor:
 
         # Behavioral patterns
         has_file_ops = self._has_file_operations(node)
-        has_network_ops = self._has_network_operations(node, imported_names, file_parser)
+        has_network_ops = self._has_network_operations(node, file_parser)
         has_subprocess = self._has_subprocess_calls(node)
         has_eval_exec = self._has_eval_exec(node)
 
@@ -521,7 +517,7 @@ class ContextExtractor:
         self,
         node: ast.FunctionDef | ast.AsyncFunctionDef,
         parameters: list[dict[str, Any]],
-        network_clients: frozenset[str],
+        file_parser: PythonParser,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Analyze how parameters flow through the function using CFG-based analysis.
 
@@ -554,7 +550,8 @@ class ContextExtractor:
         parser = PythonParser(func_source)
         if not parser.parse():
             return flows, False
-        parser.network_clients |= network_clients  # Such as a session that the module creates
+        # The function can use a session and the imports of its module.
+        parser.network_clients, parser.import_targets = file_parser.network_clients, file_parser.import_targets
 
         try:
             forward_analyzer = ForwardDataflowAnalysis(parser, param_names)
@@ -614,26 +611,11 @@ class ContextExtractor:
                     return True
         return False
 
-    @staticmethod
-    def _imported_names(tree: ast.AST) -> dict[str, str]:
-        """Map each name that an import binds to what it stands for."""
-        names: dict[str, str] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                names.update({item.asname or item.name: f"{node.module}.{item.name}" for item in node.names})
-            elif isinstance(node, ast.Import):
-                names.update({item.asname: item.name for item in node.names if item.asname})
-        return names
-
-    def _has_network_operations(
-        self, node: ast.FunctionDef | ast.AsyncFunctionDef, imported_names: dict[str, str], file_parser: PythonParser
-    ) -> bool:
+    def _has_network_operations(self, node: ast.FunctionDef | ast.AsyncFunctionDef, file_parser: PythonParser) -> bool:
         """Check for network operations using exact network client/module APIs."""
         for child in ast.walk(node):
             if isinstance(child, ast.Call):
-                first, dot, rest = self._get_call_name(child).partition(".")
-                # ``post(...)`` after ``from requests import post`` is ``requests.post(...)``.
-                if file_parser.is_network_call(imported_names.get(first, first) + dot + rest):
+                if file_parser.is_network_call(self._get_call_name(child)):
                     return True
         return False
 

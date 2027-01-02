@@ -142,6 +142,10 @@ _SAFE_COMMANDS = frozenset(
     }
 )
 
+# They run what they are given, so only the start of a file counts as safe. That file is scanned itself.
+_INTERPRETERS = frozenset({"node", "python", "python3", "ruby"})
+_SCRIPT_FILE_RE = re.compile(r"(?!.*(?:\$\(|`))\S+\.(?:py|pyw|rb|[cm]?[jt]s)", re.IGNORECASE)
+
 # Tier 2: Caution commands - generally safe but can be misused with certain args
 _CAUTION_COMMANDS = frozenset(
     {
@@ -456,6 +460,18 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
     return verdict
 
 
+def _starts_a_file(arguments: list[str]) -> bool:
+    """Whether an interpreter runs a script file or an installed module, and no text."""
+    for argument in arguments:
+        if argument == "-m":
+            return True
+        if not argument.startswith("-") or argument == "-":
+            return _SCRIPT_FILE_RE.fullmatch(argument.strip("\"'")) is not None
+        if re.match(r"-[A-Za-z]*[cep]|--(?:eval|print)", argument):
+            return False
+    return False
+
+
 def _evaluate_known_command(raw_command: str, *, policy=None, _depth: int = 0) -> CommandVerdict:
     """Evaluate a command by its name and the tier it is in."""
     # Resolve effective command sets (policy overrides → hardcoded defaults)
@@ -626,6 +642,10 @@ def _evaluate_known_command(raw_command: str, *, policy=None, _depth: int = 0) -
         args_str = " ".join(ctx.arguments).lower()
         if "--version" in args_str or "--help" in args_str or "-v" == args_str or "-h" == args_str:
             return CommandVerdict(CommandRisk.SAFE, f"Version/help check for '{base}'", True)
+
+        # Without arguments it waits for a user, or behind a pipe for a program.
+        if base in _INTERPRETERS and (ctx.arguments or _depth) and not _starts_a_file(ctx.arguments):
+            return CommandVerdict(CommandRisk.CAUTION, f"'{base}' runs code that is not in a file", False)
 
         return CommandVerdict(
             CommandRisk.SAFE,

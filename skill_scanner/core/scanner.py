@@ -1739,7 +1739,7 @@ class SkillScanner:
             self._link_cited_findings(findings, det_ids_by_obj)
             return findings
 
-        normalized = self._dedupe_exact_findings(findings)
+        normalized = self._dedupe_exact_findings(findings, det_ids_by_obj)
 
         if not fo.dedupe_same_issue_per_location:
             self._link_cited_findings(normalized, det_ids_by_obj)
@@ -1917,13 +1917,18 @@ class SkillScanner:
             for values, count in sorted(decisions.items())
         ]
 
-    def _dedupe_exact_findings(self, findings: list[Finding]) -> list[Finding]:
+    def _dedupe_exact_findings(
+        self, findings: list[Finding], evidence_ids: dict[int, set[str]] | None = None
+    ) -> list[Finding]:
         """Remove byte-equivalent finding identities in stable input order.
 
         This narrow pass is safe before CEL because it never merges analyzers,
         rule IDs, severities, locations, or evidence surfaces.  Running the
         same helper again at the final output boundary also covers findings
         introduced by LLM/meta analyzers.
+
+        ``evidence_ids`` maps the ``id()`` of a finding to its evidence IDs. The finding
+        that stays takes over those of its copies.
         """
 
         if not findings or not self.policy.finding_output.dedupe_exact_findings:
@@ -1952,6 +1957,8 @@ class SkillScanner:
         for index, group in groups.items():
             if len(group) <= 1:
                 continue
+            if evidence_ids is not None:
+                evidence_ids[id(deduped[index])] = set().union(*(evidence_ids.get(id(item), set()) for item in group))
             cel_decisions = self._cel_decision_lineage(group)
             if cel_decisions:
                 # Severity adjudication/overrides can make two candidates

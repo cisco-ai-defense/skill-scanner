@@ -124,7 +124,7 @@ class DataFlowAnalyzer(Generic[T]):
         self.parser = parser
         self.cfg: ControlFlowGraph | None = None
         # Where ``continue`` and ``break`` lead to, for every open loop.
-        self._loops: list[tuple[CFGNode, CFGNode]] = []
+        self._loops: list[tuple[CFGNode, CFGNode, set[bool]]] = []
         self.in_facts: dict[int, T] = {}
         self.out_facts: dict[int, T] = {}
         self.logger = logging.getLogger(__name__)
@@ -187,7 +187,7 @@ class DataFlowAnalyzer(Generic[T]):
         body_entry = cfg.create_node(node, f"{kind}_body")
         cfg.add_edge(header, body_entry)
         exit_node = cfg.create_node(node, f"{kind}_exit")
-        self._loops.append((header, exit_node))
+        self._loops.append((header, exit_node, set()))
         body_exit = self._build_stmt_list(node.body, cfg, body_entry)
         self._loops.pop()
         if body_exit is not None:
@@ -246,7 +246,10 @@ class DataFlowAnalyzer(Generic[T]):
 
         elif isinstance(node, (ast.Break, ast.Continue)) and self._loops:
             jump = cfg.create_node(node, type(node).__name__)
-            cfg.add_edge(jump, self._loops[-1][isinstance(node, ast.Break)])
+            leaves = isinstance(node, ast.Break)
+            header, behind, jumps = self._loops[-1]
+            cfg.add_edge(jump, behind if leaves else header)
+            jumps.add(leaves)
             return jump, None
 
         elif isinstance(node, (ast.With, ast.AsyncWith)):
@@ -258,7 +261,7 @@ class DataFlowAnalyzer(Generic[T]):
             finally_entry = cfg.create_node(node, "finally_entry") if node.finalbody else None
             outer = self._loops[-1] if self._loops else None
             if finally_entry is not None and outer is not None:
-                self._loops.append((finally_entry, finally_entry))  # A jump runs the ``finally`` suite first
+                self._loops.append((finally_entry, finally_entry, set()))  # A jump runs the ``finally`` suite first
             body_exit = self._build_stmt_list(node.body, cfg, try_entry)
             if node.orelse and body_exit is not None:
                 body_exit = self._build_stmt_list(node.orelse, cfg, body_exit)
@@ -273,15 +276,14 @@ class DataFlowAnalyzer(Generic[T]):
             if finally_entry is None:
                 return try_entry, merged
 
-            jumps = outer is not None and bool(finally_entry.predecessors)
-            if outer is not None:
-                self._loops.pop()
+            pending = self._loops.pop()[2] if outer is not None else set()
             if merged is not None:
                 cfg.add_edge(merged, finally_entry)
             finally_exit = self._build_stmt_list(node.finalbody, cfg, finally_entry)
-            if finally_exit is not None and outer is not None and jumps:
-                for target in outer:
-                    cfg.add_edge(finally_exit, target)
+            if finally_exit is not None and outer is not None:
+                for leaves in pending:  # Each jump goes on to where it was going
+                    cfg.add_edge(finally_exit, outer[1] if leaves else outer[0])
+                    outer[2].add(leaves)
             return try_entry, finally_exit
 
         elif isinstance(node, ast.Match):

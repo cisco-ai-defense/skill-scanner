@@ -1900,6 +1900,7 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         super().__init__(tokens)
         self.resolve_import = resolve_import
         self.exports: dict[str, str] = {}
+        self.exports_cut = False
         self.blocks: list[int] = []
         self.block_set: frozenset[int] = frozenset()
         self.functions: dict[int, tuple[int, str]] = {}
@@ -2049,14 +2050,14 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         return following
 
     def exported_namespace(self, module: str) -> _Value:
-        if len(self.exports) > MAX_VALUE_PROPERTIES:
-            return _Value()
-        properties = tuple(
-            (export, _exported_value(self._resolve(0, local), module)) for export, local in self.exports.items()
-        )
+        """Return the exports that carry decoded data. ``exports_cut`` tells that there are too many of them."""
+
+        values = ((export, _exported_value(self._resolve(0, local), module)) for export, local in self.exports.items())
+        properties = tuple((export, value) for export, value in values if value.origins or value.properties)
         if not any(value.origins for _, value in properties):
             return _Value()
-        return _Value(identities=frozenset({"local_module"}), properties=properties)
+        self.exports_cut = len(properties) > MAX_VALUE_PROPERTIES
+        return _Value(identities=frozenset({"local_module"}), properties=properties[:MAX_VALUE_PROPERTIES])
 
     def _import_value(self, module: str, start: int) -> _Value:
         value = super()._import_value(module, start)
@@ -2121,7 +2122,18 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
     def _parse_atom(self, start: int, end: int, scope: int, depth: int) -> tuple[_Value, int]:
         if start < end and start in self.block_set:
             return _Value(), min(end, self.pairs[start] + 1)  # walked on its own
-        return super()._parse_atom(start, end, scope, depth)
+        value, following = super()._parse_atom(start, end, scope, depth)
+        if start < end and self.tokens[start].value == "[" and following == self.pairs.get(start, -1) + 1:
+            numbers = 0
+            for position in range(start + 1, following - 1):
+                text = self.tokens[position].value
+                if text[:1].isdigit():
+                    numbers += 1
+                elif text != ",":
+                    return value, following
+            if numbers:
+                value = replace(value, identities=value.identities | {"byte_list"})
+        return value, following
 
     def _resolve(self, scope: int, name: str) -> _Value:
         value = super()._resolve(scope, name)
@@ -2171,6 +2183,8 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
                 return decoded
             # Wrapping fetched or decoded bytes in a Buffer does not clean them.
             origins = tuple(item for item in args[0].origins if item.source_class in {"network", "obfuscation"})
+            if "byte_list" in args[0].identities:
+                origins = (*origins, _Origin("obfuscation", line))
             if len(args) > 1 and "hex" in args[1].strings:
                 origins = (*origins, _Origin("obfuscation", line))
             return _Value(origins=origins)
@@ -2181,7 +2195,9 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
             return _Value(identities=frozenset({"zlib_unpack"})) if unpacks else _Value()
         elif args and ("zlib_unpack" in identities or ("json_parse" in identities and len(args) == 1)):
             # Parsed or unpacked bytes retain their origin, not the input literal or API identity.
-            return self._unpacked(args[0], line) if "zlib_unpack" in identities else _Value(origins=args[0].origins)
+            if "zlib_unpack" in identities:
+                return self._unpacked(args[0], line)
+            return _Value() if "unpacked_file" in args[0].identities else _Value(origins=args[0].origins)
         elif any(identity.startswith(("child_process:", "bun:")) for identity in identities) and args:
             self._record_staged_command(identities, args, line)
         elif not identities and callee.origins and canonical and "." not in canonical:
@@ -2189,17 +2205,21 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         return super()._call_value(callee, canonical, args, line)
 
     def _unpacked(self, packed: _Value, line: int) -> _Value:
-        """What ``zlib`` returns for *packed*: the same data, and decoded."""
+        """What ``zlib`` returns for *packed*: the same data, and decoded.
+
+        Bytes of unknown origin usually come from a file of the package. Running them as code is
+        reported. Writing them to a file again, or reading them as JSON, is how tools ship data.
+        """
 
         origins = packed.origins
-        if origins and not self._decoded_origins(packed):
+        if not self._decoded_origins(packed):
             origins = (*origins, _Origin("obfuscation", line))
-        return _Value(origins=origins)
+        return _Value(origins=origins, identities=frozenset() if packed.origins else frozenset({"unpacked_file"}))
 
     def _bind_callback(self, callee: _Value, args: list[_Value], start: int, end: int) -> None:
         """Give ``zlib.gunzip(data, (error, result) => {...})`` its second parameter."""
 
-        if "zlib_callback" not in callee.identities or not args or not args[0].origins:
+        if "zlib_callback" not in callee.identities or not args:
             return
         first, last = self._argument_spans(start, end)[-1]
         opening = next((index for index in range(first, last) if self.tokens[index].value == "("), None)
@@ -2216,6 +2236,8 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         path = posixpath.normpath(args[0].strings[0])
         if not method.startswith("append"):
             self.staged.pop(path, None)
+        if "unpacked_file" in args[1].identities:
+            return
         if (origins := self._decoded_origins(args[1])) and len(self.staged) < _MAX_STAGED_FILES:
             self.staged[path] = origins
 
@@ -2360,12 +2382,13 @@ def _analyze_javascript(
         )
     packed = JavascriptDataflowResult()
     packed_exports = _Value()
-    packed_error = ""
+    packed_error = export_error = ""
     if _DECODE_MARKER_RE.search(source) or (resolve_import is not None and _RELATIVE_IMPORT_RE.search(source)):
         try:
             packed_extractor = _PackedCodeExtractor(tokenization.tokens, resolve_import)
             packed = packed_extractor.extract()
             packed_exports = packed_extractor.exported_namespace(module)
+            export_error = "JS_DATAFLOW_EXPORT_LIMIT" if packed_extractor.exports_cut else ""
         except _AnalysisLimit as error:
             packed_error = error.code
         except (MemoryError, RecursionError):
@@ -2374,7 +2397,7 @@ def _analyze_javascript(
             packed = JavascriptDataflowResult()
     try:
         general = _with_packed_flows(_JavascriptDataflowExtractor(tokenization.tokens).extract(), packed)
-        return replace(general, error_codes=(packed_error,) if packed_error else ()), packed_exports
+        return replace(general, error_codes=tuple(filter(None, (packed_error, export_error)))), packed_exports
     except (MemoryError, RecursionError):
         error_code = "JS_DATAFLOW_RUNTIME_LIMIT"
     except _AnalysisLimit as error:

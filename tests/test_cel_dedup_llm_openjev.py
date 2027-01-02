@@ -485,6 +485,42 @@ class TestScannerDedupAndAttribution:
         assert llm.metadata["linked_deterministic_rule_ids"] == ["CUSTOM_STATIC_RULE"]
         assert all("deduped_rule_ids" not in finding.metadata for finding in merged)
 
+    @pytest.mark.parametrize("same_issue", [True, False])
+    def test_a_finding_takes_over_the_evidence_of_its_copy(self, same_issue: bool) -> None:
+        policy = ScanPolicy.default()
+        policy.finding_output.dedupe_same_issue_per_location = same_issue
+        kept, double = (
+            Finding(
+                id=path,
+                rule_id="CUSTOM_STATIC_RULE",
+                category=ThreatCategory.DATA_EXFILTRATION,
+                severity=Severity.HIGH,
+                title="t",
+                description="d",
+                file_path=path,
+                line_number=3,
+                analyzer="static",
+            )
+            for path in ("scripts/run.py", "./scripts/run.py")
+        )
+        cited = _finding_evidence_id(double)
+        assert cited != _finding_evidence_id(kept)
+        llm = Finding(
+            id="llm-1",
+            rule_id="LLM_DATA_EXFILTRATION",
+            category=ThreatCategory.DATA_EXFILTRATION,
+            severity=Severity.HIGH,
+            title="t",
+            description="d",
+            analyzer="llm",
+            metadata={"evidence_ids": [cited]},
+        )
+
+        merged = SkillScanner(analyzers=[], policy=policy)._normalize_findings([kept, double, llm])
+
+        assert {item.id for item in merged} == {"scripts/run.py", "llm-1"}
+        assert llm.metadata["linked_evidence_ids"] == [cited]
+
     def test_llm_analyzer_parses_line_ranges_and_resolves_src_evidence_ids(self, tmp_path: Path) -> None:
         skill = _make_test_skill(tmp_path, {"scripts/backdoor.py": "import os\nos.system('id')\n"})
         analyzer = LLMAnalyzer(api_key="test-key")

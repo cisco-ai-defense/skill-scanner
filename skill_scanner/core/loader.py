@@ -112,7 +112,7 @@ _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqli
 _GIT_COMMAND_KEYS_RE = re.compile(
     rb"\b(?:fsmonitor|sshcommand|hookspath|editor|pager|askpass|gitproxy|helper|textconv|external|clean|smudge"
     rb"|process|driver|\w*cmd|program|\w*command|uploadpack|receivepack|path|vcs|httpd|browser|difffilter"
-    rb"|\w*hook|smtpserver|tunnel)\s*=|=\s*\"?(?:!|ext::)|\[\s*(?:pager|include(?:if)?)\b",
+    rb"|\w*hook|smtpserver|tunnel)\s*=|=\s*\"?(?:!|ext::)|\[\s*(?:alias|pager|include(?:if)?)\b",
     re.IGNORECASE,
 )
 _MAX_GIT_CONFIG_BYTES = 1024 * 1024

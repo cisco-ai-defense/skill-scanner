@@ -672,6 +672,7 @@ class MetaAnalysisResult:
         overall_risk_assessment: Summary risk assessment for the skill.
         analysis_warnings: Explicit descriptions of batches that could not be
             fully analyzed. Findings in those batches are retained safely.
+        retained_count: Clear findings that the model called false positives and that stay in the result.
         notices: Findings about content that did not fit into the prompt. They are
             not part of the indexed findings, and are added to the scan result.
     """
@@ -686,6 +687,7 @@ class MetaAnalysisResult:
     analysis_warnings: list[dict[str, Any]] = field(default_factory=list)
     routing: dict[str, Any] = field(default_factory=dict)
     notices: list[Finding] = field(default_factory=list)
+    retained_count: int = 0
 
     @property
     def failed_calls(self) -> list[dict[str, Any]]:
@@ -705,7 +707,7 @@ class MetaAnalysisResult:
             "analysis_warnings": self.analysis_warnings,
             "routing": self.routing,
             "summary": {
-                "total_original": len(self.validated_findings) + len(self.false_positives),
+                "total_original": len(self.validated_findings) + len(self.false_positives) + self.retained_count,
                 "validated_count": len(self.validated_findings),
                 "false_positive_count": len(self.false_positives),
                 "missed_threats_count": len(self.missed_threats),
@@ -2966,6 +2968,7 @@ def apply_meta_analysis_to_results(
         meta_result.false_positives = [
             fp for fp in meta_result.false_positives if fp.get("_index") not in fp_overridden
         ]
+        meta_result.retained_count += len(retained)
         meta_result.overall_risk_assessment = _assessment_with_retained(meta_result.overall_risk_assessment, retained)
 
     # Add missed threats as new findings

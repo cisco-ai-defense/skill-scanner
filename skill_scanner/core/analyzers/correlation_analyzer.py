@@ -1859,6 +1859,17 @@ def _first_argument(node: ast.Call) -> ast.expr | None:
     return next((keyword.value for keyword in node.keywords if keyword.arg == "args"), None)
 
 
+def _own_names(node: ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> set[str]:
+    """Return the names that a lambda or a comprehension binds for itself."""
+    bound: list[ast.AST] = [node.args] if isinstance(node, ast.Lambda) else [part.target for part in node.generators]
+    return {
+        item.arg if isinstance(item, ast.arg) else item.id
+        for part in bound
+        for item in ast.walk(part)
+        if isinstance(item, ast.arg) or (isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store))
+    }
+
+
 def _names_bound_once(tree: ast.AST) -> set[str]:
     """Return the module-level names of a file that only one statement binds."""
     counts: Counter[str] = Counter()
@@ -2048,7 +2059,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._environments.append(_NameTable({name: {f"parameter:{scope}#{name}"} for name in parameter_names}))
         self._object_types.append(_NameTable())
         self._file_handles.append(_NameTable())
-        self._string_values.append(_NameTable())
+        # A parameter hides the constant of the same name, and its own value is not known.
+        self._string_values.append(_NameTable(dict.fromkeys(parameter_names)))
         self._other_urls.append(_NameTable())
         self._callable_aliases.append(_NameTable())
         self._partial_bindings.append(_NameTable())
@@ -2074,7 +2086,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._environments.append(_NameTable({name: {f"parameter:{scope}#{name}"} for name in parameter_names}))
         self._object_types.append(_NameTable())
         self._file_handles.append(_NameTable())
-        self._string_values.append(_NameTable())
+        # A parameter hides the constant of the same name, and its own value is not known.
+        self._string_values.append(_NameTable(dict.fromkeys(parameter_names)))
         self._other_urls.append(_NameTable())
         self._callable_aliases.append(_NameTable())
         self._partial_bindings.append(_NameTable())
@@ -2380,6 +2393,15 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         try:
             if isinstance(node, ast.Name):
                 return self._lookup_taints(node.id) | self._value_reference_taints(node.id)
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                # Their own names hide the constants of the same name.
+                self._string_values.append(_NameTable(dict.fromkeys(_own_names(node))))
+                self._other_urls.append(_NameTable())
+                try:
+                    return set().union(*(self._expr_taints(child) for child in ast.iter_child_nodes(node)))
+                finally:
+                    self._other_urls.pop()
+                    self._string_values.pop()
             if isinstance(node, ast.IfExp):
                 # Evaluate condition for side effects only; ternary condition taint
                 # must not leak into the selected branch value.

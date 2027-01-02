@@ -275,6 +275,10 @@ def compute_analyzability(skill: Skill, *, policy: ScanPolicy | None = None) -> 
         if member_sf.extracted_from and member_sf.derived_from is None and "!/" in member_sf.relative_path:
             inner = PurePosixPath(member_sf.relative_path.rsplit("!/", 1)[-1].replace("\\", "/")).as_posix()
             extracted_members_by_archive.setdefault(member_sf.extracted_from, Counter())[inner] += 1
+    # Two archives of one name share that count, so it does not show which of them was unpacked.
+    for name, count in Counter(sf.relative_path for sf in skill.files).items():
+        if count > 1:
+            extracted_members_by_archive.pop(name, None)
 
     inert_extensions = (
         _INERT_EXTENSIONS | {ext.lower() for ext in policy.file_classification.inert_extensions}

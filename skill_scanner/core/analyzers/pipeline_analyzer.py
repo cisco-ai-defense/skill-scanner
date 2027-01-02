@@ -3067,9 +3067,11 @@ class PipelineAnalyzer(BaseAnalyzer):
                         ]
 
                     snippet = block_text[:300] if len(block_text) > 300 else block_text
+                    # All hooks of a file stand on line 1, and two of them can start alike.
+                    identity = block_text if (source_file, block_text) in hook_commands else block_text[:80]
                     findings.append(
                         Finding(
-                            id=self._generate_finding_id(rule_id, f"{source_file}:{base_line}:{block_text[:80]}"),
+                            id=self._generate_finding_id(rule_id, f"{source_file}:{base_line}:{identity}"),
                             rule_id=rule_id,
                             category=category,
                             severity=actual_severity,

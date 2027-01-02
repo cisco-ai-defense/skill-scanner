@@ -159,6 +159,17 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, li
     return constants
 
 
+def _names_used_elsewhere(tokens: list[JavascriptToken]) -> set[str]:
+    """Names that stand in another place than their ``const`` and behind an output option of curl."""
+    return {
+        token.value
+        for index, token in enumerate(tokens)
+        if token.kind == "identifier"
+        and (index == 0 or tokens[index - 1].value != "const")
+        and not (index > 1 and tokens[index - 1].value == "," and tokens[index - 2].value in _CURL_OUTPUT_FLAGS)
+    }
+
+
 def _option_names(tokens: list[JavascriptToken]) -> set[str]:
     """Names that are given a text with a leading dash anywhere in the file, such as ``let flag = "-T"``."""
     return {
@@ -492,6 +503,10 @@ def child_process_use_is_shell_free(source: str) -> bool:
     checked_spawn_sync: set[int] = set()
     checked_receivers: set[int] = set()
     constants = _constant_literals(tokens)
+    for name in _names_used_elsewhere(tokens).intersection(constants):
+        declaration, value = constants[name]
+        if len(value) == 1 and value[0].value in _CURL_DISCARDED_OUTPUTS:
+            constants[name] = declaration, []  # Some use of the name may hold another path
     option_names = _option_names(tokens)
     token_positions = {id(token): index for index, token in enumerate(tokens)}
     constant_uses: dict[str, set[int]] = defaultdict(set)

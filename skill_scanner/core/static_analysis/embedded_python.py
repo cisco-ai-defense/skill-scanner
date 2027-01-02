@@ -45,13 +45,14 @@ _RUNS_CODE_RE = re.compile(
 )
 _WRITES_TO_RECEIVER = frozenset({"write_bytes", "write_text", "touch"})
 _RENAMES = frozenset({"hardlink_to", "link", "rename", "renames", "replace", "symlink", "symlink_to"})
-_WRITERS = _WRITES_TO_RECEIVER | _RENAMES | {"open"}
+_WRITERS = _WRITES_TO_RECEIVER | _RENAMES | {"FileIO", "open"}
 # Hidden files, system folders and code: what is written there can run later without being named again.
 _RUNS_LATER_RE = re.compile(
     r"(?:^|/)\.\w|/etc/|/usr/|/bin/|cron|Launch(?:Agents|Daemons)|site-packages"
     r"|\.(?:ba|z)?sh$|\.(?:py[cwz]?|pth|p[lm]|rb|[cm]?js|command|desktop|service|plist|so|dylib)$",
     re.IGNORECASE,
 )
+_OUTPUT_RE = re.compile(r">{1,2}\|?\s*(?P<to>&?\s*[^\s;&|<>]+)?")
 _PYTHON_RE = re.compile(r"(?:(?:if|then|do|else)\s+)?(?:!\s+)?python3?(?:\.\d+)?\s+(?:-[uBEIsS]+\s+)*+(?P<rest>\S.*)")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?P<tabs>-?)\s*(?P<quote>['\"])(?P<end>[\w.-]+)(?P=quote)")
 _MORE_COMMANDS_RE = re.compile(r"[;&|`]|[$<>]\(")
@@ -81,18 +82,34 @@ def _program_text(lines: Sequence[str], index: int) -> tuple[str, int] | None:
         program = words[1] if len(words) > 1 and words[0] == "-c" else ""
         arguments = rest.replace(f"'{program}'", "", 1)
         # In double quotes the shell would put its own values into the program.
-        return None if arguments == rest or _MORE_COMMANDS_RE.search(arguments) else (program, index)
+        if arguments == rest or _MORE_COMMANDS_RE.search(arguments) or not _prints_to_data(arguments):
+            return None
+        return program, index
     heredoc = _HEREDOC_RE.search(rest)
     if heredoc is None or rest.count("<<") != 1 or _MORE_COMMANDS_RE.search(rest):
         return None
     if not re.match(r"-(?:\s|<)|<<", rest):
         return None  # It runs a file and reads the text
+    if not _prints_to_data(rest[: heredoc.start()] + " " + rest[heredoc.end() :]):
+        return None
     for end in range(index + 1, len(lines)):
         candidate = lines[end].rstrip("\r")
         if (candidate.lstrip("\t") if heredoc["tabs"] else candidate) == heredoc["end"]:
             body = lines[index + 1 : end]
             return "\n".join(line.lstrip("\t") if heredoc["tabs"] else line for line in body), end
     return None
+
+
+def _prints_to_data(words: str) -> bool:
+    """Whether a command line sends its output only to named files that cannot run later."""
+    for match in _OUTPUT_RE.finditer(words):
+        target = (match["to"] or "").strip()
+        if re.fullmatch(r"&\s*(?:\d+|-)|/dev/(?:null|stdout|stderr)", target):
+            continue
+        name = re.sub(r"^&\s*|[\"']", "", target)
+        if not name or re.search(r"[$`*?{\\]", name) or _RUNS_LATER_RE.search(name):
+            return False
+    return True
 
 
 def read_data_program(lines: Sequence[str], index: int) -> DataProgram | None:
@@ -144,11 +161,19 @@ def _names_files(tree: ast.Module) -> bool:
     values: dict[str, ast.expr] = {}
     called: set[int] = set()
     system = {"io", "os"}
+    rebound = set(bindings)  # names that are no longer what the import says
     for node in nodes:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             values[node.targets[0].id] = node.value
         elif isinstance(node, ast.Call):
             called.add(id(node.func))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            rebound.add(node.name)
+        elif isinstance(node, ast.arg):
+            rebound.add(node.arg)
+        elif isinstance(node, ast.ImportFrom):
+            rebound.update(alias.asname or alias.name for alias in node.names if node.module != "pathlib")
+            rebound.update(alias.asname for alias in node.names if alias.asname and alias.name != "Path")
         elif isinstance(node, ast.Import):
             system.update(alias.asname for alias in node.names if alias.asname and alias.name in {"io", "os"})
 
@@ -156,7 +181,8 @@ def _names_files(tree: ast.Module) -> bool:
         if isinstance(node, ast.Name) and bindings[node.id] == 1:
             node = values.get(node.id)
         if isinstance(node, ast.Call):
-            return _last_name(node.func) == "Path" and all(isinstance(item, ast.Constant) for item in node.args)
+            is_path = _last_name(node.func) == "Path" and "Path" not in rebound
+            return is_path and all(isinstance(item, ast.Constant) for item in node.args)
         return isinstance(node, ast.Constant)
 
     for node in nodes:
@@ -174,7 +200,7 @@ def _names_files(tree: ast.Module) -> bool:
             return True  # ``path.replace(target)``. The ``replace`` of a string takes two arguments
         if name in _WRITES_TO_RECEIVER and not is_literal(receiver):
             return True
-        if name == "open" and not _only_reads(node, 1 if of_system else 0):
+        if name in {"FileIO", "open"} and not _only_reads(node, 1 if of_system else 0):
             if not is_literal(receiver if not of_system else node.args[0] if node.args else None):
                 return True
     return False

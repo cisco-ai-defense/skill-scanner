@@ -187,6 +187,8 @@ class _Proof:
                 return False
             if node.attr in {"format", "format_map"}:
                 return isinstance(node.value, ast.Constant) and not _READS_ATTRIBUTE_RE.search(str(node.value.value))
+            if node.attr == "request" and _dotted(node) in {f"{client}.request" for client in _CLIENTS}:
+                return True  # Only its call passes the check of the client's name
             # A response holds the request, and with it the login header.
             return node.attr not in {"_request", "expandvars", "modules", "request"} and not node.attr.startswith("__")
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):

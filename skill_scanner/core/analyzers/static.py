@@ -1345,10 +1345,12 @@ def _constant_truth_value(node: ast.expr) -> bool | None:
 
 
 def _loop_exit_exceptions(body: list[ast.stmt]) -> set[str]:
-    """Return the exceptions that normal end-of-input calls in a loop body raise."""
+    """Return the exceptions that normal end-of-input calls raise and that leave a loop body."""
 
     raised: set[str] = set()
     for node in _reachable_nodes(body):
+        if isinstance(node, _TRY_NODES):
+            raised |= _exceptions_out_of_try(node)
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
             raised.add("IndexError")
         if not isinstance(node, ast.Call):
@@ -1363,14 +1365,44 @@ def _loop_exit_exceptions(body: list[ast.stmt]) -> set[str]:
     return raised
 
 
+_TRY_NODES = (ast.Try, ast.TryStar)
+
+
+def _exceptions_out_of_try(node: ast.Try | ast.TryStar) -> set[str]:
+    """Return what :func:`_loop_exit_exceptions` finds in a ``try`` without what its own handlers catch."""
+
+    raised = _loop_exit_exceptions(node.body)
+    others = _loop_exit_exceptions(node.orelse)
+    for handler in node.handlers:
+        others |= _loop_exit_exceptions(handler.body)
+        caught: set[str] = set()
+        types: list[ast.expr | None] = [handler.type]
+        if isinstance(handler.type, ast.Tuple):
+            types = [*handler.type.elts]
+        for name in types:
+            if name is None or (isinstance(name, ast.Name) and name.id in {"BaseException", "Exception"}):
+                caught |= raised
+            elif isinstance(name, ast.Name):
+                caught |= {"IndexError"} if name.id == "LookupError" else {name.id}
+        if any(isinstance(item, ast.Raise) for item in _reachable_nodes(handler.body)):
+            others |= raised & caught
+        raised = raised - caught
+    if any(isinstance(item, (ast.Return, ast.Break, ast.Continue)) for item in node.finalbody):
+        return set()  # It swallows them
+    return raised | others | _loop_exit_exceptions(node.finalbody)
+
+
 def _reachable_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
-    """Yield the nodes of a block without those that never run: ``if False``, other functions, text after ``return``."""
+    """Yield the nodes of a block without those that never run: ``if False``, other functions, text after ``return``.
+
+    A ``try`` is yielded as a whole.
+    """
 
     pending: list[ast.AST] = _up_to_the_end(body)
     while pending:
         node = pending.pop()
         yield node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *_TRY_NODES)):
             continue
         if isinstance(node, (ast.If, ast.IfExp, ast.While)):
             truth = _constant_truth_value(node.test)

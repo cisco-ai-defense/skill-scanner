@@ -766,7 +766,8 @@ class ForwardDataflowAnalysis(DataFlowAnalyzer[ForwardFlowFact]):
             "os.popen",
             "shutil.",
         )
-        if call_lower.startswith(external_prefixes) or self.parser.is_network_call(call_name):
+        meanings = [name.lower() for name in self.parser.meanings(call_name)]
+        if any(name.startswith(external_prefixes) for name in meanings) or self.parser.is_network_call(call_name):
             return True
         return any(
             call_lower.endswith(suffix)
