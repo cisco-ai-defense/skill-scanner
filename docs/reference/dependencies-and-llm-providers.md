@@ -4,7 +4,7 @@
 
 The ranges below come from
 [`pyproject.toml`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/pyproject.toml).
-The supported interpreter range is CPython >= 3.11 and < 3.15. The Homebrew
+The supported interpreter range is CPython >= 3.11 and < 3.16. The Homebrew
 formula in `Formula/` is regenerated from each PyPI release by the
 `update-homebrew` workflow, so it can trail PyPI briefly.
 
@@ -32,10 +32,23 @@ formula in `Formula/` is regenerated from each PyPI release by the
 | Package | Version | Purpose |
 |---------|---------|---------|
 | `yara-x` | >= 1.10, < 2 | Pattern-matching rule engine |
-| `magika` | >= 1.0, < 2 | AI-powered file type detection (200+ types) |
+| `magika` | >= 1.0, < 2 (Python 3.11 to 3.14); 2.0.0rc0 (Python 3.15) | AI-powered file type detection (200+ types) |
 | `pdfid` | >= 1.1, < 2 | Structural PDF analysis (JS, OpenAction, Launch) |
 | `oletools` | >= 0.60, < 1 | Office document macro/VBA detection |
 | `confusable-homoglyphs` | >= 3.3, < 4 | Unicode homoglyph attack detection |
+
+#### Magika on Python 3.15
+
+Magika 1 needs ONNX Runtime, which has no Python 3.15 wheels. Python 3.15
+therefore uses Magika 2, which has its own engine. Only a release candidate of
+Magika 2 exists so far.
+
+- Magika 2 knows about 400 file types and checks fixed rules before its model. A
+  few files can get a different `FILE_MAGIC_MISMATCH` result than on Python 3.14.
+- `SKILL_SCANNER_MAGIKA_THREADS` has no effect. It sets the ONNX Runtime thread
+  count (default 1), and Magika 2 has no thread setting. The scanner logs a
+  warning if the variable is set. Magika 2 uses up to one thread per CPU core for
+  a short time when it checks a batch of files.
 
 ### Data and Configuration
 
@@ -98,10 +111,10 @@ built with `CGO_ENABLED=0`, bound to helper protocol 2 and the canonical
 its packaged manifest before execution.
 
 A release containing these changes is configured to publish wheels explicitly
-for CPython 3.11, 3.12, 3.13, and 3.14—there is no unbounded future-Python or
+for CPython 3.11, 3.12, 3.13, 3.14, and 3.15—there is no unbounded future-Python or
 `abi3` claim. Its five required native targets are glibc Linux x86-64/ARM64,
 macOS 13+ x86-64/ARM64, and Windows x86-64. Alpine/musl, PyPy, Windows ARM,
-Python 3.10, Python 3.15 or newer, and any unlisted platform are outside that
+Python 3.10, Python 3.16 or newer, and any unlisted platform are outside that
 planned support matrix. The release workflow clean-installs every native wheel
 and exercises its packaged CEL helper and rules on each supported CPython minor;
 it applies the same check to the sdist with the exact prebuilt helper.

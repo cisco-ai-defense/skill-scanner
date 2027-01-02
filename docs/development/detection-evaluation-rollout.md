@@ -325,7 +325,7 @@ missing result is not a passing result.
 
 ## Delivery sequence
 
-1. **Foundation:** require CPython 3.11–3.14, correct one-to-one evaluation, lock
+1. **Foundation:** require CPython 3.11–3.15, correct one-to-one evaluation, lock
    dataset inputs, make rule-pack validation strict, and land the typed fact
    schema and analyzer metadata contract.
 2. **Shadow:** use the pinned official cel-go helper to observe selected noisy

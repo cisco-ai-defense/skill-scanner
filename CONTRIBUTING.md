@@ -18,7 +18,7 @@ in any real-time space e.g., Slack, Discord, etc.
 
 See [docs/development/setup-and-testing.md](docs/development/setup-and-testing.md) for complete environment setup instructions, including:
 
-- Installing prerequisites (CPython 3.11–3.14, Go 1.27.1+, uv)
+- Installing prerequisites (CPython 3.11–3.15, Go 1.27.1+, uv)
 - Cloning and configuring the repository
 - Installing dependencies and pre-commit hooks
 - Running tests and linting
@@ -40,7 +40,8 @@ strategy distinguishes between **abstract** and **concrete** constraints:
    Hard pins force downstream consumers into full dependency-tree rewires every
    time a transitive dep ships a security patch (see issue #93). Use
    `>=floor,<next_major` instead, with the floor at the lowest version we
-   actually test.
+   actually test. The one exception is `magika==2.0.0rc0` on Python 3.15. It
+   is a release candidate, so the pin keeps users on the one we tested.
 2. **Floor pins for known-bad versions are encouraged.** If a specific upstream
    release was yanked, compromised, or has a CVE with no fix below it, raise the
    floor and add an inline comment explaining why (see `litellm` for an example).
@@ -58,7 +59,7 @@ strategy distinguishes between **abstract** and **concrete** constraints:
 uv lock --upgrade        # bump the entire tree to latest within ranges
 uv sync --all-extras --frozen
 uv run pytest tests/
-uv run pip-audit         # must report 0 vulnerabilities
+uv run pip-audit         # must report 0 vulnerabilities (does not run on Python 3.15 yet)
 ```
 
 If `pip-audit` flags a transitive CVE that has no fix available in our allowed

@@ -59,7 +59,7 @@ grants. For which preset and threshold to use, see
 | `format` | string | `sarif` | Output format: summary, json, markdown, table, sarif, html |
 | `policy` | string | `balanced` | Scan policy: strict, balanced, permissive, low-noise, quiet, or path to YAML. See [Recommended settings](user-guide/recommended-settings.md) |
 | `fail_on_severity` | string | `high` | Fail if findings at/above this severity |
-| `python_version` | string | `3.12` | Numeric CPython version from 3.11 through 3.14 |
+| `python_version` | string | `3.12` | Numeric CPython version from 3.11 through 3.15 |
 | `upload_sarif` | boolean | `true` | Upload SARIF to Code Scanning |
 | `use_llm` | boolean | `false` | Enable the LLM judge (recommended) |
 | `llm_model` | string | `""` | LLM model name (maps to `SKILL_SCANNER_LLM_MODEL`, e.g. `claude-sonnet-5-5`). A `bedrock/` model installs the `[bedrock]` extra |
