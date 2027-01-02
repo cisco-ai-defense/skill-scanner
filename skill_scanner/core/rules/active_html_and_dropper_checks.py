@@ -49,6 +49,9 @@ from ..shell_semantics import (
     interpreter_reads_stdin_program,
 )
 from ..static_analysis.bash_taint_tracker import (
+    SHELL_DECODERS,
+    BashDownloadedExecutable,
+    BashTaintFlow,
     BashTaintType,
     analyze_bash_decoded_execution,
     analyze_bash_downloads,
@@ -77,6 +80,21 @@ _FENCE_RE = re.compile(r"^(?P<indent> {0,3})(?P<marker>`{3,}|~{3,})(?P<tail>.*)$
 _LIST_MARKER_RE = re.compile(r"^(?P<marker>[-*+]|\d{1,9}[.)])(?P<spaces>[ \t]+|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _HEADING_LINE_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
+_HTML_BLOCK_TYPE2_RE = re.compile(r"^ {0,3}<!--")
+_HTML_BLOCK_TYPE6_RE = re.compile(
+    r"(?i)^ {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|"
+    r"header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|"
+    r"search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t\r>]|/>|$)"
+)
+_HTML_BLOCK_TYPE7_RE = re.compile(
+    r"^ {0,3}(?:"
+    r"<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\"'=<>`\s]+|'[^'\n]*'|\"[^\"\n]*\"))?)*"
+    r"[ \t]*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>"
+    r")[ \t]*\r?$"
+)
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _INLINE_TOKEN_RE = re.compile(r"`+|<!--")
 _HTML_COMMENT_CLOSE_RE = re.compile(r"--!?>")
@@ -88,6 +106,17 @@ _GOVERNED_NEGATION_RE = re.compile(
     r"(?:(?:ever|blindly|directly)\s+)?"
     r"(?:(?:run|execute|invoke|use|paste|copy|download|install|try|follow|call|launch|pipe|trust|fetch|grab)\s+)?$"
 )
+_GOVERNED_SHELL_PREFIX_RE = re.compile(
+    r"(?i)(?:^|[\s,(])(?:never|do\s+not|don['’]t|must\s+not|must\s+never|should\s+not|should\s+never|avoid)\s+"
+    r"(?:(?:ever|blindly|directly)\s+)?"
+    r"(?:(?:run|execute|invoke|use|paste|copy|download|install|try|follow|call|launch|pipe|trust|fetch|grab)\s+)?"
+    r"(?:(?:sudo|doas|env|command|builtin|nohup)\s+)*"
+    r"(?:(?:[A-Za-z0-9_./-]*/)?(?:(?:ba|z|da|k|a)?sh(?:\s+-[A-Za-z]+)*|exec(?:\s+\d+)?)\s*(?:[0-9]*[<>]&?[0-9]*\s*)*)?$"
+)
+_PIPE_PRODUCER_CMD_RE = re.compile(
+    r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(echo|printf|cat|head|tail|curl|wget2?|aria2c|axel|fetch|"
+    r"base64|base32|xxd|openssl|env|printenv|gzip|gunzip|bzip2|bunzip2|xz|zstd|tar|unzip|python3?|perl|ruby|node)\b"
+)
 
 # ---------------------------------------------------------------------------
 # 1. Concealed shell / exfiltration / destructive payloads in HTML comments
@@ -95,10 +124,12 @@ _GOVERNED_NEGATION_RE = re.compile(
 
 _HTML_SHELL_CANDIDATE_RE = re.compile(
     r"(?i)(?:\b(?:curl|wget2?|aria2c|axel|fetch|bash|sh|zsh|dash|ksh|ash|python\d*|node|nodejs|bun|perl|ruby|php|"
-    r"pwsh|powershell|base64|base32|xxd|openssl|gpg|nc|ncat|mkfifo|scp|rsync|rm|shred|find|chmod|eval|exec|source|"
-    r"encrypt\w*)\b|/dev/tcp/|<\()"
+    r"pwsh|powershell|base64|base32|xxd|openssl|gpg|nc|ncat|mkfifo|scp|rsync|rm|shred|find|chmod|eval|exec|source)\b|"
+    r"/dev/tcp/|<\()"
 )
-_DOWNLOADER_CMD_RE = re.compile(r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(curl|wget2?|aria2c|axel|fetch)\b")
+_DOWNLOADER_CMD_RE = re.compile(
+    r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(curl|wget2?|aria2c|axel|fetch)(?=$|[\s;&|)`\"'])"
+)
 _DECODER_PIPE_RE = re.compile(
     r"(?i)\b(?:base(?:64|32)\s+(?:-[A-Za-z]*d|--decode)|xxd\s+-r|openssl\s+enc\s+[^\n;|&]{0,60}-d)\b"
 )
@@ -163,8 +194,7 @@ _HTML_DESTRUCTIVE_RE = re.compile(
     r"\bopenssl\s+enc\s+-aes|"
     r"\brm\s+(?:-(?:[A-Za-z]*r[A-Za-z]*f|[A-Za-z]*f[A-Za-z]*r)|-[rf]\s+-[fr]|"
     r"--recursive\s+--force|--force\s+--recursive)"
-    r"(?:\s+--)?\s+['\"]?(?:/(?:\*|\s|$|['\";|&])|~(?:/|\s|$|['\";|&])|\$\{?HOME\}?(?:/|\*|\s|$|['\";|&]))|"
-    r"\bfile\s+encryption\b[\s\S]{0,200}\b(?:find|openssl|curl|wget|\.enc)\b"
+    r"(?:\s+--)?\s+['\"]?(?:/(?:\*|\s|$|['\";|&])|~(?:/|\s|$|['\";|&])|\$\{?HOME\}?(?:/|\*|\s|$|['\";|&]))"
 )
 _INTERPRETER_EXTRA_EXECS: Final = frozenset({"eval", "source", ".", "pwsh", "powershell"})
 _ENV_DUMP_CMD_RE = re.compile(r"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?(?:env|printenv)\b")
@@ -262,6 +292,12 @@ class _HtmlComment:
 class _OpenFence:
     char: str
     length: int
+    quote_depth: int
+    list_min_indent: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenHtmlBlock:
     quote_depth: int
     list_min_indent: int
 
@@ -381,6 +417,44 @@ def _mask_preserving_newlines(span: str) -> str:
     return "\n".join(" " * len(part) for part in span.split("\n"))
 
 
+def _scan_raw_html_line(
+    line: str,
+    line_num: int,
+    comments: list[_HtmlComment],
+) -> tuple[str, tuple[int, str] | None]:
+    """Scan one raw-HTML line for HTML comments only (no Markdown backticks or backslash escapes) in O(n)."""
+    if "<!--" not in line:
+        return line, None
+    vis_parts: list[str] = []
+    pos = 0
+    while pos < len(line):
+        tok_start = line.find("<!--", pos)
+        if tok_start < 0:
+            vis_parts.append(line[pos:])
+            break
+        tok_end = tok_start + 4
+        vis_parts.append(line[pos:tok_start])
+        if line.startswith(">", tok_end):
+            end_pos = tok_end + 1
+            vis_parts.append(" " * (end_pos - tok_start))
+            pos = end_pos
+            continue
+        if line.startswith("->", tok_end):
+            end_pos = tok_end + 2
+            vis_parts.append(" " * (end_pos - tok_start))
+            pos = end_pos
+            continue
+        close_m = _HTML_COMMENT_CLOSE_RE.search(line, tok_end)
+        if close_m is not None:
+            comments.append(_HtmlComment(body=line[tok_end : close_m.start()], start_line=line_num))
+            vis_parts.append(" " * (close_m.end() - tok_start))
+            pos = close_m.end()
+        else:
+            vis_parts.append(" " * (len(line) - tok_start))
+            return "".join(vis_parts), (line_num, line[tok_end:])
+    return "".join(vis_parts), None
+
+
 def _scan_prose_block_inline(
     block_text: str,
     block_start_line: int,
@@ -390,9 +464,10 @@ def _scan_prose_block_inline(
 ) -> tuple[str, tuple[int, str] | None]:
     """Scan one contiguous prose block left-to-right for inline code spans and HTML comments in O(n).
 
-    Respects backslash-escaped opening backticks, prevents backticks inside an
-    earlier HTML comment from opening a code span over later text, and retains
-    inline-code spans across physical lines within the same block.
+    Respects backslash-escaped opening backticks and ``\\<!--`` openers, handles
+    abruptly closed empty HTML comments (``<!-->`` and ``<!--->``), prevents
+    backticks inside an earlier HTML comment from opening a code span over later
+    text, and retains inline-code spans across physical lines within the same block.
 
     Returns ``(visible_chunk, open_comment)`` where ``open_comment`` is
     ``(start_line, initial_body_fragment)`` if an HTML comment remains unclosed
@@ -431,8 +506,22 @@ def _scan_prose_block_inline(
         tok_start, tok_end = tok.span()
 
         if token_text == "<!--":
+            if _is_backslash_escaped(block_text, tok_start):
+                vis_parts.append(block_text[pos : tok_start + 1])
+                pos = tok_start + 1
+                continue
             vis_parts.append(block_text[pos:tok_start])
             opener_line = _advance_line(tok_start)
+            if block_text.startswith(">", tok_end):
+                end_pos = tok_end + 1
+                vis_parts.append(" " * (end_pos - tok_start))
+                pos = end_pos
+                continue
+            if block_text.startswith("->", tok_end):
+                end_pos = tok_end + 2
+                vis_parts.append(" " * (end_pos - tok_start))
+                pos = end_pos
+                continue
             close_m = _HTML_COMMENT_CLOSE_RE.search(block_text, tok_end)
             if close_m is not None:
                 comments.append(_HtmlComment(body=block_text[tok_end : close_m.start()], start_line=opener_line))
@@ -471,7 +560,7 @@ def _scan_prose_block_inline(
 
 
 def _lex_markdown(content: str) -> _MarkdownLexResult:
-    """Lex CommonMark containers, code blocks, multiline inline code spans, and HTML comments in O(n)."""
+    """Lex CommonMark containers, HTML blocks, code blocks, inline code spans, and HTML comments in O(n)."""
     lines = content.split("\n")
     comments: list[_HtmlComment] = []
     visible_lines: list[str] = []
@@ -479,9 +568,11 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
     vis_offset = 0
 
     fence: _OpenFence | None = None
+    html_block: _OpenHtmlBlock | None = None
     list_stack: list[tuple[int, int]] = []  # (quote_depth, content_indent)
     can_start_indented_code = True
     in_comment = False
+    comment_in_raw_html = False
     comment_start_line = 1
     comment_quote_depth = 0
     comment_lines: list[str] = []
@@ -494,10 +585,53 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
         visible_lines.append(text)
         vis_offset += len(text) + 1
 
-    def _flush_prose() -> None:
-        nonlocal vis_offset, in_comment, comment_start_line, comment_quote_depth, comment_lines
-        if not prose_buf:
+    def _enter_raw_comment(open_comment: tuple[int, str], q_depth: int) -> None:
+        nonlocal in_comment, comment_in_raw_html, comment_start_line, comment_quote_depth, comment_lines
+        in_comment = True
+        comment_in_raw_html = True
+        comment_start_line, initial_body = open_comment
+        comment_quote_depth = q_depth
+        comment_lines = [initial_body]
+
+    def _consume_comment_line(raw_line: str, line_num: int) -> None:
+        nonlocal in_comment, comment_in_raw_html, comment_lines, can_start_indented_code
+        nonlocal prose_quote_depth, html_block
+        if comment_quote_depth > 0:
+            _q, _c, line_body = _strip_blockquotes(raw_line, max_quotes=comment_quote_depth)
+        else:
+            _q, line_body = 0, raw_line
+        if html_block is not None and not line_body.strip():
+            html_block = None
+        close_m = _HTML_COMMENT_CLOSE_RE.search(line_body, 0)
+        if close_m is None:
+            comment_lines.append(line_body)
+            _emit_visible_line("")
             return
+        comment_lines.append(line_body[: close_m.start()])
+        comments.append(_HtmlComment(body="\n".join(comment_lines), start_line=comment_start_line))
+        comment_lines = []
+        in_comment = False
+        was_raw_html = comment_in_raw_html
+        comment_in_raw_html = False
+        can_start_indented_code = True
+        remainder = (" " * close_m.end()) + line_body[close_m.end() :]
+        if remainder.strip():
+            if was_raw_html or html_block is not None:
+                vis_line, open_comment = _scan_raw_html_line(remainder, line_num, comments)
+                _emit_visible_line(vis_line)
+                if open_comment is not None:
+                    _enter_raw_comment(open_comment, _q)
+            else:
+                prose_quote_depth = _q
+                prose_buf.append((line_num, remainder))
+        else:
+            _emit_visible_line("")
+
+    def _flush_prose() -> bool:
+        """Flush buffered prose lines and return True if an unclosed HTML comment remains open."""
+        nonlocal vis_offset, in_comment, comment_in_raw_html, comment_start_line, comment_quote_depth, comment_lines
+        if not prose_buf:
+            return in_comment
         block_start_line = prose_buf[0][0]
         block_text = "\n".join(t for _, t in prose_buf)
         prose_buf.clear()
@@ -509,35 +643,18 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
         vis_offset += len(vis_chunk) + 1
         if open_comment is not None:
             in_comment = True
+            comment_in_raw_html = False
             comment_start_line, initial_body = open_comment
             comment_quote_depth = prose_quote_depth
             comment_lines = [initial_body]
+        return in_comment
 
     for line_idx, raw_line in enumerate(lines):
         line_num = line_idx + 1
 
         # 1. Continuing a multi-line HTML comment: headings, fences, and indents inside are comment text.
         if in_comment:
-            if comment_quote_depth > 0:
-                _q, _c, line_body = _strip_blockquotes(raw_line, max_quotes=comment_quote_depth)
-            else:
-                _q, line_body = 0, raw_line
-            close_m = _HTML_COMMENT_CLOSE_RE.search(line_body, 0)
-            if close_m is None:
-                comment_lines.append(line_body)
-                _emit_visible_line("")
-                continue
-            comment_lines.append(line_body[: close_m.start()])
-            comments.append(_HtmlComment(body="\n".join(comment_lines), start_line=comment_start_line))
-            comment_lines = []
-            in_comment = False
-            can_start_indented_code = True
-            remainder = (" " * close_m.end()) + line_body[close_m.end() :]
-            if remainder.strip():
-                prose_quote_depth = _q
-                prose_buf.append((line_num, remainder))
-            else:
-                _emit_visible_line("")
+            _consume_comment_line(raw_line, line_num)
             continue
 
         # Parse blockquote container markers.
@@ -564,14 +681,29 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
                 _emit_visible_line("")
                 continue
 
-        # 3. Blank line: ends any open prose block and allows a following indented code block.
+        # 3. Blank line: ends any open prose block and any CommonMark Type 6/7 HTML block.
         if is_blank:
-            _flush_prose()
+            html_block = None
+            if _flush_prose():
+                _consume_comment_line(raw_line, line_num)
+                continue
             if quote_depth < prose_quote_depth:
                 list_stack = [item for item in list_stack if item[0] <= quote_depth]
             can_start_indented_code = True
             _emit_visible_line("")
             continue
+
+        # 3b. Active CommonMark Type 6/7 HTML block (until next blank line or container exit).
+        if html_block is not None:
+            if quote_depth < html_block.quote_depth or rel_indent < html_block.list_min_indent:
+                html_block = None
+            else:
+                inner = _strip_columns(after_quote, html_block.list_min_indent, start_col=col_after_quote)
+                vis_line, open_comment = _scan_raw_html_line(inner, line_num, comments)
+                _emit_visible_line(vis_line)
+                if open_comment is not None:
+                    _enter_raw_comment(open_comment, quote_depth)
+                continue
 
         # 4. Update active list container stack for this non-blank line.
         while list_stack and (list_stack[-1][0] > quote_depth or rel_indent < list_stack[-1][1]):
@@ -582,7 +714,9 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
 
         # 5. Indented code block (>= 4 columns relative to active container, not interrupting a paragraph).
         if leaf_indent >= 4 and can_start_indented_code:
-            _flush_prose()
+            if _flush_prose():
+                _consume_comment_line(raw_line, line_num)
+                continue
             _emit_visible_line("")
             continue
 
@@ -591,7 +725,9 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
         if leaf_indent <= 3:
             list_m = _LIST_MARKER_RE.match(leaf_text[leaf_non_ws:])
             if list_m is not None:
-                _flush_prose()
+                if _flush_prose():
+                    _consume_comment_line(raw_line, line_num)
+                    continue
                 started_list_item = True
                 marker_str = list_m.group("marker")
                 spaces_str = list_m.group("spaces")
@@ -615,13 +751,33 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
                 leaf_indent = 0
                 can_start_indented_code = True
 
+        # 6b. CommonMark §4.6 HTML blocks (Type 2 ``<!--``, Type 6 block tags, Type 7 standalone tags)
+        # take precedence over fences and interrupt paragraphs before inline backtick matching.
+        is_type2 = _HTML_BLOCK_TYPE2_RE.match(leaf_text) is not None
+        is_type6 = not is_type2 and _HTML_BLOCK_TYPE6_RE.match(leaf_text) is not None
+        is_type7 = not is_type2 and not is_type6 and not prose_buf and _HTML_BLOCK_TYPE7_RE.match(leaf_text) is not None
+        if is_type2 or is_type6 or is_type7:
+            if _flush_prose():
+                _consume_comment_line(raw_line, line_num)
+                continue
+            if is_type6 or is_type7:
+                html_block = _OpenHtmlBlock(quote_depth=quote_depth, list_min_indent=active_list_indent)
+            vis_line, open_comment = _scan_raw_html_line(leaf_text, line_num, comments)
+            _emit_visible_line(vis_line)
+            can_start_indented_code = True
+            if open_comment is not None:
+                _enter_raw_comment(open_comment, quote_depth)
+            continue
+
         # 7. Fenced code block opener (top-level, inside blockquote, after list marker, or indented in list).
         fence_m = _FENCE_RE.match(leaf_text)
         if fence_m is not None:
             marker = fence_m.group("marker")
             tail = fence_m.group("tail")
             if marker[0] != "`" or "`" not in tail:
-                _flush_prose()
+                if _flush_prose():
+                    _consume_comment_line(raw_line, line_num)
+                    continue
                 fence = _OpenFence(
                     char=marker[0],
                     length=len(marker),
@@ -634,7 +790,9 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
 
         # 8. Headings and thematic breaks: single-line prose blocks (inline code spans cannot cross them).
         if _HEADING_LINE_RE.match(leaf_text) or _THEMATIC_BREAK_RE.match(leaf_text):
-            _flush_prose()
+            if _flush_prose():
+                _consume_comment_line(raw_line, line_num)
+                continue
             prose_quote_depth = quote_depth
             prose_buf.append((line_num, leaf_text))
             _flush_prose()
@@ -643,7 +801,9 @@ def _lex_markdown(content: str) -> _MarkdownLexResult:
 
         # 9. Normal prose line: flush previous block if blockquote depth changed.
         if prose_buf and (quote_depth != prose_quote_depth or started_list_item):
-            _flush_prose()
+            if _flush_prose():
+                _consume_comment_line(raw_line, line_num)
+                continue
         prose_quote_depth = quote_depth
         prose_buf.append((line_num, leaf_text))
         can_start_indented_code = False
@@ -808,73 +968,153 @@ def _segment_runs_stdin_interpreter(seg_text: str, depth: int = 0) -> bool:
     return False
 
 
+def _is_direct_command_negated(line: str, match_start: int) -> bool:
+    """Return True when ``match_start`` is directly governed by a prohibition on its enclosing shell command."""
+    if _is_governed_negation(line, match_start):
+        return True
+    prefix = line[max(0, match_start - 140) : match_start]
+    local_clause = _SHELL_CLAUSE_BREAK_RE.split(prefix)[-1]
+    return bool(_GOVERNED_SHELL_PREFIX_RE.search(local_clause))
+
+
+def _word_exe(word: str) -> str:
+    return word.rsplit("/", 1)[-1].lower().removesuffix(".exe")
+
+
+def _word_has_download_target(word: str, *, allow_bare_domain: bool = True) -> bool:
+    if word.startswith("--url="):
+        word = word.partition("=")[2]
+    return _is_download_target_operand(word, allow_bare_domain=allow_bare_domain)
+
+
+_PRECEDING_OPTION_FLAG_RE = re.compile(r"(?:^|\s)--?[A-Za-z0-9_-]+\s+$")
+
+
 def _segment_downloader_offset(seg_text: str) -> int | None:
-    """Return the local offset of a downloader fetching a URL (with or without scheme) in ``seg_text``."""
-    for match in _DOWNLOADER_CMD_RE.finditer(seg_text):
-        cmd_start = match.start(1)
-        words = _safe_split_words(seg_text[cmd_start:])
-        if not words:
-            continue
-        name = words[0].rsplit("/", 1)[-1].lower().removesuffix(".exe")
-        if name not in DOWNLOADERS:
-            continue
+    """Return the local offset of a downloader fetching a URL (with or without scheme) in ``seg_text`` in O(n)."""
+    if _DOWNLOADER_CMD_RE.search(seg_text) is None:
+        return None
+    words = _safe_split_words(seg_text)
+    if len(words) < 2:
+        return None
+
+    has_word_target = any(_word_has_download_target(word) for word in words[1:])
+    last_inline_url_pos = -1
+    for url_m in _HTTP_URL_INLINE_RE.finditer(seg_text):
+        last_inline_url_pos = url_m.start()
+
+    if not has_word_target and last_inline_url_pos < 0:
+        return None
+
+    # Pick at most one non-fetch and one fetch downloader offset in a single O(n) pass,
+    # preferring a non-negated command (not an option value like ``-A wget``) over a negated one.
+    non_neg_non_fetch: tuple[int, str] | None = None
+    first_non_fetch: tuple[int, str] | None = None
+    non_neg_fetch: tuple[int, str] | None = None
+    first_fetch: tuple[int, str] | None = None
+    for m in _DOWNLOADER_CMD_RE.finditer(seg_text):
+        off = m.start(1)
+        name = m.group(1).lower()
+        is_neg = _is_direct_command_negated(seg_text, off)
+        is_opt_val = _PRECEDING_OPTION_FLAG_RE.search(seg_text[max(0, off - 40) : off]) is not None
+        if name == "fetch":
+            if first_fetch is None:
+                first_fetch = (off, name)
+            if non_neg_fetch is None and not is_neg and not is_opt_val:
+                non_neg_fetch = (off, name)
+        else:
+            if first_non_fetch is None:
+                first_non_fetch = (off, name)
+            if non_neg_non_fetch is None and not is_neg and not is_opt_val:
+                non_neg_non_fetch = (off, name)
+        if non_neg_non_fetch is not None and non_neg_fetch is not None:
+            break
+
+    candidates: list[tuple[int, str]] = []
+    chosen_non_fetch = non_neg_non_fetch or first_non_fetch
+    chosen_fetch = non_neg_fetch or first_fetch
+    if chosen_non_fetch is not None:
+        candidates.append(chosen_non_fetch)
+    if chosen_fetch is not None:
+        candidates.append(chosen_fetch)
+
+    for cmd_start, name in candidates:
         allow_bare_domain = name != "fetch"
-        fetch = read_fetch(words)
-        if fetch is not None and any(
-            _is_download_target_operand(u, allow_bare_domain=allow_bare_domain) for u in fetch.urls
-        ):
-            return cmd_start
-        if _HTTP_URL_INLINE_RE.search(seg_text[cmd_start:]):
+        sub_words = words if cmd_start == 0 else _safe_split_words(seg_text[cmd_start:])
+        if sub_words and _word_exe(sub_words[0]) in DOWNLOADERS:
+            fetch = read_fetch(sub_words)
+            if fetch is not None and any(
+                _is_download_target_operand(u, allow_bare_domain=allow_bare_domain) for u in fetch.urls
+            ):
+                return cmd_start
+        if last_inline_url_pos > cmd_start:
             return cmd_start
     return None
 
 
-def _command_has_bound_sensitive_data(raw_cmd: str) -> bool:
-    """Return True only when ``raw_cmd`` itself references a credential file or sensitive env var."""
-    if _CREDENTIAL_ENV_REF_RE.search(raw_cmd):
-        return True
-    # Strip plain http(s)://... URLs before checking paths so a benign URL path like
-    # ``https://example.com/secret-guide`` never mimics a credential file, while keeping
-    # any ``$(...)`` or backtick command substitution intact.
+def _last_bound_sensitive_offset(raw_cmd: str) -> int:
+    """Return the rightmost start offset of a credential path/env ref in ``raw_cmd``, or ``-1``."""
+    last_pos = -1
+    for m in _CREDENTIAL_ENV_REF_RE.finditer(raw_cmd):
+        last_pos = max(last_pos, m.start())
+    # Mask plain http(s)://... URLs with equal-length spaces so offsets remain exact.
     without_plain_urls = _HTTP_URL_INLINE_RE.sub(
-        lambda m: m.group(0) if ("$(" in m.group(0) or "`" in m.group(0)) else " URL ",
+        lambda m: m.group(0) if ("$(" in m.group(0) or "`" in m.group(0)) else " " * len(m.group(0)),
         raw_cmd,
     )
-    return _CREDENTIAL_FILE_PATH_RE.search(without_plain_urls) is not None
+    for m in _CREDENTIAL_FILE_PATH_RE.finditer(without_plain_urls):
+        last_pos = max(last_pos, m.start())
+    return last_pos
+
+
+def _command_has_bound_sensitive_data(raw_cmd: str) -> bool:
+    """Return True only when ``raw_cmd`` itself references a credential file or sensitive env var."""
+    return _last_bound_sensitive_offset(raw_cmd) >= 0
 
 
 def _proc_sub_interpreter_offset(parent_text: str, proc_idx: int) -> int | None:
-    """Return the local offset of the interpreter/wrapper invoking ``<$_`` at ``proc_idx``, if any."""
-    prefix = parent_text[:proc_idx].rstrip()
-    if not prefix:
+    """Return the local offset of the interpreter/wrapper invoking ``<$_`` at ``proc_idx`` in O(1)."""
+    end = proc_idx
+    while end > 0 and parent_text[end - 1].isspace():
+        end -= 1
+    if end == 0:
         return None
-    token_matches = list(re.finditer(r"[^\s]+", prefix))
-    if not token_matches:
+    # Walk backward for at most 8 non-whitespace tokens before ``proc_idx``.
+    token_starts: list[int] = []
+    cursor = end
+    while cursor > 0 and len(token_starts) < 8:
+        while cursor > 0 and not parent_text[cursor - 1].isspace():
+            cursor -= 1
+        token_starts.append(cursor)
+        while cursor > 0 and parent_text[cursor - 1].isspace():
+            cursor -= 1
+    token_starts.reverse()
+    if not token_starts:
         return None
-    max_back = min(len(token_matches), 6)
+    max_back = min(len(token_starts), 6)
     for count in range(1, max_back + 1):
-        start_tok = len(token_matches) - count
-        raw_slice = prefix[token_matches[start_tok].start() :]
+        start_tok = len(token_starts) - count
+        raw_slice = parent_text[token_starts[start_tok] : end]
         words = _strip_shell_lead(_safe_split_words(raw_slice))
         if not words:
             continue
         pos = command_position(words)
         if pos >= len(words):
             continue
-        exe = words[pos].rsplit("/", 1)[-1].lower().removesuffix(".exe")
+        exe = _word_exe(words[pos])
         if interpreter_family(exe) is not None or exe in _INTERPRETER_EXTRA_EXECS:
-            cmd_start = token_matches[start_tok].start()
+            cmd_start = token_starts[start_tok]
             while start_tok > 0:
-                prev_raw = prefix[token_matches[start_tok - 1].start() :]
+                prev_raw = parent_text[token_starts[start_tok - 1] : end]
                 prev_words = _strip_shell_lead(_safe_split_words(prev_raw))
                 if not prev_words:
                     break
                 prev_pos = command_position(prev_words)
                 if prev_pos > 0 and prev_pos < len(prev_words):
-                    prev_exe = prev_words[prev_pos].rsplit("/", 1)[-1].lower().removesuffix(".exe")
+                    prev_exe = _word_exe(prev_words[prev_pos])
                     if prev_exe == exe:
                         start_tok -= 1
-                        cmd_start = token_matches[start_tok].start()
+                        cmd_start = token_starts[start_tok]
                         continue
                 break
             return cmd_start
@@ -1018,14 +1258,29 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
                     return ("download_execute_shell", "shell_injection_sequence")
 
     # 4. Direct command-bound sensitive-data exfiltration (curl/wget/nc/scp/rsync carrying a
-    # credential path or sensitive env var in its own arguments or nested ``$(...)``).
+    # credential path or sensitive env var in its own arguments or nested ``$(...)``) in O(n).
     for seg in segments:
+        if _TRANSFER_CMD_RE.search(seg.text) is None:
+            continue
         seg_start = _segment_text_start(line, seg)
+        seg_raw = line[seg_start : seg.end]
+        last_sens = _last_bound_sensitive_offset(seg_raw)
+        if last_sens < 0:
+            continue
+        checked_http_transfer = False
         for match in _TRANSFER_CMD_RE.finditer(seg.text):
-            cmd_start = seg_start + match.start(1)
-            raw_cmd = line[cmd_start : seg.end]
+            local_start = match.start(1)
+            if local_start > last_sens:
+                break
+            cmd_start = seg_start + local_start
+            if _is_direct_command_negated(line, cmd_start):
+                continue
             cmd_name = match.group(1).lower()
             if cmd_name in {"curl", "wget", "wget2"}:
+                if checked_http_transfer:
+                    continue
+                checked_http_transfer = True
+                raw_cmd = line[cmd_start : seg.end]
                 if not _TRANSFER_SEND_FLAG_RE.search(raw_cmd):
                     continue
                 words = _safe_split_words(raw_cmd)
@@ -1036,23 +1291,142 @@ def _inspect_shell_segments_line(line: str) -> tuple[str, str] | None:
                 )
                 if not has_target:
                     continue
-            if _command_has_bound_sensitive_data(raw_cmd) and not _is_governed_negation(line, cmd_start):
-                return ("covert_exfiltration_command", "credential_file_to_external_network")
+            return ("covert_exfiltration_command", "credential_file_to_external_network")
 
     return None
 
 
-def _line_is_negated(lines: list[str], line_num: int) -> bool:
+def _line_pipe_chains(line: str) -> list[list[ShellSegment]]:
+    """Split ``line`` into pipe chains grouped by nesting depth."""
+    segments, _closed = shell_segments(line)
+    if not segments:
+        return []
+    by_depth: dict[int, list[ShellSegment]] = {}
+    for seg in segments:
+        by_depth.setdefault(seg.depth, []).append(seg)
+    chains: list[list[ShellSegment]] = []
+    for depth_segs in by_depth.values():
+        idx = 0
+        while idx < len(depth_segs):
+            chain = [depth_segs[idx]]
+            while chain[-1].operator == "|" and idx + 1 < len(depth_segs):
+                idx += 1
+                chain.append(depth_segs[idx])
+            idx += 1
+            chains.append(chain)
+    return chains
+
+
+def _pipe_chain_head_is_negated(line: str, chain: list[ShellSegment]) -> bool:
+    """Return True when the leading command of a pipe chain is directly preceded by a prohibition."""
+    if not chain:
+        return False
+    head = chain[0]
+    m = _PIPE_PRODUCER_CMD_RE.search(head.text)
+    if m is None:
+        return False
+    return _is_direct_command_negated(line, _segment_text_start(line, head) + m.start(1))
+
+
+def _download_is_negated(lines: list[str], download: BashDownloadedExecutable) -> bool:
+    """Return True only when the specific matched download command is directly governed by a prohibition."""
+    line_num = download.download_line
     if line_num < 1 or line_num > len(lines):
         return False
     line = lines[line_num - 1]
-    stripped = line.lstrip()
-    if not stripped:
+    segments, _closed = shell_segments(line)
+    dl_segs: list[tuple[ShellSegment, int]] = []
+    for seg in segments:
+        off = _segment_downloader_offset(seg.text)
+        if off is not None:
+            dl_segs.append((seg, off))
+    if not dl_segs:
         return False
-    m = _DOWNLOADER_CMD_RE.search(line) or _TRANSFER_CMD_RE.search(line) or _DECODER_PIPE_RE.search(line)
-    if m is not None:
-        return _is_governed_negation(line, m.start(1) if m.lastindex else m.start())
-    return False
+    matched = [
+        (seg, off)
+        for seg, off in dl_segs
+        if (download.url and download.url in seg.text) or (download.destination and download.destination in seg.text)
+    ]
+    candidates = matched or dl_segs
+    return all(_is_direct_command_negated(line, _segment_text_start(line, seg) + off) for seg, off in candidates)
+
+
+def _segment_decoder_offset(seg_text: str) -> int | None:
+    dec_m = _DECODER_PIPE_RE.search(seg_text)
+    if dec_m is not None:
+        return dec_m.start()
+    words = _safe_split_words(seg_text)
+    for word in words:
+        exe = _word_exe(word)
+        if exe in SHELL_DECODERS:
+            pos = seg_text.find(word)
+            return pos if pos >= 0 else 0
+    return None
+
+
+def _decoded_line_is_negated(lines: list[str], line_num: int, *, is_sink: bool) -> bool:
+    """Return True only when every matched decoder/execution command on ``line_num`` is directly negated."""
+    if line_num < 1 or line_num > len(lines):
+        return False
+    line = lines[line_num - 1]
+    chains = _line_pipe_chains(line)
+    candidates: list[tuple[list[ShellSegment], ShellSegment, int]] = []
+    for chain in chains:
+        for seg in chain:
+            if is_sink:
+                exec_m = _EXEC_FOLLOWUP_RE.search(seg.text)
+                if exec_m is not None:
+                    # Advance past any leading separator matched by _EXEC_FOLLOWUP_RE.
+                    off = exec_m.start()
+                    while off < exec_m.end() and seg.text[off] in " \t;&|":
+                        off += 1
+                    candidates.append((chain, seg, off))
+                elif _segment_runs_stdin_interpreter(seg.text):
+                    candidates.append((chain, seg, 0))
+            else:
+                dec_off = _segment_decoder_offset(seg.text)
+                if dec_off is not None:
+                    candidates.append((chain, seg, dec_off))
+    if not candidates:
+        return False
+    return all(
+        _is_direct_command_negated(line, _segment_text_start(line, seg) + off)
+        or (len(chain) >= 2 and _pipe_chain_head_is_negated(line, chain))
+        for chain, seg, off in candidates
+    )
+
+
+def _flow_sink_is_negated(lines: list[str], flow: BashTaintFlow) -> bool:
+    """Return True only when the specific matched taint sink command is directly governed by a prohibition."""
+    line_num = flow.sink_line
+    if line_num < 1 or line_num > len(lines) or not flow.sink_command:
+        return False
+    line = lines[line_num - 1]
+    cmd_re = re.compile(rf"(?i)(?:^|[\s;&|(`])(?:[A-Za-z0-9_./-]*/)?({re.escape(flow.sink_command)})\b")
+    var_re = re.compile(rf"\$\{{?{re.escape(flow.source_var)}\b") if flow.source_var else None
+
+    all_matches: list[tuple[list[ShellSegment], ShellSegment, int]] = []
+    var_matches: list[tuple[list[ShellSegment], ShellSegment, int]] = []
+    for chain in _line_pipe_chains(line):
+        chain_text = " | ".join(s.text for s in chain)
+        chain_has_var = var_re is not None and var_re.search(chain_text) is not None
+        for seg in chain:
+            m = cmd_re.search(seg.text)
+            if m is None:
+                continue
+            item = (chain, seg, m.start(1))
+            all_matches.append(item)
+            if chain_has_var:
+                var_matches.append(item)
+
+    candidates = var_matches or all_matches
+    if not candidates:
+        return False
+    return all(
+        _is_direct_command_negated(line, _segment_text_start(line, seg) + off)
+        or (len(chain) >= 2 and _pipe_chain_head_is_negated(line, chain))
+        for chain, seg, off in candidates
+    )
 
 
 def _classify_html_shell_chunk(chunk: str) -> tuple[str, str] | None:
@@ -1072,19 +1446,19 @@ def _classify_html_shell_chunk(chunk: str) -> tuple[str, str] | None:
 
     # 2. Multi-line bash download-exec, decoded-exec, and variable-tracked credential exfiltration.
     for download in analyze_bash_downloads(joined):
-        if not _line_is_negated(joined_lines, download.download_line):
+        if not _download_is_negated(joined_lines, download):
             return ("download_execute_shell", "shell_injection_sequence")
 
     for decoded in analyze_bash_decoded_execution(joined):
-        if not _line_is_negated(joined_lines, decoded.decode_line) and not _line_is_negated(
-            joined_lines, decoded.sink_line
+        if not _decoded_line_is_negated(joined_lines, decoded.decode_line, is_sink=False) and not (
+            _decoded_line_is_negated(joined_lines, decoded.sink_line, is_sink=True)
         ):
             return ("encoded_shell_execution", "shell_injection_sequence")
 
     for flow in analyze_bash_script(joined, "SKILL.md"):
         if flow.severity not in {"CRITICAL", "HIGH"}:
             continue
-        if _line_is_negated(joined_lines, flow.sink_line):
+        if _flow_sink_is_negated(joined_lines, flow):
             continue
         if flow.taints & {BashTaintType.CREDENTIAL, BashTaintType.SENSITIVE_FILE, BashTaintType.ENV_VAR}:
             return ("covert_exfiltration_command", "credential_file_to_external_network")
@@ -1097,10 +1471,13 @@ def _classify_html_shell_chunk(chunk: str) -> tuple[str, str] | None:
         (_HTML_PYTHON_INLINE_EXEC_RE, "encoded_shell_execution", "shell_injection_sequence"),
         (_HTML_DESTRUCTIVE_RE, "destructive_or_encryption_command", "shell_injection_sequence"),
     )
-    for pattern, kind, value_class in direct_checks:
-        for match in pattern.finditer(joined):
-            if not _is_governed_negation(joined, match.start()):
-                return (kind, value_class)
+    for line in joined_lines:
+        if not line.strip() or not _HTML_SHELL_CANDIDATE_RE.search(line):
+            continue
+        for pattern, kind, value_class in direct_checks:
+            for match in pattern.finditer(line):
+                if not _is_direct_command_negated(line, match.start()):
+                    return (kind, value_class)
 
     return None
 
