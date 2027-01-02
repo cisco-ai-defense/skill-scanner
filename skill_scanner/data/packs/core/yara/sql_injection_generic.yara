@@ -22,7 +22,7 @@ rule sql_injection_generic{
         // Union-based SQL injection - requires injection delimiter or suspicious target/comment
         // so ordinary static SQL like ``SELECT a FROM t1 UNION SELECT a FROM t2`` does not FP. A comment
         // counts when it cuts the query off (``--'``), not when it explains it (``-- combined``).
-        $union_based_attacks = /(['"]\s*UNION\s+(ALL\s+)?SELECT\b|\bUNION\s+(ALL\s+)?SELECT\b[^\n;]{0,120}((--|#)[ \t]*-?[ \t]*['"`\\\r\n]|\/\*|\b(NULL|password|passwd|secret|token|credential|information_schema|mysql\.user|sqlite_master)\b))/i
+        $union_based_attacks = /(['"]\s*UNION\s+(ALL\s+)?SELECT\b|\bUNION\s+(ALL\s+)?SELECT\b([^\n;]{0,400}((--|#)[ \t]*-?[ \t]*['"`\\\r\n]|\/\*|\b(NULL|password|passwd|secret|token|credential|information_schema|mysql\.user|sqlite_master)\b)|[^;'"`]{0,400}\b(password|passwd|secret|credential|information_schema|mysql\.user|sqlite_master)\b))/i
 
         // Time-based blind injection techniques (SQL context only)
         // Generic sleep() counts only after a closing quote, the payload shape ('; SLEEP(5)).
@@ -33,9 +33,9 @@ rule sql_injection_generic{
         // Error-based injection methods (SQL-specific, not general cast())
         $error_based_techniques = /\b(EXTRACTVALUE|UPDATEXML|EXP\(~\(SELECT)\s*\(/i
 
-        // Error-based SQL CAST injection only (subquery/system-var cast or injection delimiter before CAST).
+        // Error-based SQL CAST injection only (subquery, system variable or password cast, or injection delimiter before CAST).
         // Benign SQL such as ``CAST(a AS TEXT)`` or ``CAST(price AS INT)`` must not trigger.
-        $sql_cast_injection = /(\bCAST\s*\(\s*\(?\s*(SELECT\b|@@[A-Za-z_]|USER\s*\(\s*\)|VERSION\s*\(\s*\)|DATABASE\s*\(\s*\)|CURRENT_USER\b)[^)]{0,120}\s+AS\s+(INT|INTEGER|VARCHAR|CHAR|TEXT|NVARCHAR)\s*\)|['"]\s*(AND|OR|;)\s+[^;\n]{0,40}\bCAST\s*\([^)]{1,120}\s+AS\s+(INT|INTEGER|VARCHAR|CHAR|TEXT|NVARCHAR)\s*\))/i
+        $sql_cast_injection = /(\bCAST\s*\(\s*\(?\s*(SELECT\b|@@[A-Za-z_]|USER\s*\(\s*\)|VERSION\s*\(\s*\)|DATABASE\s*\(\s*\)|CURRENT_USER\b|([\w.]{1,64}\.)?(password|passwd|pwd|secret|credential)\w*)[^;]{0,200}\s+AS\s+(INT|INTEGER|VARCHAR|CHAR|TEXT|NVARCHAR)\s*\)|['"]\s*(AND|OR|;)\s+[^;\n]{0,40}\bCAST\s*\([^)]{1,120}\s+AS\s+(INT|INTEGER|VARCHAR|CHAR|TEXT|NVARCHAR)\s*\))/i
 
         // Database-specific dangerous operations. A read-only SELECT from
         // information_schema is ordinary metadata discovery, not injection.

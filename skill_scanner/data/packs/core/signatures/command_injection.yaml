@@ -120,7 +120,7 @@
   severity: CRITICAL
   patterns:
     - "(?i)<script\\b"
-    - "(?i)\\bon(?:load|error|click|mouseover|mousemove|mousedown|mouseup|focus|blur|submit|input|change|begin|end|repeat|animationstart)\\s*=\\s*[\"'][^\"']*[\"']"
+    - "(?i)(?<![\\w:.-])on[a-z]{3,40}\\s*=\\s*[\"']"
     - "(?i)javascript\\s*:"
   file_types: [other]
   description: "SVG file contains embedded script tags or event handlers that can execute JavaScript"

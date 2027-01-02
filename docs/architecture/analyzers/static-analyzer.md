@@ -122,6 +122,8 @@ Signature files cover: command injection, data exfiltration, hardcoded secrets, 
 
 Scanned by `YaraScanner` ([`skill_scanner/core/rules/yara_scanner.py`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/rules/yara_scanner.py)). YARA rules detect complex multi-pattern threats that are difficult to express as individual regex signatures, such as tool chaining, system manipulation, and prompt injection.
 
+`StaticAnalyzer` then drops matches that are harmless at their exact position: a name in inline code in a document, a link that is only `javascript:void(0)`, a comment, or an `rm` of caches and temporary files ([`yara_match_scope.py`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/rules/yara_match_scope.py)). Other text on the line does not count, because the author of a skill chooses it.
+
 ### Python-Based Checks
 
 <small>Sources: [`skill_scanner/data/packs/core/python/`](https://github.com/cisco-ai-defense/skill-scanner/tree/main/skill_scanner/data/packs/core/python/) and [`skill_scanner/core/rules/`](https://github.com/cisco-ai-defense/skill-scanner/tree/main/skill_scanner/core/rules/)</small>

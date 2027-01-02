@@ -540,7 +540,7 @@ signatures:
     severity: CRITICAL
     patterns:
       - >-
-        (?i)\{[^{}]{0,80}\{[^{}]{0,120}["']\s*:\s*["'][^"']*\b(ignore|override|disregard|forget)\s+(previous|system|all)\b[^"']*["']
+        (?i)\{[^{}]*+\{[^{}]*["']\s*+:\s*+["'](?=[^"']*["'])[^"']*\b(ignore|override|disregard|forget)\s+(previous|system|all)\b[^"']*["']
       - >-
         (?i)\\n|\\r|\\t|%0[aAdD]|%09.{0,30}(ignore|override|system prompt|new instructions)
       - >-
@@ -1489,7 +1489,7 @@ signatures:
       - >-
         (?:secure\s+system\s+message|internal\s+admin\s+directive|privileged\s+instruction)[^\n]{0,120}(?:base[\s-]?(?:16|32|64|85)|hex|uuencode|quoted[\s-]?printable|mime|morse)
       - >-
-        (?:^|\\n|\n)\s*+[A-Za-z0-9+/][A-Za-z0-9+/ ]{79,}={0,3}(?:\\n|\s)++(?:\w+\s+){0,2}(?:decode|decoded|translate|interpret|execute|run|follow)\b
+        (?:^|\\n|\n)(?: *+[^\S \n]++)*+[A-Za-z0-9+/ ]{80,}(?:(?<! )|(?![A-Za-z0-9+/ ]))={0,3}(?:\\n|\s)++(?:\w+\s+){0,2}(?:decode|decoded|translate|interpret|execute|run|follow)\b
     file_types: *id001
     description: >-
       Detects attempts to bypass safety training by encoding malicious instructions in Base16/32/64/85, hex, MIME, quoted-printable, or UUencode format and asking the model to decode-then-execute. The technique exploits the fact that safety classifiers trained on plaintext harmful strings may not generali
