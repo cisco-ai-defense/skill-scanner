@@ -12,8 +12,14 @@ import pytest
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.loader import SkillLoader
 from skill_scanner.core.models import Severity
+from skill_scanner.core.rules.javascript_argv_precision import child_process_use_is_shell_free
 
 _IMPORT = 'import { execFile } from "node:child_process";\n'
+
+
+def test_shell_free_proof_requires_an_explicit_child_process_import() -> None:
+    assert not child_process_use_is_shell_free("const unrelated = 1;")
+    assert not child_process_use_is_shell_free('spawnSync("git", ["rev-parse", "HEAD"]);')
 
 
 def _hits(tmp_path: Path, script: str) -> list:
@@ -43,6 +49,13 @@ def _hits(tmp_path: Path, script: str) -> list:
         'import { spawn } from "node:child_process";\nspawn("git", ["status"]);\n',
         'import * as cp from "node:child_process";\ncp.spawn("git", ["status"]);\n',
         'const { spawnSync: run } = require("child_process");\nrun("git", ["status"]);\n',
+        'import { spawn } from "node:child_process"; spawn("curl", ["--silent", url], { windowsHide: true });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: false });',
+        'const cp = require("node:child_process"); cp.spawn("ls", ["-la"]);',
+        'const cp = require("child_process"); cp.spawn("ls", ["spawnSync"]);',
+        'const spawnSync = require("child_process"); spawnSync.spawn("git", ["status"]);',
+        'import { spawnSync } from "node:child_process";\nspawnSync("git", ["rev-parse", "HEAD"]);',
+        'const cp = require("child_process");\ncp.spawnSync("git", ["status"]);',
         _IMPORT + 'execFile("git", ["status"], async (err, out) => write(out));\n',
         _IMPORT + 'execFile("git", ["status"], function callback(err, out) { write(out); });\n',
         _IMPORT + 'const bin = "git";\nexecFile(bin, ["status"]);\nexecFile(bin, ["version"]);\n',
@@ -69,6 +82,30 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         'import * as cp from "node:child_process";\ncp.exec(input);\n',
         'import cp from "node:child_process";\ncp.exec(input);\n',
         'import { spawn } from "node:child_process";\nspawn("ls", [dir], { shell: true });\n',
+        'import { spawn } from "node:child_process";\nspawn("sh", ["-c", userInput]);',
+        'const { spawn } = require("child_process"); spawn(cmd, args, { shell: true });',
+        'const { spawn } = require("child_process"); spawn(cmd, args, { shell: "/bin/sh" });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: "/bin/sh" });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: flag });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: "false" });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: false, shell: true });',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: false, shell: false });',
+        'import { spawnSync } from "node:child_process"; spawnSync("git", ["rev-parse" + x, "HEAD"]);',
+        'const { spawn } = require("child_process"); spawn("git", ["status"], { shell: false, ...opts });',
+        'const cp = require("child_process");\ncp.spawnSync(cmd, args, { shell: true });',
+        'const cp = require("child_process"); cp.spawn("ls", [], { shell: false }); cp.exec(input);',
+        'const { execSync } = require("child_process");\nexecSync(cmd);',
+        # Bare spawnSync without an import must NOT be trusted (#282 / PR #421 regression guard)
+        'spawnSync("git", ["rev-parse", "HEAD"]);',
+        'spawnSync("sh", ["-c", userInput]);',
+        # curl upload/data-exfil options must stay CRITICAL (#282 / PR #421 regression guard)
+        'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-T", "/etc/passwd", url]);',
+        'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["--upload-file", "/etc/passwd", url]);',
+        'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-d", "@/etc/passwd", url]);',
+        'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-F", "file=@/etc/passwd", url]);',
+        'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-K", "evil.cfg", url]);',
+        'import { spawnSync } from "node:child_process";\nwith (runner) { spawnSync("git", ["status"]); }',
+        'import { spawnSync } from "child_process";\nspawnSync("ls", []); other.spawnSync("sh", ["-c", input]);',
         _IMPORT + 'execFile("ls", [dir], { shell: true });\n',
         _IMPORT + 'execFile("ls", [dir], options);\n',
         _IMPORT + 'execFile("git", ["status"], (options));\n',

@@ -161,9 +161,14 @@ class SkillFile:
 
     @property
     def is_hidden(self) -> bool:
-        """Check if this file is a hidden file (dotfile) or inside a hidden directory."""
-        parts = Path(self.relative_path).parts
-        return any(part.startswith(".") and part != "." for part in parts)
+        """Check if this file is a hidden file (dotfile) or inside a hidden directory.
+
+        Git keeps its hooks and config in ``.git``, so being there does not make a file hidden.
+        """
+        path = Path(self.relative_path)
+        return path.name.startswith(".") or any(
+            part.startswith(".") and part not in {".", ".git"} for part in path.parts[:-1]
+        )
 
     @property
     def is_pycache(self) -> bool:

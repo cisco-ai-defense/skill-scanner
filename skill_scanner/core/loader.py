@@ -104,6 +104,39 @@ _SHEBANG_SCRIPT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:node|nodejs|bun|deno)$"), "javascript"),
 )
 _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".xsd"})
+
+# Keys in a Git config file that make Git run a command, or read a file that can.
+_GIT_COMMAND_KEYS_RE = re.compile(
+    rb"\b(?:fsmonitor|sshcommand|hookspath|editor|pager|askpass|gitproxy|helper|textconv|external|clean|smudge"
+    rb"|process|driver|cmd|program|command|uploadpack|receivepack|path)\s*=|=\s*\"?!",
+    re.IGNORECASE,
+)
+_MAX_GIT_CONFIG_BYTES = 1024 * 1024
+_GIT_METADATA_SUBDIRS = frozenset({"objects", "refs", "logs", "info", "branches", "rr-cache"})
+
+
+def _is_active_git_file(inside: tuple[str, ...], path: Path) -> bool:
+    """Return True for a file below ``.git`` (at *inside*) that can make Git run a command.
+
+    That is a hook, a script that ``core.hooksPath`` could point to, or a config file with a
+    key that runs a command. The rest is metadata that Git writes for every clone.
+    """
+    name = inside[-1]
+    if name.endswith(".sample"):
+        return False
+    is_config = name in {"config", "config.worktree"}
+    if not is_config and "hooks" in inside[:-1]:
+        return True
+    try:
+        with path.open("rb") as handle:
+            if not is_config:
+                return handle.read(2) == b"#!"
+            data = handle.read(_MAX_GIT_CONFIG_BYTES)
+    except OSError:
+        return False
+    return len(data) == _MAX_GIT_CONFIG_BYTES or _GIT_COMMAND_KEYS_RE.search(data) is not None
+
+
 _EXTRA_FILE_TYPE_MAPPING: dict[str, str] = {
     ".zsh": "bash",
     ".ksh": "bash",
@@ -919,15 +952,18 @@ class SkillLoader:
         files = []
         skill_root = skill_directory
 
-        # Use os.walk(followlinks=False) with in-place .git pruning and
-        # deterministic sorted order instead of rglob("*"), which descends into
-        # potentially massive .git/objects/ trees and yields OS-dependent order.
+        # Use os.walk(followlinks=False) with deterministic sorted order and
+        # in-place pruning of pure .git metadata subtrees (objects/refs/logs)
+        # while still visiting .git/hooks, .git/modules, .git/config, and
+        # custom hook script subdirectories inside .git.
         discovered_paths: list[Path] = []
         for walk_root, dirnames, filenames in os.walk(skill_directory, followlinks=False):
             walk_root_path = Path(walk_root)
+            rel_walk_parts = walk_root_path.relative_to(skill_directory).parts
+            inside_git = ".git" in rel_walk_parts
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
-                if dname == ".git":
+                if inside_git and dname in _GIT_METADATA_SUBDIRS:
                     continue
                 dpath = walk_root_path / dname
                 if dpath.is_symlink():
@@ -954,12 +990,14 @@ class SkillLoader:
             except (FileValidationError, OSError, ValueError):
                 continue
 
-            # Skip .git/ directory only (version control metadata, not an attack vector).
-            # All other hidden files and __pycache__ are now discovered so they can be
+            # Skip .git/ metadata, but not hooks and config that make Git run a command.
+            # All other hidden files and __pycache__ are discovered so they can be
             # flagged and scanned by downstream analyzers.
             rel_parts = path.relative_to(skill_directory).parts
             if ".git" in rel_parts[:-1]:
-                continue
+                git_index = len(rel_parts) - 1 - rel_parts[::-1].index(".git", 1)
+                if not _is_active_git_file(rel_parts[git_index + 1 :], resolved):
+                    continue
 
             relative_path = str(resolved.relative_to(skill_root))
             suffix_lower = resolved.suffix.lower()

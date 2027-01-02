@@ -25,7 +25,42 @@ _DECLARATORS = frozenset({"const", "let", "var"})
 # A binary not on this list may be a script or another command interpreter.
 _DIRECT_EXECUTABLES = frozenset({"curl", "git", "ls", "unzip"})
 _GIT_READ_ONLY_COMMANDS = frozenset({"status", "version"})
-_SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding"})
+_CURL_UNSAFE_FLAGS = frozenset(
+    {
+        "-T",
+        "--upload-file",
+        "-d",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-ascii",
+        "--data-urlencode",
+        "--json",
+        "-F",
+        "--form",
+        "--form-string",
+        "-K",
+        "--config",
+        "-X",
+        "--request",
+        "--next",
+    }
+)
+_CURL_UNSAFE_PREFIXES = (
+    "--upload-file=",
+    "--data=",
+    "--data-raw=",
+    "--data-binary=",
+    "--data-ascii=",
+    "--data-urlencode=",
+    "--json=",
+    "--form=",
+    "--form-string=",
+    "--config=",
+    "--request=",
+)
+_CURL_UNSAFE_SHORT_CHARS = frozenset("TdFKX")
+_SAFE_OPTION_KEYS = frozenset({"windowsHide", "timeout", "maxBuffer", "encoding", "shell"})
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -60,6 +95,7 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
     entries = _arguments(argument, 0)
     if entries is None:
         return False
+    seen_keys: set[str] = set()
     for entry in entries:
         if (
             len(entry) < 3
@@ -69,8 +105,12 @@ def _is_plain_object(argument: list[JavascriptToken]) -> bool:
         ):
             return False
         key, value = entry[0].value, entry[2:]
-        if key == "windowsHide":
-            if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in {"true", "false"}:
+        if key in seen_keys:
+            return False
+        seen_keys.add(key)
+        if key in {"windowsHide", "shell"}:
+            allowed = {"false"} if key == "shell" else {"true", "false"}
+            if len(value) != 1 or value[0].kind != "identifier" or value[0].value not in allowed:
                 return False
         elif key == "encoding":
             if len(value) != 1 or value[0].kind != "string":
@@ -147,7 +187,28 @@ def _is_safe_argv(executable: str, argument: list[JavascriptToken]) -> bool:
     ):
         return False
     if executable == "git":
+        if len(elements) == 2 and all(len(element) == 1 and element[0].kind == "string" for element in elements):
+            if [element[0].value for element in elements] == ["rev-parse", "HEAD"]:
+                return True
         return bool(elements and elements[0][0].kind == "string" and elements[0][0].value in _GIT_READ_ONLY_COMMANDS)
+    if executable == "curl":
+        for element in elements:
+            tok = element[0]
+            if tok.kind == "string":
+                val = tok.value
+                if (
+                    val in _CURL_UNSAFE_FLAGS
+                    or val.startswith(_CURL_UNSAFE_PREFIXES)
+                    or val.startswith("@")
+                    or "=@" in val
+                    or "=<" in val
+                    or (
+                        val.startswith("-")
+                        and not val.startswith("--")
+                        and any(ch in _CURL_UNSAFE_SHORT_CHARS for ch in val[1:])
+                    )
+                ):
+                    return False
     return True
 
 
@@ -307,12 +368,23 @@ def child_process_use_is_shell_free(source: str) -> bool:
         return False
     tokens = list(tokenization.tokens)
     if any(
-        token.value in {"shell", "eval"}
+        token.value == "eval"
+        or (
+            token.value == "shell"
+            and not (
+                token.kind == "identifier"
+                and index + 2 < len(tokens)
+                and tokens[index + 1].kind == "punctuation"
+                and tokens[index + 1].value == ":"
+                and tokens[index + 2].kind == "identifier"
+                and tokens[index + 2].value == "false"
+            )
+        )
         or token.value in {"/template/", "/regex/"}
         or (token.kind == "string" and len(token.value) >= MAX_JAVASCRIPT_STRING_CHARS)
-        or (token.kind == "identifier" and token.value == "process")
+        or (token.kind == "identifier" and token.value in {"process", "with"})
         or (token.kind == "string" and token.value in {"process", "node:process"})
-        for token in tokens
+        for index, token in enumerate(tokens)
     ) or not _uses_unshadowed_require(tokens):
         return False
 
@@ -385,6 +457,13 @@ def child_process_use_is_shell_free(source: str) -> bool:
     if not _bind_promisified_exec_file(tokens, bindings, namespaces, declarations):
         return False
 
+    # Require an explicit child_process / node:child_process declaration; never
+    # trust an unimported bare ``spawnSync(...)`` whose binding is unknown.
+    if not declarations:
+        return False
+
+    checked_spawn_sync: set[int] = set()
+    checked_receivers: set[int] = set()
     constants = _constant_literals(tokens)
     token_positions = {id(token): index for index, token in enumerate(tokens)}
     constant_uses: dict[str, set[int]] = defaultdict(set)
@@ -416,9 +495,23 @@ def child_process_use_is_shell_free(source: str) -> bool:
             or not _is_argv_call(tokens, opening, method, constants, token_positions, constant_uses)
         ):
             return False
+        if token.value in namespaces:
+            checked_receivers.add(index)
+        if method == "spawnSync":
+            checked_spawn_sync.add(opening - 1)
     # Any other mention, such as a parameter, reassignment, or shadow, voids the proof.
     for index, token in enumerate(tokens):
-        if token.kind == "identifier" and token.value in constant_uses and index not in constant_uses[token.value]:
+        if token.kind != "identifier":
+            continue
+        # A property on an unknown receiver is not a verified namespace call.
+        if (
+            token.value == "spawnSync"
+            and index not in declarations
+            and index not in checked_spawn_sync
+            and index not in checked_receivers
+        ):
+            return False
+        if token.value in constant_uses and index not in constant_uses[token.value]:
             return False
     return True
 
