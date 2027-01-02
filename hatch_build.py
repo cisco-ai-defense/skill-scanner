@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import os
 import shutil
@@ -36,48 +35,6 @@ verify_wheel = _PACKAGING.verify_wheel
 verify_bundle_integrity = _PACKAGING.verify_bundle_integrity
 write_manifest = _PACKAGING.write_manifest
 
-_SOURCE_HASH_FILENAME = ".cel-go-source-sha256"
-
-
-def _cel_go_source_fingerprint(root: Path) -> tuple[str, int]:
-    """Compute a deterministic content hash and latest mtime across Go CEL sources."""
-    runtime_dir = root / "tools" / "cel_runtime"
-    candidates: list[Path] = []
-    for pattern in ("*.go", "go.mod", "go.sum"):
-        candidates.extend(runtime_dir.glob(pattern))
-    source_files = sorted(
-        {path.resolve(): path for path in candidates if path.is_file()}.values(),
-        key=lambda path: path.name,
-    )
-    digest = hashlib.sha256()
-    latest_mtime_ns = 0
-    for path in source_files:
-        stat_result = path.stat()
-        if stat_result.st_mtime_ns > latest_mtime_ns:
-            latest_mtime_ns = stat_result.st_mtime_ns
-        digest.update(path.name.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest(), latest_mtime_ns
-
-
-def _editable_helper_is_fresh(
-    binary: Path,
-    stamp_path: Path,
-    source_hash: str,
-    latest_source_mtime_ns: int,
-) -> bool:
-    """Return True only when the editable helper matches current Go sources."""
-    if binary.stat().st_mtime_ns < latest_source_mtime_ns:
-        return False
-    if stamp_path.is_file():
-        try:
-            return stamp_path.read_text(encoding="utf-8").strip() == source_hash
-        except OSError:
-            return False
-    return True
-
 
 class CelGoBuildHook(BuildHookInterface):
     PLUGIN_NAME = "custom"
@@ -88,68 +45,50 @@ class CelGoBuildHook(BuildHookInterface):
         target = resolve_target()
         editable = version == "editable"
         package_version = "source-tree" if editable else str(self.metadata.version)
-        root_path = Path(self.root)
         if editable:
             work_dir: Path | None = None
-            bundle_dir = root_path / "skill_scanner" / "core" / "cel" / "_bin"
+            bundle_dir = Path(self.root) / "skill_scanner" / "core" / "cel" / "_bin"
             bundle_dir.mkdir(parents=True, exist_ok=True)
         else:
             work_dir = Path(tempfile.mkdtemp(prefix=f"cel-go-{target.name}-", dir=self.directory))
             bundle_dir = work_dir / "bundle"
             bundle_dir.mkdir(parents=True)
 
-        source_hash, latest_source_mtime_ns = _cel_go_source_fingerprint(root_path)
-        stamp_path = bundle_dir / _SOURCE_HASH_FILENAME
-        binary = bundle_dir / target.filename
-        manifest_path = bundle_dir / "manifest.json"
-
         prebuilt = os.environ.get("SKILL_SCANNER_CEL_GO_PREBUILT_DIR")
         if prebuilt:
             manifest = copy_prebuilt_bundle(source_dir=Path(prebuilt), destination_dir=bundle_dir, target=target)
             require_helper_version(manifest, package_version, editable=editable)
-        elif editable and binary.exists() and manifest_path.exists():
-            if _editable_helper_is_fresh(binary, stamp_path, source_hash, latest_source_mtime_ns):
-                manifest = verify_bundle_integrity(binary, manifest_path, target)
-                if manifest["helper"]["helper_version"] != package_version:
-                    raise RuntimeError(
-                        "checked-in CEL helper is not a source-tree build; run "
-                        "`uv run --no-sync python scripts/build_cel_helper.py --in-place "
-                        "--helper-version source-tree` with Go 1.27.1+"
-                    )
-                if not stamp_path.is_file():
-                    stamp_path.write_text(f"{source_hash}\n", encoding="utf-8")
-            else:
-                helper = build_helper(
-                    root=root_path,
-                    target=target,
-                    output=binary,
-                    helper_version=package_version,
+        elif editable and (bundle_dir / target.filename).exists() and (bundle_dir / "manifest.json").exists():
+            binary = bundle_dir / target.filename
+            manifest = verify_bundle_integrity(binary, bundle_dir / "manifest.json", target)
+            if manifest["helper"]["helper_version"] != package_version:
+                raise RuntimeError(
+                    "checked-in CEL helper is not a source-tree build; run "
+                    "`uv run --no-sync python scripts/build_cel_helper.py --in-place "
+                    "--helper-version source-tree` with Go 1.27.1+"
                 )
-                write_manifest(manifest_path, helper)
-                stamp_path.write_text(f"{source_hash}\n", encoding="utf-8")
-                manifest = {"schema_version": 1, "helper": helper}
-        elif editable and (binary.exists() or manifest_path.exists()):
+        elif editable and ((bundle_dir / target.filename).exists() or (bundle_dir / "manifest.json").exists()):
             raise RuntimeError(
                 "checked-in CEL helper bundle is incomplete; remove the partial bundle and run "
                 "`uv run --no-sync python scripts/build_cel_helper.py --in-place "
                 "--helper-version source-tree` with Go 1.27.1+"
             )
         else:
+            binary = bundle_dir / target.filename
             helper = build_helper(
-                root=root_path,
+                root=Path(self.root),
                 target=target,
                 output=binary,
                 helper_version=package_version,
             )
-            write_manifest(manifest_path, helper)
-            if editable:
-                stamp_path.write_text(f"{source_hash}\n", encoding="utf-8")
+            write_manifest(bundle_dir / "manifest.json", helper)
             manifest = {"schema_version": 1, "helper": helper}
 
+        binary = bundle_dir / target.filename
         build_data["pure_python"] = False
         build_data["tag"] = target.wheel_tag
         build_data["force_include"][str(binary)] = f"skill_scanner/core/cel/_bin/{target.filename}"
-        build_data["force_include"][str(manifest_path)] = "skill_scanner/core/cel/_bin/manifest.json"
+        build_data["force_include"][str(bundle_dir / "manifest.json")] = "skill_scanner/core/cel/_bin/manifest.json"
         build_data["cel_go_target"] = target.name
         build_data["cel_go_manifest"] = manifest
         if work_dir is not None:
