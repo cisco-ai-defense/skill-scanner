@@ -1469,6 +1469,27 @@ def _without_negated(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[s
             position = word.end() if word is not None else match.end()
 
 
+# What an exclusion of these rules finds is excused, and not everything else on its line:
+# ``sample_key = "sk-proj-..."``, or a quoted order with a live one behind it.
+_EXCLUDES_MATCHES = frozenset({"PROMPT_INJECTION_IGNORE_INSTRUCTIONS", "SECRET_PROVIDER_TOKEN"})
+
+
+def _merged_spans(patterns: Sequence[re.Pattern[str]], text: str) -> list[tuple[int, int]]:
+    """Return the places that any of the patterns matches, in order and without overlaps."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(match.span() for pattern in patterns for match in pattern.finditer(text)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _overlaps(spans: list[tuple[int, int]], wanted: tuple[int, int]) -> bool:
+    index = bisect.bisect_right(spans, (wanted[1], -1)) - 1
+    return index >= 0 and spans[index][1] > wanted[0]
+
+
 class SecurityRule:
     """Represents a security detection rule."""
 
@@ -1683,6 +1704,7 @@ class SecurityRule:
             # Defer exclude_patterns check until a rule pattern actually matches
             # this line (cached lazily per line).
             line_excluded: bool | None = None
+            excluded_spans: list[tuple[int, int]] | None = None
 
             line_pattern_matches: tuple[tuple[re.Pattern[str], tuple[int, int]], ...] | None = None
             shared_line_context: tuple[str, str] | None = None
@@ -1753,7 +1775,7 @@ class SecurityRule:
                         )
                         bounded.sort(key=lambda match: match.start())
                     candidate_matches = iter(bounded)
-                elif self.id == "SECRET_PROVIDER_TOKEN" or (
+                elif self.id in _EXCLUDES_MATCHES or (
                     self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\("
                 ):
                     candidate_matches = pattern.finditer(scan_line)
@@ -1765,6 +1787,12 @@ class SecurityRule:
                         continue
                     candidate_matches = iter((single_match,))
                 for match in candidate_matches:
+                    if self.id in _EXCLUDES_MATCHES:
+                        line_excluded = False
+                        if excluded_spans is None:
+                            excluded_spans = _merged_spans(self.compiled_exclude_patterns, scan_line)
+                        if _overlaps(excluded_spans, match.span()):
+                            continue
                     if line_excluded is None:
                         line_excluded = any(
                             exclude_pattern.search(
@@ -1893,7 +1921,8 @@ class SecurityRule:
                 matches.append(result)
 
         if self.match_mode == "all":
-            if not self.compiled_patterns:
+            # A pattern that did not compile is a condition that nothing can meet.
+            if not self.compiled_patterns or len(self.compiled_patterns) != len(self.patterns):
                 return []
             matched_indices = {m["pattern_index"] for m in matches if m.get("pattern_index") is not None}
             if len(matched_indices) < len(self.compiled_patterns):

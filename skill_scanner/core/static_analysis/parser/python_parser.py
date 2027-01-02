@@ -402,6 +402,7 @@ class PythonParser:
         """Extract calls, strings, and security indicators executed at module level."""
         if self.tree is None:
             return
+        seen_strings = set(self.module_strings)
         for stmt in self.tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
@@ -419,7 +420,8 @@ class PythonParser:
                         if self._is_dangerous_builtin_call(call_name):
                             self.module_has_eval_exec = True
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if len(node.value) > 5 and node.value not in self.module_strings:
+                    if len(node.value) > 5 and node.value not in seen_strings:
+                        seen_strings.add(node.value)
                         self.module_strings.append(node.value)
 
     def get_functions(self) -> list[FunctionInfo]:

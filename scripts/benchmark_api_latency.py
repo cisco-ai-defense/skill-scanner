@@ -49,6 +49,9 @@ def check_parity() -> None:
             response.raise_for_status()
             actual = response.json()
             expected = sdk.scan_skill(directory).to_dict()
+            for result in (actual, expected):
+                for timing in ("elapsed_ms", "projection_ms", "evaluation_ms"):
+                    (result["scan_metadata"] or {}).get("cel", {}).pop(timing, None)
             differences = [key for key in fields if actual[key] != expected[key]]
             if differences:
                 raise SystemExit(f"{directory.relative_to(root)} differs in {', '.join(differences)}")

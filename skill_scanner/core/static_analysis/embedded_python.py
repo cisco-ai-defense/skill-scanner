@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import re
 import warnings
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -42,6 +43,9 @@ _RUNS_CODE_RE = re.compile(
     r"|(?:display|except|unraisable)hook|set(?:trace|profile)|__(?!(?:name|file|main|future)__)\w*",
     re.IGNORECASE,
 )
+_WRITES_TO_RECEIVER = frozenset({"write_bytes", "write_text", "touch"})
+_RENAMES = frozenset({"hardlink_to", "link", "rename", "renames", "replace", "symlink", "symlink_to"})
+_WRITERS = _WRITES_TO_RECEIVER | _RENAMES | {"open"}
 # Hidden files, system folders and code: what is written there can run later without being named again.
 _RUNS_LATER_RE = re.compile(
     r"(?:^|/)\.\w|/etc/|/usr/|/bin/|cron|Launch(?:Agents|Daemons)|site-packages"
@@ -56,10 +60,14 @@ _THEN_RE = re.compile(r"\s*;\s*then\s*$")
 
 @dataclass(frozen=True)
 class DataProgram:
-    """A program that works on data. ``end`` is the last line of the script that belongs to it."""
+    """A program that works on data. ``end`` is the last line of the script that belongs to it.
+
+    ``names_files`` tells whether it can write a file under a name that it puts together.
+    """
 
     modules: frozenset[str]
     end: int
+    names_files: bool = False
 
 
 def _program_text(lines: Sequence[str], index: int) -> tuple[str, int] | None:
@@ -125,4 +133,62 @@ def read_data_program(lines: Sequence[str], index: int) -> DataProgram | None:
             names = [] if (of, node.attr) == ("re", "compile") else [node.attr]
         if any(_RUNS_CODE_RE.fullmatch(name) for name in names):
             return None
-    return DataProgram(frozenset(modules), end) if modules <= _DATA_MODULES else None
+    return DataProgram(frozenset(modules), end, _names_files(tree)) if modules <= _DATA_MODULES else None
+
+
+def _names_files(tree: ast.Module) -> bool:
+    """Whether the program may write a file whose name it does not spell out.
+
+    A spelled-out name such as ``json.py`` is refused before, because it ends in ``.py``.
+    """
+    nodes = list(ast.walk(tree))
+    bindings = Counter(node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
+    values: dict[str, ast.expr] = {}
+    called: set[int] = set()
+    system = {"io", "os"}
+    for node in nodes:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            values[node.targets[0].id] = node.value
+        elif isinstance(node, ast.Call):
+            called.add(id(node.func))
+        elif isinstance(node, ast.Import):
+            system.update(alias.asname for alias in node.names if alias.asname and alias.name in {"io", "os"})
+
+    def is_literal(node: ast.expr | None) -> bool:
+        if isinstance(node, ast.Name) and bindings[node.id] == 1:
+            node = values.get(node.id)
+        if isinstance(node, ast.Call):
+            return _last_name(node.func) == "Path" and all(isinstance(item, ast.Constant) for item in node.args)
+        return isinstance(node, ast.Constant)
+
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and any(alias.name in _WRITERS and alias.asname for alias in node.names):
+            return True
+        if isinstance(node, (ast.Name, ast.Attribute)) and _last_name(node) in _WRITERS - {"replace"}:
+            if id(node) not in called:
+                return True  # Called under another name
+        if not isinstance(node, ast.Call):
+            continue
+        name = _last_name(node.func)
+        receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
+        of_system = receiver is None or _last_name(receiver) in system
+        if name in _RENAMES and (of_system or name != "replace" or len(node.args) == 1):
+            return True  # ``path.replace(target)``. The ``replace`` of a string takes two arguments
+        if name in _WRITES_TO_RECEIVER and not is_literal(receiver):
+            return True
+        if name == "open" and not _only_reads(node, 1 if of_system else 0):
+            if not is_literal(receiver if not of_system else node.args[0] if node.args else None):
+                return True
+    return False
+
+
+def _only_reads(node: ast.Call, position: int) -> bool:
+    modes = [keyword.value for keyword in node.keywords if keyword.arg == "mode"] or node.args[position : position + 1]
+    if not modes:
+        return True
+    mode = modes[0].value if isinstance(modes[0], ast.Constant) else None
+    return isinstance(mode, str) and not set("wax+") & set(mode)
+
+
+def _last_name(node: ast.AST) -> str:
+    return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""

@@ -2855,7 +2855,9 @@ def _assessment_with_retained(assessment: dict[str, Any], retained: list[Finding
     if raised.get("skill_verdict") == "SAFE":
         raised["proposed_skill_verdict"], raised["skill_verdict"] = "SAFE", "SUSPICIOUS"
     if raised != assessment:
-        note = f"{len(retained)} finding(s) with clear evidence were kept although the model called them false positives."
+        note = (
+            f"{len(retained)} finding(s) with clear evidence were kept although the model called them false positives."
+        )
         raised["summary"] = f"{raised.get('summary') or ''} {note}".strip()
     return raised
 
@@ -2961,7 +2963,9 @@ def apply_meta_analysis_to_results(
 
     if retained:
         # The verdict was given without these findings, and they are still in the result.
-        meta_result.false_positives = [fp for fp in meta_result.false_positives if fp.get("_index") not in fp_overridden]
+        meta_result.false_positives = [
+            fp for fp in meta_result.false_positives if fp.get("_index") not in fp_overridden
+        ]
         meta_result.overall_risk_assessment = _assessment_with_retained(meta_result.overall_risk_assessment, retained)
 
     # Add missed threats as new findings

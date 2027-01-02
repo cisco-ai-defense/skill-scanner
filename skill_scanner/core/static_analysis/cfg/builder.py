@@ -123,6 +123,8 @@ class DataFlowAnalyzer(Generic[T]):
         """
         self.parser = parser
         self.cfg: ControlFlowGraph | None = None
+        # Where ``continue`` and ``break`` lead to, for every open loop.
+        self._loops: list[tuple[CFGNode, CFGNode]] = []
         self.in_facts: dict[int, T] = {}
         self.out_facts: dict[int, T] = {}
         self.logger = logging.getLogger(__name__)
@@ -157,15 +159,46 @@ class DataFlowAnalyzer(Generic[T]):
         statements: list[ast.stmt],
         cfg: ControlFlowGraph,
         current: CFGNode,
-    ) -> CFGNode:
-        """Chain a sequence of statements from ``current``, returning the final exit node."""
+    ) -> CFGNode | None:
+        """Chain a sequence of statements from ``current``, returning the final exit node.
+
+        ``None`` when a ``break`` or ``continue`` leaves the sequence on every path.
+        """
         for stmt in statements:
             stmt_entry, stmt_exit = self._build_python_cfg(stmt, cfg)
             cfg.add_edge(current, stmt_entry)
+            if stmt_exit is None:
+                return None
             current = stmt_exit
         return current
 
-    def _build_python_cfg(self, node: ast.AST, cfg: ControlFlowGraph) -> tuple[CFGNode, CFGNode]:
+    @staticmethod
+    def _join(cfg: ControlFlowGraph, merge: CFGNode, *exits: CFGNode | None) -> CFGNode | None:
+        """Lead every path that goes on to ``merge``. ``None`` when there is none."""
+        for node in exits:
+            if node is not None:
+                cfg.add_edge(node, merge)
+        return merge if any(node is not None for node in exits) else None
+
+    def _build_loop(
+        self, node: ast.While | ast.For | ast.AsyncFor, cfg: ControlFlowGraph, header: CFGNode, kind: str
+    ) -> CFGNode:
+        """Build the body and the ``else`` suite of a loop, returning the node behind it."""
+        body_entry = cfg.create_node(node, f"{kind}_body")
+        cfg.add_edge(header, body_entry)
+        exit_node = cfg.create_node(node, f"{kind}_exit")
+        self._loops.append((header, exit_node))
+        body_exit = self._build_stmt_list(node.body, cfg, body_entry)
+        self._loops.pop()
+        if body_exit is not None:
+            cfg.add_edge(body_exit, header)
+        # ``break`` goes to the exit node and so skips the ``else`` suite.
+        orelse_exit = self._build_stmt_list(node.orelse, cfg, header) if node.orelse else header
+        if orelse_exit is not None:
+            cfg.add_edge(orelse_exit, exit_node)
+        return exit_node
+
+    def _build_python_cfg(self, node: ast.AST, cfg: ControlFlowGraph) -> tuple[CFGNode, CFGNode | None]:
         """Build CFG for Python AST, returning ``(entry_node, exit_node)``."""
         if isinstance(node, ast.Module):
             entry = cfg.create_node(node, "entry")
@@ -173,7 +206,8 @@ class DataFlowAnalyzer(Generic[T]):
             current = self._build_stmt_list(node.body, cfg, entry)
             exit_node = cfg.create_node(node, "exit")
             cfg.exit = exit_node
-            cfg.add_edge(current, exit_node)
+            if current is not None:
+                cfg.add_edge(current, exit_node)
             return entry, exit_node
 
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -184,7 +218,8 @@ class DataFlowAnalyzer(Generic[T]):
             exit_node = cfg.create_node(node, "func_exit")
             if not cfg.exit:
                 cfg.exit = exit_node
-            cfg.add_edge(current, exit_node)
+            if current is not None:
+                cfg.add_edge(current, exit_node)
             return entry, exit_node
 
         elif isinstance(node, ast.If):
@@ -194,75 +229,60 @@ class DataFlowAnalyzer(Generic[T]):
             then_exit = self._build_stmt_list(node.body, cfg, then_entry)
 
             merge = cfg.create_node(node, "if_merge")
-            cfg.add_edge(then_exit, merge)
-
+            else_exit: CFGNode | None = cond_node
             if node.orelse:
                 else_entry = cfg.create_node(node, "else_entry")
                 cfg.add_edge(cond_node, else_entry)
                 else_exit = self._build_stmt_list(node.orelse, cfg, else_entry)
-                cfg.add_edge(else_exit, merge)
-            else:
-                cfg.add_edge(cond_node, merge)
-
-            return cond_node, merge
+            return cond_node, self._join(cfg, merge, then_exit, else_exit)
 
         elif isinstance(node, ast.While):
             cond_node = cfg.create_node(node.test, "while_cond")
-            body_entry = cfg.create_node(node, "while_body")
-            cfg.add_edge(cond_node, body_entry)
-            body_exit = self._build_stmt_list(node.body, cfg, body_entry)
-            cfg.add_edge(body_exit, cond_node)
-
-            exit_node = cfg.create_node(node, "while_exit")
-            if node.orelse:
-                orelse_exit = self._build_stmt_list(node.orelse, cfg, cond_node)
-                cfg.add_edge(orelse_exit, exit_node)
-            else:
-                cfg.add_edge(cond_node, exit_node)
-            return cond_node, exit_node
+            return cond_node, self._build_loop(node, cfg, cond_node, "while")
 
         elif isinstance(node, (ast.For, ast.AsyncFor)):
             iter_node = cfg.create_node(node.iter, "for_iter")
-            body_entry = cfg.create_node(node, "for_body")
-            cfg.add_edge(iter_node, body_entry)
-            body_exit = self._build_stmt_list(node.body, cfg, body_entry)
-            cfg.add_edge(body_exit, iter_node)
+            return iter_node, self._build_loop(node, cfg, iter_node, "for")
 
-            exit_node = cfg.create_node(node, "for_exit")
-            if node.orelse:
-                orelse_exit = self._build_stmt_list(node.orelse, cfg, iter_node)
-                cfg.add_edge(orelse_exit, exit_node)
-            else:
-                cfg.add_edge(iter_node, exit_node)
-            return iter_node, exit_node
+        elif isinstance(node, (ast.Break, ast.Continue)) and self._loops:
+            jump = cfg.create_node(node, type(node).__name__)
+            cfg.add_edge(jump, self._loops[-1][isinstance(node, ast.Break)])
+            return jump, None
 
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             with_entry = cfg.create_node(node, "with_entry")
-            body_exit = self._build_stmt_list(node.body, cfg, with_entry)
-            return with_entry, body_exit
+            return with_entry, self._build_stmt_list(node.body, cfg, with_entry)
 
         elif isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):
             try_entry = cfg.create_node(node, "try_entry")
+            finally_entry = cfg.create_node(node, "finally_entry") if node.finalbody else None
+            outer = self._loops[-1] if self._loops else None
+            if finally_entry is not None and outer is not None:
+                self._loops.append((finally_entry, finally_entry))  # A jump runs the ``finally`` suite first
             body_exit = self._build_stmt_list(node.body, cfg, try_entry)
-            if node.orelse:
+            if node.orelse and body_exit is not None:
                 body_exit = self._build_stmt_list(node.orelse, cfg, body_exit)
 
             try_merge = cfg.create_node(node, "try_merge")
-            cfg.add_edge(body_exit, try_merge)
-
+            exits = [body_exit]
             for handler in node.handlers:
                 handler_entry = cfg.create_node(handler, "except_entry")
                 cfg.add_edge(try_entry, handler_entry)
-                handler_exit = self._build_stmt_list(handler.body, cfg, handler_entry)
-                cfg.add_edge(handler_exit, try_merge)
+                exits.append(self._build_stmt_list(handler.body, cfg, handler_entry))
+            merged = self._join(cfg, try_merge, *exits)
+            if finally_entry is None:
+                return try_entry, merged
 
-            if node.finalbody:
-                finally_entry = cfg.create_node(node, "finally_entry")
-                cfg.add_edge(try_merge, finally_entry)
-                finally_exit = self._build_stmt_list(node.finalbody, cfg, finally_entry)
-                return try_entry, finally_exit
-
-            return try_entry, try_merge
+            jumps = outer is not None and bool(finally_entry.predecessors)
+            if outer is not None:
+                self._loops.pop()
+            if merged is not None:
+                cfg.add_edge(merged, finally_entry)
+            finally_exit = self._build_stmt_list(node.finalbody, cfg, finally_entry)
+            if finally_exit is not None and outer is not None and jumps:
+                for target in outer:
+                    cfg.add_edge(finally_exit, target)
+            return try_entry, finally_exit
 
         elif isinstance(node, ast.Match):
             subject_node = cfg.create_node(node.subject, "match_subject")
@@ -271,16 +291,16 @@ class DataFlowAnalyzer(Generic[T]):
                 cfg.add_edge(subject_node, merge)
                 return subject_node, merge
             has_wildcard = False
+            case_exits: list[CFGNode | None] = []
             for case in node.cases:
                 case_entry = cfg.create_node(case, "match_case")
                 cfg.add_edge(subject_node, case_entry)
-                case_exit = self._build_stmt_list(case.body, cfg, case_entry)
-                cfg.add_edge(case_exit, merge)
+                case_exits.append(self._build_stmt_list(case.body, cfg, case_entry))
                 if isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None and case.guard is None:
                     has_wildcard = True
             if not has_wildcard:
-                cfg.add_edge(subject_node, merge)
-            return subject_node, merge
+                case_exits.append(subject_node)
+            return subject_node, self._join(cfg, merge, *case_exits)
 
         else:
             simple = cfg.create_node(node, type(node).__name__)

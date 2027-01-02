@@ -33,7 +33,7 @@ import threading
 import tomllib
 import unicodedata
 from collections import deque
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, islice
@@ -1348,20 +1348,56 @@ def _loop_exit_exceptions(body: list[ast.stmt]) -> set[str]:
     """Return the exceptions that normal end-of-input calls in a loop body raise."""
 
     raised: set[str] = set()
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-                raised.add("IndexError")
-            if not isinstance(node, ast.Call):
-                continue
-            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if name in {"input", "load", "raw_input", "readexactly", "recv"}:
-                raised.add("EOFError")
-            elif name == "next":
-                raised.add("StopIteration")
-            elif name in {"pop", "popleft"}:
-                raised.add("IndexError")
+    for node in _reachable_nodes(body):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            raised.add("IndexError")
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        if name in {"input", "load", "raw_input", "readexactly", "recv"}:
+            raised.add("EOFError")
+        elif name == "next":
+            raised.add("StopIteration")
+        elif name in {"pop", "popleft"}:
+            raised.add("IndexError")
     return raised
+
+
+def _reachable_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """Yield the nodes of a block without those that never run: ``if False``, other functions, text after ``return``."""
+
+    pending: list[ast.AST] = _up_to_the_end(body)
+    while pending:
+        node = pending.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, (ast.If, ast.IfExp, ast.While)):
+            truth = _constant_truth_value(node.test)
+            pending.append(node.test)
+            for kept, branch in ((truth is not False, node.body), (truth is not True, node.orelse)):
+                if kept:
+                    pending.extend(_up_to_the_end(branch) if isinstance(branch, list) else [branch])
+        elif isinstance(node, ast.BoolOp):
+            for value in node.values:
+                pending.append(value)
+                if _constant_truth_value(value) is isinstance(node.op, ast.Or):
+                    break
+        else:
+            for _name, value in ast.iter_fields(node):
+                if isinstance(value, list):
+                    pending.extend(_up_to_the_end([item for item in value if isinstance(item, ast.AST)]))
+                elif isinstance(value, ast.AST):
+                    pending.append(value)
+
+
+def _up_to_the_end(nodes: Sequence[ast.AST]) -> list[ast.AST]:
+    """Return the statements up to the one that leaves the block."""
+
+    for index, node in enumerate(nodes):
+        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            return list(nodes[: index + 1])
+    return list(nodes)
 
 
 class _LoopExitVisitor:

@@ -44,6 +44,8 @@ def _hits(tmp_path: Path, script: str) -> list:
         + 'import { promisify } from "node:util";\n'
         + 'const execFileAsync = promisify(execFile);\nconst executable = "curl";\n'
         + 'const args = ["--output", bodyPath, url];\nawait execFileAsync(executable, args, { windowsHide: true });\n',
+        'import { spawnSync } from "node:child_process";\nconst site = "https://a.example";\n'
+        'spawnSync("curl", ["--silent", site]);\n',
         _IMPORT + 'const sink = "/dev/null";\nexecFile("curl", ["--output", sink, "https://example.com"]);\n',
         'const { execFileSync } = require("child_process");\nexecFileSync("unzip", ["-p", source]);\n',
         'const cp = require("node:child_process");\ncp.execFile("curl", [url]);\n',
@@ -105,6 +107,12 @@ def test_argv_only_use_is_downgraded_not_dropped(tmp_path: Path, script: str) ->
         'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-d", "@/etc/passwd", url]);',
         'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-F", "file=@/etc/passwd", url]);',
         'import { spawnSync } from "node:child_process";\nspawnSync("curl", ["-K", "evil.cfg", url]);',
+        'import { spawnSync } from "node:child_process";\nconst flag = "--upload-file";\nconst file = "/etc/passwd";\n'
+        'spawnSync("curl", [flag, file, url]);',
+        'import { spawnSync } from "node:child_process";\nlet flag = "--upload" + "-file";\n'
+        'spawnSync("curl", [flag, file, url]);',
+        'import { spawnSync } from "node:child_process";\nfunction send(url, flag = "-K") {\n'
+        '  spawnSync("curl", [flag, url]);\n}',
         'import { spawnSync } from "node:child_process";\nwith (runner) { spawnSync("git", ["status"]); }',
         'import { spawnSync } from "child_process";\nspawnSync("ls", []); other.spawnSync("sh", ["-c", input]);',
         _IMPORT + 'execFile("ls", [dir], { shell: true });\n',

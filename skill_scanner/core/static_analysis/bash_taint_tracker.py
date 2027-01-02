@@ -59,6 +59,7 @@ from .shell_commands import (
     shadowed_commands,
     shell_segments,
     split_words,
+    starts_comment,
     starts_comparison,
 )
 
@@ -860,6 +861,7 @@ class _DecodedExecutionTracker:
         groups: list[tuple[str, _ShellData | None]] = [("", None)]
         for event in _iter_shell_artifact_commands(content, self.variables, self.masks):
             if len(self.findings) >= _MAX_DECODED_EXECUTIONS:
+                self.incomplete = True
                 return None
             if depth:
                 self.nested_commands += 1
@@ -1048,6 +1050,8 @@ class _DecodedExecutionTracker:
             runs = self.downloads_run if data.stored else self.streams_run
             if len(runs) < _MAX_DECODED_EXECUTIONS:
                 runs.add((data.download, line))
+            elif (data.download, line) not in runs:
+                self.incomplete = True
 
     @staticmethod
     def _runs_argument_text(argv: list[str]) -> bool:
@@ -1588,7 +1592,7 @@ def _strip_bash_comment(line: str) -> str:
                 quote = ""
         elif char in "'\"":
             quote = char
-        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+        elif char == "#" and starts_comment(line, index):
             return line[:index].rstrip()
         index += 1
     return line

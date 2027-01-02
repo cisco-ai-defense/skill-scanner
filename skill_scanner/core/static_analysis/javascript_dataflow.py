@@ -2023,10 +2023,17 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         following = start + 1
         if following >= len(self.tokens):
             return following
-        if self.tokens[following].value in {"const", "function"} and following + 1 < len(self.tokens):
-            name = self.tokens[following + 1]
-            if name.kind == "identifier":
-                self.exports[name.value] = name.value
+        if self.tokens[following].value in {"const", "let", "var"}:
+            for first, _end in self._argument_spans(following + 1, self._statement_end(following + 1)):
+                if first < len(self.tokens) and self.tokens[first].kind == "identifier":
+                    self.exports[self.tokens[first].value] = self.tokens[first].value
+            return following
+        if self.tokens[following].value in {"async", "function"}:
+            position = following + 1
+            while position < len(self.tokens) and self.tokens[position].value in {"function", "*"}:
+                position += 1
+            if position < len(self.tokens) and self.tokens[position].kind == "identifier":
+                self.exports[self.tokens[position].value] = self.tokens[position].value
             return following
 
         if self.tokens[following].value == "{" and following in self.pairs:
@@ -2201,15 +2208,14 @@ class _PackedCodeExtractor(_JavascriptDataflowExtractor):
         parameters = self._parameter_names(opening + 1, self.pairs[opening])
         body = next((index for index in range(self.pairs[opening], last) if index in self.block_set), None)
         if len(parameters) > 1 and body is not None:
-            self._set_binding(
-                self.brace_scope[body], parameters[1], self._unpacked(args[0], self.tokens[opening].line)
-            )
+            self._set_binding(self.brace_scope[body], parameters[1], self._unpacked(args[0], self.tokens[opening].line))
 
     def _record_filesystem_write(self, method: str, line: int, args: list[_Value]) -> None:
         if len(args) < 2 or not args[0].strings:
             return
         path = posixpath.normpath(args[0].strings[0])
-        self.staged.pop(path, None)
+        if not method.startswith("append"):
+            self.staged.pop(path, None)
         if (origins := self._decoded_origins(args[1])) and len(self.staged) < _MAX_STAGED_FILES:
             self.staged[path] = origins
 

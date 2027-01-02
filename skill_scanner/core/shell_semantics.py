@@ -185,6 +185,13 @@ _OPTIONS_WITH_VALUE: dict[str, frozenset[str]] = {
     "php": frozenset({"-c", "-d"}),
     "ruby": frozenset({"-I", "-r"}),
 }
+# A cluster of plain flags that ends in an option whose value can follow directly.
+_ATTACHED_VALUE_RE = {
+    "python": re.compile(r"[bBdEhiIOPqsSuvVx]*[WX]"),
+    "perl": re.compile(r"[acfnpsStTuUvwW]*[IMm]"),
+    "php": re.compile(r"[d]"),
+    "ruby": re.compile(r"[acdlnpsSvwy]*[Ir]"),
+}
 
 
 @dataclass(frozen=True)
@@ -432,6 +439,11 @@ def interpreter_call(argv: Sequence[str]) -> InterpreterCall | None:
                 return _inline_call(family, argv, index if separator else index + 1)
         elif argument not in _OPTIONS_WITH_VALUE[family]:
             flags = argument[1:]
+            attached = _ATTACHED_VALUE_RE[family].match(flags) if family in _ATTACHED_VALUE_RE else None
+            if attached is not None:
+                # ``-Wignore`` and ``-uXutf8``: the letters behind the option are its value.
+                index += 1 if attached.end() < len(flags) else 2
+                continue
             if family == "shell":
                 if "c" in flags:
                     index += 1

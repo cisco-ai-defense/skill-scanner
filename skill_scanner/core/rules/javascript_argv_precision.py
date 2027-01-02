@@ -159,7 +159,21 @@ def _constant_literals(tokens: list[JavascriptToken]) -> dict[str, tuple[int, li
     return constants
 
 
-def _is_safe_argv(executable: str, argument: list[JavascriptToken], named_outputs: Callable[[str], bool]) -> bool:
+def _option_names(tokens: list[JavascriptToken]) -> set[str]:
+    """Names that are given a text with a leading dash anywhere in the file, such as ``let flag = "-T"``."""
+    return {
+        name.value
+        for name, equals, value in zip(tokens, tokens[1:], tokens[2:], strict=False)
+        if name.kind == "identifier" and equals.value == "=" and value.kind == "string" and value.value.startswith("-")
+    }
+
+
+def _is_safe_argv(
+    executable: str,
+    argument: list[JavascriptToken],
+    named_outputs: Callable[[str], bool],
+    option_names: set[str],
+) -> bool:
     """Accept visible argv elements, a bounded set of Git operations and plain curl requests."""
 
     if not argument or argument[0].value != "[" or _closing_bracket(argument, 0) != len(argument) - 1:
@@ -175,6 +189,8 @@ def _is_safe_argv(executable: str, argument: list[JavascriptToken], named_output
                 return True
         return bool(elements and elements[0][0].kind == "string" and elements[0][0].value in _GIT_READ_ONLY_COMMANDS)
     if executable == "curl":
+        if any(element[0].kind == "identifier" and element[0].value in option_names for element in elements):
+            return False  # An option, which the names below are not expected to hold
         return _is_plain_curl_request([element[0] for element in elements], named_outputs)
     return True
 
@@ -246,6 +262,7 @@ def _is_argv_call(
     constants: dict[str, tuple[int, list[JavascriptToken]]],
     token_positions: dict[int, int],
     constant_uses: dict[str, set[int]],
+    option_names: set[str],
 ) -> bool:
     arguments = _arguments(tokens, opening)
     if not arguments:
@@ -287,10 +304,10 @@ def _is_argv_call(
         if len(argv) != 1 or argv[0].kind != "identifier" or name not in constants:
             return False
         declaration, value = constants[name]
-        if not _is_safe_argv(executable_name, value, named_outputs):
+        if not _is_safe_argv(executable_name, value, named_outputs, option_names):
             return False
         constant_uses[name].update((declaration, token_positions[id(argv[0])]))
-    elif not _is_safe_argv(executable_name, argv, named_outputs):
+    elif not _is_safe_argv(executable_name, argv, named_outputs, option_names):
         return False
     for argument in options:
         if not _is_callback(argument) and not _is_plain_object(argument):
@@ -475,6 +492,7 @@ def child_process_use_is_shell_free(source: str) -> bool:
     checked_spawn_sync: set[int] = set()
     checked_receivers: set[int] = set()
     constants = _constant_literals(tokens)
+    option_names = _option_names(tokens)
     token_positions = {id(token): index for index, token in enumerate(tokens)}
     constant_uses: dict[str, set[int]] = defaultdict(set)
     for index, token in enumerate(tokens):
@@ -502,7 +520,7 @@ def child_process_use_is_shell_free(source: str) -> bool:
         if (
             opening >= len(tokens)
             or tokens[opening].value != "("
-            or not _is_argv_call(tokens, opening, method, constants, token_positions, constant_uses)
+            or not _is_argv_call(tokens, opening, method, constants, token_positions, constant_uses, option_names)
         ):
             return False
         if token.value in namespaces:

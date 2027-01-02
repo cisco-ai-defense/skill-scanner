@@ -83,7 +83,7 @@ def _render_cli_reference() -> str:
         "| `skill-scanner scan` | Scan a single skill package | `skill-scanner scan ./my-skill` |",
         "| `skill-scanner scan-all` | Scan multiple skill packages | `skill-scanner scan-all ./skills/ -r` |",
         "| `skill-scanner scan-repo` | Clone and scan a GitHub repo (owner/repo or full URL) | `skill-scanner scan-repo owner/repo` |",
-        "| `skill-scanner diff` | Compare two saved JSON results and gate on new findings | `skill-scanner diff old.json new.json` |",
+        "| `skill-scanner diff` | Compare two saved JSON results and gate on new findings | `skill-scanner diff old.json new.json --fail-on-severity high` |",
         "| `skill-scanner list-analyzers` | Show available analyzers | `skill-scanner list-analyzers` |",
         "| `skill-scanner validate-rules` | Validate selected schema-v2 packs and compile/type-check CEL | `skill-scanner validate-rules` |",
         "| `skill-scanner generate-policy` | Generate a policy YAML file | `skill-scanner generate-policy --preset strict` |",

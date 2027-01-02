@@ -140,7 +140,7 @@ def is_in_comment(string_match: Mapping[str, Any], file_path: str, file_content:
     text = before.lstrip()
     if PurePosixPath(file_path.replace("\\", "/")).suffix.lower() in _PROSE_SUFFIXES:
         fence = _fences(file_content).get(line)
-        return text.startswith("#") and (fence is None or fence in _COMMENTED_FENCES)
+        return text.startswith("#") and fence in _COMMENTED_FENCES  # Outside a fence it is a heading
     return text.startswith(("#", "//"))
 
 

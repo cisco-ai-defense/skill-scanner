@@ -103,6 +103,18 @@ class _Frame:
             self.last = stripped[-1]
 
 
+def starts_comment(line: str, index: int) -> bool:
+    """Whether the unquoted ``#`` at ``index`` starts a word, and so a comment. In ``a\\ #b`` the word goes on."""
+    if index == 0:
+        return True
+    if line[index - 1] not in " \t;&|(":
+        return False
+    start = index - 1
+    while start and line[start - 1] == "\\":
+        start -= 1
+    return (index - 1 - start) % 2 == 0
+
+
 def _single_quote_end(text: str, start: int) -> int:
     """Find the quote that closes the one at ``start``; ``$'...'`` may hold escaped quotes."""
     if text[start - 1 : start] != "$" or text[start - 2 : start - 1] == "\\":
@@ -174,7 +186,8 @@ def shell_segments(line: str) -> tuple[list[ShellSegment], bool]:
             frame.add(line[index : end + 1])
             index = end + 1
             continue
-        if char == "#" and (index == 0 or line[index - 1] in " \t;&|()`\n"):
+        # Behind ``)`` or a backtick a word goes on when it was a substitution: ``x$(date)#1``.
+        if char == "#" and (starts_comment(line, index) or (line[index - 1] in ")`\n" and not frame.buffer)):
             length = index
             break
         if char == "(":

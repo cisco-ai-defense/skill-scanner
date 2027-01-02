@@ -413,8 +413,14 @@ def is_benign_credential_match_context(
         return False
 
     if identifier in _CREDENTIAL_PROSE_IDENTIFIERS:
-        match_pos = line_content.casefold().find(matched_data.casefold()) if matched_data else -1
-        prefix = line_content[:match_pos] if match_pos >= 0 else line_content
+        offset = string_match.get("offset")
+        if file_content and isinstance(offset, int) and offset >= 0:
+            # The line can hold the same words twice.
+            before = _encoded(file_content)[max(0, offset - 1_024) : offset]
+            prefix = before[before.rfind(b"\n") + 1 :].decode("utf-8", errors="ignore")
+        else:
+            match_pos = line_content.casefold().find(matched_data.casefold()) if matched_data else -1
+            prefix = line_content[:match_pos] if match_pos >= 0 else line_content
         local_prefix = _CLAUSE_BOUNDARY_RE.split(prefix)[-1][-160:]
         neg = _CREDENTIAL_LOCAL_NEGATION_RE.search(local_prefix)
         if neg is not None and _ACTIVE_SEQUENCE_RE.search(local_prefix[neg.end() :]) is None:

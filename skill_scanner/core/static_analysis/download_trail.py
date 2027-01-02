@@ -47,6 +47,7 @@ _OUTPUT_RE = re.compile(
     re.IGNORECASE,
 )
 # Files that hold no code under their own name. Archives, text and markup are left out.
+_CODE_FILE_RE = re.compile(r"\.(?:py[cdz]?|pth|so|zip|egg|whl)$", re.IGNORECASE)
 _DATA_FILE_RE = re.compile(
     r"[\w./@+-]*\.(?:json[l5]?|geojson|[ct]sv|parquet|png|jpe?g|gif|webp|ico|svg|pdf|mp[34]|wav|ttf|otf|woff2?)",
     re.IGNORECASE,
@@ -185,13 +186,22 @@ class DownloadTrail:
 
     def may_replace_a_module(self, modules: frozenset[str]) -> bool:
         """Whether Python may import a downloaded file under one of these names."""
+        if not modules:
+            return False
         names = {name.partition(".")[0] for name in modules}
-        return self._may_replace_a_module or any(name.partition(".")[0] in names for name in self._sources)
+        # ``re`` imports ``enum``, so any code file in the folder counts.
+        return self._may_replace_a_module or any(
+            name.partition(".")[0] in names or _CODE_FILE_RE.search(name) for name in self._sources
+        )
 
-    def reads_data(self, line: str) -> None:
-        """Record a program that reads the download. It may write a copy under any name."""
+    def reads_data(self, line: str, *, names_copies: bool) -> None:
+        """Record a program that reads the download. It may write a copy of it.
+
+        ``names_copies`` tells whether it can put the name of the copy together.
+        """
         self.follow(line)
         self._may_be_anywhere = True
+        self._may_replace_a_module = self._may_replace_a_module or names_copies
 
     def _add_name(self, path: str, index: int) -> None:
         name = _base(path)

@@ -186,7 +186,8 @@ def _grade(command: str, is_sensitive: Callable[[str], bool]) -> str | None:
         elif token in _TESTS_WITH_VALUE and index < len(tokens):
             if is_sensitive(tokens[index]):
                 return None
-            if token in {"-name", "-iname"} and tokens[index - 2] not in {"!", "-not"}:
+            # ``find`` goes from left to right: a name behind the command does not limit it.
+            if token in {"-name", "-iname"} and tokens[index - 2] not in {"!", "-not"} and not runs[-1]:
                 names[-1].append(tokens[index])
             index += 1
         elif token in _TESTS:

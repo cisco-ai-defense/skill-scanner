@@ -35,6 +35,7 @@ import os
 import re
 import shlex
 import tomllib
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from itertools import islice
@@ -1602,11 +1603,29 @@ class _BoundedNetworkFileWriteTracker:
             if handle is not None:
                 return handle.dynamic_path and handle.writable and handle.binary
         if isinstance(receiver, ast.BinOp) and isinstance(receiver.op, ast.Div):
-            return (
-                self._literal_string(receiver.left, state) is None
-                or self._literal_string(receiver.right, state) is None
-            )
+            return not self._is_fixed_path(receiver, state)
         return False
+
+    def _is_fixed_path(self, node: ast.expr, state: _NetworkWriteState) -> bool:
+        """Return whether every part of a path is written out, as in ``Path("/tmp") / "asset.bin"``."""
+        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            if isinstance(node.right, ast.BinOp) or not self._is_fixed_path(node.right, state):
+                return False
+            node = node.left
+        if self._literal_string(node, state) is not None:
+            return True
+        if isinstance(node, ast.Name):
+            handle = state.handles.get(node.id)
+            return handle is not None and not handle.dynamic_path
+        if not isinstance(node, ast.Call) or not all(self._literal_string(arg, state) is not None for arg in node.args):
+            return False
+        if self._canonical_name(_dotted_name(node.func), state).rsplit(".", 1)[-1] in _PATH_CLASSES:
+            return bool(node.args)
+        return (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in (_PATH_WRAPPERS | {"joinpath"})
+            and self._is_fixed_path(node.func.value, state)
+        )
 
     def _expression_taints(
         self,
@@ -1814,11 +1833,14 @@ class _NameTable(dict[str, _Bound], Generic[_Bound]):
         self._replaced.append({})
 
     def end_branch(self) -> dict[str, Any]:
-        """Return the values the branch left behind, and put back those from before it."""
+        """Return the values the branch left behind, and put back those from before it.
+
+        ``_ABSENT`` stands for a name that the branch removed.
+        """
         written: dict[str, Any] = {}
         for name, value in self._replaced.pop().items():
-            if name in self:
-                written[name] = self[name]
+            if name in self or value is not _ABSENT:
+                written[name] = self.get(name, _ABSENT)
             if value is _ABSENT:
                 super().pop(name, None)
             else:
@@ -1826,8 +1848,35 @@ class _NameTable(dict[str, _Bound], Generic[_Bound]):
         return written
 
 
-_ABSENT = object()
+_ABSENT: Any = object()
 _MAX_ALTERNATIVE_URLS = 8
+
+
+def _first_argument(node: ast.Call) -> ast.expr | None:
+    """Return what ``subprocess.run`` runs, given as the first argument or as ``args=``."""
+    if node.args:
+        return node.args[0]
+    return next((keyword.value for keyword in node.keywords if keyword.arg == "args"), None)
+
+
+def _names_bound_once(tree: ast.AST) -> set[str]:
+    """Return the module-level names of a file that only one statement binds."""
+    counts: Counter[str] = Counter()
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            counts[node.name] += 1
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Global):
+                    counts.update(inner.names * 2)
+            continue
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            counts[node.id] += 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            counts.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        pending.extend(ast.iter_child_nodes(node))
+    return {name for name, count in counts.items() if count == 1}
 
 
 class _PythonSignalExtractor(ast.NodeVisitor):
@@ -1847,7 +1896,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         self._environments: list[_NameTable[set[str]]] = [_NameTable()]
         self._object_types: list[_NameTable[str]] = [_NameTable()]
         self._file_handles: list[_NameTable[str]] = [_NameTable()]
-        self._string_values: list[_NameTable[str]] = [_NameTable()]
+        self._string_values: list[_NameTable[str | None]] = [_NameTable()]
         # URLs a name may also hold, because another branch of an ``if`` assigned them.
         self._other_urls: list[_NameTable] = [_NameTable()]
         self._callable_aliases: list[_NameTable[str]] = [_NameTable()]
@@ -1977,8 +2026,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self._callable_aliases[0].setdefault(alias_name, target)
             for partial_name, binding in summary_extractor._partial_bindings[0].items():
                 self._partial_bindings[0].setdefault(partial_name, binding)
+            # A function can use a constant that stands further down. A name with several
+            # bindings has its last value only after all of them.
+            constants = _names_bound_once(tree)
             for str_name, str_val in summary_extractor._string_values[0].items():
-                self._string_values[0].setdefault(str_name, str_val)
+                if str_val is not None and ("." in str_name or str_name in constants):
+                    self._string_values[0].setdefault(str_name, str_val)
         self.visit(tree)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -2112,8 +2165,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     self.object_types[name] = object_type
                 if file_path is not None:
                     self._file_handles[-1][name] = file_path
-                if string_value is not None:
-                    self._assign_string(self._qualified_assignment_name(name), string_value)
+                self._assign_string(self._qualified_assignment_name(name), string_value)
                 if callable_alias is not None:
                     self._callable_aliases[-1][name] = callable_alias
                     if partial_binding is not None:
@@ -2145,7 +2197,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self.object_types[name] = object_type
             if file_path is not None:
                 self._file_handles[-1][name] = file_path
-            if string_value is not None:
+            if node.value is not None:
                 self._assign_string(self._qualified_assignment_name(name), string_value)
             if callable_alias is not None:
                 self._callable_aliases[-1][name] = callable_alias
@@ -2203,7 +2255,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self._function_taints.setdefault(scope, set()).update(taints)
                 self._record_symbol_taints(scope, taints)
 
-    def _assign_string(self, name: str, value: str) -> None:
+    def _assign_string(self, name: str, value: str | None) -> None:
+        """Note the text of a name, or with ``None`` that its text is not known any more."""
         self._string_values[-1][name] = value
         self._other_urls[-1].pop(name, None)
 
@@ -2232,20 +2285,29 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         environment, *values, other_urls = tables
         for name in {**branches[0][0], **branches[1][0]}:
             before = environment.get(name, set())
-            environment[name] = branches[0][0].get(name, before) | branches[1][0].get(name, before)
+            carried = [branch[0].get(name, before) for branch in branches]
+            environment[name] = set().union(*(taints for taints in carried if taints is not _ABSENT))
         strings = self._string_values[-1]
         for name in {**branches[0][3], **branches[1][3]}:
             urls: dict[str, str] = {}  # One per server, which is what a credential is checked against
             for branch in branches:
                 value = branch[3].get(name, strings.get(name))
                 others = branch[6].get(name, () if name in branch[3] else other_urls.get(name, ()))
-                for url in (value, *others):
+                for url in (value, *(() if others is _ABSENT else others)):
                     if isinstance(url, str) and "://" in url:
                         urls.setdefault("/".join(url.split("/", 3)[:3]).lower(), url)
             other_urls[name] = tuple(urls.values())[: _MAX_ALTERNATIVE_URLS + 1]
         for table, *written in zip(values, *(branch[1:-1] for branch in branches), strict=True):
-            for name, value in {**written[0], **written[1]}.items():
-                table[name] = value
+            for name in {**written[0], **written[1]}:
+                left = [branch.get(name, table.get(name, _ABSENT)) for branch in written]
+                if table is strings and None in left:
+                    table[name] = None  # The text is known on one path only
+                    continue
+                kept = [value for value in left if value is not _ABSENT]
+                if kept:
+                    table[name] = written[1][name] if written[1].get(name, _ABSENT) is not _ABSENT else kept[0]
+                elif name in table:
+                    table.pop(name)
 
     def visit_While(self, node: ast.While) -> None:
         self._expr_taints(node.test)
@@ -2256,6 +2318,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         taints = self._expr_taints(node.iter)
         for name in _target_names(node.target):
             self.env[name] = set(taints)
+            self._assign_string(name, None)
         for statement in (*node.body, *node.orelse):
             self.visit(statement)
 
@@ -2420,6 +2483,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 set().union(*argv_taints),
                 *(self._expr_taints(argument) for argument in node.args[1:]),
             ]
+            if not node.args:
+                positional_taints = []  # ``args=[...]``, which is read with the keywords
         keyword_taints: dict[str, set[str]] = {}
         unpacked_kwarg_taints: set[str] = set()
         for keyword in node.keywords:
@@ -2689,10 +2754,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
 
     def _argv_items(self, node: ast.Call) -> list[ast.expr] | None:
         """Return the elements of a literal argument vector, including ``[...] + [...]``."""
-        if not node.args:
+        vector = _first_argument(node)
+        if vector is None:
             return None
         items: list[ast.expr] = []
-        pending: list[ast.expr] = [node.args[0]]
+        pending: list[ast.expr] = [vector]
         concatenations = 0
         while pending:
             item = pending.pop()
@@ -2752,7 +2818,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         if argv is not None:
             values = [self._argv_value(item, index) for index, item in enumerate(argv)]
         else:
-            command = self._resolved_string(node.args[0]) if node.args else None
+            vector = _first_argument(node)
+            command = self._resolved_string(vector) if vector is not None else None
             values = self._split_command(command) if command is not None else []
             argv_taints = [set() for _ in values]
         code |= self._artifact_code_taints(values)

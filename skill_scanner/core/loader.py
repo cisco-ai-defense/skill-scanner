@@ -167,6 +167,8 @@ def _read_utf16_bom_text(
         else Path(os.path.realpath(os.path.expanduser(os.fspath(path))))
     )
     try:
+        if not candidate.is_file():
+            return None  # Opening a named pipe would wait for a writer
         with candidate.open("rb") as handle:
             descriptor = os.fstat(handle.fileno())
             if not stat.S_ISREG(descriptor.st_mode):
@@ -210,6 +212,7 @@ def _read_utf16_bom_text(
 
 
 _MAX_NOTEBOOK_PARSES = 20
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 def _quoted_notebook_lines(lines: list[str]) -> set[int]:
@@ -291,8 +294,9 @@ def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | Non
                 cleaned_lines.append(raw_line)
         py_chunks.append(f"# cell {cell_idx}\n" + "\n".join(cleaned_lines))
 
-    python_source = "\n\n".join(py_chunks) + "\n" if py_chunks else None
-    shell_source = "\n".join(sh_lines) + "\n" if sh_lines else None
+    # JSON can hold half of a surrogate pair, which no file can be written with.
+    python_source = _LONE_SURROGATE_RE.sub("\ufffd", "\n\n".join(py_chunks)) + "\n" if py_chunks else None
+    shell_source = _LONE_SURROGATE_RE.sub("\ufffd", "\n".join(sh_lines)) + "\n" if sh_lines else None
     return python_source, shell_source
 
 

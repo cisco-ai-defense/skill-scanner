@@ -34,6 +34,7 @@ import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
@@ -275,7 +276,7 @@ class ContentExtractor:
                     return reader.read(size)
                 finally:
                     reader.close()
-        except (OSError, EOFError, lzma.LZMAError):
+        except (OSError, EOFError, lzma.LZMAError, zlib.error):
             return b""
 
     @staticmethod

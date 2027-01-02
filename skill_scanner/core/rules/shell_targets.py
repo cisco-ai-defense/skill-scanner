@@ -47,6 +47,7 @@ _HARMLESS: Final = _READERS | frozenset(
 )
 _PREFIX_WORDS: Final = frozenset("if then elif else do while until ! { time sudo command builtin".split())
 _ASSIGNMENT_RE: Final = re.compile(r"[A-Za-z_]\w*\+?=")
+_STREAM_RE: Final = re.compile(r"&\s*(?:\d+|-)(?![^\s;&|()<>])")
 _READ_ONLY_MOUNT_RE: Final = re.compile(r"(?:--volume=)?/etc/passwd:/etc/passwd:ro")
 
 
@@ -57,7 +58,6 @@ class _Unclear(Exception):
 @dataclass(slots=True)
 class _Command:
     words: list[str] = field(default_factory=list)
-    quoted: list[bool] = field(default_factory=list)
     outputs: list[str] = field(default_factory=list)
     inputs: list[str] = field(default_factory=list)
 
@@ -72,7 +72,7 @@ def _commands(line: str) -> list[_Command]:
             raise _Unclear
         command = _Command()
         word: list[str] = []
-        state = {"open": False, "quoted": False, "target": ""}
+        state = {"open": False, "target": ""}
 
         def end_word() -> None:
             if state["open"]:
@@ -81,10 +81,9 @@ def _commands(line: str) -> list[_Command]:
                     (command.outputs if state["target"] == ">" else command.inputs).append(text)
                 else:
                     command.words.append(text)
-                    command.quoted.append(bool(state["quoted"]))
                 state["target"] = ""
             word.clear()
-            state["open"] = state["quoted"] = False
+            state["open"] = False
 
         def end_command() -> None:
             nonlocal command
@@ -104,17 +103,17 @@ def _commands(line: str) -> list[_Command]:
                 if position + 1 >= len(line):
                     raise _Unclear
                 word.append(line[position + 1])
-                state["open"] = state["quoted"] = True
+                state["open"] = True
                 position += 2
             elif char == "'":
                 close = line.find("'", position + 1)
                 if close < 0:
                     raise _Unclear
                 word.append(line[position + 1 : close])
-                state["open"] = state["quoted"] = True
+                state["open"] = True
                 position = close + 1
             elif char == '"':
-                state["open"] = state["quoted"] = True
+                state["open"] = True
                 position += 1
                 while position < len(line) and line[position] != '"':
                     if line.startswith("$(", position):
@@ -144,9 +143,10 @@ def _commands(line: str) -> list[_Command]:
                 position += 1
                 if char == ">" and line[position : position + 1] in {">", "|"}:
                     position += 1
-                if line[position : position + 1] == "&":
-                    position += 2  # ``>&2``
+                if (stream := _STREAM_RE.match(line, position)) is not None:
+                    position = stream.end()  # ``>&2``
                 else:
+                    position += line.startswith("&", position)  # ``>& file`` writes both streams to a file
                     state["target"] = char
             elif line.startswith("&>", position):
                 end_word()
@@ -172,28 +172,26 @@ def _commands(line: str) -> list[_Command]:
     return found
 
 
-def _name_and_arguments(command: _Command) -> tuple[str, list[str], list[bool]]:
+def _name_and_arguments(command: _Command) -> tuple[str, list[str]]:
     index = 0
     while index < len(command.words) and (
         command.words[index] in _PREFIX_WORDS or _ASSIGNMENT_RE.match(command.words[index])
     ):
         index += 1
     if index == len(command.words):
-        return "", [], []
-    return posixpath.basename(command.words[index]), command.words[index + 1 :], command.quoted[index + 1 :]
+        return "", []
+    return posixpath.basename(command.words[index]), command.words[index + 1 :]
 
 
-def _reads_account_list(name: str, arguments: list[str], quoted: list[bool]) -> bool:
+def _reads_account_list(name: str, arguments: list[str]) -> bool:
     if name not in _READERS:
         return False
-    options = [
-        value for value, in_quotes in zip(arguments, quoted, strict=True) if value.startswith("-") and not in_quotes
-    ]
+    options = [value for value in arguments if value.startswith("-")]
     if name == "sed" and any(value.startswith("--in-place") or re.match(r"-[a-zA-Z]*i", value) for value in options):
         return False
     if name in {"awk", "gawk", "mawk"} and (
         any(re.match(r"-[a-zA-Z]*i|--include|-f|--file", value) for value in options)
-        or any(re.search(r"system\s*\(|[|>]\s*\"|\"\s*\|", value) for value in arguments)
+        or any(re.search(r"system\s*\(|[|>]\s*\"|\"\s*\||\bprintf?\b[^;}\n]*>", value) for value in arguments)
     ):
         return False
     # Inside a longer word the path is part of a script: ``sed 'w /etc/passwd'``.
@@ -211,7 +209,7 @@ def only_reads_account_list(line: str) -> bool:
         return False
     mentioned = False
     for command in commands:
-        name, arguments, quoted = _name_and_arguments(command)
+        name, arguments = _name_and_arguments(command)
         if any(value != "/dev/null" for value in command.outputs):
             return False
         if name in {"docker", "nerdctl", "podman"}:
@@ -228,7 +226,7 @@ def only_reads_account_list(line: str) -> bool:
         if any(_ACCOUNT_LIST in value for value in [*command.words, *command.inputs]):
             mentioned = True
             in_arguments = any(_ACCOUNT_LIST in value for value in command.words)
-            if in_arguments and not _reads_account_list(name, arguments, quoted):
+            if in_arguments and not _reads_account_list(name, arguments):
                 return False
             if not in_arguments and name not in _READERS | {"done"}:
                 return False
@@ -262,7 +260,7 @@ _CACHE_PATHS: Final = ("Library/Caches", ".cargo/registry", ".Trash", ".local/sh
 
 
 def _is_disposable(target: str) -> bool:
-    path = target.strip("'\"")
+    path = re.sub("['\"]", "", target)  # ``"$HOME"/.ssh``
     home = _HOME_RE.match(path)
     if home is None and not path.startswith("/"):
         return True  # relative to the working directory

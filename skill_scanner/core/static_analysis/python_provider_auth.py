@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from collections import defaultdict
 from urllib.parse import urlsplit
 
@@ -73,6 +74,13 @@ _PLAIN_MODULES = frozenset(
 )
 _OS_ATTRIBUTES = frozenset({"environ", "getenv", "linesep", "makedirs", "name", "path", "sep"})
 _ENVIRONMENT_ATTRIBUTES = frozenset({"environ", "environb", "getenv", "getenvb", "putenv", "unsetenv"})
+_OS_PATH_FUNCTIONS = frozenset(
+    """abspath basename commonpath commonprefix dirname exists expanduser getatime getctime getmtime getsize isabs
+    isdir isfile islink ismount join lexists normcase normpath realpath relpath samefile sep split splitdrive
+    splitext""".split()
+)
+# A format string can read an attribute, as in ``"{0.request.headers}".format(response)``.
+_READS_ATTRIBUTE_RE = re.compile(r"\{\w*(?:\[[^\]]*\])*\.")
 _REFLECTION = frozenset(
     """__builtins__ __import__ __loader__ __spec__ breakpoint compile delattr dir eval exec getattr globals help
     locals setattr vars""".split()
@@ -96,6 +104,9 @@ def only_authenticates_to_provider(source: str, local_modules: frozenset[str] = 
 class _Proof:
     def __init__(self, tree: ast.Module, local_modules: frozenset[str]) -> None:
         self._nodes = list(ast.walk(tree))
+        self._modules = {
+            alias.name.split(".")[0] for node in self._nodes if isinstance(node, ast.Import) for alias in node.names
+        } - _CLIENTS
         self._local_modules = local_modules
         self._parents: dict[ast.AST, ast.AST] = {
             child: node for node in self._nodes for child in ast.iter_child_nodes(node)
@@ -137,7 +148,9 @@ class _Proof:
                 return False
             if module == "os":
                 return all(alias.name in {"environ", "getenv"} and alias.asname is None for alias in node.names)
-            if module not in _PLAIN_MODULES | {"urllib.parse"} or any(alias.name == "*" for alias in node.names):
+            if module not in _PLAIN_MODULES | {"urllib.parse"} or any(
+                alias.name == "*" or _names_a_module(module, alias.name) for alias in node.names
+            ):
                 return False
             for alias in node.names:
                 self._bind(alias.asname or alias.name, None)
@@ -150,6 +163,8 @@ class _Proof:
                 parent = self._parents.get(node)
                 if node.id == "os":
                     return isinstance(parent, ast.Attribute) and parent.attr in _OS_ATTRIBUTES
+                if node.id in self._modules:
+                    return isinstance(parent, ast.Attribute)
                 if node.id in _CLIENTS:
                     return isinstance(parent, ast.Attribute) and self._is_known_client_use(parent)
                 return True
@@ -160,7 +175,15 @@ class _Proof:
         if isinstance(node, ast.Attribute):
             if node.attr in _ENVIRONMENT_ATTRIBUTES:
                 return _dotted(node) in {"os.environ", "os.getenv"}
-            return node.attr not in {"expandvars", "modules"} and not node.attr.startswith("__")
+            if _dotted(node) == "os.path":
+                parent = self._parents.get(node)
+                return isinstance(parent, ast.Attribute) and parent.attr in _OS_PATH_FUNCTIONS
+            if _dotted(node.value).split(".")[0] in self._modules and _names_a_module(_dotted(node.value), node.attr):
+                return False
+            if node.attr in {"format", "format_map"}:
+                return isinstance(node.value, ast.Constant) and not _READS_ATTRIBUTE_RE.search(str(node.value.value))
+            # A response holds the request, and with it the login header.
+            return node.attr not in {"_request", "expandvars", "modules", "request"} and not node.attr.startswith("__")
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             self._bind(node.name, None)
         elif isinstance(node, ast.arg):
@@ -320,6 +343,13 @@ class _Proof:
             if not whole:
                 return text, False
         return text, True
+
+
+def _names_a_module(module: str, name: str) -> bool:
+    """Whether ``module.name`` is another module, such as ``dataclasses.inspect`` or ``argparse._os``."""
+    if (module, name) in {("collections", "abc"), ("os", "path"), ("urllib", "parse")} or name == module:
+        return False  # ``datetime.datetime`` and ``time.time``
+    return name.startswith("_") or name in sys.stdlib_module_names or name == "bltns"
 
 
 def _dotted(node: ast.AST) -> str:

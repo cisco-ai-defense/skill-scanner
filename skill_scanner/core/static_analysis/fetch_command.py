@@ -78,7 +78,9 @@ _WGET = _Downloader(
         --timeout --tries --user --user-agent --wait --waitretry"""
     ),
     _words("-P --directory-prefix"),
-    _words("-i --input-file --content-disposition -r --recursive -m --mirror -p --page-requisites -e --execute"),
+    _words(
+        "-i --input-file --content-disposition -r --recursive -m --mirror -p --page-requisites -e --execute --config"
+    ),
 )
 _ARIA2 = _Downloader(
     "o",

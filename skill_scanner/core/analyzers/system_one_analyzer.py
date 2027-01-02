@@ -212,6 +212,8 @@ class SystemOneAnalyzer(BaseAnalyzer):
         self.probe_intercept: float = (
             float(probe_intercept) if probe_intercept is not None else DEFAULT_CHOICE_PROBE_INTERCEPT
         )
+        if not all(map(math.isfinite, (self.probe_intercept, *self.probe_weights.values()))):
+            raise ValueError("probe_intercept and probe_weights must be finite numbers")
         threshold = (
             float(escalation_threshold) if escalation_threshold is not None else DEFAULT_CHOICE_ESCALATION_THRESHOLD
         )

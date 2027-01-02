@@ -70,7 +70,9 @@ _SENSITIVE_ETC_EXACT = frozenset(
     {
         "/etc/passwd",
         "/etc/shadow",
+        "/etc/shadow-",
         "/etc/gshadow",
+        "/etc/gshadow-",
         "/etc/sudoers",
         "/etc/master.passwd",
         "/etc/security/passwd",

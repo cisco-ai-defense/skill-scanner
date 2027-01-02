@@ -656,9 +656,7 @@ def _yarn_entry(selector: str) -> str:
         ("tool@https://example.com/tool.tgz", None),
     ],
 )
-def test_a_yarn_entry_is_checked_under_the_name_that_is_installed(
-    make_skill, selector: str, name: str | None
-) -> None:
+def test_a_yarn_entry_is_checked_under_the_name_that_is_installed(make_skill, selector: str, name: str | None) -> None:
     """A package from a folder or a repository is not the registry package of the same name."""
     skill = make_skill({"SKILL.md": _SKILL_MD, "yarn.lock": _yarn_entry(selector)})
     assert _pins(skill) == ({name: "4.17.20"} if name else {})

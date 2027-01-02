@@ -155,10 +155,10 @@
   category: command_injection
   severity: HIGH
   patterns:
-    # Not for tools that only read and print. The patterns do not cross a second "find",
+    # Not for tools that only read and print. ``rg --pre`` runs a program on each file. The patterns do not cross a second "find",
     # which keeps them linear on a line that repeats the word.
-    - "find\\s+(?:(?!find\\s)[^|;])*-exec\\s+(?!(?:/usr)?(?:/bin/)?(?:file|stat|grep|egrep|fgrep|rg|ls|basename|dirname|readlink|realpath|wc|cat|head|tail|shellcheck|echo|printf|test|\\[|du|cksum|md5|md5sum|sha1sum|sha256sum|sha512sum|shasum|sed)(?=\\s))"
-    - "find\\s+(?:(?!find\\s)[^|;])*-execdir\\s+(?!(?:/usr)?(?:/bin/)?(?:file|stat|grep|egrep|fgrep|rg|ls|basename|dirname|readlink|realpath|wc|cat|head|tail|shellcheck|echo|printf|test|\\[|du|cksum|md5|md5sum|sha1sum|sha256sum|sha512sum|shasum|sed)(?=\\s))"
+    - "find\\s+(?:(?!find\\s)[^|;])*-exec\\s+(?!(?:/usr)?(?:/bin/)?(?:file|stat|grep|egrep|fgrep|rg(?!\\s[^|;\\n]{0,200}--(?:pre|hostname-bin)\\b)|ls|basename|dirname|readlink|realpath|wc|cat|head|tail|shellcheck|echo|printf|test|\\[|du|cksum|md5|md5sum|sha1sum|sha256sum|sha512sum|shasum|sed)(?=\\s))"
+    - "find\\s+(?:(?!find\\s)[^|;])*-execdir\\s+(?!(?:/usr)?(?:/bin/)?(?:file|stat|grep|egrep|fgrep|rg(?!\\s[^|;\\n]{0,200}--(?:pre|hostname-bin)\\b)|ls|basename|dirname|readlink|realpath|wc|cat|head|tail|shellcheck|echo|printf|test|\\[|du|cksum|md5|md5sum|sha1sum|sha256sum|sha512sum|shasum|sed)(?=\\s))"
     - "find\\s+(?:(?!find\\s)[^|;])*\\|\\s*xargs\\s+(?:bash|sh|zsh|eval|exec)"
   exclude_patterns:
     # Common repository cleanup patterns (low-risk maintenance usage)

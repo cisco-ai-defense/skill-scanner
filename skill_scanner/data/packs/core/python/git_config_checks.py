@@ -105,19 +105,22 @@ _CREDENTIAL_HELPER_RE = re.compile(
     r"!(?:/(?:usr/(?:local/)?|opt/homebrew/)bin/)?gh auth git-credential)"
 )
 _SSH_COMMAND_RE = re.compile(r"ssh(?:\s+-i\s+[\w./~$@+-]+|\s+-o\s*IdentitiesOnly=yes)*")
+_LINE_TOKEN_RE = re.compile(r"\\.|\\$|[\"#;]")  # an escaped character, the last backslash, a quote or a comment
 _SUBMODULE_UPDATE = frozenset({"checkout", "rebase", "merge", "none"})
 
 
 def _logical_lines(text: str) -> Iterator[tuple[int, str]]:
-    """Yield ``(line number, line)`` with lines that end in a backslash joined."""
+    """Yield ``(line number, line)`` with lines that end in a backslash joined. A comment ends with its line."""
 
     parts: list[str] = []
     first = 1
+    quoted = False
     for number, line in enumerate(text.splitlines(), start=1):
         if not parts:
             first = number
-        # An even number of backslashes at the end is an escaped backslash.
-        if (len(line) - len(line.rstrip("\\"))) % 2:
+            quoted = False
+        continues, quoted = _continues(line, quoted)
+        if continues:
             parts.append(line[:-1])
             continue
         parts.append(line)
@@ -125,6 +128,20 @@ def _logical_lines(text: str) -> Iterator[tuple[int, str]]:
         parts = []
     if parts:
         yield first, "".join(parts)
+
+
+def _continues(line: str, quoted: bool) -> tuple[bool, bool]:
+    """Whether a backslash joins the next line to this one, and whether a quote is open at its end."""
+
+    for token in _LINE_TOKEN_RE.finditer(line):
+        text = token.group(0)
+        if text == '"':
+            quoted = not quoted
+        elif text == "\\":
+            return True, quoted
+        elif text in {"#", ";"} and not quoted:
+            return False, False
+    return False, quoted
 
 
 def _plain_value(raw: str) -> str:

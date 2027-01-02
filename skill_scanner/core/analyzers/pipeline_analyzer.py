@@ -48,7 +48,7 @@ from ..static_analysis.download_trail import DownloadTrail, is_extraction, is_fe
 from ..static_analysis.embedded_python import read_data_program
 from ..static_analysis.find_exec import classify_find_exec, has_find_exec
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
-from ..static_analysis.shell_commands import shadowed_commands
+from ..static_analysis.shell_commands import shadowed_commands, starts_comment
 from .base import BaseAnalyzer
 
 # A heredoc body fed to one of these runs as shell commands; any other
@@ -118,7 +118,7 @@ def _heredoc_openers(line: str) -> tuple[list[_HeredocOpener], str] | None:
         elif char == "\\":
             command.append(line[index + 1 : index + 2])
             index += 2
-        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+        elif char == "#" and starts_comment(line, index):
             break
         elif line.startswith("<<<", index):
             command.append(" ")
@@ -351,7 +351,7 @@ def _ends_in_comment(line: str) -> bool:
             index += 1
         elif char in "'\"":
             quote = char
-        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+        elif char == "#" and starts_comment(line, index):
             return True
         index += 1
     return False
@@ -587,7 +587,7 @@ def _strip_inline_comment(line: str) -> str:
             continue
         elif char in "'\"":
             quote = char
-        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+        elif char == "#" and starts_comment(line, index):
             return line[:index].rstrip()
         index += 1
     return line
@@ -641,7 +641,7 @@ def _command_list(line: str) -> list[str]:
             depth += 1
         elif char == ")":
             depth -= 1
-        elif depth <= 0 and char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+        elif depth <= 0 and char == "#" and starts_comment(line, index):
             # Stop splitting at an unquoted shell comment so operators inside
             # the comment are not treated as separate commands, while preserving
             # trailing comment text on the current command.
@@ -2257,7 +2257,7 @@ class PipelineAnalyzer(BaseAnalyzer):
                     None if any("python" in name for name in shadowed) else read_data_program(raw_lines, index)
                 )
                 if written_out is not None and not trail.may_replace_a_module(written_out.modules):
-                    trail.reads_data(code)
+                    trail.reads_data(code, names_copies=written_out.names_files)
                     program_end = written_out.end
                     continue  # So does a program that is written out here
                 source = trail.executed_by(
