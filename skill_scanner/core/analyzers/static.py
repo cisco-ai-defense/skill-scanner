@@ -90,6 +90,7 @@ from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
 from ...data.packs.core.python._helpers import description_length, is_pdf_file
 from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool, declares_tool
+from ...data.packs.core.python.git_config_checks import check_git_config
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
 from ...threats.threats import ThreatMapping
@@ -2449,6 +2450,7 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(self._scan_referenced_files(skill))
         findings.extend(self._check_binary_files(skill))
         findings.extend(self._check_hidden_files(skill))
+        findings.extend(check_git_config(skill))
         findings.extend(self._check_ascii_smuggling(skill))
         findings.extend(self._check_unicode_obfuscated_instructions(skill))
         findings.extend(self._check_file_inventory(skill))

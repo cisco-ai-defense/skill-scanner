@@ -108,7 +108,8 @@ _KNOWN_NON_SCRIPT_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".sqlite", ".sqli
 # Keys in a Git config file that make Git run a command, or read a file that can.
 _GIT_COMMAND_KEYS_RE = re.compile(
     rb"\b(?:fsmonitor|sshcommand|hookspath|editor|pager|askpass|gitproxy|helper|textconv|external|clean|smudge"
-    rb"|process|driver|cmd|program|command|uploadpack|receivepack|path)\s*=|=\s*\"?!",
+    rb"|process|driver|\w*cmd|program|\w*command|uploadpack|receivepack|path|vcs|httpd|browser|difffilter"
+    rb"|packobjectshook)\s*=|=\s*\"?(?:!|ext::)|\[\s*(?:pager|include(?:if)?)\b",
     re.IGNORECASE,
 )
 _MAX_GIT_CONFIG_BYTES = 1024 * 1024

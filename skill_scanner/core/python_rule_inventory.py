@@ -176,6 +176,14 @@ _IMPLEMENTATIONS = {
             ThreatCategory.COMMAND_INJECTION,
             Severity.MEDIUM,
         ),
+        # Aliases and included files need one more step before they run.
+        _implementation(
+            "GIT_CONFIG_COMMAND_EXECUTION",
+            "static",
+            ThreatCategory.COMMAND_INJECTION,
+            Severity.HIGH,
+            Severity.MEDIUM,
+        ),
         # Registry-redirect and undeclared-destination checks live in the
         # bundled ``data/packs/core/python`` modules (outside the AST-inventoried
         # core tree) and are wired into the static analyzer, so their identities
