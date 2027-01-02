@@ -2330,7 +2330,8 @@ class PipelineAnalyzer(BaseAnalyzer):
             ThreatCategory.COMMAND_INJECTION,
             "Remote fetch followed by execution",
             "Content is downloaded from the network and subsequently executed. "
-            "This is a classic remote code execution attack pattern.",
+            "This is a classic remote code execution attack pattern. "
+            "The downloaded code is not in the skill package, so this scan did not check it.",
         ),
         # document conversion + agent reads output (data laundering)
         (
