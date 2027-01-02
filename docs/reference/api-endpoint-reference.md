@@ -110,6 +110,7 @@ curl -X POST http://localhost:8000/scan-upload \
 | `scan_duration_seconds` | `float` |
 | `timestamp` | `str` |
 | `findings` | `list[dict]` |
+| `suppressed_findings` | `list[dict]` |
 | `analyzers_failed` | `list[dict[str, str]]` |
 | `scan_metadata` | `dict[str, object]` |
 | `llm_usage` | `dict[str, int] \| None` |
