@@ -44,6 +44,37 @@ from ..models import Finding, Severity, SkillFile, ThreatCategory
 
 logger = logging.getLogger(__name__)
 
+_EXTRA_EXTRACTED_FILE_TYPES: dict[str, str] = {
+    ".zsh": "bash",
+    ".ksh": "bash",
+    ".command": "bash",
+    ".pyw": "python",
+}
+_PEP263_CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+_UTF8_COMPATIBLE_CODECS = frozenset({"utf-8", "utf8", "utf-8-sig", "utf8-sig", "ascii", "us-ascii"})
+
+
+def _has_non_utf8_pep263_cookie(text: str) -> bool:
+    for line in text.splitlines()[:2]:
+        match = _PEP263_CODING_RE.match(line)
+        if match:
+            declared = match.group(1).strip().lower().replace("_", "-")
+            return declared not in _UTF8_COMPATIBLE_CODECS
+    return False
+
+
+def _looks_like_tar_header(buf: bytes) -> bool:
+    """Return True when a 512-byte buffer is a valid TAR header block."""
+    if len(buf) >= 262 and buf[257:262] == b"ustar":
+        return True
+    if len(buf) < 512 or not any(buf):
+        return False
+    try:
+        tarfile.TarInfo.frombuf(buf[:512], encoding="utf-8", errors="surrogateescape")
+        return True
+    except (tarfile.HeaderError, ValueError):
+        return False
+
 
 @dataclass
 class ExtractionLimits:
@@ -216,15 +247,44 @@ class ContentExtractor:
         try:
             if not path.is_file():
                 return None
-            if zipfile.is_zipfile(path):
-                return "zip"
             with path.open("rb") as handle:
-                header = handle.read(265)
-            if len(header) >= 262 and header[257:262] == b"ustar":
+                header = handle.read(512)
+            if not header:
+                return None
+            if header.startswith(b"PK\x03\x04") or zipfile.is_zipfile(path):
+                return "zip"
+            if _looks_like_tar_header(header):
                 return "tar"
+            # Disguised compressed TAR archives (e.g. gzip/bzip2/xz renamed to .dat).
+            # Read only a single 512-byte block so decompression bombs stay O(1) here.
+            if header.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00")):
+                sample = self._peek_compressed_prefix(path, header, size=512)
+                if sample and _looks_like_tar_header(sample):
+                    return "tar"
         except OSError:
             return None
         return None
+
+    @staticmethod
+    def _peek_compressed_prefix(path: Path, magic: bytes, *, size: int = 512) -> bytes:
+        """Read at most *size* decompressed bytes from a gzip, bzip2, or xz stream."""
+        try:
+            with path.open("rb") as raw:
+                reader: gzip.GzipFile | bz2.BZ2File | lzma.LZMAFile
+                if magic.startswith(b"\x1f\x8b"):
+                    reader = gzip.GzipFile(fileobj=raw, mode="rb")
+                elif magic.startswith(b"BZh"):
+                    reader = bz2.BZ2File(raw, mode="rb")
+                elif magic.startswith(b"\xfd7zXZ\x00"):
+                    reader = lzma.LZMAFile(raw, mode="rb")
+                else:
+                    return b""
+                try:
+                    return reader.read(size)
+                finally:
+                    reader.close()
+        except (OSError, EOFError, lzma.LZMAError):
+            return b""
 
     @staticmethod
     def _normalize_archive_member_path(name: str) -> str:
@@ -435,11 +495,17 @@ class ContentExtractor:
 
                     # Create virtual SkillFile
                     virtual_relative = f"{source_relative_path}!/{info.filename}"
-                    file_type = get_file_type(extracted_path)
+                    file_type = _EXTRA_EXTRACTED_FILE_TYPES.get(
+                        extracted_path.suffix.lower(), get_file_type(extracted_path)
+                    )
                     content = None
                     if file_type != "binary":
                         try:
                             content = extracted_path.read_text(encoding="utf-8")
+                            if file_type == "python" and _has_non_utf8_pep263_cookie(content):
+                                content = read_python_source(extracted_path)
+                                if content is None:
+                                    file_type = "binary"
                         except (UnicodeDecodeError, OSError):
                             # Honor a PEP 263 source encoding declaration in Python files.
                             if file_type == "python":
@@ -741,11 +807,17 @@ class ContentExtractor:
                         result.total_extracted_size += member.size
 
                         virtual_relative = f"{source_relative_path}!/{member.name}"
-                        file_type = get_file_type(extracted_path)
+                        file_type = _EXTRA_EXTRACTED_FILE_TYPES.get(
+                            extracted_path.suffix.lower(), get_file_type(extracted_path)
+                        )
                         content = None
                         if file_type != "binary":
                             try:
                                 content = extracted_path.read_text(encoding="utf-8")
+                                if file_type == "python" and _has_non_utf8_pep263_cookie(content):
+                                    content = read_python_source(extracted_path)
+                                    if content is None:
+                                        file_type = "binary"
                             except (UnicodeDecodeError, OSError):
                                 # Honor a PEP 263 source encoding declaration in Python files.
                                 if file_type == "python":

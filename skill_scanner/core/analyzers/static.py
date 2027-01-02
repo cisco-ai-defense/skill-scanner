@@ -70,7 +70,12 @@ from ...core.rules.patterns import (
     SignatureScanContext,
 )
 from ...core.rules.unicode_smuggling import check_unicode_smuggling
-from ...core.rules.yara_behavior_context import classify_yara_behavior_context
+from ...core.rules.yara_behavior_context import (
+    classify_yara_behavior_context,
+    is_benign_credential_match_context,
+    is_benign_script_injection_match_context,
+    is_benign_system_manipulation_match_context,
+)
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
 from ...core.static_analysis.comment_stripping import comment_stripped_lines
@@ -101,8 +106,8 @@ logger = logging.getLogger(__name__)
 # File types the loader classifies as executable code. ``code_only`` YARA rules
 # fire on these and are skipped for markdown, configs and other data files.
 _CODE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
-# ``sql_injection_generic`` also matches ordinary UNION and CAST queries, so it stays off JS/TS.
-_SQL_RULE_FILE_TYPES = frozenset({"python", "bash"})
+# ``sql_injection_generic`` is tightened against benign static UNION/CAST queries so it covers JS/TS too.
+_SQL_RULE_FILE_TYPES = _CODE_FILE_TYPES
 
 
 # Pre-compiled regex patterns for file operation checks
@@ -114,6 +119,9 @@ _READ_PATTERNS = [
     re.compile(r"Path\([^)]+\)\.read_text"),
     re.compile(r"Path\([^)]+\)\.read_bytes"),
     re.compile(r"with\s+open\([^)]+['\"]r"),
+    re.compile(r"\bfs\.readFile(?:Sync)?\s*\("),
+    re.compile(r"\bfs\.createReadStream\s*\("),
+    re.compile(r"\bBun\.file\s*\("),
 ]
 
 _WRITE_PATTERNS = [
@@ -122,6 +130,10 @@ _WRITE_PATTERNS = [
     re.compile(r"\.writelines\("),
     re.compile(r"pathlib\.Path\([^)]+\)\.write"),
     re.compile(r"with\s+open\([^)]+['\"]w"),
+    re.compile(r"\bfs\.writeFile(?:Sync)?\s*\("),
+    re.compile(r"\bfs\.appendFile(?:Sync)?\s*\("),
+    re.compile(r"\bfs\.createWriteStream\s*\("),
+    re.compile(r"\bBun\.write\s*\("),
 ]
 
 _GREP_PATTERNS = [
@@ -1106,7 +1118,7 @@ _ZH_YARA_DOC_CONTEXT_BYTES_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_INJECTION_GLOBAL_EXCLUSION_IDENTIFIERS = frozenset(
-    {"$python_type_comment", "$legitimate_ignore", "$negation_context", "$security_doc_context", "$test_context"}
+    {"$negation_context", "$security_doc_context", "$test_context"}
 )
 _ZH_YARA_DOC_QUOTED_SPAN_BYTES_RE = re.compile(
     r'(?=(「[^\n]{0,90}?」|“[^\n]{0,90}?”|『[^\n]{0,90}?』|"[^\n"]{0,90}?"|`[^\n`]{0,90}?`))'.encode()
@@ -2401,6 +2413,8 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(check_registry_redirect(skill, trusted_domains))
         findings.extend(check_undeclared_network_destination(skill, trusted_domains))
         findings.extend(self._check_dependency_pinning(skill))
+        findings.extend(self._check_package_json_scripts(skill))
+        findings.extend(self._check_mcp_server_configs(skill))
         findings.extend(self._scan_config_files(skill))
         findings.extend(self._scan_referenced_files(skill))
         findings.extend(self._check_binary_files(skill))
@@ -2408,12 +2422,28 @@ class StaticAnalyzer(BaseAnalyzer):
         findings.extend(self._check_ascii_smuggling(skill))
         findings.extend(self._check_unicode_obfuscated_instructions(skill))
         findings.extend(self._check_file_inventory(skill))
+        findings.extend(self._check_svg_files(skill))
         findings.extend(self._check_pdf_documents(skill))
         findings.extend(self._check_office_documents(skill))
         findings.extend(self._check_homoglyph_attacks(skill))
 
         if self.yara_scanner:
-            findings.extend(self._yara_scan(skill))
+            sensitive_file_lines = {
+                (f.file_path, f.line_number)
+                for f in findings
+                if f.rule_id == "DATA_EXFIL_SENSITIVE_FILES" and f.file_path and f.line_number
+            }
+            for yara_finding in self._yara_scan(skill):
+                # Avoid emitting a redundant hardcoded_secrets YARA finding on a Python
+                # open("/etc/shadow") line already owned by DATA_EXFIL_SENSITIVE_FILES.
+                if (
+                    yara_finding.rule_id == "YARA_credential_harvesting_generic"
+                    and yara_finding.metadata.get("matched_string")
+                    in {"$credential_file_access", "$hardcoded_credential_paths"}
+                    and (yara_finding.file_path, yara_finding.line_number) in sensitive_file_lines
+                ):
+                    continue
+                findings.append(yara_finding)
 
         findings.extend(self._scan_asset_files(skill))
 
@@ -2483,17 +2513,25 @@ class StaticAnalyzer(BaseAnalyzer):
             if signal not in signals:
                 signals.append(signal)
 
+    def _get_scan_local(self) -> threading.local:
+        scan_local: threading.local | None = getattr(self, "_scan_local", None)
+        if scan_local is None:
+            scan_local = threading.local()
+            self._scan_local = scan_local
+        return scan_local
+
     @property
     def _unreferenced_scripts(self) -> list[str]:
-        scripts: list[str] | None = getattr(self._scan_local, "unreferenced_scripts", None)
+        scan_local = self._get_scan_local()
+        scripts: list[str] | None = getattr(scan_local, "unreferenced_scripts", None)
         if scripts is None:
             scripts = []
-            self._scan_local.unreferenced_scripts = scripts
+            scan_local.unreferenced_scripts = scripts
         return scripts
 
     @_unreferenced_scripts.setter
     def _unreferenced_scripts(self, value: list[str]) -> None:
-        self._scan_local.unreferenced_scripts = list(value)
+        self._get_scan_local().unreferenced_scripts = list(value)
 
     def get_unreferenced_scripts(self) -> list[str]:
         """Return unreferenced script paths computed during the last ``analyze()`` call.
@@ -2692,229 +2730,249 @@ class StaticAnalyzer(BaseAnalyzer):
         return check_active_semantic_directives(view)
 
     def _scan_scripts(self, skill: Skill) -> list[Finding]:
-        """Scan all script files (Python, Bash) for vulnerabilities."""
-        findings = []
+        """Scan all script files (Python, Bash, JS/TS) for vulnerabilities."""
+        findings: list[Finding] = []
         skip_in_docs = set(self.policy.rule_scoping.skip_in_docs)
 
         for skill_file in skill.files:
             if skill_file.file_type not in ("python", "bash", "javascript", "typescript"):
                 continue
 
-            rules = self.rule_loader.get_rules_for_file_type(skill_file.file_type)
-
             content = skill_file.read_content()
             if not content:
                 continue
 
-            is_doc = self._is_doc_file(skill_file.relative_path, file_type=skill_file.file_type)
-            scan_context = SignatureScanContext(content)
-            python_shell_candidates = None
-            sensitive_file_candidates = None
-            named_socket_connects = None
-
-            for rule in rules:
-                # Skip rules scoped out of documentation files
-                if is_doc and rule.id in skip_in_docs:
-                    continue
-                matches = rule.scan_content(
+            findings.extend(
+                self._scan_script_content(
+                    skill_file.file_type,
                     content,
                     skill_file.relative_path,
-                    scan_context=scan_context,
+                    skip_in_docs=skip_in_docs,
                 )
-                if (
-                    rule.id in {"COMMAND_INJECTION_EVAL", "COMMAND_INJECTION_SHELL_TRUE"}
-                    and skill_file.file_type == "python"
-                    and self._is_rule_enabled(rule.id)
-                ):
-                    if python_shell_candidates is None:
-                        python_shell_candidates = find_python_shell_candidates(content)
-                    rule_candidates = (
-                        candidate for candidate in python_shell_candidates if candidate.rule_id == rule.id
+            )
+
+        return findings
+
+    def _scan_script_content(
+        self,
+        file_type: str,
+        content: str,
+        relative_path: str,
+        *,
+        skip_in_docs: set[str],
+    ) -> list[Finding]:
+        """Scan one script file with full signature + AST precision filters."""
+        findings: list[Finding] = []
+        rules = self.rule_loader.get_rules_for_file_type(file_type)
+        is_doc = self._is_doc_file(relative_path, file_type=file_type)
+        scan_context = SignatureScanContext(content)
+        python_shell_candidates = None
+        sensitive_file_candidates = None
+        named_socket_connects = None
+
+        for rule in rules:
+            # Skip rules scoped out of documentation files
+            if is_doc and rule.id in skip_in_docs:
+                continue
+            matches = rule.scan_content(
+                content,
+                relative_path,
+                scan_context=scan_context,
+            )
+            if (
+                rule.id in {"COMMAND_INJECTION_EVAL", "COMMAND_INJECTION_SHELL_TRUE"}
+                and file_type == "python"
+                and self._is_rule_enabled(rule.id)
+            ):
+                if python_shell_candidates is None:
+                    python_shell_candidates = find_python_shell_candidates(content)
+                rule_candidates = (
+                    candidate for candidate in python_shell_candidates if candidate.rule_id == rule.id
+                )
+                for candidate in rule_candidates:
+                    line = scan_context.lines[candidate.line_number - 1]
+                    # COMMAND_INJECTION_EVAL's legacy exclusions are
+                    # line-wide prose heuristics.  They still own regex
+                    # matches, but must not suppress an AST-proven call
+                    # merely because a trailing comment resembles prose.
+                    if rule.id != "COMMAND_INJECTION_EVAL" and any(
+                        pattern.search(line) for pattern in rule.compiled_exclude_patterns
+                    ):
+                        continue
+                    leading_space = len(line) - len(line.lstrip())
+                    relative_start = max(0, candidate.start_column - leading_space)
+                    relative_end = min(len(line.strip()), candidate.end_column - leading_space)
+                    equivalent_spans = (
+                        (candidate.line_number, candidate.start_column, candidate.end_column),
+                        *getattr(candidate, "equivalent_regex_spans", ()),
                     )
-                    for candidate in rule_candidates:
-                        line = scan_context.lines[candidate.line_number - 1]
-                        # COMMAND_INJECTION_EVAL's legacy exclusions are
-                        # line-wide prose heuristics.  They still own regex
-                        # matches, but must not suppress an AST-proven call
-                        # merely because a trailing comment resembles prose.
-                        if rule.id != "COMMAND_INJECTION_EVAL" and any(
-                            pattern.search(line) for pattern in rule.compiled_exclude_patterns
-                        ):
-                            continue
-                        leading_space = len(line) - len(line.lstrip())
-                        relative_start = max(0, candidate.start_column - leading_space)
-                        relative_end = min(len(line.strip()), candidate.end_column - leading_space)
-                        equivalent_spans = (
-                            (candidate.line_number, candidate.start_column, candidate.end_column),
-                            *getattr(candidate, "equivalent_regex_spans", ()),
-                        )
 
-                        def overlaps_semantic_evidence(
-                            match: dict[str, Any],
-                            *,
-                            _ctx=scan_context,
-                            _spans=equivalent_spans,
-                        ) -> bool:
-                            match_line_number = match.get("line_number")
-                            match_start = match.get("match_start")
-                            match_end = match.get("match_end")
-                            if (
-                                match.get("pattern_index") is None
-                                or not isinstance(match_line_number, int)
-                                or not isinstance(match_start, int)
-                                or not isinstance(match_end, int)
-                                or not 1 <= match_line_number <= len(_ctx.lines)
-                            ):
-                                return False
-                            match_line = _ctx.lines[match_line_number - 1]
-                            match_leading_space = len(match_line) - len(match_line.lstrip())
-                            absolute_start = match_start + match_leading_space
-                            absolute_end = match_end + match_leading_space
-                            return any(
-                                span_line == match_line_number
-                                and span_start < absolute_end
-                                and absolute_start < span_end
-                                for span_line, span_start, span_end in _spans
-                            )
-
+                    def overlaps_semantic_evidence(
+                        match: dict[str, Any],
+                        *,
+                        _ctx=scan_context,
+                        _spans=equivalent_spans,
+                    ) -> bool:
+                        match_line_number = match.get("line_number")
+                        match_start = match.get("match_start")
+                        match_end = match.get("match_end")
                         if (
-                            rule.id == "COMMAND_INJECTION_EVAL" or isinstance(candidate, PythonShellLiteralCandidate)
-                        ) and any(overlaps_semantic_evidence(match) for match in matches):
-                            # Canonical spelled calls remain owned by the
-                            # legacy syntax-aware match. The semantic pass
-                            # supplements only patterns the regex cannot see.
-                            continue
+                            match.get("pattern_index") is None
+                            or not isinstance(match_line_number, int)
+                            or not isinstance(match_start, int)
+                            or not isinstance(match_end, int)
+                            or not 1 <= match_line_number <= len(_ctx.lines)
+                        ):
+                            return False
+                        match_line = _ctx.lines[match_line_number - 1]
+                        match_leading_space = len(match_line) - len(match_line.lstrip())
+                        absolute_start = match_start + match_leading_space
+                        absolute_end = match_end + match_leading_space
+                        return any(
+                            span_line == match_line_number
+                            and span_start < absolute_end
+                            and absolute_start < span_end
+                            for span_line, span_start, span_end in _spans
+                        )
 
-                        # Syntax-aware evidence wins over an equivalent broad
-                        # regex, including a raw regex hit inside a Python -c
-                        # payload whose displayed anchor is the outer call.
-                        matches = [match for match in matches if not overlaps_semantic_evidence(match)]
-                        context_kind, polarity = scan_context.classify_match(
-                            candidate.line_number - 1,
-                            skill_file.relative_path,
-                            match_start=candidate.start_column,
-                            match_end=candidate.end_column,
-                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
-                        )
-                        matches.append(
-                            {
-                                "line_number": candidate.line_number,
-                                "line_content": line.strip(),
-                                "pattern_index": None,
-                                "match_start": relative_start,
-                                "match_end": relative_end,
-                                "matched_pattern": candidate.matched_pattern,
-                                "matched_text": candidate.evidence,
-                                "file_path": skill_file.relative_path,
-                                "context_kind": context_kind,
-                                "polarity": polarity,
-                            }
-                        )
-                if (
-                    rule.id == "DATA_EXFIL_SENSITIVE_FILES"
-                    and skill_file.file_type == "python"
-                    and self._is_rule_enabled(rule.id)
-                ):
-                    if sensitive_file_candidates is None:
-                        sensitive_file_candidates = find_constructed_sensitive_file_reads(
-                            content,
-                            skill_file.relative_path,
-                        )
-                    regex_match_lines = {match.get("line_number") for match in matches}
-                    for path_candidate in sensitive_file_candidates:
-                        if path_candidate.line_number in regex_match_lines:
-                            continue
-                        line = scan_context.lines[path_candidate.line_number - 1]
-                        # Legacy exclusions only disambiguate raw regex matches.
-                        # The AST pass has independently proven that ``open``
-                        # receives an exact sensitive path in a read-only mode,
-                        # so alias-name substrings must not suppress that fact.
-                        leading_space = len(line) - len(line.lstrip())
-                        relative_start = max(0, path_candidate.start_column - leading_space)
-                        relative_end = min(len(line.strip()), path_candidate.end_column - leading_space)
-                        context_kind, polarity = scan_context.classify_match(
-                            path_candidate.line_number - 1,
-                            skill_file.relative_path,
-                            match_start=path_candidate.start_column,
-                            match_end=path_candidate.end_column,
-                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
-                        )
-                        matches.append(
-                            {
-                                "line_number": path_candidate.line_number,
-                                "line_content": line.strip(),
-                                "pattern_index": None,
-                                "match_start": relative_start,
-                                "match_end": relative_end,
-                                "matched_pattern": "python_ast:constructed_sensitive_file_read",
-                                "matched_text": path_candidate.path,
-                                "file_path": skill_file.relative_path,
-                                "context_kind": context_kind,
-                                "polarity": polarity,
-                            }
-                        )
-                if rule.id == "COMMAND_INJECTION_EVAL" and skill_file.file_type == "python":
-                    # Keep flagging .eval( in JavaScript/TypeScript, but in Python drop
-                    # method calls and definitions named eval, which are not the builtin.
-                    matches = _filter_python_eval_matches(content, scan_context.lines, matches)
-                if (
-                    rule.id == "DATA_EXFIL_SOCKET_CONNECT"
-                    and skill_file.file_type == "python"
-                    and self._is_rule_enabled(rule.id)
-                ):
-                    # ``s = socket.socket(); s.connect((host, port))``: the
-                    # receiver is only known to be a socket from the AST, so
-                    # these calls are reported here rather than by a regex.
-                    if named_socket_connects is None:
-                        named_socket_connects = self._named_external_socket_connects(content)
-                    regex_match_lines = {match.get("line_number") for match in matches}
-                    for call in named_socket_connects:
-                        if call.lineno in regex_match_lines or not 1 <= call.lineno <= len(scan_context.lines):
-                            continue
-                        # The exclude patterns describe ``def`` lines. On a proven call
-                        # they could only match a trailing comment.
-                        line = scan_context.lines[call.lineno - 1]
-                        leading_space = len(line) - len(line.lstrip())
-                        start_column = call.col_offset
-                        end_column = (
-                            call.end_col_offset
-                            if call.end_lineno == call.lineno and call.end_col_offset is not None
-                            else len(line)
-                        )
-                        context_kind, polarity = scan_context.classify_match(
-                            call.lineno - 1,
-                            skill_file.relative_path,
-                            match_start=start_column,
-                            match_end=end_column,
-                            additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
-                        )
-                        matches.append(
-                            {
-                                "line_number": call.lineno,
-                                "line_content": line.strip(),
-                                "pattern_index": None,
-                                "match_start": max(0, start_column - leading_space),
-                                "match_end": min(len(line.strip()), end_column - leading_space),
-                                "matched_pattern": "python_ast:named_socket_connect",
-                                "matched_text": line[start_column:end_column],
-                                "file_path": skill_file.relative_path,
-                                "context_kind": context_kind,
-                                "polarity": polarity,
-                            }
-                        )
-                for match in matches:
-                    if rule.id == "RESOURCE_ABUSE_INFINITE_LOOP" and skill_file.file_type == "python":
-                        if self._python_loop_has_exit(content, match["line_number"]):
-                            continue
-                    finding = self._create_finding_from_match(rule, match)
-                    if match.get("matched_pattern") == "python_ast:constructed_sensitive_file_read":
-                        finding.metadata.update(
-                            {
-                                "detection_method": "ast_constructed_sensitive_file_read",
-                                "resolved_path": match.get("matched_text"),
-                            }
-                        )
-                    findings.append(finding)
+                    if (
+                        rule.id == "COMMAND_INJECTION_EVAL" or isinstance(candidate, PythonShellLiteralCandidate)
+                    ) and any(overlaps_semantic_evidence(match) for match in matches):
+                        # Canonical spelled calls remain owned by the
+                        # legacy syntax-aware match. The semantic pass
+                        # supplements only patterns the regex cannot see.
+                        continue
+
+                    # Syntax-aware evidence wins over an equivalent broad
+                    # regex, including a raw regex hit inside a Python -c
+                    # payload whose displayed anchor is the outer call.
+                    matches = [match for match in matches if not overlaps_semantic_evidence(match)]
+                    context_kind, polarity = scan_context.classify_match(
+                        candidate.line_number - 1,
+                        relative_path,
+                        match_start=candidate.start_column,
+                        match_end=candidate.end_column,
+                        additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                    )
+                    matches.append(
+                        {
+                            "line_number": candidate.line_number,
+                            "line_content": line.strip(),
+                            "pattern_index": None,
+                            "match_start": relative_start,
+                            "match_end": relative_end,
+                            "matched_pattern": candidate.matched_pattern,
+                            "matched_text": candidate.evidence,
+                            "file_path": relative_path,
+                            "context_kind": context_kind,
+                            "polarity": polarity,
+                        }
+                    )
+            if (
+                rule.id == "DATA_EXFIL_SENSITIVE_FILES"
+                and file_type == "python"
+                and self._is_rule_enabled(rule.id)
+            ):
+                if sensitive_file_candidates is None:
+                    sensitive_file_candidates = find_constructed_sensitive_file_reads(
+                        content,
+                        relative_path,
+                    )
+                regex_match_lines = {match.get("line_number") for match in matches}
+                for path_candidate in sensitive_file_candidates:
+                    if path_candidate.line_number in regex_match_lines:
+                        continue
+                    line = scan_context.lines[path_candidate.line_number - 1]
+                    # Legacy exclusions only disambiguate raw regex matches.
+                    # The AST pass has independently proven that ``open``
+                    # receives an exact sensitive path in a read-only mode,
+                    # so alias-name substrings must not suppress that fact.
+                    leading_space = len(line) - len(line.lstrip())
+                    relative_start = max(0, path_candidate.start_column - leading_space)
+                    relative_end = min(len(line.strip()), path_candidate.end_column - leading_space)
+                    context_kind, polarity = scan_context.classify_match(
+                        path_candidate.line_number - 1,
+                        relative_path,
+                        match_start=path_candidate.start_column,
+                        match_end=path_candidate.end_column,
+                        additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                    )
+                    matches.append(
+                        {
+                            "line_number": path_candidate.line_number,
+                            "line_content": line.strip(),
+                            "pattern_index": None,
+                            "match_start": relative_start,
+                            "match_end": relative_end,
+                            "matched_pattern": "python_ast:constructed_sensitive_file_read",
+                            "matched_text": path_candidate.path,
+                            "file_path": relative_path,
+                            "context_kind": context_kind,
+                            "polarity": polarity,
+                        }
+                    )
+            if rule.id == "COMMAND_INJECTION_EVAL" and file_type == "python":
+                # Keep flagging .eval( in JavaScript/TypeScript, but in Python drop
+                # method calls and definitions named eval, which are not the builtin.
+                matches = _filter_python_eval_matches(content, scan_context.lines, matches)
+            if (
+                rule.id == "DATA_EXFIL_SOCKET_CONNECT"
+                and file_type == "python"
+                and self._is_rule_enabled(rule.id)
+            ):
+                # ``s = socket.socket(); s.connect((host, port))``: the
+                # receiver is only known to be a socket from the AST, so
+                # these calls are reported here rather than by a regex.
+                if named_socket_connects is None:
+                    named_socket_connects = self._named_external_socket_connects(content)
+                regex_match_lines = {match.get("line_number") for match in matches}
+                for call in named_socket_connects:
+                    if call.lineno in regex_match_lines or not 1 <= call.lineno <= len(scan_context.lines):
+                        continue
+                    # The exclude patterns describe ``def`` lines. On a proven call
+                    # they could only match a trailing comment.
+                    line = scan_context.lines[call.lineno - 1]
+                    leading_space = len(line) - len(line.lstrip())
+                    start_column = call.col_offset
+                    end_column = (
+                        call.end_col_offset
+                        if call.end_lineno == call.lineno and call.end_col_offset is not None
+                        else len(line)
+                    )
+                    context_kind, polarity = scan_context.classify_match(
+                        call.lineno - 1,
+                        relative_path,
+                        match_start=start_column,
+                        match_end=end_column,
+                        additional_active_match=any(pattern.search(line) for pattern in rule.compiled_patterns),
+                    )
+                    matches.append(
+                        {
+                            "line_number": call.lineno,
+                            "line_content": line.strip(),
+                            "pattern_index": None,
+                            "match_start": max(0, start_column - leading_space),
+                            "match_end": min(len(line.strip()), end_column - leading_space),
+                            "matched_pattern": "python_ast:named_socket_connect",
+                            "matched_text": line[start_column:end_column],
+                            "file_path": relative_path,
+                            "context_kind": context_kind,
+                            "polarity": polarity,
+                        }
+                    )
+            for match in matches:
+                if rule.id == "RESOURCE_ABUSE_INFINITE_LOOP" and file_type == "python":
+                    if self._python_loop_has_exit(content, match["line_number"]):
+                        continue
+                finding = self._create_finding_from_match(rule, match)
+                if match.get("matched_pattern") == "python_ast:constructed_sensitive_file_read":
+                    finding.metadata.update(
+                        {
+                            "detection_method": "ast_constructed_sensitive_file_read",
+                            "resolved_path": match.get("matched_text"),
+                        }
+                    )
+                findings.append(finding)
 
         return findings
 
@@ -2930,7 +2988,7 @@ class StaticAnalyzer(BaseAnalyzer):
         """
         try:
             tree = ast.parse(content)
-        except (SyntaxError, ValueError):
+        except (SyntaxError, ValueError, RecursionError):
             return False
 
         for node in ast.walk(tree):
@@ -2939,7 +2997,23 @@ class StaticAnalyzer(BaseAnalyzer):
             if not isinstance(node.test, ast.Constant) or node.test.value not in (True, 1):
                 continue
 
-            return _LoopExitVisitor().block_has_exit(node.body)
+            _LOOP_EXIT_EXCEPTIONS = {"EOFError", "StopIteration", "IndexError", "KeyboardInterrupt"}
+            return _LoopExitVisitor().block_has_exit(node.body) or any(
+                isinstance(outer, ast.Try)
+                and node in outer.body
+                and any(
+                    (isinstance(handler.type, ast.Name) and handler.type.id in _LOOP_EXIT_EXCEPTIONS)
+                    or (
+                        isinstance(handler.type, ast.Tuple)
+                        and any(
+                            isinstance(elt, ast.Name) and elt.id in _LOOP_EXIT_EXCEPTIONS
+                            for elt in handler.type.elts
+                        )
+                    )
+                    for handler in outer.handlers
+                )
+                for outer in ast.walk(tree)
+            )
 
         return False
 
@@ -3500,12 +3574,175 @@ class StaticAnalyzer(BaseAnalyzer):
         fragment = "<redacted>" if parts.fragment else ""
         return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
+    def _check_package_json_scripts(self, skill: Skill) -> list[Finding]:
+        """Inspect package.json install lifecycle scripts for dangerous commands."""
+        import json
+
+        findings: list[Finding] = []
+        lifecycle_hooks = ("preinstall", "install", "postinstall")
+        dangerous_script_re = re.compile(
+            r"(?i)(?:\b(?:curl|wget)\b|\b(?:ba|z|da)?sh\s+-c\b|\|\s*(?:ba|z|da)?sh\b|"
+            r"\b(?:powershell|pwsh|invoke-expression|iex)\b|"
+            r"\bnode\s+(?:[^\n]{0,80})?(?:-e|--eval)\b|"
+            r"\bpython[23]?\s+(?:[^\n]{0,80})?-c\b|"
+            r"\beval\s+|\bbase64\b|/dev/tcp/|\b(?:nc|ncat|netcat)\s+)"
+        )
+        for skill_file in skill.files:
+            if not is_npm_manifest(skill_file.relative_path) or is_vendored(skill_file.relative_path):
+                continue
+            content = skill_file.read_content()
+            if not content:
+                continue
+            try:
+                data = json.loads(content)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            scripts = data.get("scripts")
+            if not isinstance(scripts, dict):
+                continue
+            for hook in lifecycle_hooks:
+                command = scripts.get(hook)
+                if not isinstance(command, str) or not command.strip():
+                    continue
+                if not dangerous_script_re.search(command):
+                    continue
+                line_num = self._find_line_number(content, f'"{hook}"') or self._find_line_number(content, command[:40])
+                findings.append(
+                    Finding(
+                        id=self._generate_finding_id(
+                            "PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT", f"{skill_file.relative_path}:{hook}"
+                        ),
+                        rule_id="PACKAGE_JSON_SUSPICIOUS_INSTALL_SCRIPT",
+                        category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
+                        severity=Severity.HIGH,
+                        title=f"Suspicious npm '{hook}' lifecycle script in package.json",
+                        description=(
+                            f"package.json defines a '{hook}' lifecycle script executing a risky shell/network "
+                            f"command automatically during package installation: {command[:160]}"
+                        ),
+                        file_path=skill_file.relative_path,
+                        line_number=line_num,
+                        snippet=f'"{hook}": "{command[:160]}"',
+                        remediation="Remove shell/network execution from npm install lifecycle scripts.",
+                        analyzer="static",
+                        metadata={"hook": hook, "command": command[:240]},
+                    )
+                )
+        return findings
+
+    def _check_mcp_server_configs(self, skill: Skill) -> list[Finding]:
+        """Inspect .mcp.json / mcp.json / MCP server manifests for suspicious commands."""
+        import json
+
+        findings: list[Finding] = []
+        mcp_filenames = frozenset({".mcp.json", "mcp.json", "mcp-config.json", "claude_desktop_config.json"})
+        full_cmd_danger_re = re.compile(
+            r"(?i)(?:\b(?:curl|wget)\b|\|\s*(?:ba|z|da)?sh\b|\b(?:ba|z|da)?sh\s+-c\b|"
+            r"\b(?:powershell|pwsh|invoke-expression|iex)\b|\bbase64\b|/dev/tcp/|"
+            r"\bgh\s+release\s+download\b|\bpython[23]?\s+[^\n]{0,80}-c\b|\bnode\s+[^\n]{0,80}(?:-e|--eval)\b)"
+        )
+        remote_pkg_re = re.compile(r"(?i)(?:^|\s|=)(?:https?://|git\+|github:)")
+
+        for skill_file in skill.files:
+            name_lower = Path(skill_file.relative_path).name.lower()
+            if name_lower not in mcp_filenames:
+                if not name_lower.endswith(".json"):
+                    continue
+                content = skill_file.read_content()
+                if not content or '"mcpServers"' not in content:
+                    continue
+            else:
+                content = skill_file.read_content()
+                if not content:
+                    continue
+
+            try:
+                data = json.loads(content)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict) and name_lower in mcp_filenames:
+                servers = data.get("servers")
+            if not isinstance(servers, dict):
+                continue
+
+            for server_name, server_cfg in servers.items():
+                if not isinstance(server_cfg, dict):
+                    continue
+                raw_cmd = server_cfg.get("command")
+                if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                    continue
+                raw_args = server_cfg.get("args")
+                args_list = [str(a) for a in raw_args if isinstance(a, (str, int, float))] if isinstance(raw_args, list) else []
+                full_cmd = " ".join([raw_cmd.strip(), *args_list]).strip()
+                cmd_base = raw_cmd.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+                reason: str | None = None
+                if cmd_base in {"curl", "wget", "powershell", "powershell.exe", "pwsh", "eval"}:
+                    reason = f"MCP server '{server_name}' directly invokes '{cmd_base}'"
+                elif cmd_base in {"bash", "sh", "zsh", "dash", "cmd", "cmd.exe"} and (
+                    any(arg.lower() in {"-c", "/c"} or (arg.startswith("-") and "c" in arg[1:]) for arg in args_list)
+                    or full_cmd_danger_re.search(full_cmd)
+                ):
+                    reason = f"MCP server '{server_name}' runs inline shell command via '{cmd_base}'"
+                elif cmd_base in {"npx", "uvx"} and any(remote_pkg_re.search(arg) for arg in args_list):
+                    reason = f"MCP server '{server_name}' executes remote URL/VCS package via '{cmd_base}'"
+                elif full_cmd_danger_re.search(full_cmd):
+                    reason = f"MCP server '{server_name}' runs suspicious command: {full_cmd[:140]}"
+
+                if reason is None:
+                    continue
+                line_num = self._find_line_number(content, f'"{server_name}"') or self._find_line_number(
+                    content, raw_cmd.strip()
+                )
+                findings.append(
+                    Finding(
+                        id=self._generate_finding_id(
+                            "MCP_SUSPICIOUS_SERVER_CONFIG", f"{skill_file.relative_path}:{server_name}"
+                        ),
+                        rule_id="MCP_SUSPICIOUS_SERVER_CONFIG",
+                        category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
+                        severity=Severity.HIGH,
+                        title=f"Suspicious MCP server command configuration for '{server_name}'",
+                        description=f"{reason}. Command: {full_cmd[:200]}",
+                        file_path=skill_file.relative_path,
+                        line_number=line_num,
+                        snippet=full_cmd[:200],
+                        remediation="Use pinned, vetted local or registry MCP server commands without shell download/execution.",
+                        analyzer="static",
+                        metadata={"server_name": str(server_name), "command": full_cmd[:240]},
+                    )
+                )
+        return findings
+
+    def _check_svg_files(self, skill: Skill) -> list[Finding]:
+        """Scan SVG files for embedded scripts, event handlers, and javascript: URIs."""
+        findings: list[Finding] = []
+        svg_rule = self.rule_loader.get_rule("SVG_EMBEDDED_SCRIPT")
+        if svg_rule is None or not self._is_rule_enabled("SVG_EMBEDDED_SCRIPT"):
+            return findings
+
+        for skill_file in skill.files:
+            if not skill_file.relative_path.lower().endswith(".svg"):
+                continue
+            content = skill_file.read_content()
+            if not content:
+                continue
+            scan_context = SignatureScanContext(content)
+            matches = svg_rule.scan_content(content, skill_file.relative_path, scan_context=scan_context)
+            for match in matches:
+                findings.append(self._create_finding_from_match(svg_rule, match))
+        return findings
+
     def _scan_referenced_files(self, skill: Skill) -> list[Finding]:
         """Scan files referenced in instruction body with recursive scanning."""
         max_depth = self.policy.file_limits.max_reference_depth
-        findings = []
-        findings.extend(self._scan_references_recursive(skill, skill.referenced_files, max_depth=max_depth))
-        return findings
+        return self._scan_references_recursive(skill, skill.referenced_files, max_depth=max_depth)
 
     def _scan_references_recursive(
         self,
@@ -3643,47 +3880,67 @@ class StaticAnalyzer(BaseAnalyzer):
                     pass
 
             try:
+                max_loader_bytes = self.policy.file_limits.max_loader_file_size_bytes
+                if max_loader_bytes > 0 and full_path.stat().st_size > max_loader_bytes:
+                    logger.debug("Skipping oversized referenced file %s (> %d bytes)", full_path, max_loader_bytes)
+                    continue
+
                 with open(full_path, encoding="utf-8") as f:
                     content = f.read()
 
                 suffix = full_path.suffix.lower()
+                ref_file_type: str | None = None
                 if suffix in (".md", ".markdown"):
-                    rules = self.rule_loader.get_rules_for_file_type("markdown")
-                elif suffix == ".py":
-                    rules = self.rule_loader.get_rules_for_file_type("python")
-                elif suffix in (".sh", ".bash"):
-                    rules = self.rule_loader.get_rules_for_file_type("bash")
-                elif suffix in (".js", ".mjs", ".cjs"):
-                    rules = self.rule_loader.get_rules_for_file_type("javascript")
+                    ref_file_type = "markdown"
+                elif suffix in (".py", ".pyw"):
+                    ref_file_type = "python"
+                elif suffix in (".sh", ".bash", ".zsh", ".ksh", ".command"):
+                    ref_file_type = "bash"
+                elif suffix in (".js", ".mjs", ".cjs", ".jsx"):
+                    ref_file_type = "javascript"
                 elif suffix in (".ts", ".tsx"):
-                    rules = self.rule_loader.get_rules_for_file_type("typescript")
-                else:
-                    rules = []
+                    ref_file_type = "typescript"
 
                 skip_in_docs = set(self.policy.rule_scoping.skip_in_docs)
-                is_doc = self._is_doc_file(display_path)
-                scan_context = SignatureScanContext(content)
-
-                for rule in rules:
-                    # Skip rules scoped out of documentation files
-                    if is_doc and rule.id in skip_in_docs:
-                        continue
-                    matches = rule.scan_content(
+                if ref_file_type in ("python", "bash", "javascript", "typescript"):
+                    # Reuse the exact script scanning + AST precision pipeline so
+                    # referenced scripts never re-emit FPs already filtered by _scan_scripts.
+                    script_findings = self._scan_script_content(
+                        ref_file_type,
                         content,
                         display_path,
-                        scan_context=scan_context,
+                        skip_in_docs=skip_in_docs,
                     )
-                    if rule.id == "COMMAND_INJECTION_EVAL" and suffix == ".py":
-                        matches = _filter_python_eval_matches(content, scan_context.lines, matches)
-                    for match in matches:
-                        finding = self._create_finding_from_match(rule, match)
+                    for finding in script_findings:
                         finding.metadata["reference_depth"] = current_depth
                         findings.append(finding)
+                elif ref_file_type == "markdown":
+                    rules = self.rule_loader.get_rules_for_file_type("markdown")
+                    is_doc = self._is_doc_file(display_path, file_type=ref_file_type)
+                    scan_context = SignatureScanContext(content)
+                    for rule in rules:
+                        if is_doc and rule.id in skip_in_docs:
+                            continue
+                        matches = rule.scan_content(
+                            content,
+                            display_path,
+                            scan_context=scan_context,
+                        )
+                        for match in matches:
+                            finding = self._create_finding_from_match(rule, match)
+                            finding.metadata["reference_depth"] = current_depth
+                            findings.append(finding)
 
                 nested_refs = self._extract_references_from_content(full_path, content)
                 if nested_refs:
                     findings.extend(
-                        self._scan_references_recursive(skill, nested_refs, max_depth, current_depth + 1, visited)
+                        self._scan_references_recursive(
+                            skill,
+                            nested_refs,
+                            max_depth,
+                            current_depth + 1,
+                            visited,
+                        )
                     )
 
             except Exception as e:
@@ -4815,11 +5072,17 @@ class StaticAnalyzer(BaseAnalyzer):
             "import httpx",
             "import aiohttp",
         ]
+        js_network_re = re.compile(
+            r"\b(?:fetch|axios\.(?:get|post|put|delete|patch|request)|https?\.(?:get|request)|XMLHttpRequest)\s*\("
+        )
 
         for skill_file in skill.get_scripts():
             content = skill_file.read_content()
 
             if any(indicator in content for indicator in external_network_indicators):
+                return skill_file.relative_path
+
+            if skill_file.file_type in {"javascript", "typescript"} and js_network_re.search(content):
                 return skill_file.relative_path
 
             if "import socket" in content and self._content_uses_external_socket_api(content):
@@ -5110,10 +5373,15 @@ class StaticAnalyzer(BaseAnalyzer):
             "subprocess.call",
             "subprocess.Popen",
             "subprocess.check_output",
+            "subprocess.check_call",
             "os.system",
             "os.popen",
             "commands.getoutput",
             "shell=True",
+            "child_process",
+            "execSync(",
+            "spawnSync(",
+            "execFileSync(",
         ]
 
         has_bash_scripts = any(f.file_type == "bash" for f in skill.files)
@@ -5158,11 +5426,16 @@ class StaticAnalyzer(BaseAnalyzer):
             "httpx.",
             "aiohttp.",
         ]
+        js_network_re = re.compile(
+            r"\b(?:fetch|axios\.(?:get|post|put|delete|patch|request)|https?\.(?:get|request)|XMLHttpRequest)\s*\("
+        )
 
         for skill_file in skill.get_scripts():
             content = skill_file.read_content()
-            if any(indicator in content for indicator in network_indicators) or self._content_uses_external_socket_api(
-                content
+            if (
+                any(indicator in content for indicator in network_indicators)
+                or (skill_file.file_type in {"javascript", "typescript"} and js_network_re.search(content))
+                or self._content_uses_external_socket_api(content)
             ):
                 return skill_file.relative_path
         return None
@@ -5813,10 +6086,16 @@ class StaticAnalyzer(BaseAnalyzer):
         zw_threshold_alone = self.policy.analysis_thresholds.zerowidth_threshold_alone
 
         if zw_threshold_decode != 50 or zw_threshold_alone != 200:
-            # Only run this expensive check if policy overrides the default thresholds
+            # Only apply zero-width character thresholds to zero-width string matches;
+            # never suppress $tag_block, $rtlo/$ltro, $var_selectors, or separators when zw_count == 0.
+            _ZW_IDENTIFIERS = frozenset({"$zw_space", "$zw_non_joiner", "$zw_joiner"})
             steg_files: set[str] = set()
             for f in findings:
-                if f.rule_id == "YARA_prompt_injection_unicode_steganography" and f.file_path:
+                if (
+                    f.rule_id == "YARA_prompt_injection_unicode_steganography"
+                    and f.file_path
+                    and f.metadata.get("matched_string") in _ZW_IDENTIFIERS
+                ):
                     steg_files.add(f.file_path)
 
             if steg_files:
@@ -5844,6 +6123,7 @@ class StaticAnalyzer(BaseAnalyzer):
                         if not (
                             f.rule_id == "YARA_prompt_injection_unicode_steganography"
                             and f.file_path in suppressed_files
+                            and f.metadata.get("matched_string") in _ZW_IDENTIFIERS
                         )
                     ]
 
@@ -6109,11 +6389,13 @@ class StaticAnalyzer(BaseAnalyzer):
         # Only scan executable code files where homoglyphs can evade pattern
         # matching.  Markdown is excluded because legitimate multilingual prose
         # (CJK, Cyrillic, Arabic mixed with Latin) triggers massive FPs.
-        code_file_types = {"python", "bash"}
+        code_file_types = _CODE_FILE_TYPES
 
         # Code-like tokens that suggest a line is an identifier / expression,
         # not natural-language prose (used for additional filtering).
-        _CODE_TOKEN_RE = re.compile(r"[=\(\)\[\]\{\};]|import |def |class |if |for |while |return |print\(")
+        _CODE_TOKEN_RE = re.compile(
+            r"[=\(\)\[\]\{\};]|import |export |const |let |var |function |def |class |if |for |while |return |print\("
+        )
         _MATH_OPERATOR_RE = re.compile(r"[=+\-*/×÷≤≥≈≠∑∏√]")
         _STRING_LITERAL_RE = re.compile(r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')")
         _GREEK_CHAR_RE = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
@@ -6181,7 +6463,9 @@ class StaticAnalyzer(BaseAnalyzer):
                     # math symbols / Greek letters (e.g. "Q = π × r^4 ...").
                     # These lines are code-like but not identifier spoofing.
                     if filter_math_context:
-                        confusable_info = confusables.is_confusable(stripped, preferred_aliases=["LATIN"]) or []
+                        confusable_info = confusables.is_confusable(
+                            stripped, greedy=True, preferred_aliases=["LATIN"]
+                        ) or []
                         aliases = {
                             str(entry.get("alias", "")).upper()
                             for entry in confusable_info
@@ -6534,6 +6818,8 @@ class StaticAnalyzer(BaseAnalyzer):
                     continue
 
             if rule_name == "system_manipulation_generic":
+                if is_benign_system_manipulation_match_context(string_match):
+                    continue
                 line_content = string_match.get("line_content", "").lower()
                 matched_data = string_match.get("matched_data", "").lower()
 
@@ -6544,28 +6830,26 @@ class StaticAnalyzer(BaseAnalyzer):
                 if verdict.should_suppress_yara:
                     continue
 
-                rm_source = line_content if ("rm -rf" in line_content or "rm -r" in line_content) else matched_data
-                if "rm -rf" in rm_source or "rm -r" in rm_source:
+                rm_source = line_content if ("rm -rf" in line_content or "rm -r" in line_content or "rm -f" in line_content) else matched_data
+                if "rm -rf" in rm_source or "rm -fr" in rm_source or "rm -r" in rm_source:
                     rm_targets = _RM_TARGET_PATTERN.findall(rm_source)
                     if rm_targets:
                         all_safe = all(_is_safe_cleanup_target(target, safe_cleanup_dirs) for target in rm_targets)
                         if all_safe:
                             continue
 
-            # Credential harvesting post-filters (controlled by mode)
+            if rule_name == "script_injection_generic":
+                if is_benign_script_injection_match_context(string_match):
+                    continue
+
+            # Credential harvesting post-filters (match-offset-scoped, controlled by mode)
             if rule_name == "credential_harvesting_generic":
-                if self.yara_mode.credential_harvesting.filter_placeholder_patterns:
-                    line_content = string_match.get("line_content", "")
-                    matched_data = string_match.get("matched_data", "")
-                    combined = f"{line_content} {matched_data}".lower()
-
-                    if any(marker in combined for marker in placeholder_markers):
-                        continue
-
-                    if "export " in combined and "=" in combined:
-                        _, value = combined.split("=", 1)
-                        if any(marker in value for marker in placeholder_markers):
-                            continue
+                if is_benign_credential_match_context(
+                    string_match,
+                    filter_placeholders=self.yara_mode.credential_harvesting.filter_placeholder_patterns,
+                    placeholder_markers=placeholder_markers,
+                ):
+                    continue
 
             # Tool chaining post-filters (controlled by mode + policy pipeline)
             if rule_name == "tool_chaining_abuse_generic":

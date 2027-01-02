@@ -49,6 +49,35 @@ _INLINE_EXECUTES_RE = re.compile(
 )
 
 
+def _next_shell_operand(arguments: Sequence[str], start: int) -> str:
+    """Return the first command-string operand following a shell ``-c`` flag."""
+    index = start
+    options_done = False
+    while index < len(arguments):
+        token = arguments[index]
+        if _ends_command(token):
+            return ""
+        redirection = _REDIRECTION_RE.match(token)
+        if redirection is not None:
+            index += 1 if redirection.group("target") else 2
+            continue
+        if not options_done:
+            if token == "--":
+                options_done = True
+                index += 1
+                continue
+            if token in _INTERPRETER_VALUE_OPTIONS or (
+                token.startswith(("-", "+")) and not token.startswith("--") and len(token) > 1 and token[-1] in {"o", "O"}
+            ):
+                index += 2
+                continue
+            if token.startswith(("-", "+")) and token not in _STDIN_OPERANDS:
+                index += 1
+                continue
+        return token
+    return ""
+
+
 def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -> bool:
     """Whether a piped interpreter runs its standard input as a program.
 
@@ -77,16 +106,42 @@ def interpreter_reads_stdin_program(executable: str, arguments: Sequence[str]) -
             index += 1 if redirection.group("target") else 2
             continue
         if not options_done:
-            if argument == "-s" and executable in _SHELL_INTERPRETERS:
-                return True  # the program is stdin; the operands are its arguments
-            # Exact, or attached to its value (python -mjson.tool, bash -xc 'cmd').
-            if argument in inline or (
-                argument.startswith("-")
-                and not argument.startswith("--")
-                and any(option[1] in argument[1:] for option in inline if len(option) == 2)
-            ):
-                program = arguments[index + 1] if argument in inline and index + 1 < len(arguments) else ""
-                return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
+            if executable in _SHELL_INTERPRETERS:
+                if argument == "-s":
+                    return True  # the program is stdin; the operands are its arguments
+                if argument.startswith("-") and not argument.startswith("--") and len(argument) > 1:
+                    short_flags = argument[1:]
+                    if "c" in short_flags:
+                        # Combined short flags such as ``bash -xc 'eval "$(cat)"'`` or ``sh -uc '...'``
+                        # still pass the command string as the next operand.
+                        next_start = index + 2 if short_flags[-1] in {"o", "O"} else index + 1
+                        program = _next_shell_operand(arguments, next_start)
+                        return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
+                    if "s" in short_flags:
+                        return True
+                    if short_flags[-1] in {"o", "O"}:
+                        index += 2
+                        continue
+            else:
+                if argument in inline:
+                    program = arguments[index + 1] if index + 1 < len(arguments) else ""
+                    return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
+                if argument.startswith("--") and "=" in argument:
+                    option_name, _, attached = argument.partition("=")
+                    if option_name in inline:
+                        return bool(attached) and _INLINE_EXECUTES_RE.search(attached) is not None
+                # Combined short flags (``python -uc 'exec(...)'``) or attached value
+                # (``python -mjson.tool``, ``python -c'exec(...)'``).
+                if argument.startswith("-") and not argument.startswith("--") and len(argument) > 1:
+                    for offset, flag_char in enumerate(argument[1:]):
+                        if f"-{flag_char}" in inline:
+                            attached = argument[2 + offset :]
+                            program = (
+                                attached
+                                if attached
+                                else (arguments[index + 1] if index + 1 < len(arguments) else "")
+                            )
+                            return bool(program) and _INLINE_EXECUTES_RE.search(program) is not None
             if argument in _INTERPRETER_VALUE_OPTIONS:
                 index += 2
                 continue

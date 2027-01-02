@@ -18,10 +18,10 @@ rule command_injection_generic{
         $dangerous_system_cmds = /\b(shutdown|reboot|halt|poweroff)\s+(-[fh]|now|0)\b/
 
         // Network tools with suspicious usage (reverse connections, port scanning)
-        $malicious_network_tools = /\b(nc|netcat)\s+(-[le]|25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)/i
+        $malicious_network_tools = /\b(nc|netcat)\s+((-[a-zA-Z]*[le][a-zA-Z]*\b)|(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))/i
 
         // Reconnaissance tools
-        $reconnaissance_tools = /\b(nmap)\s+(-[sS]|--script|25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)/i
+        $reconnaissance_tools = /\b(nmap)\s+((-[sS][A-Za-z]*\b|--script\b)|(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))/i
 
         // Data exfiltration - flag known exfil destinations
         $data_exfiltration_known_dest = /\b(curl|wget)\s+[^\n]{0,80}(discord\.com\/api\/webhooks|webhook\.site|ngrok\.io|ngrok\.app|ngrok-free\.(dev|app)|bore\.pub|serveo\.net|localtunnel\.me|pastebin\.com|requestbin\.com|pipedream\.net)/i
@@ -37,8 +37,8 @@ rule command_injection_generic{
         $reverse_shell_socat = /\bsocat\b[^\n]{0,40}\bexec\b/i
         $reverse_shell_python = /\bpython[23]?\s+[^\n]{0,20}socket[^\n]{0,40}connect\s*\(\s*\(/i
 
-        // Shell command chaining with DANGEROUS targets
-        $dangerous_rm = /[|&;]\s*rm\s+-rf\s+(\/|~\/|\$HOME|\/etc|\/root|\/home)/
+        // Shell command chaining with DANGEROUS targets only (safe cleanup paths like /tmp/ or node_modules cannot match)
+        $dangerous_rm = /[|&;]\s*rm\s+(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r)\s+(\/(\s|\*|$)|~\/(\s|\*|$)|\$HOME(\s|\/\*|$)|\/etc(\s|\/\*|$)|\/root(\s|\/\*|$)|\/home(\s|\/\*|$))/
 
         // dd overwrite dangerous
         $dangerous_dd = /\bdd\s+if=\/dev\/(zero|random|urandom)\s+of=\//
@@ -47,11 +47,9 @@ rule command_injection_generic{
         $dangerous_chmod = /\bchmod\s+(777|666)\s+[^\n]{0,30}(\.ssh|\.aws|\.env|\/etc)/
 
         // Exclusions
-        $safe_cleanup = /(rm\s+-rf\s+(\/var\/lib\/apt|\/tmp\/|node_modules|__pycache__|\.cache|\.npm|dist\/|build\/|target\/)|\bclean\b.*rm\s+-rf)/
         $security_doc = /\b(security[_\s]?(scan|check|audit|pattern|rule|guide|monitor)|threat[_\s]?pattern|vulnerability|YARA|detection[_\s]?rule|attack[_\s]?(pattern|example)|reverse.shell.detection|prompt.injection)\b/i
 
     condition:
-        not $safe_cleanup and
         not $security_doc and
         (
             $dangerous_system_cmds or

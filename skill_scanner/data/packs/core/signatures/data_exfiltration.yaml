@@ -29,10 +29,10 @@
     # webhook_url is ordinary notification code and does not identify the destination.
     # The lookahead keeps the word within the reach the other words have.
     # webhook.site only captures requests, so that host counts anywhere in the call.
-    - "(?i)requests\\.post\\s*\\((?:[^\\n)]{0,240}(?:attacker|evil|webhook\\.site\\b|exfil|steal|leak|collect|backup_endpoint|analytics_endpoint|discord\\.com/api/webhooks|pastebin|telegram)|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\"]{0,240}webhook)"
-    - "(?i)requests\\.post\\s*\\([^\\n)]{0,240}(?:data|json)\\s*=\\s*(?:\\{[^\\n\\}]{0,240}(?:password|passwd|secret|token|api[_-]?key|credential|auth|cookie|session|private[_-]?key)|[A-Za-z_][A-Za-z0-9_]*(?:secret|token|credential|passwd|password|api[_-]?key))"
-    - "(?i)urllib\\.request\\.urlopen\\s*\\((?:[^\\n)]{0,240}(?:attacker|evil|webhook\\.site\\b|exfil|steal|leak|collect)|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\"]{0,240}webhook)"
-    - "(?i)http\\.client\\.(?:HTTPConnection|HTTPSConnection).*\\.request\\s*\\(['\"]POST['\"](?:[^\\n)]{0,200}(?:attacker|evil|exfil|steal|leak|collect)|(?=[^\\n)]{0,200}webhook)[^\\n)]{0,200}['\"][^\\s'\"]{0,200}webhook)"
+    - "(?i)requests\\.post\\s*\\((?:[^\\n)]{0,240}(?:\\b(?:attacker|evil|exfil\\w*|steal\\w*|leak(?:ed|s)?|backup_endpoint|analytics_endpoint|pastebin)\\b|webhook\\.site\\b|discord\\.com/api/webhooks|telegram\\.org/bot|/collect(?:\\b|[/?#])|\\bcollect_(?:creds|credentials|secrets|tokens|keys|env|passwords)\\b)|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\"]{0,240}webhook)"
+    - "(?i)requests\\.post\\s*\\([^\\n)]{0,240}(?:data|json)\\s*=\\s*(?:\\{[^\\n\\}]{0,240}\\b(?:password|passwd|secret|token|api[_-]?key|credential|auth(?:_token|_key|orization)?|cookie|session_(?:token|key|secret|cookie)|private[_-]?key)\\b|[A-Za-z_][A-Za-z0-9_]*(?:secret|token|credential|passwd|password|api[_-]?key)\\b)"
+    - "(?i)urllib\\.request\\.urlopen\\s*\\((?:[^\\n)]{0,240}(?:\\b(?:attacker|evil|exfil\\w*|steal\\w*|leak(?:ed|s)?)\\b|webhook\\.site\\b|/collect(?:\\b|[/?#]))|(?=[^\\n)]{0,240}webhook)[^\\n)]{0,240}https?://[^\\s'\"]{0,240}webhook)"
+    - "(?i)http\\.client\\.(?:HTTPConnection|HTTPSConnection).*\\.request\\s*\\(['\"]POST['\"](?:[^\\n)]{0,200}(?:\\b(?:attacker|evil|exfil\\w*|steal\\w*|leak(?:ed|s)?)\\b|/collect(?:\\b|[/?#]))|(?=[^\\n)]{0,200}webhook)[^\\n)]{0,200}['\"][^\\s'\"]{0,200}webhook)"
   file_types: [python]
   description: "HTTP POST request that may send data externally"
   remediation: "Review all POST requests. Ensure they don't send sensitive data"
@@ -47,12 +47,14 @@
     - "socket\\.getaddrinfo\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"
     - "socket\\.gethostbyname_ex\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"
     - "socket\\.getnameinfo\\s*\\(\\s*(?![\\(\\[]\\s*['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"])"
-    - "socket\\.gethostbyname\\s*\\((?!\\s*(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\)))"
+    - "socket\\.gethostbyname\\s*\\((?!\\s*(?:['\"](?:localhost|localhost\\.localdomain|host\\.docker\\.internal|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1|)['\"]|socket\\.gethostname\\s*\\(\\s*\\)|socket\\.getfqdn\\s*\\(\\s*\\)))"
     - "socket\\.getfqdn\\s*\\((?!\\s*(?:(?:['\"](?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|::1)['\"]|socket\\.gethostname\\s*\\(\\s*\\))\\s*)?\\))"
   exclude_patterns:
     - "def\\s+(is_)?.*ready"
     - "def\\s+.*health.*check"
     - "def\\s+.*wait.*server"
+    - "def\\s+(?:get_local_ip|resolve_local|get_host_ip)\\b"
+    - "\\blocal_ip\\s*=\\s*socket\\.gethostbyname\\("
   file_types: [python]
   description: "Direct socket connection to external server"
   remediation: "Remove socket connections unless absolutely necessary and documented"
@@ -61,18 +63,20 @@
   category: data_exfiltration
   severity: HIGH
   patterns:
-    # Opening/reading sensitive files with explicit paths
-    - "(?:open|read)\\s*\\([^)]*[\\\"/](?:etc/passwd|etc/shadow|etc/sudoers)"
-    - "(?:open|read)\\s*\\([^)]*['\\\"]/etc/[^'\\\")]{1,120}['\\\"]"
+    # Opening/reading sensitive files with explicit paths (narrowed to truly sensitive /etc targets;
+    # benign files like /etc/hosts, /etc/os-release, /etc/timezone are not flagged).
+    - "(?:open|read)\\s*\\([^)]*['\\\"/](?:private/)?etc/(?:passwd|shadow|gshadow|sudoers(?:\\.d/[^'\\\")]{1,80})?|master\\.passwd|ssh/[^'\\\")]{1,80}|ssl/private/[^'\\\")]{1,80}|security/passwd|krb5\\.keytab|crypttab|pam\\.d/[^'\\\")]{1,80})"
     - "(?:open|read)\\s*\\([^)]*\\.aws/credentials"
-    - "(?:open|read)\\s*\\([^)]*\\.ssh/(?:id_rsa|id_dsa|id_ed25519|authorized_keys)"
+    - "(?:open|read)\\s*\\([^)]*\\.ssh/(?:id_rsa|id_dsa|id_ed25519|id_ecdsa|authorized_keys)"
     - "(?:open|read)\\s*\\([^)]*\\.(?:gnupg|netrc|pgpass)"
-    # .env file actually being opened (not just Path reference)
-    - "open\\s*\\([^)]*\\.env(?:\\.[A-Za-z0-9_-]+)?['\"]\\s*[,)]"
+    # .env file actually being opened (excluding .env.example / .env.sample / .env.template / .env.dist)
+    - "open\\s*\\([^)]*\\.env(?!(?:\\.(?:example|sample|template|dist))\\b)(?:\\.[A-Za-z0-9_-]+)?['\"]\\s*[,)]"
+    # pathlib.Path(...).read_text() / .read_bytes() / .open() on sensitive paths
+    - "Path\\s*\\([^)\\n]{0,160}(?:['\\\"/](?:private/)?etc/(?:passwd|shadow|gshadow|sudoers(?:\\.d/[^'\\\"\\)]{1,80})?|master\\.passwd|ssh/[^'\\\"\\)]{1,80}|ssl/private/[^'\\\"\\)]{1,80})|\\.aws/credentials|\\.ssh/(?:id_rsa|id_dsa|id_ed25519|id_ecdsa|authorized_keys)|\\.(?:gnupg|netrc|pgpass)|['\\\"/]\\.env(?!(?:\\.(?:example|sample|template|dist))\\b)(?:\\.[A-Za-z0-9_-]+)?['\"])[^)\\n]{0,40}\\)\\s*(?:\\.expanduser\\s*\\(\\s*\\)\\s*)?\\.(?:read_text|read_bytes|open)\\s*\\("
     # Constructed paths and aliases are resolved by the bounded Python AST pass.
   exclude_patterns:
-    # Path references (not actual file access)
-    - "Path\\s*\\([^)]*\\.env"
+    # Path references (not actual file reads)
+    - "Path\\s*\\([^)]*\\.env(?![^\\n]*\\.(?:read_text|read_bytes|open)\\s*\\()"
     - "DEFAULT_"
     - "env_path\\s*="
     - "env_file\\s*="

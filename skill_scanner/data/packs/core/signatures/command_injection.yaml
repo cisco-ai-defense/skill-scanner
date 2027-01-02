@@ -40,8 +40,8 @@
   category: command_injection
   severity: HIGH
   patterns:
-    - "subprocess\\.(?:call|run|Popen)\\s*\\([^)]*shell\\s*=\\s*True"
-    - "subprocess\\.(?:call|run|Popen)\\s*\\((?=[^)]*\\n)[^)]*shell\\s*=\\s*True"
+    - "subprocess\\.(?:call|run|Popen|check_call|check_output)\\s*\\([^)]*shell\\s*=\\s*True"
+    - "subprocess\\.(?:call|run|Popen|check_call|check_output)\\s*\\((?=[^)]*\\n)[^)]*shell\\s*=\\s*True"
     - "\\bos\\.system\\s*\\("
   file_types: [python]
   description: "Shell command execution with shell=True enabled"
@@ -121,9 +121,9 @@
   category: command_injection
   severity: CRITICAL
   patterns:
-    - "<script[^>]*>[^<]*</script>"
-    - "\\bon\\w+\\s*=\\s*[\"'][^\"']*[\"']"
-    - "javascript\\s*:"
+    - "(?i)<script\\b"
+    - "(?i)\\bon(?:load|error|click|mouseover|mousemove|mousedown|mouseup|focus|blur|submit|input|change|begin|end|repeat|animationstart)\\s*=\\s*[\"'][^\"']*[\"']"
+    - "(?i)javascript\\s*:"
   file_types: [other]
   description: "SVG file contains embedded script tags or event handlers that can execute JavaScript"
   remediation: "Remove all <script> tags, event handlers (onclick, onload, etc.), and javascript: URIs from SVG files"
@@ -179,6 +179,7 @@
   patterns:
     - "require\\s*\\(\\s*['\"](?:node:)?child_process['\"]\\s*\\)"
     - "from\\s+['\"](?:node:)?child_process['\"]"
+    - "(?<![.\\w])(?:execFile|execFileSync|spawn|spawnSync|fork)\\s*\\(\\s*['\"](?:ba|z|da)?sh['\"]"
     - "child_process\\.(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\\s*\\("
     - "\\bexecSync\\s*\\("
     - "\\bspawnSync\\s*\\("

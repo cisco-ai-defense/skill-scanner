@@ -253,7 +253,8 @@ _DANGEROUS_COMMANDS = frozenset(
 # Dangerous argument patterns (command-independent)
 _DANGEROUS_ARG_PATTERNS = [
     re.compile(r"-o\s+/dev/tcp/"),  # bash /dev/tcp redirect
-    re.compile(r">(>)?\s*/etc/"),  # Write to system config
+    # Write to system config. The target may be quoted, escaped or upper case.
+    re.compile(r">[>|&]?\s*[$\"'\\]*/+(?:private/+)?etc/", re.IGNORECASE),
     re.compile(r">\s*/dev/null\s*2>&1\s*&"),  # Background + suppress output
     # Command substitution is only high-risk when invoking dangerous programs.
     re.compile(r"\$\((?:curl|wget|bash|sh|python|perl|ruby|node|nc|ncat|netcat)[^)]*\)"),
@@ -341,7 +342,87 @@ def parse_command(raw: str) -> CommandContext:
     return ctx
 
 
-def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
+_RISK_ORDER = {
+    CommandRisk.SAFE: 0,
+    CommandRisk.CAUTION: 1,
+    CommandRisk.RISKY: 2,
+    CommandRisk.DANGEROUS: 3,
+}
+
+
+def _split_unquoted_subcommands(raw: str, *, split_pipes: bool = True) -> list[str]:
+    """Split a shell command on unquoted ``;``, ``&&``, ``||``, and optionally ``|``."""
+    segments: list[str] = []
+    start = 0
+    quote: str | None = None
+    escaped = False
+    i = 0
+    length = len(raw)
+    while i < length:
+        ch = raw[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == ";":
+            seg = raw[start:i].strip()
+            if seg:
+                segments.append(seg)
+            i += 1
+            start = i
+            continue
+        if ch == "&" and i + 1 < length and raw[i + 1] == "&":
+            seg = raw[start:i].strip()
+            if seg:
+                segments.append(seg)
+            i += 2
+            start = i
+            continue
+        if ch == "|":
+            # Do not split shell clobber redirection (>|).
+            if i > 0 and raw[i - 1] == ">":
+                i += 1
+                continue
+            if i + 1 < length and raw[i + 1] == "|":
+                seg = raw[start:i].strip()
+                if seg:
+                    segments.append(seg)
+                i += 2
+                start = i
+                continue
+            if split_pipes:
+                seg = raw[start:i].strip()
+                if seg:
+                    segments.append(seg)
+                i += 1
+                start = i
+                continue
+        i += 1
+    tail = raw[start:].strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def evaluate_command(raw_command: str, *, policy=None, _depth: int = 0) -> CommandVerdict:
     """
     Evaluate a command string for safety.
 
@@ -472,17 +553,42 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
         )
 
     if base in safe_cmds:
-        # Even safe commands can be risky in pipelines with dangerous downstream
-        if ctx.has_pipeline:
-            # Check pipe targets (split on |) and chained commands (split on &&/||/;)
-            downstream_segments = list(ctx.pipe_targets) + list(ctx.chained_commands[1:])
-            for segment in downstream_segments:
-                seg_base = segment.split()[0].split("/")[-1] if segment.split() else ""
-                if seg_base in dangerous_cmds or seg_base in risky_cmds:
+        # Even safe commands can be dangerous when chained or piped to other commands
+        # (e.g. ``echo ok; curl evil.com``, ``cat file | bash``, ``ls && rm -rf /``).
+        if _depth == 0:
+            subcommands = _split_unquoted_subcommands(ctx.raw_command, split_pipes=True)
+            if len(subcommands) > 1:
+                highest_verdict: CommandVerdict | None = None
+                any_no_suppress = False
+                for subcmd in subcommands[1:]:
+                    sub_verdict = evaluate_command(subcmd, policy=policy, _depth=_depth + 1)
+                    # Escalate safe command piped directly to a risky/dangerous command.
+                    if ctx.has_pipeline and sub_verdict.risk in (CommandRisk.RISKY, CommandRisk.DANGEROUS):
+                        sub_ctx = parse_command(subcmd)
+                        sub_base = sub_ctx.base_command.lower()
+                        if sub_base in dangerous_cmds or sub_base in risky_cmds:
+                            sub_verdict = CommandVerdict(
+                                CommandRisk.DANGEROUS,
+                                f"Safe command '{base}' piped/chained to dangerous '{sub_base}'",
+                                False,
+                            )
+                    if not sub_verdict.should_suppress_yara:
+                        any_no_suppress = True
+                    if highest_verdict is None or _RISK_ORDER[sub_verdict.risk] > _RISK_ORDER[highest_verdict.risk]:
+                        highest_verdict = sub_verdict
+                    elif (
+                        _RISK_ORDER[sub_verdict.risk] == _RISK_ORDER[highest_verdict.risk]
+                        and highest_verdict.should_suppress_yara
+                        and not sub_verdict.should_suppress_yara
+                    ):
+                        highest_verdict = sub_verdict
+                if highest_verdict is not None and (
+                    _RISK_ORDER[highest_verdict.risk] > _RISK_ORDER[CommandRisk.SAFE] or any_no_suppress
+                ):
                     return CommandVerdict(
-                        CommandRisk.DANGEROUS,
-                        f"Safe command '{base}' piped to dangerous '{seg_base}'",
-                        False,
+                        highest_verdict.risk,
+                        f"Chained command after safe '{base}': {highest_verdict.reason}",
+                        not any_no_suppress and highest_verdict.should_suppress_yara,
                     )
         # Version/help check modes
         args_str = " ".join(ctx.arguments).lower()
@@ -503,6 +609,22 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
                 f"Caution command '{base}' with pipeline/subshell",
                 False,
             )
+
+        if _depth == 0:
+            chained_subcommands = _split_unquoted_subcommands(ctx.raw_command, split_pipes=False)
+            if len(chained_subcommands) > 1:
+                highest_risky: CommandVerdict | None = None
+                for subcmd in chained_subcommands[1:]:
+                    sub_verdict = evaluate_command(subcmd, policy=policy, _depth=_depth + 1)
+                    if sub_verdict.risk in (CommandRisk.RISKY, CommandRisk.DANGEROUS):
+                        if highest_risky is None or _RISK_ORDER[sub_verdict.risk] > _RISK_ORDER[highest_risky.risk]:
+                            highest_risky = sub_verdict
+                if highest_risky is not None:
+                    return CommandVerdict(
+                        highest_risky.risk,
+                        f"Chained command after caution '{base}': {highest_risky.reason}",
+                        False,
+                    )
 
         # Safe sub-modes for GTFOBins-capable commands that were promoted from SAFE.
         # These common read-only invocations are demoted back to SAFE.
@@ -536,7 +658,7 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
         if base in ("less", "more") and not ctx.has_pipeline:
             return CommandVerdict(CommandRisk.SAFE, f"'{base}' viewing file", True)
 
-        if base in ("npm", "pip", "pip3", "uv", "cargo", "go"):
+        if base in ("npm", "yarn", "pnpm", "pip", "pip3", "uv", "cargo", "go"):
             _SAFE_PKG_SUBCMDS = frozenset(
                 {
                     "list",
