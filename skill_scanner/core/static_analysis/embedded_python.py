@@ -56,7 +56,7 @@ _OUTPUT_RE = re.compile(r""">{1,2}\|?\s*(?P<to>&?\s*(?:"[^"]*"|'[^']*'|\\.|[^\s;
 _PYTHON_RE = re.compile(r"(?:(?:if|then|do|else)\s+)?(?:!\s+)?python3?(?:\.\d+)?\s+(?:-[uBEIsS]+\s+)*+(?P<rest>\S.*)")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?P<tabs>-?)\s*(?P<quote>['\"])(?P<end>[\w.-]+)(?P=quote)")
 _MORE_COMMANDS_RE = re.compile(r"[;&|`]|[$<>]\(")
-_THEN_RE = re.compile(r"\s*;\s*then\s*$")
+_THEN_RE = re.compile(r"(?<!\s)\s*+;\s*then\s*$")
 
 
 @dataclass(frozen=True)

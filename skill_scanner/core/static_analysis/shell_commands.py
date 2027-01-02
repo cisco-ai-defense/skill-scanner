@@ -47,7 +47,8 @@ _PACKAGE_MANAGERS = frozenset("apk apt apt-get brew dnf microdnf pacman yum zypp
 _PLAIN_PACKAGE_ARGUMENT = re.compile(r"-[yq]{1,2}|--(?:yes|no-cache|no-install-recommends)|[A-Za-z0-9][\w.+@/=$\"{}-]*")
 LEAD_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "time"})
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*(?:\[[^]]*\])?\+?=")
-_QUOTED_TEXT = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'")
+# An escaped character outside quotes opens none and redirects nothing.
+_QUOTED_TEXT = re.compile(r"\\.|\"(?:[^\"\\]|\\.)*+\"|'[^']*+'", re.DOTALL)
 # A redirection that puts output into a file which could be run later. Quoted text is ``""`` here.
 _FILE_REDIRECT = re.compile(r">{1,2}\|?\s*(?:\"\"|(?!/dev/(?:null|stderr|stdout|tty)\b)[^\s&>|])")
 _SHELL_FUNCTION_OR_ALIAS = re.compile(

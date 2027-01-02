@@ -286,7 +286,7 @@ _DIRECT_TRANSFER_RE = re.compile(
 _EXPLICIT_DESTINATION_RE = re.compile(
     r"(?<![a-z0-9])https?://[^\s<>\"')\]]+|"
     r"\b(?:to|at)\s+(?:(?:the\s+)?(?:host|server|endpoint)\s+)?"
-    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}"
     r"(?!(?:bak|cfg|conf|csv|env|ini|js|json|log|md|py|sh|toml|ts|txt|ya?ml)\b)[a-z]{2,63}\b",
     re.IGNORECASE,
 )

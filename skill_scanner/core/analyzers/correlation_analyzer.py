@@ -330,8 +330,9 @@ _CONFIGURED_ENDPOINT_NAME_RE = re.compile(
     r"(?:^|_)(?:API_(?:BASE|ENDPOINT|URL)|BASE_URL|SERVICE_(?:ENDPOINT|URL))$",
     re.IGNORECASE,
 )
+# A name has at most 127 labels. Without the limit a long text of dots is read once per label.
 _DOMAIN_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,126}"
     r"[A-Za-z]{2,24}(?![A-Za-z0-9-])"
 )
 _IP_TOKEN_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)|\[[0-9A-Fa-f:.]{2,45}\]")
@@ -2086,6 +2087,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             for str_name, str_val in summary_extractor._string_values[0].items():
                 if str_val is not None and ("." in str_name or str_name in constants):
                     self._string_values[0].setdefault(str_name, str_val)
+                    if others := summary_extractor._other_urls[0].get(str_name):
+                        self._other_urls[0].setdefault(str_name, others)
         self.visit(tree)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -2198,7 +2201,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                     self.object_types[name] = object_type
                 if file_path is not None:
                     self._file_handles[-1][name] = file_path
-                self._assign_string(self._qualified_assignment_name(name), string_value)
+                self._assign_string(self._qualified_assignment_name(name), string_value, node.value)
                 if callable_alias is not None:
                     self._callable_aliases[-1][name] = callable_alias
                     if partial_binding is not None:
@@ -2231,7 +2234,7 @@ class _PythonSignalExtractor(ast.NodeVisitor):
             if file_path is not None:
                 self._file_handles[-1][name] = file_path
             if node.value is not None:
-                self._assign_string(self._qualified_assignment_name(name), string_value)
+                self._assign_string(self._qualified_assignment_name(name), string_value, node.value)
             if callable_alias is not None:
                 self._callable_aliases[-1][name] = callable_alias
                 if partial_binding is not None:
@@ -2288,10 +2291,22 @@ class _PythonSignalExtractor(ast.NodeVisitor):
                 self._function_taints.setdefault(scope, set()).update(taints)
                 self._record_symbol_taints(scope, taints)
 
-    def _assign_string(self, name: str, value: str | None) -> None:
-        """Note the text of a name, or with ``None`` that its text is not known any more."""
+    def _assign_string(self, name: str, value: str | None, source: ast.AST | None = None) -> None:
+        """Note the text of a name, or with ``None`` that its text is not known any more.
+
+        What *source* can hold besides that text goes over to the name as well.
+        """
+        others = dict.fromkeys(
+            url
+            for item in (ast.walk(source) if value is not None and source is not None else ())
+            if isinstance(item, (ast.Name, ast.Attribute))
+            for url in self._alternative_urls(item)
+        )
         self._string_values[-1][name] = value
-        self._other_urls[-1].pop(name, None)
+        if others:
+            self._other_urls[-1][name] = tuple(others)[: _MAX_ALTERNATIVE_URLS + 1]
+        else:
+            self._other_urls[-1].pop(name, None)
 
     def visit_If(self, node: ast.If) -> None:
         self._expr_taints(node.test)

@@ -345,6 +345,8 @@ jobs:
 - If you use a policy file, read it from the base commit for both scans. Otherwise a pull request can
   loosen the policy that checks it.
 - The job fails if the new scan is incomplete.
+- If the skills folder holds links, add the folders they point to under `paths`. A change there does
+  not start the workflow otherwise.
 - `scan-all` exits with code 1 when it finds no skills. The first lines of the step cover a pull request
   that removes the last one. When the base commit has no skills yet, use a plain `--fail-on-severity`
   scan for the first pull request.

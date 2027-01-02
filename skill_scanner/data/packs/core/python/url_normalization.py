@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 _HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>)},|\\]+", re.IGNORECASE)
-_HOST_TOKEN_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}\b")
+_HOST_TOKEN_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9.\-]{0,252}\.[A-Za-z]{2,}\b")
 
 
 @dataclass(frozen=True)

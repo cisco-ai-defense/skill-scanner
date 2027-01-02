@@ -1150,9 +1150,10 @@ class _DecodedExecutionTracker:
             return self._literal_data(" ".join(args), line)
         elif name in _STREAM_FILTERS:
             if name in {"tee", "sponge"}:
+                replaces = "-a" not in args and "--append" not in args
                 for path in args:
                     if not path.startswith("-"):
-                        self._store(path, stdin, replaces="-a" not in args and "--append" not in args)
+                        self._store(path, stdin, replaces=replaces)
                 return stdin if name == "tee" else None
             if name == "dd":
                 data = _worst(stdin, *(self._file(word[3:]) for word in args if word.startswith("if=")))
@@ -1369,7 +1370,7 @@ _DECLARATION_BUILTINS = frozenset({"declare", "export", "local", "readonly", "ty
 _DEV_TCP_UDP_RE = re.compile(r"/dev/(?:tcp|udp)/[^\s'\"`;&|<>]+")
 _EXEC_DEV_TCP_FD_RE = re.compile(r"\bexec\s+(\d+)\s*<>\s*/dev/(?:tcp|udp)/")
 _FD_WRITE_RE = re.compile(r"(?:^|\s)\d*>&(\d+)\b")
-_REMOTE_SCP_DEST_RE = re.compile(r"^(?:[^/:\s]+@)?[^/:\s]+:.*")
+_REMOTE_SCP_DEST_RE = re.compile(r"^[^/:\s]++:.*")  # ``host:`` or ``user@host:``
 _SCP_VALUE_OPTS = frozenset({"-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"})
 _RSYNC_VALUE_OPTS = frozenset(
     {
@@ -1447,7 +1448,7 @@ _NETWORK_WORD_RE = re.compile(r"(?<![\w.-])(curl|wget|nc|ncat|netcat|socat)(?:\.
 _EXEC_WORD_RE = re.compile(r"(?<![\w.-])(eval|exec|bash|sh|zsh|dash|ksh|source|python3?|node|ruby|perl)(?![\w-]|\.\w)")
 # A function around a network command usually carries its name, as ``my_curl`` does.
 _NETWORK_FUNCTION_RE = re.compile(r"^[\w.-]*(curl|wget|ncat|netcat|socat)$|^[\w.-]*[_.-](nc)$")
-_SHELL_SCRIPT_RE = re.compile(r"[\w./~${}-]+\.(?:ba|z|k|da)?sh(?![\w.-])")
+_SHELL_SCRIPT_RE = re.compile(r"(?<![\w./~${}-])[\w./~${}-]+\.(?:ba|z|k|da)?sh(?![\w.-])")
 _PRINTS_COMMAND_PATH_RE = re.compile(r"^\s*(?:command\s+-v|which|type\s+-[pP])\s+([\w./-]+)(?:\s+2>\s*/dev/null)?\s*$")
 
 # Variable assignment patterns. Bash accepts the same assignment behind a

@@ -33,9 +33,9 @@ logger = logging.getLogger(__name__)
 _HIGH_RISK_CONFIG_FILENAMES = frozenset({"package.json", ".mcp.json", "mcp.json", "hooks.json"})
 _HIGH_RISK_SCRIPT_SUFFIXES = frozenset({".ps1"})
 _MAX_NESTED_REFERENCE_DEPTH = 3
-_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+_MD_LINK_RE = re.compile(r"\[[^\]]{0,1024}\]\(([^)\s]{1,1024})\)")
 _REL_FILE_REF_RE = re.compile(
-    r"(?:`|\b)([A-Za-z0-9_./-]+\.(?:md|markdown|txt|sh|bash|py|js|ts|ps1|json|ya?ml|toml|cfg|ini|conf))\b",
+    r"(?:`|\b)([A-Za-z0-9_./-]{1,255}\.(?:md|markdown|txt|sh|bash|py|js|ts|ps1|json|ya?ml|toml|cfg|ini|conf))\b",
     re.IGNORECASE,
 )
 

@@ -80,7 +80,7 @@ _SENSITIVE_NETWORK_VALUE_RE = re.compile(
 )
 _DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9-]{1,63}$")
 _DOMAIN_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,126}"
     r"[A-Za-z]{2,24}(?![A-Za-z0-9-])"
 )
 _COMMON_SECOND_LEVEL_SUFFIXES = frozenset({"ac", "co", "com", "edu", "gov", "net", "org"})

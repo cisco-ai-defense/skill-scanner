@@ -296,7 +296,7 @@ class TriggerAnalyzer(BaseAnalyzer):
         # Look for comma-separated lists of 8+ keywords (not just 5)
         # Also require the list to be at the START of description (SEO style)
         # or contain repeated/similar words
-        keyword_lists = re.findall(r"[^\W\d_]+(?:\s*[,،、]\s*[^\W\d_]+){7,}", description)
+        keyword_lists = re.findall(r"(?<![^\W\d_])[^\W\d_]++(?:\s*[,،、]\s*[^\W\d_]++){7,}", description)
 
         # Only flag if the list is suspiciously long AND at the start
         # OR contains repetitive patterns

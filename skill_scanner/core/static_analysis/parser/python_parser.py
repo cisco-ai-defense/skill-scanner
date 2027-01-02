@@ -21,6 +21,7 @@ Python AST parser for agent skills scripts.
 import ast
 import logging
 from collections import ChainMap
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -40,6 +41,20 @@ _CLIENT_SENDS = frozenset(
 
 # Imported names, from the innermost function outwards, and what each can stand for.
 _Imports = ChainMap[str, set[str]]
+
+
+def _bound_names(node: ast.AST) -> Iterator[str]:
+    """Names that this node alone binds in the scope around it."""
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        yield node.id
+    elif isinstance(node, ast.arg):
+        yield node.arg
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield node.name
+    elif isinstance(node, ast.alias):
+        yield (node.asname or node.name).partition(".")[0]
+    elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+        yield node.name
 
 
 def _dotted_name(node: ast.AST | None) -> str | None:
@@ -370,11 +385,14 @@ class PythonParser:
         module: _Imports = ChainMap({}, *self.outer_imports.maps)
         scopes: dict[ast.AST | None, _Imports] = {None: module}
         declared: list[tuple[_Imports, ast.Global | ast.Nonlocal]] = []
+        bound: dict[int, set[str]] = {id(module.maps[0]): set()}  # Names each function binds in any way
         pending: list[tuple[ast.AST, _Imports]] = [] if self.tree is None else [(self.tree, module)]
         while pending:
             node, names = pending.pop()
+            bound[id(names.maps[0])].update(_bound_names(node))
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 names = scopes[node] = names.new_child()
+                bound[id(names.maps[0])] = set()
             elif isinstance(node, ast.Call):
                 scopes[node] = names
             elif isinstance(node, (ast.Global, ast.Nonlocal)):
@@ -388,17 +406,21 @@ class PythonParser:
                         names.maps[0].setdefault(item.asname, set()).add(item.name)
             pending.extend((child, names) for child in ast.iter_child_nodes(node))
         for names, statement in declared:
+            bound[id(names.maps[0])].difference_update(statement.names)
+        for names, statement in declared:
             if names is module:
                 continue
             around = len(names.maps) - len(module.maps)  # Where the maps of the module begin
-            levels = range(around, around + 1) if isinstance(statement, ast.Global) else range(1, around)
             for name in statement.names:
-                own = names.maps[0].get(name, set())
-                for level in levels:
-                    # The name is the same variable there, so both scopes share what it can stand for.
-                    shared = names.maps[level].setdefault(name, set(ChainMap(*names.maps[level:]).get(name, ())))
-                    shared |= own
-                    own = names.maps[0][name] = shared
+                level: int | None = around
+                if isinstance(statement, ast.Nonlocal):
+                    level = next((i for i in range(1, around) if name in bound[id(names.maps[i])]), None)
+                if level is None:
+                    continue  # Python does not run such a file
+                # The name is the same variable there, so both scopes share what it can stand for.
+                shared = names.maps[level].setdefault(name, set(ChainMap(*names.maps[level:]).get(name, ())))
+                shared |= names.maps[0].get(name, set())
+                names.maps[0][name] = shared
         return scopes
 
     def imports_in(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> _Imports:

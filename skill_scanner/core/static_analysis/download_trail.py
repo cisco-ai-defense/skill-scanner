@@ -81,7 +81,7 @@ def is_extraction(line: str, shadowed: frozenset[str] = frozenset()) -> bool:
         if tar := _TAR_RE.search(text):
             words = tar["arguments"].split()
             # ``tar xzf``: the first word may leave out the dash.
-            if words and re.fullmatch(r"[A-Za-z]*x[A-Za-z]*", words[0]):
+            if words and "x" in words[0] and re.fullmatch(r"[A-Za-z]+", words[0]):
                 return True
             if any(_TAR_EXTRACTS_RE.fullmatch(word) for word in words):
                 return True

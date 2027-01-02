@@ -186,7 +186,7 @@ def _command_substitution_text(lines: list[str]) -> list[str]:
 _SHADOWED_WRITER_RE = re.compile(
     r"(?m)(?:^|[;&|]\s*)(?:function\s+(?P<fn1>cat|tee)\b|(?P<fn2>cat|tee)\s*\(\s*\)|alias\s+(?P<al>cat|tee)=)"
 )
-_HEREDOC_REDIRECT_TARGET_RE = re.compile(r"(?:\d*>{1,2}\|?)\s*(['\"]?)([^\s;&|<>'\"]+)\1")
+_HEREDOC_REDIRECT_TARGET_RE = re.compile(r">{1,2}\|?\s*(['\"]?)([^\s;&|<>'\"]+)\1")
 _SHELL_EXEC_VERBS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "source", "."})
 
 
@@ -567,7 +567,7 @@ _RSYNC_VALUE_OPTIONS = frozenset(
         "--debug",
     }
 )
-_REMOTE_SCP_TARGET_RE = re.compile(r"^(?:[^/:\s]+@)?[^/:\s]+:.*")
+_REMOTE_SCP_TARGET_RE = re.compile(r"^[^/:\s]++:.*")  # ``host:`` or ``user@host:``
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -667,8 +667,8 @@ def _command_list(line: str) -> list[str]:
         lead = _COMMAND_LEAD.match(part)
         if lead:
             part = part[lead.end() :]
-            if "(" in lead[0]:
-                part = re.sub(r"\)+\"?\s*$", "", part)
+            if "(" in lead[0] and (inner := part.removesuffix('"')).endswith(")"):
+                part = inner.rstrip(")")
         if part:
             commands.append(part)
     return commands
