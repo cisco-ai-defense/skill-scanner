@@ -1889,6 +1889,8 @@ class PipelineAnalyzer(BaseAnalyzer):
         )
         return any(marker in raw for marker in instructional_markers)
 
+    _MAX_FINDINGS_PER_PIPELINE = 8
+
     def _analyze_pipeline(self, chain: PipelineChain) -> list[Finding]:
         """Analyze a pipeline chain for taint propagation."""
         findings: list[Finding] = []
@@ -1903,6 +1905,7 @@ class PipelineAnalyzer(BaseAnalyzer):
 
         # Propagate taints through the chain
         current_taints: set[TaintType] = set()
+        reported: set[Severity] = set()
 
         for i, node in enumerate(chain.nodes):
             cmd = node.command
@@ -1930,8 +1933,11 @@ class PipelineAnalyzer(BaseAnalyzer):
 
                 # Assess severity based on taint combination
                 severity, description = self._assess_taint_severity(current_taints, sink_taints, chain)
+                if severity and len(findings) >= self._MAX_FINDINGS_PER_PIPELINE and severity in reported:
+                    severity = None  # Each finding describes the whole chain, so more of the same add nothing
 
                 if severity:
+                    reported.add(severity)
                     # The v2 manifest owns the finding category. Preserve the
                     # evidence-specific classification as bounded metadata
                     # instead of changing the public rule identity at runtime.

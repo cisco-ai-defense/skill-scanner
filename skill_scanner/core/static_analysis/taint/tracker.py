@@ -165,20 +165,15 @@ class ShapeEnvironment:
         Returns:
             Merged environment
         """
-        merged = ShapeEnvironment()
-
-        # Get all variable names from both
-        all_vars = set(self._shapes.keys()) | set(other._shapes.keys())
-
-        for var_name in all_vars:
-            self_shape = self._shapes.get(var_name)
-            other_shape = other._shapes.get(var_name)
-            if self_shape is not None and other_shape is not None:
-                merged._shapes[var_name] = self_shape.merge(other_shape)
-            elif self_shape is not None:
-                merged._shapes[var_name] = self_shape.copy()
-            elif other_shape is not None:
-                merged._shapes[var_name] = other_shape.copy()
+        # Shapes are never changed in place (see ``copy``), so most of them can be shared.
+        merged = self.copy()
+        shapes = merged._shapes
+        for var_name, other_shape in other._shapes.items():
+            shape = shapes.get(var_name)
+            if shape is None:
+                shapes[var_name] = other_shape
+            elif shape is not other_shape:
+                shapes[var_name] = shape.merge(other_shape)
 
         return merged
 

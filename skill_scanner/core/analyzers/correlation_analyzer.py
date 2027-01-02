@@ -641,6 +641,7 @@ class _FileSignals:
     config_parsed: bool = False
     flows: list[_Flow] = field(default_factory=list)
     analysis_truncated: bool = False
+    behavior_facts: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
     shell_limit_reached: bool = False  # nested shell text went past the limits of the packed-code pass
 
     @property
@@ -668,6 +669,9 @@ def _shell_executable(token: str) -> str:
     return Path(token.strip("{}")).name.lower()
 
 
+_OVERLONG_WORD_RE = re.compile(r"([A-Za-z0-9+=_]{1024})[A-Za-z0-9+=_]{2048,}([A-Za-z0-9+=_]{1024})")
+
+
 def _shell_commands(line: str) -> list[_ShellCommand]:
     """Parse top-level command positions from a shell line.
 
@@ -678,6 +682,8 @@ def _shell_commands(line: str) -> list[_ShellCommand]:
     network or execution signals.
     """
     try:
+        # No command, path or host name is this long, and the lexer slows down on such words.
+        line = _OVERLONG_WORD_RE.sub(r"\1\2", line)
         lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         lexer.commenters = "#"
@@ -4040,14 +4046,24 @@ class CorrelationAnalyzer(BaseAnalyzer):
         findings: list[Finding] = []
 
         for item in signals.values():
+            # The same flow on many lines of a file ends up as one finding, so it is described once.
+            described: dict[tuple[Any, ...], set[Severity]] = {}
+            grades: dict[tuple[str, str], Severity] = {}
+            events_by_line: dict[int, list[_NetworkEvent]] = {}
+            for event in item.networks:
+                events_by_line.setdefault(event.line, []).append(event)
+            suspicious = self._has_suspicious_url(item)
             for flow in item.flows:
                 spec = self._flow_spec(flow)
                 if spec is not None:
-                    severity = self._same_file_flow_severity(item, flow)
+                    classes = (flow.source_class, flow.sink_class)
+                    if classes not in grades:
+                        grades[classes] = self._same_file_flow_severity(item, flow)
+                    severity = grades[classes]
                     if (
                         flow.sink_class == "network"
-                        and not self._has_suspicious_url(item)
-                        and (events := [event for event in item.networks if event.line == flow.line])
+                        and not suspicious
+                        and (events := events_by_line.get(flow.line))
                         and all(
                             event.credential_use == "authentication"
                             and event.target_urls
@@ -4069,6 +4085,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
                         )
                     ):
                         severity = Severity.MEDIUM
+                    line = flow.line if item.line_offset else None
+                    severities = described.setdefault(
+                        (spec[0], flow.source_path, flow.sink_path, flow.via_paths, line), set()
+                    )
+                    if severity in severities:
+                        continue
+                    severities.add(severity)
                     findings.append(self._make_flow_finding(flow, severity, spec, signals, graph))
 
         sources = [item for item in signals.values() if item.source_lines]
@@ -4733,43 +4756,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
         urls: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
         for item in selected:
-            urls.extend(item.urls)
-            for network_event in item.networks:
-                commands.append(
-                    {
-                        "executable": network_event.executable,
-                        "argument_classes": [
-                            "request_method",
-                            *([f"credential_{network_event.credential_use}"] if network_event.credential_use else []),
-                            *(
-                                [f"destination_{network_event.destination_class}"]
-                                if network_event.destination_class
-                                else []
-                            ),
-                        ],
-                        "downloads": network_event.downloads,
-                        "executes": False,
-                        "destructive": False,
-                        "privilege_change": False,
-                        "source_class": "network" if network_event.downloads else "",
-                        "sink_class": "network",
-                        "file_path": item.path,
-                    }
-                )
-            for execution_event in item.executions:
-                commands.append(
-                    {
-                        "executable": execution_event.executable,
-                        "argument_classes": ["dynamic" if execution_event.dynamic else "literal"],
-                        "downloads": False,
-                        "executes": True,
-                        "destructive": False,
-                        "privilege_change": False,
-                        "source_class": "",
-                        "sink_class": "code_execution",
-                        "file_path": item.path,
-                    }
-                )
+            item_commands, item_urls = self._behavior_facts(item)
+            commands.extend(item_commands)
+            urls.extend(item_urls)
             facts.append(
                 {
                     "rule_id": "CORRELATION_SIGNAL",
@@ -4803,8 +4792,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
             for target in sorted(graph.get(source, set()))
             if target in signals
         ]
-        deduped_commands = self._dedupe_dicts(commands)
-        deduped_urls = self._dedupe_dicts(urls)
+        deduped_commands = self._dedupe_dicts(commands) if len(selected) > 1 else commands
+        deduped_urls = self._dedupe_dicts(urls) if len(selected) > 1 else urls
         result: dict[str, Any] = {
             "evidence_kind": candidate_item.evidence_kind if candidate_item is not None else "correlated_behavior",
             "context_kind": candidate_item.context_kind if candidate_item is not None else "code",
@@ -4841,6 +4830,50 @@ class CorrelationAnalyzer(BaseAnalyzer):
         elif deduped_urls:
             result["candidate_url"] = deduped_urls[-1]
         return result
+
+    def _behavior_facts(self, item: _FileSignals) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return the distinct commands and URLs of one file. They are final once extraction is done."""
+        if item.behavior_facts is not None:
+            return item.behavior_facts
+        commands: list[dict[str, Any]] = []
+        for network_event in item.networks:
+            commands.append(
+                {
+                    "executable": network_event.executable,
+                    "argument_classes": [
+                        "request_method",
+                        *([f"credential_{network_event.credential_use}"] if network_event.credential_use else []),
+                        *(
+                            [f"destination_{network_event.destination_class}"]
+                            if network_event.destination_class
+                            else []
+                        ),
+                    ],
+                    "downloads": network_event.downloads,
+                    "executes": False,
+                    "destructive": False,
+                    "privilege_change": False,
+                    "source_class": "network" if network_event.downloads else "",
+                    "sink_class": "network",
+                    "file_path": item.path,
+                }
+            )
+        for execution_event in item.executions:
+            commands.append(
+                {
+                    "executable": execution_event.executable,
+                    "argument_classes": ["dynamic" if execution_event.dynamic else "literal"],
+                    "downloads": False,
+                    "executes": True,
+                    "destructive": False,
+                    "privilege_change": False,
+                    "source_class": "",
+                    "sink_class": "code_execution",
+                    "file_path": item.path,
+                }
+            )
+        item.behavior_facts = self._dedupe_dicts(commands), self._dedupe_dicts(item.urls)
+        return item.behavior_facts
 
     @staticmethod
     def _reference_graph(signals: dict[str, _FileSignals]) -> dict[str, set[str]]:
