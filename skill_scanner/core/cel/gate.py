@@ -148,7 +148,14 @@ class CelGate:
                 {rule_id: _projection_key_plan(paths) for rule_id, paths in self._fact_access_paths.items()}
             )
 
-    def apply(self, skill: Skill, findings: list[Finding]) -> tuple[list[Finding], CelTelemetry]:
+    def apply(
+        self, skill: Skill, findings: list[Finding], *, facts_incomplete: bool = False
+    ) -> tuple[list[Finding], CelTelemetry]:
+        """Decide which *findings* to keep.
+
+        ``facts_incomplete`` says that an analyzer did not finish. Facts it would have
+        reported are then missing rather than absent, so every candidate is kept.
+        """
         telemetry = CelTelemetry(mode=self.mode, expression_set_hash=self.expression_set_hash)
         if self.runtime is not None:
             telemetry.runtime = str(getattr(self.runtime, "runtime_name", "unknown"))
@@ -164,6 +171,18 @@ class CelGate:
         # A package with no candidate for any CEL-gated rule does not need a
         # potentially expensive package projection.
         if not any(finding.rule_id in self.rules for finding in findings):
+            telemetry.retained = len(findings)
+            return findings, telemetry
+
+        if facts_incomplete:
+            for finding in findings:
+                rule = self.rules.get(finding.rule_id)
+                if rule is not None:
+                    telemetry.fallbacks += 1
+                    telemetry.projection_incomplete += 1
+                    telemetry.record_error(finding.rule_id, "ANALYZER_FAILED")
+                    telemetry.record_decision(rule, "fallback")
+                    self._annotate(finding, rule, "fallback", "ANALYZER_FAILED")
             telemetry.retained = len(findings)
             return findings, telemetry
 

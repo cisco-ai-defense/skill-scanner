@@ -704,6 +704,10 @@ def scan_command(args: argparse.Namespace) -> int:
         args._result_or_report = result
         _write_output(args, _format_output(args, result))
 
+        if (result.scan_metadata or {}).get("analysis_completeness", {}).get("crashed_analyzers"):
+            # An unexpected error, unlike a service that did not answer, fails the
+            # command even without a gate flag.
+            return 1
         fail_severity = _resolve_fail_severity(args)
         if fail_severity and _result_fails_gate(result, fail_severity):
             return 1

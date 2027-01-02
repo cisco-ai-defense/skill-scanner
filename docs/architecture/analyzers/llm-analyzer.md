@@ -341,7 +341,8 @@ export AWS_REGION=us-east-1
 - Uses networked model calls (except local provider setups), so runtime depends on model/provider latency
 - Retries transient failures (`429`/timeouts/network issues) with exponential backoff
 - Supports async execution (`analyze_async`) and optional consensus passes
-- Applies prompt budget gates from policy (`llm_analysis.*`); oversized code files may contribute bounded, line-numbered excerpts, and `LLM_CONTEXT_BUDGET_EXCEEDED` records when only part of a file was analyzed
+- Applies prompt budget gates from policy (`llm_analysis.*`); oversized code files may contribute bounded, line-numbered excerpts, and `LLM_CONTEXT_BUDGET_EXCEEDED` records what was left out or only analyzed in part. Markdown files that no other file refers to get one record per limit, which names them
+- Everything that comes from the package, including file names and the summary of earlier findings, is placed inside the block that the prompt marks as untrusted
 - Output token limit precedence is `--llm-max-tokens` / API `llm_max_tokens` → `SKILL_SCANNER_LLM_MAX_TOKENS` → `llm_analysis.max_output_tokens` in the active policy (default 8192). Every configured value must be a positive integer.
 - Provider-reported output truncation (`finish_reason=length`, `max_tokens`, or the Google `MAX_TOKENS` equivalent) fails with `LLMResponseTruncatedError` before partial JSON is parsed. The resulting `LLM_ANALYSIS_FAILED` diagnostic identifies the model, budget, finish reason, and the knobs that can raise the limit.
 - Reasoning effort is optional and unset by default, so existing provider behavior is unchanged. Configure `--llm-reasoning-effort`, API `llm_reasoning_effort`, or `SKILL_SCANNER_LLM_REASONING_EFFORT` with `disabled`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
@@ -361,6 +362,8 @@ The analyzer handles errors gracefully:
 - **API failures**: Returns empty findings, doesn't crash
 - **Invalid JSON**: Multiple parsing strategies with fallbacks
 - **Network errors**: Logged, analysis continues
+- **Findings that break the response contract** (an evidence ID that was not in the prompt, an unknown taxonomy code): Kept with their severity. The broken field is removed, and the finding gets `metadata.evidence_status: "unverified"` with the reason
+- **Findings without a usable severity or any text**: Left out and listed in `scan_metadata.llm_dropped_findings`. When one was HIGH, CRITICAL or of unknown severity, the scan is incomplete
 
 ## Integration with Other Analyzers
 

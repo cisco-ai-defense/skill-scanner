@@ -41,6 +41,7 @@ from typing import Any, BinaryIO
 from ...utils.file_utils import get_file_type, read_python_source
 from ..finding_identity import stable_finding_suffix
 from ..models import Finding, Severity, SkillFile, ThreatCategory
+from ..source_views import add_python_source_views
 
 logger = logging.getLogger(__name__)
 
@@ -50,17 +51,6 @@ _EXTRA_EXTRACTED_FILE_TYPES: dict[str, str] = {
     ".command": "bash",
     ".pyw": "python",
 }
-_PEP263_CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
-_UTF8_COMPATIBLE_CODECS = frozenset({"utf-8", "utf8", "utf-8-sig", "utf8-sig", "ascii", "us-ascii"})
-
-
-def _has_non_utf8_pep263_cookie(text: str) -> bool:
-    for line in text.splitlines()[:2]:
-        match = _PEP263_CODING_RE.match(line)
-        if match:
-            declared = match.group(1).strip().lower().replace("_", "-")
-            return declared not in _UTF8_COMPATIBLE_CODECS
-    return False
 
 
 def _looks_like_tar_header(buf: bytes) -> bool:
@@ -160,7 +150,8 @@ class ContentExtractor:
         result = ExtractionResult()
 
         for skill_file in skill_files:
-            if not skill_file.path.exists():
+            # A derived file is another text of a file that is in the list itself.
+            if skill_file.derived_from is not None or not skill_file.path.exists():
                 continue
 
             if self._classify_archive_format(skill_file.path) is None:
@@ -189,6 +180,7 @@ class ContentExtractor:
                     )
                 )
 
+        result.extracted_files = add_python_source_views(result.extracted_files)
         return result
 
     def _extract_archive(
@@ -502,10 +494,6 @@ class ContentExtractor:
                     if file_type != "binary":
                         try:
                             content = extracted_path.read_text(encoding="utf-8")
-                            if file_type == "python" and _has_non_utf8_pep263_cookie(content):
-                                content = read_python_source(extracted_path)
-                                if content is None:
-                                    file_type = "binary"
                         except (UnicodeDecodeError, OSError):
                             # Honor a PEP 263 source encoding declaration in Python files.
                             if file_type == "python":
@@ -814,10 +802,6 @@ class ContentExtractor:
                         if file_type != "binary":
                             try:
                                 content = extracted_path.read_text(encoding="utf-8")
-                                if file_type == "python" and _has_non_utf8_pep263_cookie(content):
-                                    content = read_python_source(extracted_path)
-                                    if content is None:
-                                        file_type = "binary"
                             except (UnicodeDecodeError, OSError):
                                 # Honor a PEP 263 source encoding declaration in Python files.
                                 if file_type == "python":

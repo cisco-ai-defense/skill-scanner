@@ -30,7 +30,8 @@ The demote-only constraint bounds the failure surface. On **error paths** — LL
    - Sends both to the LLM with a fixed prompt asking `real` vs `false_positive`, a 1–5 confidence, and a one-sentence reason.
 3. **Demotes on high-confidence FP verdicts.** If the LLM returns `verdict = "false_positive"` and `confidence >= min_fp_confidence` (default 3), the finding's severity is lowered to `INFO`. The original severity is preserved in `finding.metadata["adjudication"]["original_severity"]` for audit.
 4. **LLM analyzer runs next** (if enabled). Its `static_findings_summary` enrichment now excludes demoted findings, so the LLM analyzer cannot cross-confirm a false-positive deterministic HIGH.
-5. **The rest of the pipeline is unchanged**: severity overrides, disabled rules, analyzability, deduplication, policy fingerprinting.
+5. **Findings about missing coverage are never adjudicated**: what could not be analyzed (`analyzability`, `skill_loader`, a crashed analyzer) is not a pattern a model can refute.
+6. **The rest of the pipeline is unchanged**: severity overrides, disabled rules, analyzability, deduplication, policy fingerprinting.
 
 ## CLI Usage
 

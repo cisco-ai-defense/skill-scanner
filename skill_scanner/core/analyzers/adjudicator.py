@@ -740,7 +740,10 @@ class Adjudicator:
             ),
             None,
         )
-        if matched_skill_file is not None and matched_skill_file.path.exists():
+        # A derived file (notebook cells, decoded source) has line numbers of its own text,
+        # not of the file on disk.
+        is_derived = getattr(matched_skill_file, "derived_from", None) is not None
+        if matched_skill_file is not None and not is_derived and matched_skill_file.path.exists():
             snippet, context = _extract_context(matched_skill_file.path, line_number)
         elif matched_skill_file is not None:
             raw_content = matched_skill_file.read_content()

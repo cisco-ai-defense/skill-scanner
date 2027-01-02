@@ -147,7 +147,8 @@ diagnostic evidence only and never the label source.
 
 ## Expected Results Format
 
-Each eval skill directory contains an `_expected.json`:
+Each eval skill directory contains an `_expected.json`. The scanner treats it like any other
+file, so the eval runners remove it from what the LLM analyzer and the meta-analyzer read:
 
 The machine-readable contract is `evals/expectation.schema.json`; the Python
 validator is authoritative for fixture hash verification and is invoked by both

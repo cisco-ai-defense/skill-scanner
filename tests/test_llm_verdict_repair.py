@@ -220,12 +220,14 @@ class TestOptionalTaxonomyRepair:
         prepared = _prepared(analyzer)
         prepared._allowed_evidence_ids = {"e1"}
         payload = self._payload("AISubtech-99.99.99")
-        with pytest.raises(ValueError, match="AISubtech"):
-            prepared._validate_primary_contract(self._payload("AISubtech-99.99.99"))
+        unrepaired = self._payload("AISubtech-99.99.99")
+        prepared._validate_primary_contract(unrepaired)
+        assert "AISubtech" in unrepaired["findings"][0]["unverified_reason"]
         prepared._repair_optional_taxonomy(payload)
         assert payload["findings"][0]["aisubtech"] is None
         assert prepared.taxonomy_repairs == 1
         prepared._validate_primary_contract(payload)
+        assert "unverified_reason" not in payload["findings"][0]
 
     def test_a_valid_code_is_left_alone(self, analyzer: LLMAnalyzer) -> None:
         prepared = _prepared(analyzer)
@@ -235,12 +237,14 @@ class TestOptionalTaxonomyRepair:
         assert prepared.taxonomy_repairs == 0
 
     def test_the_required_aitech_code_is_still_strict(self, analyzer: LLMAnalyzer) -> None:
-        # The repair is scoped to the optional field; an invalid required code must still
-        # fail the response rather than be silently rewritten.
+        # The repair is scoped to the optional field; an invalid required code must not be
+        # silently rewritten. The finding stays, without the code and marked as unverified.
         prepared = _prepared(analyzer)
         prepared._allowed_evidence_ids = {"e1"}
         payload = self._payload(None)
         payload["findings"][0]["aitech"] = "AITech-99.9"
         prepared._repair_optional_taxonomy(payload)
-        with pytest.raises(ValueError, match="AITech"):
-            prepared._validate_primary_contract(payload)
+        prepared._validate_primary_contract(payload)
+        (kept,) = payload["findings"]
+        assert kept["aitech"] is None
+        assert "AITech" in kept["unverified_reason"]

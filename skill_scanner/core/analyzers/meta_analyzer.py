@@ -91,8 +91,18 @@ logger = logging.getLogger(__name__)
 # the optimistic minimum representation.
 _ESTIMATED_OUTPUT_TOKENS_PER_FINDING = 80
 _OUTPUT_TOKEN_UTILIZATION = 0.75
+# ``scanner`` and ``skill_loader`` report what was not analyzed, which a model cannot refute.
 _CLEAR_DETERMINISTIC_ANALYZERS = frozenset(
-    {"analyzability", "behavioral", "bytecode", "correlation", "pipeline", "virustotal"}
+    {
+        "analyzability",
+        "behavioral",
+        "bytecode",
+        "correlation",
+        "pipeline",
+        "scanner",
+        "skill_loader",
+        "virustotal",
+    }
 )
 _AMBIGUOUS_CONTEXTS = frozenset({"documentation", "example", "negative_example", "prohibition", "unknown"})
 _EVIDENCE_ID_RE = re.compile(r"^(?:SRC|DET):[a-f0-9]{16}$")
@@ -661,6 +671,8 @@ class MetaAnalysisResult:
         overall_risk_assessment: Summary risk assessment for the skill.
         analysis_warnings: Explicit descriptions of batches that could not be
             fully analyzed. Findings in those batches are retained safely.
+        notices: Findings about content that did not fit into the prompt. They are
+            not part of the indexed findings, and are added to the scan result.
     """
 
     validated_findings: list[dict[str, Any]] = field(default_factory=list)
@@ -672,6 +684,7 @@ class MetaAnalysisResult:
     overall_risk_assessment: dict[str, Any] = field(default_factory=dict)
     analysis_warnings: list[dict[str, Any]] = field(default_factory=list)
     routing: dict[str, Any] = field(default_factory=dict)
+    notices: list[Finding] = field(default_factory=list)
 
     @property
     def failed_calls(self) -> list[dict[str, Any]]:
@@ -1248,14 +1261,13 @@ Respond with JSON containing your analysis following the required schema."""
         # Build skill context with budget gating
         skill_context, budget_skipped = self._build_skill_context(skill)
 
-        # Copy caller's findings list so budget notices never mutate the caller's list in place.
-        working_findings = list(findings)
-
-        # Emit INFO findings for content that exceeded the meta budget
+        # Report content that exceeded the meta budget. The notices travel with the result,
+        # so the caller's list and the indices into it stay as they are.
         lp = self.llm_policy
+        notices: list[Finding] = []
         for item in budget_skipped:
             threshold = item["threshold_name"]
-            working_findings.append(
+            notices.append(
                 Finding(
                     id=f"meta_budget_{item['path']}",
                     rule_id="META_CONTEXT_BUDGET_EXCEEDED",
@@ -1275,11 +1287,11 @@ Respond with JSON containing your analysis following the required schema."""
             )
 
         batch_size = self._max_findings_per_batch()
-        result = MetaAnalysisResult(routing=dict(self.last_routing))
+        result = MetaAnalysisResult(routing=dict(self.last_routing), notices=notices)
 
         batch_specs = [
-            (batch_number, list(range(start, min(start + batch_size, len(working_findings)))))
-            for batch_number, start in enumerate(range(0, len(working_findings), batch_size), start=1)
+            (batch_number, list(range(start, min(start + batch_size, len(findings)))))
+            for batch_number, start in enumerate(range(0, len(findings), batch_size), start=1)
         ]
         semaphore = asyncio.Semaphore(3)
 
@@ -1294,7 +1306,7 @@ Respond with JSON containing your analysis following the required schema."""
                 )
                 return await self._analyze_batch(
                     skill=skill,
-                    findings=working_findings,
+                    findings=findings,
                     indices=indices,
                     skill_context=skill_context,
                     analyzers_used=analyzers_used,
@@ -1970,10 +1982,14 @@ Respond with JSON containing your analysis following the required schema."""
                 continue
 
             try:
-                file_path = Path(skill.directory) / f.relative_path
-                if not (file_path.exists() and file_path.is_file()):
-                    continue
-                content = file_path.read_text(encoding="utf-8", errors="replace")
+                if f.derived_from is not None:
+                    # Notebook cells and decoded source exist only in memory.
+                    content = f.content or ""
+                else:
+                    file_path = Path(skill.directory) / f.relative_path
+                    if not (file_path.exists() and file_path.is_file()):
+                        continue
+                    content = file_path.read_text(encoding="utf-8", errors="replace")
                 file_size = len(content)
 
                 # Per-file budget check
@@ -2052,6 +2068,15 @@ Respond with JSON containing your analysis following the required schema."""
                 )
             rendered_evidence_ids = sorted(evidence_ids)[:16]
             target_allowlist.update(rendered_evidence_ids)
+            merged = [
+                {
+                    "rule_id": member.rule_id[:128],
+                    "analyzer": member.analyzer[:64] if member.analyzer else None,
+                    "severity": member.severity.value,
+                    "title": member.title[:256],
+                }
+                for member in f.merged_findings[:16]
+            ]
             findings_list.append(
                 {
                     "_index": index,
@@ -2066,6 +2091,7 @@ Respond with JSON containing your analysis following the required schema."""
                     "snippet": f.snippet[:200] if f.snippet else None,
                     "analyzer": f.analyzer[:64] if f.analyzer else None,
                     "evidence_ids": rendered_evidence_ids,
+                    **({"merged_findings": merged} if merged else {}),
                 }
             )
         return json.dumps(findings_list, indent=2)
@@ -2872,11 +2898,13 @@ def apply_meta_analysis_to_results(
     result_findings = []
     for i, finding in enumerate(original_findings):
         # Never allow meta-analysis to silently suppress a clear deterministic
-        # HIGH/CRITICAL finding (e.g., curl | bash PIPELINE_TAINT_FLOW).
-        is_clear_high_critical = finding.severity in {
-            Severity.HIGH,
-            Severity.CRITICAL,
-        } and not MetaAnalyzer._finding_is_ambiguous(finding)
+        # HIGH/CRITICAL finding (e.g., curl | bash PIPELINE_TAINT_FLOW), including
+        # one that was merged into a finding with less clear evidence.
+        is_clear_high_critical = any(
+            candidate.severity in {Severity.HIGH, Severity.CRITICAL}
+            and not MetaAnalyzer._finding_is_ambiguous(candidate)
+            for candidate in (finding, *finding.merged_findings)
+        )
         if i in fp_data and not is_clear_high_critical:
             finding.metadata["meta_false_positive"] = True
             finding.metadata["meta_reason"] = fp_data[i]["reason"]
@@ -2905,6 +2933,8 @@ def apply_meta_analysis_to_results(
 
     # Add missed threats as new findings
     missed_findings = meta_result.get_missed_threats(skill)
+    # Content that the meta-analyzer did not see must stay visible in the result.
+    missed_findings = [*missed_findings, *meta_result.notices]
     for mf in missed_findings:
         mf.metadata["meta_false_positive"] = False
     # Missed threats are created after the scanner's taxonomy step has run.

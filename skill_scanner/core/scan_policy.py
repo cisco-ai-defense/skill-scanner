@@ -439,9 +439,9 @@ class FindingOutputPolicy:
     dedupe_exact_findings: bool = True
     # Collapse same issue repeated on the same file/line/snippet/category
     dedupe_same_issue_per_location: bool = True
-    # Preferred analyzer order when collapsing same-issue duplicates.
-    # Earlier entries win (for richer remediation/context), while max severity
-    # from the merged set is still preserved.
+    # Preferred analyzer order when collapsing same-issue duplicates. It ranks
+    # analyzers of one kind: a finding from the LLM or the meta-analyzer never
+    # replaces one from another analyzer. The highest severity is kept either way.
     same_issue_preferred_analyzers: list[str] = field(
         default_factory=lambda: [
             "meta_analyzer",

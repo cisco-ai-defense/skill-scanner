@@ -42,7 +42,8 @@ from ..utils.file_utils import (
 from ..utils.markdown import extract_markdown_links
 from .exceptions import SkillLoadError
 from .file_magic import detect_magic, get_extension_family
-from .models import Skill, SkillFile, SkillManifest
+from .models import FileIssue, Severity, Skill, SkillFile, SkillManifest
+from .source_views import add_python_source_views
 
 logger = logging.getLogger(__name__)
 
@@ -144,18 +145,6 @@ _EXTRA_FILE_TYPE_MAPPING: dict[str, str] = {
     ".command": "bash",
     ".pyw": "python",
 }
-_PEP263_CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
-_UTF8_COMPATIBLE_CODECS = frozenset({"utf-8", "utf8", "utf-8-sig", "utf8-sig", "ascii", "us-ascii"})
-
-
-def _has_non_utf8_pep263_cookie(text: str) -> bool:
-    """Return True when the first two lines declare a non-UTF-8 PEP 263 source encoding."""
-    for line in text.splitlines()[:2]:
-        match = _PEP263_CODING_RE.match(line)
-        if match:
-            declared = match.group(1).strip().lower().replace("_", "-")
-            return declared not in _UTF8_COMPATIBLE_CODECS
-    return False
 
 
 def _read_utf16_bom_text(
@@ -224,11 +213,10 @@ def _extract_ipynb_virtual_sources(raw_json: str) -> tuple[str | None, str | Non
     Returns ``(python_source, shell_bang_source)`` where Jupyter ``%magic`` lines
     are commented out so the extracted Python parses cleanly with ``ast.parse``,
     and ``!shell`` escape lines are collected into a virtual bash script.
+    Raises ``ValueError`` for text that is not JSON and ``RecursionError`` for JSON
+    that is nested too deeply to read.
     """
-    try:
-        notebook = json.loads(raw_json)
-    except (ValueError, TypeError):
-        return None, None
+    notebook = json.loads(raw_json)
     if not isinstance(notebook, dict):
         return None, None
     cells = notebook.get("cells")
@@ -453,17 +441,17 @@ def _interpreter_family(name: str) -> str | None:
     return "python" if interpreter.startswith("python") else interpreter
 
 
-_INTERPRETER_LINE_HINT_RE = re.compile(
-    r"\b(?:python\d*(?:\.\d+)*|py|bash|sh|zsh|dash|ksh|node|nodejs|deno|bun|ts-node|tsx|perl|ruby|php|pwsh|powershell)\b",
-    re.IGNORECASE,
-)
+# Cheap test for lines that can name an interpreter, so that shlex reads only those.
+_INTERPRETER_LINE_HINT_RE = re.compile(r"python|node|sh\b", re.IGNORECASE)
+_SHELL_QUOTING = str.maketrans("", "", "\"'\\")
 
 
 def _command_tokens(instructions: str) -> list[list[str]]:
     """Tokenize SKILL.md with shell quoting rules, one token list per command."""
     commands: list[list[str]] = []
     for line in instructions.splitlines():
-        if not _INTERPRETER_LINE_HINT_RE.search(line):
+        # Quotes and backslashes inside a word do not change it: ``py"thon"`` runs Python.
+        if not _INTERPRETER_LINE_HINT_RE.search(line.translate(_SHELL_QUOTING)):
             continue
         lexer = shlex.shlex(line.replace("`", " "), posix=True, punctuation_chars="|&;")
         lexer.whitespace_split = True
@@ -695,6 +683,8 @@ class SkillLoader:
         skipped_symlinks: list[dict[str, Any]] = []
         files = self._discover_files(skill_directory, skipped_symlinks)
         _classify_interpreter_invoked_files(files, instruction_body)
+        # After the line above, because SKILL.md decides which other files run as Python.
+        files = add_python_source_views(files, max_size_bytes=self.max_file_size_bytes)
 
         # Extract referenced files from instruction body
         referenced_files = self._extract_referenced_files(instruction_body)
@@ -1045,17 +1035,6 @@ class SkillLoader:
             if content is not None and file_type == "other":
                 file_type = _classify_extensionless_script(resolved, file_type, content=content)
 
-            # Even pure-ASCII Python files can declare a non-UTF-8 PEP 263 codec
-            # such as ``# coding: unicode_escape``, where raw ASCII ``\u0065val``
-            # is valid UTF-8 text on disk but executes as ``eval`` in Python.
-            if content is not None and file_type == "python" and _has_non_utf8_pep263_cookie(content):
-                decoded = read_python_source(resolved)
-                if decoded is None:
-                    content = None
-                    file_type = "binary"
-                else:
-                    content = decoded
-
             skill_file = SkillFile(
                 path=resolved,
                 relative_path=relative_path,
@@ -1067,8 +1046,30 @@ class SkillLoader:
 
             # Extract Jupyter notebook (.ipynb) code cells as virtual executable files
             # so Python AST, static regex, YARA, and bash analyzers inspect them.
-            if suffix_lower == ".ipynb" and content is not None:
-                py_cells, sh_cells = _extract_ipynb_virtual_sources(content)
+            if suffix_lower == ".ipynb" and content is not None and content.strip():
+                py_cells: str | None = None
+                sh_cells: str | None = None
+                try:
+                    py_cells, sh_cells = _extract_ipynb_virtual_sources(content)
+                except RecursionError:
+                    # Another reader may accept the nesting and run the cells.
+                    skill_file.issues.append(
+                        FileIssue(
+                            "notebook",
+                            "it is nested too deeply to read, so its code cells were not analyzed",
+                            Severity.HIGH,
+                            incomplete=True,
+                        )
+                    )
+                except ValueError:
+                    # Jupyter cannot open it either. Its text is still scanned like any other file.
+                    skill_file.issues.append(
+                        FileIssue(
+                            "notebook",
+                            "it is not valid JSON, so it has no code cells to analyze",
+                            Severity.LOW,
+                        )
+                    )
                 if py_cells:
                     files.append(
                         SkillFile(
@@ -1077,7 +1078,7 @@ class SkillLoader:
                             file_type="python",
                             content=py_cells,
                             size_bytes=len(py_cells.encode("utf-8")),
-                            extracted_from=relative_path,
+                            derived_from=relative_path,
                         )
                     )
                 if sh_cells:
@@ -1088,7 +1089,7 @@ class SkillLoader:
                             file_type="bash",
                             content=sh_cells,
                             size_bytes=len(sh_cells.encode("utf-8")),
-                            extracted_from=relative_path,
+                            derived_from=relative_path,
                         )
                     )
 

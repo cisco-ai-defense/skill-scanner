@@ -674,8 +674,9 @@ llm_analysis:
 finding_output:
   dedupe_exact_findings: true
   dedupe_same_issue_per_location: true
-  # Earlier entries win when collapsing same issue at the same location.
-  # Keep meta/LLM first so richer remediation/context is preserved.
+  # Earlier entries win when the same issue at the same location is merged. This only
+  # ranks analyzers of one kind: a finding from the LLM or the meta-analyzer never
+  # replaces one from another analyzer.
   same_issue_preferred_analyzers:
     - "meta_analyzer"
     - "llm_analyzer"

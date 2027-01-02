@@ -23,7 +23,8 @@ losing detections elsewhere.
 Exit codes:
 
 - `0`: the scan ran and nothing reached the threshold.
-- `1`: at least one finding is at or above the `--fail-on-severity` level.
+- `1`: at least one finding is at or above the `--fail-on-severity` level, or a gate option is set and the
+  scan is incomplete. `scan` also exits with 1 when an analyzer crashes, with or without a gate option.
 - `2`: a policy or configuration error, including a requested analyzer (LLM judge, behavioral or
   meta) that cannot be built, for example without a key. In CI, treat it as a broken setup, not as
   findings. Over the REST API the same problem returns HTTP 400.
