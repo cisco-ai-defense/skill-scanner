@@ -538,6 +538,8 @@ _UNFENCED_CODE_OR_MARKUP_LINE_RE = re.compile(
     r"(?:"
     r"^(?:#!|<\?php\b|<script\b|<svg\b|//|/\*|#include\s+[<\"])|"
     r"<(?:script|svg)\b|"
+    # Handlebars / Jinja / JSX-MDX templates (keep Magika's own template classification)
+    r"\{\{|\{%|<[A-Z][A-Za-z0-9_]*[\s/>]|"
     r"^(?:import|from)\s+[A-Za-z_][\w.]*(?:\s+import\b|\s+as\b|\s*$)|"
     r"^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(|"
     r"^class\s+[A-Za-z_]\w*\s*[:({]|"
@@ -550,28 +552,29 @@ _UNFENCED_CODE_OR_MARKUP_LINE_RE = re.compile(
     r"^(?:return\s+[A-Za-z_(\[{'\"]|raise\s+[A-Z]\w*|yield\s+|del\s+[A-Za-z_]\w*|assert\s+|lambda\b|await\s+)|"
     # Variable, tuple-unpacking, or subscript assignment: x=1, a, b = 1, 2, API="...", d["k"] = v
     r"^[A-Za-z_][A-Za-z0-9_.]*(?:\[[^\]\n]{1,80}\])?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*){0,8}\s*(?:\+=|-=|\*=|/=|//=|%=|:=|=)\s*\S|"
-    # Bare function, dunder, or method call at line start: __import__(...), os.system(...), print(...)
-    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*\(|"
-    # Shell command lines and pipelines
+    # Bare function, dunder, or method call at line start (no space before '(' to spare prose like "Pillow (Python)")
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\(|"
+    # Shell command lines, CLI invocations with --flags, and pipelines
     r"^(?:set\s+-[euox]|export\s+[A-Za-z_]\w*=|unset\s+[A-Za-z_]|alias\s+[A-Za-z_]|"
     r"(?:local|declare|readonly|trap)\s+[A-Za-z_]|"
     r"(?:curl|wget|bash|sh|zsh|dash|python3?|node|perl|ruby|php|powershell|pwsh|"
     r"chmod|chown|mkdir|cp|mv|cat|echo|printf|grep|awk|sed|find|xargs|tar|unzip|"
     r"nc|ncat|ssh|scp|pip3?|npm|npx|sudo|eval|exec|source)\s+\S|"
+    r"[a-z][a-z0-9._-]{0,30}\s+[^\n]{0,120}\s--[a-z]|"
     r"rm\s+-|"
     r"\.\s+[/~]|"
     r"if\s+\[|"
     r"for\s+[A-Za-z_]\w*\s+in\s+|"
     r"case\s+\S+\s+in\b)|"
-    # Shell substitution / pipe-to-shell / redirection anywhere unfenced
+    # Shell substitution / redirection anywhere unfenced
     r"\$\([^)\n]{1,200}\)|"
-    r"\|\s*(?:ba|z|da)?sh\b|"
     r"2>&1|/dev/tcp/|"
     # Standalone braces or statement-terminating semicolons
     r"^[{}];?\s*$|"
     r"[A-Za-z0-9_)'\"\]]\s*;\s*$"
     r")"
 )
+_PIPE_TO_SHELL_LINE_RE = re.compile(r"\|\s*(?:ba|z|da)?sh(?:\s|$)")
 _NON_MARKDOWN_OPENER_PREFIXES = ("#!", "<", "{", "[")
 _VERIFIED_MARKDOWN_MATCH = MagicMatch(
     content_type="text/markdown",
@@ -658,6 +661,8 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
                 fence_len = flen
                 continue
         if _UNFENCED_CODE_OR_MARKUP_LINE_RE.search(stripped):
+            return False
+        if not stripped.startswith("|") and _PIPE_TO_SHELL_LINE_RE.search(stripped):
             return False
         if _MARKDOWN_HEADING_LINE_RE.match(stripped):
             heading_lines += 1

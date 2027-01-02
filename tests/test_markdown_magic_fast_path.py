@@ -124,6 +124,23 @@ def test_unicode_markdown_fast_path_matches_magika(tmp_path: Path) -> None:
             "inline_svg.md",
             '# Diagram\n\nNormal prose line one.\nNormal prose line two.\n\n<svg viewBox="0 0 10 10"></svg>\n',
         ),
+        # Unfenced CLI commands with --flags (real ClawHub references/gh-commands.md pattern)
+        (
+            "gh_commands.md",
+            "# GH Commands\n"
+            "gh issue list --repo owner/repo --label bug\n"
+            "gh pr view 123 --repo owner/repo\n"
+            "gh run list --repo owner/repo --limit 5\n",
+        ),
+        # Handlebars / Jinja template in .md (keep Magika's own template classification)
+        (
+            "template.md",
+            "# {{title}}\n\nGenerated at {{date}}.\n\n{{#each items}}\n- {{name}}\n{{/each}}\n",
+        ),
+        (
+            "jinja_template.md",
+            "# Report\n\nSummary text here.\n\n{% for item in items %}\n- {{ item.name }}\n{% endfor %}\n",
+        ),
     ],
 )
 def test_disguised_scripts_and_html_fall_through_with_magika_parity(tmp_path: Path, name: str, content: str) -> None:
@@ -133,6 +150,22 @@ def test_disguised_scripts_and_html_fall_through_with_magika_parity(tmp_path: Pa
     assert not fm._is_verified_plain_markdown(path)
     assert fm.detect_magic(path) == fm._detect_magic_via_magika(path)
     assert fm.detect_magic_batch([path, path])[path] == fm._detect_magic_via_magika(path)
+
+
+def test_prose_parentheticals_and_markdown_tables_still_fast_path(tmp_path: Path) -> None:
+    md = tmp_path / "SKILL.md"
+    md.write_text(
+        "---\nname: pdf-tool\ndescription: Builds PDFs.\n---\n\n"
+        "# PDF Assembly\n\n"
+        "Pillow (Python) is required for PNG-to-PDF assembly.\n"
+        "Score (0-1) ranks candidate outputs.\n\n"
+        "| Tool | Capabilities |\n"
+        "|------|--------------|\n"
+        "| Runner | bash, read_file |\n",
+        encoding="utf-8",
+    )
+    assert fm._is_verified_plain_markdown(md)
+    assert fm.check_extension_mismatch(md) is None
 
 
 def test_markdown_with_embedded_archives_or_binary_bytes_not_hidden(tmp_path: Path) -> None:
