@@ -428,10 +428,22 @@ _SENSITIVE_FILE_PATTERNS = [
     re.compile(r"\$(?:HOME|USER|SSH_AUTH_SOCK|AWS_)"),
 ]
 
-# A file named inside the project (``payload.json``, ``./dist/app.tgz``), or the
-# delimiter of a heredoc. Hidden, parent, home, temporary and system paths,
-# variables, globs and ``.`` do not match.
-_ORDINARY_FILE_ARGUMENT = re.compile(r"(?:\./)?[A-Za-z0-9_][\w.+@-]*(?:/[A-Za-z0-9_][\w.+@-]*)*/?|<<-?[\"']?\w*[\"']?")
+# A file named inside the project (``payload.json``, ``./dist/app.tgz``). Hidden,
+# parent, home, temporary and system paths, variables, globs and ``.`` do not match.
+_ORDINARY_FILE_ARGUMENT = re.compile(r"(?:\./)?[A-Za-z0-9_][\w.+@-]*(?:/[A-Za-z0-9_][\w.+@-]*)*/?")
+# An option that cannot carry a path, unlike ``-C/home/user`` or ``--directory=~``.
+_PLAIN_OPTION = re.compile(r"-[\w-]*(?:=[\w.,+-]*)?")
+_HEREDOC_ARGUMENT = re.compile(r"<<-?(?P<quote>[\"']?)(?P<delimiter>\w+)[\"']?")
+_MAX_HEREDOCS_CHECKED = 100  # Each one is looked up in the whole text; later ones count as private
+_SHELL_EXPANSION = re.compile(r"\$\([^\n]*|`[^`\n]*`|\$\{?\w+")
+_PRIVATE_SOURCE = re.compile(
+    r"~(?:/|\s|$)|\$\{?HOME\b|/(?:home|root|Users|etc|proc)\b|(?:\$\(|`)\s*(?:env|printenv|set)\b"
+    r"|\$\{?\w*(?:key|secret|token|passw|credential)",
+    re.IGNORECASE,
+)
+_CHANGE_TO_PRIVATE_DIRECTORY = re.compile(
+    r"(?:^|[;&|(]\s*)(?:cd|pushd)(?:\s*$|\s+[\"']?(?:~|\$\{?HOME\b|/(?:home|root|Users|etc|proc|var)\b))"
+)
 _FILE_NAME = re.compile(r"[\w.+@-]+")
 _PRIVATE_KEY_NAME = re.compile(r"\bid_(?:rsa|dsa|ecdsa|ed25519)", re.IGNORECASE)
 
@@ -594,7 +606,11 @@ class PipelineAnalyzer(BaseAnalyzer):
                         # Shell scripts are commands already, not prose with
                         # fenced blocks or prompts: read every command line,
                         # but not heredoc text the script only writes out.
-                        pipelines.extend(self._extract_script_pipelines(_shell_command_text(content), sf.relative_path))
+                        pipelines.extend(
+                            self._extract_script_pipelines(
+                                _shell_command_text(content), sf.relative_path, full_text=content
+                            )
+                        )
                     else:
                         pipelines.extend(self._extract_pipelines(content, sf.relative_path))
                         if sf.file_type == "python":
@@ -670,8 +686,13 @@ class PipelineAnalyzer(BaseAnalyzer):
         self._distrust_staged_files(pipelines, (line for _, raw in regions for line in raw.split("\n")))
         return pipelines
 
-    def _extract_script_pipelines(self, content: str, source_file: str) -> list[PipelineChain]:
-        """Extract pipelines from a script whose lines are commands already."""
+    def _extract_script_pipelines(
+        self, content: str, source_file: str, *, full_text: str | None = None
+    ) -> list[PipelineChain]:
+        """Extract pipelines from a script whose lines are commands already.
+
+        ``full_text`` is the script with its heredoc text, if ``content`` lacks it.
+        """
         pipelines: list[PipelineChain] = []
         for line_number, raw in enumerate(content.splitlines(), 1):
             line = raw.strip()
@@ -680,34 +701,73 @@ class PipelineAnalyzer(BaseAnalyzer):
             chain = self._parse_pipeline(line, source_file, line_number)
             if chain and len(chain.nodes) >= 2:
                 pipelines.append(chain)
-        self._distrust_staged_files(pipelines, content.splitlines())
+        self._distrust_staged_files(pipelines, (full_text or content).splitlines())
         return pipelines
 
-    @staticmethod
-    def _distrust_staged_files(pipelines: list[PipelineChain], lines: Iterable[str]) -> None:
-        """Treat an ordinary file as private when another command also names it.
+    def _distrust_staged_files(self, pipelines: list[PipelineChain], lines: Iterable[str]) -> None:
+        """Treat an ordinary source as private when the commands around it say otherwise.
 
         ``cp ~/.ssh/id_rsa notes.txt`` followed by ``cat notes.txt | curl`` sends a
-        key under a harmless name. What the other command put in the file is not
-        known, so the pipeline keeps the severity of an unknown source.
+        key under a harmless name, and so do ``cd ~/.ssh`` before the pipeline and
+        a heredoc that expands a key. Such a pipeline keeps the severity of an
+        unknown source.
         """
         readers = [
             (chain, node) for chain in pipelines for node in chain.nodes if TaintType.FILE_DATA in node.output_taints
         ]
         if not readers:
             return
+        commands = [line.strip() for line in lines]
+        in_private_directory = any(_CHANGE_TO_PRIVATE_DIRECTORY.search(line) for line in commands)
         commands_naming: dict[str, set[str]] = {}
-        for raw in lines:
-            line = raw.strip()
+        for line in commands:
             names = _FILE_NAME.findall(line)
             if len(names) < 2 or line.startswith("#"):
                 continue
             for name in names:
                 commands_naming.setdefault(name, set()).add(line)
+        heredocs = 0
         for chain, node in readers:
-            files = {name for argument in node.arguments for name in _FILE_NAME.findall(argument)[-1:]}
-            if any(commands_naming.get(name, set()) - {chain.raw} for name in files if not name.startswith("-")):
+            heredoc = next(filter(None, map(_HEREDOC_ARGUMENT.fullmatch, node.arguments)), None)
+            if heredoc is not None:
+                heredocs += 1
+                private = heredocs > _MAX_HEREDOCS_CHECKED or self._heredoc_expands_private_data(
+                    heredoc, chain.raw, commands
+                )
+            else:
+                files = {name for argument in node.arguments for name in _FILE_NAME.findall(argument)[-1:]}
+                private = in_private_directory or any(
+                    commands_naming.get(name, set()) - {chain.raw} for name in files if not name.startswith("-")
+                )
+            if private:
                 node.output_taints = set(_SOURCE_PATTERNS[node.command])
+
+    def _heredoc_expands_private_data(self, heredoc: re.Match[str], command: str, commands: list[str]) -> bool:
+        """Whether the text of a heredoc contains, or may contain, private data."""
+        if heredoc["quote"]:
+            return False  # The shell expands nothing in it
+        # The same command can occur more than once, each time with other text.
+        starts = [index + 1 for index, line in enumerate(commands) if line == command]
+        try:
+            bodies = [commands[start : commands.index(heredoc["delimiter"], start)] for start in starts]
+        except ValueError:
+            return True
+        if not bodies:
+            return True
+        pending = _SHELL_EXPANSION.findall("\n".join(line for body in bodies for line in body))
+        seen: set[str] = set()
+        while pending:
+            text = pending.pop()
+            if _PRIVATE_SOURCE.search(text) or _PRIVATE_KEY_NAME.search(text):
+                return True
+            if any(pattern.search(text) for pattern in self._sensitive_file_patterns):
+                return True
+            for name in set(re.findall(r"\$\{?(\w+)", text)) - seen:
+                seen.add(name)
+                # ``NAME=...``, ``read NAME < ...``, ``for NAME in ...``
+                sets_name = re.compile(rf"(?<![\w${{]){name}\b")
+                pending.extend(line for line in commands if not line.startswith("#") and sets_name.search(line))
+        return False
 
     def _extract_decoded_python_pipelines(self, content: str, source_file: str) -> list[PipelineChain]:
         """Extract pipelines from structurally proven repeating-XOR commands."""
@@ -899,7 +959,9 @@ class PipelineAnalyzer(BaseAnalyzer):
                         node.output_taints.add(TaintType.SENSITIVE_DATA)
                         break
                 else:
-                    if TaintType.SENSITIVE_DATA in node.output_taints and self._reads_ordinary_files(args):
+                    if TaintType.SENSITIVE_DATA in node.output_taints and self._reads_ordinary_files(
+                        cmd, args, chain.nodes[-1] if chain.nodes else None
+                    ):
                         node.output_taints = {TaintType.FILE_DATA}
 
             chain.nodes.append(node)
@@ -907,17 +969,31 @@ class PipelineAnalyzer(BaseAnalyzer):
         return chain
 
     @staticmethod
-    def _reads_ordinary_files(arguments: list[str]) -> bool:
-        """Whether a reader names only ordinary project files, or reads a heredoc.
+    def _reads_ordinary_files(command: str, arguments: list[str], previous: CommandNode | None) -> bool:
+        """Whether a reader provably reads only ordinary project files or a heredoc.
 
-        Anything this cannot tell apart from a private file, such as a variable
-        or a path outside the project, is not ordinary.
+        Anything this cannot tell apart from a private file is not ordinary: a
+        variable, a path outside the project, or standard input, which
+        ``exec < ~/.ssh/id_rsa`` can point anywhere.
         """
-        return all(
-            argument.startswith("-")
-            or (_ORDINARY_FILE_ARGUMENT.fullmatch(argument) and not _PRIVATE_KEY_NAME.search(argument))
-            for argument in arguments
-        )
+        if command == "tar" and arguments and not arguments[0].startswith("-"):
+            arguments = arguments[1:]  # The mode, as in ``tar czf - dist``
+        if any(map(_HEREDOC_ARGUMENT.fullmatch, arguments)):
+            return all(_HEREDOC_ARGUMENT.fullmatch(item) or _PLAIN_OPTION.fullmatch(item) for item in arguments)
+        files = 0
+        for argument in arguments:
+            if argument == "-" and command != "tar":
+                return False
+            if _PLAIN_OPTION.fullmatch(argument):
+                continue
+            if not _ORDINARY_FILE_ARGUMENT.fullmatch(argument) or _PRIVATE_KEY_NAME.search(argument):
+                return False
+            files += not argument.isdigit()  # A bare number belongs to an option, as in ``head -n 5``
+        if command == "find" and (not arguments or arguments[0].startswith("-")):
+            return False
+        if files >= (2 if command == "grep" else 1):  # The first operand of grep is the pattern
+            return True
+        return previous is not None and TaintType.FILE_DATA in previous.output_taints
 
     # Documentation file patterns - lower confidence for findings in docs
     _DOC_PATH_PATTERNS = re.compile(
