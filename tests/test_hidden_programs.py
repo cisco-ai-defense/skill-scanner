@@ -138,4 +138,4 @@ def test_every_separator_starts_a_command(separator: str) -> None:
 def test_long_commands_stay_cheap(unit: str) -> None:
     started = time.perf_counter()
     evaluate_command(unit * 40_000)
-    assert time.perf_counter() - started < 10  # Each takes well under a second. One case took a minute.
+    assert time.perf_counter() - started < 10  # Each takes well under a second

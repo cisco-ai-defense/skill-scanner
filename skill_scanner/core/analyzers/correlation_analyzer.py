@@ -642,6 +642,7 @@ class _FileSignals:
     flows: list[_Flow] = field(default_factory=list)
     analysis_truncated: bool = False
     behavior_facts: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    javascript_limit: str = ""  # the limit at which the JavaScript analysis gave up
     shell_limit_reached: bool = False  # nested shell text went past the limits of the packed-code pass
 
     @property
@@ -3259,7 +3260,10 @@ class CorrelationAnalyzer(BaseAnalyzer):
             dict.fromkeys(
                 finding.file_path
                 for finding in findings
-                if finding.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE" and finding.file_path
+                if finding.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE"
+                and finding.file_path
+                # Bundled libraries often pass the JavaScript limits. That is shown, but does not fail the scan.
+                and "reason" not in finding.metadata
             )
         )
         if truncated_paths:
@@ -3605,6 +3609,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         """
 
         if not result.complete:
+            signals.javascript_limit = next((code for code in result.error_codes if code.endswith("_LIMIT")), "")
             return
 
         for source in result.sources:
@@ -4619,6 +4624,12 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     f"{item.path} builds shell commands inside shell commands past the limits of the analysis, "
                     "so unpacked code that it runs may be missing."
                 )
+            elif item.javascript_limit:
+                title = "Correlation analysis incomplete (JavaScript too large)"
+                description = (
+                    f"{item.path} is larger or more deeply nested than the JavaScript analysis allows, so none of it "
+                    "was correlated. The other analyzers still read it."
+                )
             else:
                 continue
             files = [item.path]
@@ -4633,7 +4644,14 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     file_path=item.path,
                     remediation="Review the whole file manually, or simplify the deeply nested code.",
                     analyzer=self.get_name(),
-                    metadata={"max_expression_depth": _MAX_EXPR_TAINT_DEPTH},
+                    metadata={
+                        "analysis_incomplete": True,
+                        **(
+                            {"reason": item.javascript_limit}
+                            if item.javascript_limit
+                            else {"max_expression_depth": _MAX_EXPR_TAINT_DEPTH}
+                        ),
+                    },
                 )
             )
         return findings

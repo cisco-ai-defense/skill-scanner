@@ -376,3 +376,13 @@ def test_active_text_keeps_every_word_that_may_run() -> None:
     assert active("echo curl > /dev/null") == ""
     assert active('echo "$(curl x)"') == "curl x"
     assert active("echo 'curl") == "echo 'curl"
+
+
+def test_javascript_past_the_limit_is_shown_as_not_analyzed(make_skill) -> None:
+    analyzer = CorrelationAnalyzer()
+    findings = analyzer.analyze(make_skill({"bundle.js": "let q = 1;\n" * 9_000}))
+    (finding,) = [item for item in findings if item.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE"]
+    assert finding.metadata["analysis_incomplete"] is True
+    assert finding.metadata["reason"] == "JS_DATAFLOW_TOKEN_LIMIT"
+    assert analyzer.last_error is None  # A bundled library must not fail the whole scan
+    assert analyzer.analyze(make_skill({"small.js": "let q = 1;\n"})) == []
