@@ -752,12 +752,14 @@ def _pipfile_requirement(name: str, spec: Any) -> str | None:
     return None
 
 
-def _vulns_per_dependency(payload: object, count: int) -> list[list[dict]]:
+def _vulns_per_dependency(payload: object, count: int) -> list[list[dict] | None]:
     """Extract one advisory list per queried dependency from an OSV response.
 
+    ``None`` stands for a dependency that the response does not answer for.
+
     The response comes from an external service, so its shape is validated rather
-    than trusted: a malformed body raises ``ValueError``, which the caller already
-    treats as a failed chunk and fails open on.
+    than trusted: a malformed body raises ``ValueError``, which the caller
+    treats as a failed chunk.
     """
     if not isinstance(payload, dict):
         raise ValueError("OSV response body is not a JSON object")
@@ -765,10 +767,13 @@ def _vulns_per_dependency(payload: object, count: int) -> list[list[dict]]:
     if not isinstance(results, list):
         raise ValueError("OSV response 'results' is not a list")
 
-    extracted: list[list[dict]] = []
+    extracted: list[list[dict] | None] = []
     for index in range(count):
         entry = results[index] if index < len(results) else None
-        vulns = entry.get("vulns") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict):
+            extracted.append(None)
+            continue
+        vulns = entry.get("vulns")
         extracted.append([v for v in vulns if isinstance(v, dict)] if isinstance(vulns, list) else [])
     return extracted
 
@@ -996,11 +1001,12 @@ class OSVAnalyzer(BaseAnalyzer):
             return None
         return match.group("name"), match.group("version")
 
-    def _query_osv(self, dependencies: list[ResolvedDependency]) -> list[list[dict]]:
+    def _query_osv(self, dependencies: list[ResolvedDependency]) -> list[list[dict] | None]:
         """Query in chunks with in-memory caching, returning one vulnerability list per dependency.
 
-        Chunks fail open independently, so a transient error costs that chunk's
-        coverage rather than the whole scan, while recording ``self.last_error``.
+        Chunks fail independently, so a transient error costs that chunk's
+        coverage and keeps the other findings. ``last_error`` records it: the
+        scan is incomplete, not clean. Unanswered dependencies are never cached.
         """
         uncached: list[ResolvedDependency] = []
         uncached_keys: set[tuple[str, str, str]] = set()
@@ -1010,28 +1016,25 @@ class OSVAnalyzer(BaseAnalyzer):
                 uncached.append(dep)
                 uncached_keys.add(key)
 
-        failed_results: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         for start in range(0, len(uncached), self.chunk_size):
             chunk = uncached[start : start + self.chunk_size]
             try:
                 batch_results = self._query_osv_batch(chunk)
                 for dep, vulns in zip(chunk, batch_results, strict=False):
-                    self._cache[(dep.ecosystem, dep.name, dep.version)] = vulns
+                    if vulns is not None:
+                        self._cache[(dep.ecosystem, dep.name, dep.version)] = vulns
             except (httpx.HTTPError, ValueError) as exc:
                 self.last_error = str(exc)
                 logger.warning("OSV query failed for %d dependencies, skipping them: %s", len(chunk), exc)
-                for dep in chunk:
-                    failed_results[(dep.ecosystem, dep.name, dep.version)] = []
 
-        return [
-            self._cache.get(
-                (dep.ecosystem, dep.name, dep.version),
-                failed_results.get((dep.ecosystem, dep.name, dep.version), []),
-            )
-            for dep in dependencies
+        vuln_lists: list[list[dict] | None] = [
+            self._cache.get((dep.ecosystem, dep.name, dep.version)) for dep in dependencies
         ]
+        if unchecked := vuln_lists.count(None):
+            self.last_error = f"OSV did not answer for {unchecked} of {len(dependencies)} dependencies"
+        return vuln_lists
 
-    def _query_osv_batch(self, dependencies: list[ResolvedDependency]) -> list[list[dict]]:
+    def _query_osv_batch(self, dependencies: list[ResolvedDependency]) -> list[list[dict] | None]:
         """Query OSV querybatch with bounded retries on transient 5xx/429/timeout errors."""
         if not dependencies:
             return []

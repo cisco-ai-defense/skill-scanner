@@ -210,9 +210,13 @@ class TestFencesInsideOtherBlocks:
 
         assert _rules(skill) == []
 
-    def test_many_unclosed_fences_are_read_in_linear_time(self) -> None:
-        """Searching for a closing fence from every opener took minutes on this input."""
-        content = "~~~bash\necho ok\n" * 60_000
+    @pytest.mark.parametrize(
+        "content",
+        ["~~~bash\necho ok\n" * 60_000, "~~~bash " + "x" * 2_000_000 + "\n" + "~~~text\n" * 30_000],
+        ids=["openers", "long-opener"],
+    )
+    def test_many_unclosed_fences_are_read_in_linear_time(self, content: str) -> None:
+        """Searching for a closing fence, or reading the opener, again for every line took minutes."""
         started = time.monotonic()
 
         assert PipelineAnalyzer()._extract_pipelines(content, "SKILL.md") == []

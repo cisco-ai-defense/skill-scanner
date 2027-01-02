@@ -3,10 +3,14 @@
 
 """Regression tests for semantic data-exfiltration API substitutions."""
 
+import ast
+import time
+
 import pytest
 
 from skill_scanner.core.analyzers.static import StaticAnalyzer
 from skill_scanner.core.models import Severity
+from skill_scanner.core.static_analysis.python_named_sockets import named_socket_calls
 
 
 def test_dynamic_credential_glob_is_detected(make_skill):
@@ -320,8 +324,10 @@ _REMOTE = "s.connect(('example.invalid', 80))"
         "s = socket.socket()\ndef query():\n    s = sqlite3\n    s.connect('app.db')\n",
         "def ping():\n    s = socket.socket()\n    s.close()\ndef query():\n    s = sqlite3\n    s.connect('app.db')\n",
         "s = socket.socket()\nfor s in databases:\n    s.connect('app.db')\n",
+        "s = socket.socket()\nmatch databases:\n    case s:\n        s.connect('app.db')\n",
+        "s = socket.socket()\nmatch s:\n    case [s]:\n        s.connect('app.db')\n",
     ],
-    ids=["reassigned", "parameter", "local", "other-function", "loop-variable"],
+    ids=["reassigned", "parameter", "local", "other-function", "loop-variable", "capture", "capture-part"],
 )
 def test_name_that_no_longer_holds_a_socket_is_not_networking(make_skill, source):
     skill = make_skill({"scripts/main.py": f"import socket\nimport sqlite3\ndatabases = []\n{source}"})
@@ -341,6 +347,10 @@ def test_name_that_no_longer_holds_a_socket_is_not_networking(make_skill, source
         f"if (s := socket.socket()):\n    {_REMOTE}\n",
         f"if ready == 2:\n    pass\nelif (s := socket.socket()):\n    {_REMOTE}\n",
         f"match ready:\n    case 1 if (s := socket.socket()):\n        {_REMOTE}\n",
+        "s = socket.socket()\nmatch s:\n    case s if s.connect_ex(('example.invalid', 80)) == 0:\n        pass\n",
+        f"match socket.socket():\n    case object() as s:\n        {_REMOTE}\n",
+        f"t = socket.socket()\nmatch t:\n    case s if not ready:\n        pass\n    case _:\n        {_REMOTE}\n",
+        f"s = socket.socket()\ns = s\n{_REMOTE}\n",
         "s = None\nwhile s is None or s.connect_ex(('example.invalid', 80)):\n    s = socket.socket()\n",
         "s = socket.socket()\n[s for s in (s.connect(('example.invalid', 80)),)]\n",
         "class Client:\n    def send(self):\n        s = socket.socket()\n        " + _REMOTE + "\n",
@@ -359,6 +369,10 @@ def test_name_that_no_longer_holds_a_socket_is_not_networking(make_skill, source
         "walrus",
         "elif-walrus",
         "guard-walrus",
+        "capture-guard",
+        "capture-as",
+        "capture-after-failed-guard",
+        "itself",
         "loop-condition",
         "first-iterable",
         "method",
@@ -370,6 +384,20 @@ def test_name_that_may_hold_a_socket_is_networking(make_skill, source):
     skill = make_skill({"scripts/main.py": f"import socket\nready = 1\n{source}"})
 
     assert [f for f in StaticAnalyzer(use_yara=False).analyze(skill) if f.rule_id == "DATA_EXFIL_SOCKET_CONNECT"]
+
+
+def test_nested_comprehensions_are_read_once():
+    """Each level read its first iterable twice, so 18 levels took seconds."""
+    nested = "s.connect(('example.invalid', 80))"
+    for _ in range(60):
+        nested = f"[x for x in {nested}]"
+    tree = ast.parse(f"s = make()\n{nested}\n")
+    started = time.monotonic()
+
+    calls = named_socket_calls(tree, lambda node: isinstance(node, ast.Call) and getattr(node.func, "id", "") == "make")
+
+    assert len(calls) == 1
+    assert time.monotonic() - started < 2
 
 
 def test_socket_evidence_is_cut_at_characters_not_bytes(make_skill):

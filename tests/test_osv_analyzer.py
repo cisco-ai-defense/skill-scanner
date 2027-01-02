@@ -165,8 +165,9 @@ class TestAnalyze:
             }
         )
         analyzer = _make_analyzer(_FakeClient(error=httpx.ConnectError("no network")))
-        # Must not raise; returns no findings.
+        # Must not raise; returns no findings, but the check did not run.
         assert analyzer.analyze(skill) == []
+        assert analyzer.last_error == "OSV did not answer for 1 of 1 dependencies"
 
     def test_manifest_metadata_dependencies_queried(self, make_skill):
         skill = make_skill({"SKILL.md": "---\nname: osv\ndescription: A test skill\n---\n# osv\n"})
@@ -412,6 +413,17 @@ class TestQueryBatching:
 
         findings = analyzer.analyze(skill)
         assert {finding.metadata["package"] for finding in findings} == {"c"}
+        assert analyzer.last_error == "OSV did not answer for 2 of 3 dependencies"
+
+    def test_unanswered_dependency_is_an_error_until_the_next_run(self, make_skill):
+        skill = make_skill(self._THREE_PINS)
+        client = _SequencedClient([_FakeResponse({"results": [{}, {}]}), _FakeResponse({"results": [{}, {}, {}]})])
+        analyzer = _make_analyzer(client)
+
+        assert analyzer.analyze(skill) == []
+        assert analyzer.last_error == "OSV did not answer for 1 of 3 dependencies"
+        assert analyzer.analyze(skill) == []
+        assert analyzer.last_error is None
 
     def test_dependency_cap_bounds_total_queries(self, make_skill):
         skill = make_skill(self._THREE_PINS)

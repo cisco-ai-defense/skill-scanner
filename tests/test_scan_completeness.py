@@ -116,7 +116,8 @@ def test_skill_that_was_never_read_is_incomplete(tmp_path):
 
     report = SkillScanner(policy=policy).scan_directory(tmp_path)
 
-    assert [(result.skill_name, result.scan_complete) for result in report.scan_results] == [
+    # Directories are listed in the order of the file system.
+    assert sorted((result.skill_name, result.scan_complete) for result in report.scan_results) == [
         ("big", False),
         ("binary", False),
     ]

@@ -1989,6 +1989,7 @@ def test_sensitive_path_built_with_division_operator_is_a_credential_source(
         "(Path.home() / '.config' / 'myapp' / 'settings.json').read_text()",
         "open(Path.home() / '.aws' / 'config').read()",
         "(Path('a') / 'b').read_text()",
+        "(Path('') / 'etc' / 'passwd').read_text()",
         "(total / count).read_text()",
         "(Path('/home/user') / '.aws' / 'credentials'.replace('credentials', 'config')).read_text()",
         "(Path('/home/user') / '.ssh' / '/tmp' / 'report.txt').read_text()",
