@@ -1725,6 +1725,8 @@ rules:
     category: supply_chain_attack
     taxonomy: AISubtech-9.1.4
     severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
     knobs:
       enabled: true
     description: "Suspicious command or remote execution configured in MCP server manifest"
@@ -1749,6 +1751,8 @@ rules:
     category: supply_chain_attack
     taxonomy: AISubtech-9.3.1
     severity: HIGH
+    allowed_severity_demotions:
+      - MEDIUM
     knobs:
       enabled: true
     description: "Suspicious lifecycle install script in package.json"
