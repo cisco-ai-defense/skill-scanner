@@ -661,12 +661,14 @@ class TestFailGateAnalyzerFailures:
 class _FailingLLMAnalyzer:
     """Stand-in for an LLM analyzer whose backend returned an error."""
 
-    last_error = "HTTP 500"
+    last_error = None
 
     def get_name(self):
         return "llm_analyzer"
 
     def analyze(self, skill):
+        # Set per run: the scanner clears last_error before each analysis.
+        self.last_error = "HTTP 500"
         return []
 
 
@@ -728,7 +730,7 @@ class TestCliFailGateOnIncompleteScan:
         assert "passed all security checks" not in out
         assert ">SAFE</span>" not in out
 
-    @pytest.mark.parametrize("fmt", ["summary", "markdown", "table"])
+    @pytest.mark.parametrize("fmt", ["summary", "markdown", "table", "html"])
     def test_scan_all_report_does_not_call_an_incomplete_scan_safe(self, tmp_path, monkeypatch, capsys, fmt):
         (tmp_path / "alpha").mkdir()
         (tmp_path / "alpha" / "SKILL.md").write_text(_CLEAN_SKILL.format(n="alpha"))
@@ -736,6 +738,31 @@ class TestCliFailGateOnIncompleteScan:
         out = capsys.readouterr().out
         assert "[INCOMPLETE]" in out
         assert "[OK]" not in out
+
+
+class TestCliFailGateOnMalformedManifest:
+    """A missing manifest field is not an analyzer failure: the skill was scanned."""
+
+    @pytest.mark.parametrize("gate", [["--fail-on-findings"], ["--fail-on-severity", "high"]])
+    @pytest.mark.parametrize("command", ["scan", "scan-all"])
+    def test_missing_name_does_not_fail_the_gate(self, tmp_path, monkeypatch, capsys, command, gate):
+        import json
+
+        from skill_scanner.cli import cli
+
+        skill_dir = tmp_path / "formatter"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text("---\ndescription: Formats text files for the user\n---\nhello\n")
+        target = skill_dir if command == "scan" else tmp_path
+        monkeypatch.setattr("sys.argv", ["skill-scanner", command, str(target), "--format", "json", *gate])
+
+        rc = cli.main()
+
+        data = json.loads(capsys.readouterr().out)
+        result = data if command == "scan" else data["results"][0]
+        assert rc == 0
+        assert result["scan_complete"] is True
+        assert [entry["analyzer"] for entry in result["analyzers_failed"]] == ["skill_loader"]
 
 
 class TestResolveFailSeverity:

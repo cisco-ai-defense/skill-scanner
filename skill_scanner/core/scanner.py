@@ -1740,8 +1740,12 @@ class SkillScanner:
                 report.add_scan_result(result)
 
                 # A manifest skill whose analysis failed does not claim its files,
-                # so the Markdown inside it is still scanned on its own.
-                if track_manifest_coverage and not synthetic and not result.analyzers_failed:
+                # so the Markdown inside it is still scanned on its own. VirusTotal
+                # only checks binaries, so its failures say nothing about Markdown.
+                text_analysis_failed = any(
+                    entry["analyzer"] != "virustotal_analyzer" for entry in result.analyzers_failed
+                )
+                if track_manifest_coverage and not synthetic and not text_analysis_failed:
                     manifest_coverage[skill_root] = skill_files
 
                 if check_overlap and skill.manifest_complete:

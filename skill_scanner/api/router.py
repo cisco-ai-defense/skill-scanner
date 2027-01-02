@@ -679,10 +679,9 @@ async def scan_skill(
                         analyzers_used=result.analyzers_used,
                     )
 
-                    for _warning in getattr(meta_result, "analysis_warnings", None) or []:
-                        result.analyzers_failed.append(
-                            {"analyzer": "meta_analyzer", "error": str(_warning.get("code", "META_ANALYSIS_DEGRADED"))}
-                        )
+                    result.analyzers_failed.extend(
+                        {"analyzer": "meta_analyzer", "error": warning["code"]} for warning in meta_result.failed_calls
+                    )
                     filtered_findings = apply_meta_analysis_to_results(
                         original_findings=result.findings,
                         meta_result=meta_result,
@@ -1036,13 +1035,10 @@ def _run_batch_scan(
                                     findings=result.findings,
                                     analyzers_used=result.analyzers_used,
                                 )
-                                for _warning in getattr(meta_result, "analysis_warnings", None) or []:
-                                    result.analyzers_failed.append(
-                                        {
-                                            "analyzer": "meta_analyzer",
-                                            "error": str(_warning.get("code", "META_ANALYSIS_DEGRADED")),
-                                        }
-                                    )
+                                result.analyzers_failed.extend(
+                                    {"analyzer": "meta_analyzer", "error": warning["code"]}
+                                    for warning in meta_result.failed_calls
+                                )
                                 filtered_findings = apply_meta_analysis_to_results(
                                     original_findings=result.findings,
                                     meta_result=meta_result,

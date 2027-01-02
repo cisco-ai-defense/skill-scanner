@@ -848,3 +848,26 @@ def test_sarif_run_without_skipped_skills_is_successful():
 
     assert run["invocations"][0]["executionSuccessful"] is True
     assert "toolExecutionNotifications" not in run["invocations"][0]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_sarif_marks_run_with_failed_analyzer_as_incomplete(batch: bool):
+    """A skill_loader entry is a manifest problem, not a failed analyzer."""
+    result = ScanResult(
+        skill_name="good",
+        skill_directory="/skills/good",
+        analyzers_failed=[
+            {"analyzer": "skill_loader", "error": "SkillLoadError:MISSING_REQUIRED_MANIFEST_FIELD"},
+            {"analyzer": "llm_analyzer", "error": "HTTP 500"},
+        ],
+    )
+    report = Report()
+    report.add_scan_result(result)
+
+    run = json.loads(SARIFReporter().generate_report(report if batch else result))["runs"][0]
+
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert invocation["toolExecutionNotifications"] == [
+        {"level": "error", "message": {"text": "Analyzer failed: llm_analyzer on good - HTTP 500"}}
+    ]

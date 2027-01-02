@@ -111,6 +111,8 @@ class HTMLReporter:
         parts.append(f"<p>Total findings: {report.total_findings}</p>")
         for res in report.scan_results:
             parts.append(f"<h2>{_esc(res.skill_name)}</h2>")
+            if not res.scan_complete:
+                parts.append(f"<p>{_esc(res.status_label)}</p>")
             parts.append(self._findings_table(res.findings))
         if report.cross_skill_findings:
             parts.append("<h2>Cross-Skill Findings</h2>")

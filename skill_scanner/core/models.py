@@ -282,8 +282,15 @@ class ScanResult:
         """Return False when a requested analyzer failed and the scan is incomplete.
 
         This is reported separately from ``is_safe``, which only reflects findings.
+        A ``skill_loader`` entry means the manifest was malformed or missing a
+        field. The skill was still scanned, so that entry does not count.
         """
-        return not self.analyzers_failed
+        return not self.failed_analyzers
+
+    @property
+    def failed_analyzers(self) -> list[dict[str, str]]:
+        """Entries of ``analyzers_failed`` that make the scan incomplete."""
+        return [entry for entry in self.analyzers_failed if entry.get("analyzer") != "skill_loader"]
 
     @property
     def status_tag(self) -> str:

@@ -585,6 +585,10 @@ def _meta_evidence_id(finding: Finding) -> str:
 # first request is made.  This avoids import-time remote cost-map traffic.
 acompletion: Any = None
 
+# Warnings for a batch whose model call failed, so no reply came back. The other
+# codes mean a reply arrived but could not be used in full.
+_META_CALL_FAILED_CODES = frozenset({"META_BATCH_REQUEST_FAILED", "META_BATCH_CONTEXT_WINDOW"})
+
 
 def _parse_missed_threat_location(location: str, skill: Skill) -> tuple[str | None, int | None]:
     """Resolve a model-reported ``path:line`` to a file of the skill and a line inside it."""
@@ -641,6 +645,11 @@ class MetaAnalysisResult:
     overall_risk_assessment: dict[str, Any] = field(default_factory=dict)
     analysis_warnings: list[dict[str, Any]] = field(default_factory=list)
     routing: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def failed_calls(self) -> list[dict[str, Any]]:
+        """Warnings for batches whose model call failed."""
+        return [warning for warning in self.analysis_warnings if warning.get("code") in _META_CALL_FAILED_CODES]
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary format."""

@@ -27,8 +27,11 @@ llm_usage aggregation silently regressing to only counting the per-file analyzer
 """
 
 import argparse
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from skill_scanner.cli import cli
 
@@ -125,33 +128,33 @@ class TestCLIScanCommandLLMUsage:
             "total_tokens": 1200 + 5500,
         }
 
-    def test_meta_failure_is_recorded_in_analyzers_failed(self, monkeypatch) -> None:
-        """A meta-analysis failure keeps the original findings but must not
-        read as a complete scan: it is recorded in analyzers_failed."""
+    @pytest.mark.parametrize(
+        ("meta_call", "exit_code", "warning_code"),
+        [
+            (AsyncMock(side_effect=RuntimeError("meta boom")), 1, "META_BATCH_REQUEST_FAILED"),
+            (AsyncMock(return_value=_fake_response(10, 10, "{}")), 0, "META_BATCH_PARSE_FAILED"),
+        ],
+        ids=["outage", "malformed-reply"],
+    )
+    def test_only_a_failed_meta_call_fails_the_gate(
+        self, tmp_path, monkeypatch, capsys, meta_call, exit_code, warning_code
+    ) -> None:
+        """Both cases keep the findings and show a warning in the JSON report."""
         monkeypatch.setenv("SKILL_SCANNER_LLM_API_KEY", "test-key")
         monkeypatch.setenv("SKILL_SCANNER_LLM_MODEL", "claude-3-5-sonnet-20241022")
+        (tmp_path / "SKILL.md").write_text("---\nname: notes\ndescription: Formats notes.\n---\n\nFormat notes.\n")
+        argv = ["scan", str(tmp_path), "--use-behavioral", "--enable-meta", "--format", "json", "--fail-on-findings"]
+        monkeypatch.setattr("sys.argv", ["skill-scanner", *argv])
 
-        llm_response = _fake_response(1000, 200, LLM_FINDING_CONTENT)
+        with patch("skill_scanner.core.analyzers.meta_analyzer.acompletion", meta_call):
+            assert cli.main() == exit_code
 
-        with (
-            patch(
-                "skill_scanner.core.analyzers.llm_request_handler.acompletion",
-                AsyncMock(return_value=llm_response),
-            ),
-            patch(
-                "skill_scanner.core.analyzers.meta_analyzer.acompletion",
-                AsyncMock(side_effect=RuntimeError("meta boom")),
-            ),
-        ):
-            args = _base_args()
-            exit_code = cli.scan_command(args)
-
-        assert exit_code == 0
-        result = args._result_or_report
-        assert result.findings, "original findings must survive a meta failure"
-        assert any(
-            entry["analyzer"] == "meta_analyzer" and "META_BATCH_REQUEST_FAILED" in entry["error"] for entry in result.analyzers_failed
-        )
+        data = json.loads(capsys.readouterr().out)
+        warnings = data["scan_metadata"]["meta_risk_assessment"]["meta_analysis_warnings"]
+        assert [warning["code"] for warning in warnings] == [warning_code]
+        assert data["findings"], "original findings must survive a meta failure"
+        assert data["scan_complete"] is (exit_code == 0)
+        assert [entry["analyzer"] for entry in data.get("analyzers_failed", [])] == ["meta_analyzer"] * exit_code
 
     def test_llm_usage_omitted_when_llm_disabled(self, monkeypatch) -> None:
         monkeypatch.delenv("SKILL_SCANNER_LLM_API_KEY", raising=False)

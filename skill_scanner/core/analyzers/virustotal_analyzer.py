@@ -190,6 +190,7 @@ class VirusTotalAnalyzer(BaseAnalyzer):
 
                 logger.info("Checking file: %s (SHA256: %s)", skill_file.relative_path, file_hash)
 
+                earlier_errors = self.last_error
                 vt_result, hash_found = self._query_virustotal(file_hash)
 
                 if hash_found and vt_result is not None:
@@ -220,6 +221,8 @@ class VirusTotalAnalyzer(BaseAnalyzer):
                     vt_result = self._upload_and_scan(file_path, file_hash)
 
                     if vt_result:
+                        # The upload checked this file, so a failed lookup no longer matters.
+                        self.last_error = earlier_errors
                         if vt_result.get("malicious", 0) > 0:
                             findings.append(
                                 self._create_finding(skill_file=skill_file, file_hash=file_hash, vt_result=vt_result)

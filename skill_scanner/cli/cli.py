@@ -455,24 +455,17 @@ def _record_meta_failure(result, error: Exception) -> None:
     )
 
 
-def _record_meta_warnings(result, meta_result) -> None:
-    """Record degraded meta-analysis batches in ``analyzers_failed``.
+def _record_meta_call_failures(result, meta_result) -> None:
+    """Record meta-analysis batches whose model call failed in ``analyzers_failed``.
 
-    MetaAnalyzer retains a failed batch unchanged and reports it through
-    ``analysis_warnings`` instead of raising, so the exception handler never
-    fires for an LLM outage. The warnings already reach scan metadata via
-    the risk assessment, but machine consumers keying on
-    ``analyzers_failed`` (completeness gates) would still read the scan as
-    complete.
+    MetaAnalyzer keeps the findings of such a batch and reports a warning
+    instead of raising, so the exception handler never runs for an LLM outage.
+    A malformed reply stays a warning in the scan metadata: every original
+    finding is kept, so it must not fail a severity gate.
     """
-    for warning in getattr(meta_result, "analysis_warnings", None) or []:
-        if isinstance(warning, dict):
-            code = warning.get("code", "META_ANALYSIS_DEGRADED")
-            message = warning.get("message", "")
-        else:
-            code, message = "META_ANALYSIS_DEGRADED", ""
+    for warning in meta_result.failed_calls:
         result.analyzers_failed.append(
-            {"analyzer": "meta_analyzer", "error": _redact_status_message(f"{code}: {message}")}
+            {"analyzer": "meta_analyzer", "error": _redact_status_message(f"{warning['code']}: {warning['message']}")}
         )
 
 
@@ -663,7 +656,7 @@ def scan_command(args: argparse.Namespace) -> int:
                         skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                     )
                 )
-                _record_meta_warnings(result, meta_result)
+                _record_meta_call_failures(result, meta_result)
                 filtered = apply_meta_analysis_to_results(
                     original_findings=result.findings, meta_result=meta_result, skill=skill
                 )
@@ -793,7 +786,7 @@ def scan_all_command(args: argparse.Namespace) -> int:
                             skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                         )
                     )
-                    _record_meta_warnings(result, meta_result)
+                    _record_meta_call_failures(result, meta_result)
                     filtered = apply_meta_analysis_to_results(
                         original_findings=result.findings, meta_result=meta_result, skill=skill
                     )
@@ -940,7 +933,7 @@ def scan_repo_command(args: argparse.Namespace) -> int:
                                     skill=skill, findings=result.findings, analyzers_used=result.analyzers_used
                                 )
                             )
-                            _record_meta_warnings(result, meta_result)
+                            _record_meta_call_failures(result, meta_result)
                             filtered = apply_meta_analysis_to_results(
                                 original_findings=result.findings, meta_result=meta_result, skill=skill
                             )
