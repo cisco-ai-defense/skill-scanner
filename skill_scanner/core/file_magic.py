@@ -531,13 +531,12 @@ _EMBEDDED_POLYGLOT_MAGICS: tuple[bytes, ...] = (
     b"BZh91AY&SY",
 )
 _MARKDOWN_HEADING_LINE_RE = re.compile(r"^#{1,6}\s+\S")
-_PROSE_LINE_RE = re.compile(
-    r"(?:[^\W\d_]{2,}\s+[^\W\d_]{2,}|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0600-\u06ff]{4,})"
-)
+_PROSE_LINE_RE = re.compile(r"(?:[^\W\d_]{2}\s+[^\W\d_]{2}|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0600-\u06ff]{4})")
+_FRONTMATTER_DISQUALIFYING_RE = re.compile(r"(?:(?i:<(?:script|svg)\b|<\?php\b)|\{\{|\{%|^\s*(?:#!|<[A-Za-z/!]))")
 _UNFENCED_CODE_OR_MARKUP_LINE_RE = re.compile(
     r"(?:"
-    r"^(?:#!|<\?php\b|<script\b|<svg\b|//|/\*|#include\s+[<\"])|"
-    r"<(?:script|svg)\b|"
+    r"^(?:#!|(?i:<\?php\b|<script\b|<svg\b)|//|/\*|#include\s+[<\"])|"
+    r"(?i:<(?:script|svg)\b)|"
     # Handlebars / Jinja / JSX-MDX templates (keep Magika's own template classification)
     r"\{\{|\{%|<[A-Z][A-Za-z0-9_]*[\s/>]|"
     r"^(?:import|from)\s+[A-Za-z_][\w.]*(?:\s+import\b|\s+as\b|\s*$)|"
@@ -552,8 +551,12 @@ _UNFENCED_CODE_OR_MARKUP_LINE_RE = re.compile(
     r"^(?:return\s+[A-Za-z_(\[{'\"]|raise\s+[A-Z]\w*|yield\s+|del\s+[A-Za-z_]\w*|assert\s+|lambda\b|await\s+)|"
     # Variable, tuple-unpacking, or subscript assignment: x=1, a, b = 1, 2, API="...", d["k"] = v
     r"^[A-Za-z_][A-Za-z0-9_.]*(?:\[[^\]\n]{1,80}\])?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*){0,8}\s*(?:\+=|-=|\*=|/=|//=|%=|:=|=)\s*\S|"
-    # Bare function, dunder, or method call at line start (no space before '(' to spare prose like "Pillow (Python)")
+    # Bare function, dunder, or method call at line start (including spaced calls like ``print ("x")``
+    # while sparing prose parentheticals like ``Pillow (Python) is required`` or wrapped ``files (CSV) and ...``)
     r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\(|"
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*[ \t]+\((?:\s*['\"\[{)\]]|\s*[fbruFBRU]{1,2}['\"])|"
+    r"^(?:[a-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+    r"[ \t]+\((?:[^)\n]*$|[^)\n]{0,200}\)(?:\s*$|\s*[.\[;,)+*/%&|^=<>!#-]))|"
     # Shell command lines, CLI invocations with --flags, and pipelines
     r"^(?:set\s+-[euox]|export\s+[A-Za-z_]\w*=|unset\s+[A-Za-z_]|alias\s+[A-Za-z_]|"
     r"(?:local|declare|readonly|trap)\s+[A-Za-z_]|"
@@ -624,12 +627,16 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
     lines = text.splitlines()
     idx = 0
     has_frontmatter = False
-    frontmatter_lines = 0
+    frontmatter_body_lines = 0
     if lines and lines[0].strip() == "---":
-        for end_idx in range(1, min(len(lines), 200)):
+        for end_idx in range(1, len(lines)):
             if lines[end_idx].strip() == "---":
                 has_frontmatter = True
-                frontmatter_lines = end_idx + 1
+                for fm_line in lines[1:end_idx]:
+                    if _FRONTMATTER_DISQUALIFYING_RE.search(fm_line):
+                        return False
+                    if fm_line.strip():
+                        frontmatter_body_lines += 1
                 idx = end_idx + 1
                 break
 
@@ -678,7 +685,7 @@ def _is_verified_plain_markdown(file_path: Path) -> bool:
     if heading_lines * 2 >= non_empty:
         return False
     # Keep YAML-dominated files on Magika so Magika 1/2 classification stays exact.
-    if has_frontmatter and (prose_lines + heading_lines) < frontmatter_lines and prose_lines < 2:
+    if has_frontmatter and frontmatter_body_lines > 0 and (prose_lines + heading_lines) < frontmatter_body_lines:
         return False
     return (has_frontmatter and prose_lines >= 1 and (prose_lines >= 2 or heading_lines >= 1)) or (
         heading_lines >= 1 and prose_lines >= 2

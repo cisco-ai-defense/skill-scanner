@@ -766,16 +766,22 @@ class BehavioralAnalyzer(BaseAnalyzer):
                             download_finding.metadata["block_language"] = lang or "shell"
                             findings.append(download_finding)
                     except Exception as e:
-                        logger.debug(
+                        block_lang = lang or "shell"
+                        logger.warning(
                             "Failed to analyze %s code block in %s: %s",
-                            lang or "shell",
+                            block_lang,
                             source_file,
                             e,
                         )
+                        self._record_error(f"Failed to analyze {block_lang} code block in {source_file}: {e}")
 
                 # Route python blocks through lightweight pattern check
                 elif lang == "python" and len(block.strip().split("\n")) >= 2:
-                    findings.extend(self._check_python_code_block(block, source_file, base_line + 1))
+                    try:
+                        findings.extend(self._check_python_code_block(block, source_file, base_line + 1))
+                    except Exception as e:
+                        logger.warning("Failed to analyze python code block in %s: %s", source_file, e)
+                        self._record_error(f"Failed to analyze python code block in {source_file}: {e}")
 
         return findings
 

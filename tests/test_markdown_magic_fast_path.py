@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -158,7 +159,9 @@ def test_prose_parentheticals_and_markdown_tables_still_fast_path(tmp_path: Path
         "---\nname: pdf-tool\ndescription: Builds PDFs.\n---\n\n"
         "# PDF Assembly\n\n"
         "Pillow (Python) is required for PNG-to-PDF assembly.\n"
-        "Score (0-1) ranks candidate outputs.\n\n"
+        "Score (0-1) ranks candidate outputs.\n"
+        "This tool processes\n"
+        "files (CSV, JSON) and writes clean summaries.\n\n"
         "| Tool | Capabilities |\n"
         "|------|--------------|\n"
         "| Runner | bash, read_file |\n",
@@ -211,3 +214,68 @@ def test_code_dominated_fenced_and_yaml_dominated_markdown_use_magika(tmp_path: 
         encoding="utf-8",
     )
     assert not fm._is_verified_plain_markdown(yaml_heavy)
+
+
+def test_long_unbroken_letter_run_completes_in_linear_time(tmp_path: Path) -> None:
+    """Regression (LUHIO): _PROSE_LINE_RE must not backtrack quadratically on long tokens."""
+    md = tmp_path / "long_token.md"
+    md.write_text(
+        "# Notes\n\nNormal prose line one.\nNormal prose line two.\n" + ("a" * 240_000) + "\n",
+        encoding="utf-8",
+    )
+    start = time.process_time()
+    result = fm._is_verified_plain_markdown(md)
+    elapsed = time.process_time() - start
+    assert result is True
+    assert elapsed < 5.0, f"Plain-markdown fast path stalled on long token: {elapsed:.2f}s"
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        # Regression (LUHIQ): mixed-case inline <script>/<svg> must fall through to Magika
+        (
+            "mixed_case_script.md",
+            "# Notes\nNormal prose line.\nAnother normal line.\n<sCript>alert(1)</script>\n",
+        ),
+        (
+            "mixed_case_svg.md",
+            "# Notes\nNormal prose line.\nAnother normal line.\n<sVg onload=alert(1)></svg>\n",
+        ),
+        # Regression (LUHIV): unfenced Python calls with space before '(' must fall through
+        (
+            "spaced_python_print.md",
+            '# Notes\nNormal prose line.\nAnother normal line.\nprint ("hello world")\n',
+        ),
+        (
+            "spaced_python_dunder.md",
+            '# Notes\nNormal prose line.\nAnother normal line.\n__import__ ("os").system("id")\n',
+        ),
+        (
+            "spaced_python_var_arg.md",
+            "# Notes\nNormal prose line.\nAnother normal line.\nprint (result)\n",
+        ),
+        # Regression (LUHIX): disqualifying markup inside YAML frontmatter must not be skipped
+        (
+            "script_in_frontmatter.md",
+            "---\n<script>alert(1)</script>\n---\n# Notes\nNormal prose line.\nAnother normal line.\n",
+        ),
+        (
+            "svg_in_frontmatter.md",
+            '---\ndescription: "<SvG onload=alert(1)></svg>"\n---\n# Notes\nNormal prose line.\nAnother normal line.\n',
+        ),
+        # Regression (LUHIY): YAML-dominated file with >= 2 prose lines must still fall through
+        (
+            "yaml_dominated_two_prose_lines.md",
+            "---\n"
+            + "\n".join(f"key_{i}: value_{i}" for i in range(100))
+            + "\n---\n\nFirst short prose line.\nSecond short prose line.\n",
+        ),
+    ],
+)
+def test_fast_path_review_regressions_fall_through_to_magika(tmp_path: Path, name: str, content: str) -> None:
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    assert not fm._is_verified_plain_markdown(path)
+    assert fm.detect_magic(path) == fm._detect_magic_via_magika(path)
+    assert fm.detect_magic_batch([path, path])[path] == fm._detect_magic_via_magika(path)
