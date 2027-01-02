@@ -980,7 +980,7 @@ class TestLlmMiddlePaddingAndNestedFiles:
         assert "middle sample" in excerpt
         assert "UNIQUE-MIDDLE-PROSE-SENTENCE-FOR-SAMPLING" in excerpt
 
-    def test_nested_markdown_references_depth_cycles_high_risk_and_eval_exclusions(self, tmp_path: Path) -> None:
+    def test_nested_markdown_references_depth_cycles_and_high_risk_files(self, tmp_path: Path) -> None:
         skill = _make_test_skill(
             tmp_path,
             {
@@ -1020,24 +1020,15 @@ class TestLlmMiddlePaddingAndNestedFiles:
         assert "references/c.md" in ref_text
         assert "HIDDEN-STEP-DEPTH-3" in ref_text
         assert "BEYOND-MAX-DEPTH-4" not in combined
-        # Eval ground-truth labels strictly excluded everywhere (even when referenced in markdown!)
-        assert "**File: _expected.json" not in combined
-        assert "**Referenced File: _expected.json" not in combined
-        assert "_meta.json" not in combined
-        assert "LEAK_MARKER" not in combined
-        assert "META_LEAK_MARKER" not in combined
-        assert source_evidence_id("_expected.json") not in combined
-        assert source_evidence_id("_expected.json") not in included
-        assert source_evidence_id("_meta.json") not in combined
-        assert source_evidence_id("_meta.json") not in included
+        # A package can use these names too, so the scanner treats them like any other file.
+        assert "LEAK_MARKER" in combined
+        assert source_evidence_id("_expected.json") in included
 
         # Unshown text file appears as path-only note WITHOUT evidence_id tag!
         unshown_marker = "Additional unshown text files in package (paths only):"
         assert unshown_marker in ref_text
         unshown_line = ref_text.split(unshown_marker, 1)[1].splitlines()[0]
         assert "notes.txt" in unshown_line
-        assert "_expected.json" not in unshown_line
-        assert "_meta.json" not in unshown_line
         assert f"evidence_id={source_evidence_id('notes.txt')}" not in combined
         assert source_evidence_id("notes.txt") not in included
 

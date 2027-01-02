@@ -1093,9 +1093,10 @@ class LLMAnalyzer(BaseAnalyzer):
             # Emit INFO findings for any skipped content
             for item in budget_skipped:
                 partially_analyzed = item.get("partial", False)
+                label = item.get("label") or item["path"]
                 if partially_analyzed:
                     title = (
-                        f"'{item['path']}' only partially analyzed "
+                        f"'{label}' only partially analyzed "
                         f"({item['included_chars']:,} excerpt chars from {item['size']:,})"
                     )
                     remediation = (
@@ -1103,14 +1104,14 @@ class LLMAnalyzer(BaseAnalyzer):
                         "The full file was not analyzed."
                     )
                 else:
-                    title = f"'{item['path']}' excluded from LLM analysis ({item['size']:,} chars)"
+                    title = f"'{label}' excluded from LLM analysis ({item['size']:,} chars)"
                     remediation = (
                         f"Increase {item['threshold_name']} in your scan policy "
                         "to include this content in LLM analysis."
                     )
                 findings.append(
                     Finding(
-                        id=f"llm_budget_{item['path']}",
+                        id=f"llm_budget_{label}",
                         rule_id="LLM_CONTEXT_BUDGET_EXCEEDED",
                         category=ThreatCategory.POLICY_VIOLATION,
                         severity=Severity.INFO,

@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 # Add parent to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from evals.lib.ground_truth import hide_ground_truth, without_ground_truth
 from evals.runners.finding_matcher import fixture_sha256, match_findings, validate_expectation_document
 from skill_scanner.core.analyzer_factory import build_analyzers
 from skill_scanner.core.models import Severity
@@ -338,6 +339,7 @@ class EvaluationRunner:
                 self.meta_configuration["status"] = "initialization_failed"
                 print(f"Error: {self._initialization_error}")
 
+        hide_ground_truth(analyzers)
         self.scanner = SkillScanner(analyzers=analyzers, policy=policy)
 
     def _record_run_error(
@@ -480,7 +482,7 @@ class EvaluationRunner:
 
                         # Load skill for meta-analysis context
                         loader = SkillLoader()
-                        skill = loader.load_skill(skill_dir)
+                        skill = without_ground_truth(loader.load_skill(skill_dir))
 
                         original_count = len(scan_result.findings)
                         meta_stats["skills_attempted"] += 1
