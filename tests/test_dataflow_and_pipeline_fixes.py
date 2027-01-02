@@ -252,7 +252,7 @@ description: Docs with pipes in headings
     def test_compound_find_exec_downgrades_readonly_and_cache_cleanup(self, tmp_path: Path) -> None:
         readonly = _build_skill(
             tmp_path / "ro",
-            {"scripts/check.sh": "find src -name '*.py' -exec grep -n TODO {} +\n"},
+            {"scripts/check.sh": "find src -type f -exec cat {} +\n"},
         )
         ro_findings = [f for f in PipelineAnalyzer().analyze(readonly) if f.rule_id == "COMPOUND_FIND_EXEC"]
         assert ro_findings

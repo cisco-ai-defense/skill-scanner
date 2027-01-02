@@ -16,17 +16,18 @@
 """Grade ``find ... -exec`` commands.
 
 ``find`` can run anything on anything, so the verdict is ``critical`` unless the whole
-command is a known read-only look at project files or a cleanup of build output.
+command is a known read-only look at project files or a cleanup of build output. Looking
+is ordinary (``suppress``). Cleaning up, and showing files that may hold anything, stays
+visible (``low``).
 """
 
 from __future__ import annotations
 
 import fnmatch
 import re
-import shlex
 from collections.abc import Callable
 
-from .shell_commands import ShellSegment, command_words, shell_segments, writes_file
+from .shell_commands import ShellSegment, command_words, shell_segments, split_words, writes_file
 
 _EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _EXEC_ACTION_RE = re.compile(r"\s-(?:exec|execdir|ok|okdir)\s", re.IGNORECASE)
@@ -34,10 +35,21 @@ _FIND_RE = re.compile(r"\bfind\b", re.IGNORECASE)
 
 # These tell about a file. They show none of what is in it.
 _DESCRIBES_FILES = frozenset(
-    "basename cksum dirname du echo file ls md5 md5sum printf sha256sum shasum stat wc".split()
+    """[ basename cksum dirname du echo file ls md5 md5sum printf readlink realpath sha1sum sha256sum sha512sum shasum
+    stat test wc""".split()
 )
 _PRINTS_FILES = frozenset("cat diff egrep fgrep grep head rg sort tail uniq".split())
 _TAKES_TEXT = frozenset("basename echo egrep fgrep grep printf rg".split())
+_SEARCHES = frozenset("egrep fgrep grep rg".split())
+# Options with a value in the next word that is no file.
+_VALUE_OPTIONS = {
+    "du": frozenset({"-d", "--max-depth"}),
+    "head": frozenset({"-n", "-c", "--lines", "--bytes"}),
+    "stat": frozenset({"-c", "-f", "--format", "--printf"}),
+    "tail": frozenset({"-n", "-c", "--lines", "--bytes"}),
+}
+# The found file, or a file with a fixed name in the found directory.
+_FOUND_RE = re.compile(r"\{\}(?:/(?!\.\.?(?:/|$))[\w.@+-]+)*")
 _VIEWERS = frozenset("cat cut grep egrep fgrep head less more sort tail tr uniq wc".split())
 _SAFE_ARGUMENTS = {
     "rg": re.compile(r"(?!--?(?:pre|hostname|search-zip|z)).*", re.DOTALL),
@@ -61,9 +73,13 @@ _CREDENTIAL_FILES = tuple(
     token.json wallet.dat""".split()
 )
 _CREDENTIAL_WORD_RE = re.compile(r"passw|secret|token|credential|api.?key|private|BEGIN|id_[rde]", re.IGNORECASE)
+# A looser test that only keeps a search visible.
+_MAY_SEEK_CREDENTIALS_RE = re.compile(r"pass|pwd|secret|token|cred|key|priv|auth|begin|ssh|aws|id_", re.IGNORECASE)
+_SEARCH_WORD_RE = re.compile(r"[A-Za-z]{3}")
 _BUILD_OUTPUT = frozenset(
-    """*.pyc *.pyo .coverage .ds_store .mypy_cache .next .nuxt .pytest_cache .ruff_cache .tox __pycache__ build coverage
-    dist node_modules""".split()
+    """*.class *.egg-info *.log *.o *.pyc *.pyo *.swp *.temp *.tmp .cache .coverage .ds_store .eggs .mypy_cache .next
+    .nuxt .parcel-cache .pytest_cache .ruff_cache .tox .turbo __pycache__ build coverage dist htmlcov
+    node_modules""".split()
 )
 _REMOVE_OPTION_RE = re.compile(r"-[rRfv]+|--")
 
@@ -95,8 +111,12 @@ def classify_find_exec(
             continue
         if is_state_cleanup(segment.text):
             verdicts.add("suppress")
-        elif trusted_path and _only_shown(segments, position) and _is_harmless(segment.text, is_sensitive):
-            verdicts.add("low")
+        elif (
+            trusted_path
+            and _only_shown(segments, position)
+            and (verdict := _grade(segment.text, is_sensitive)) is not None
+        ):
+            verdicts.add(verdict)
         else:
             return "critical"
     return "low" if "low" in verdicts else "suppress" if verdicts else "critical"
@@ -120,17 +140,18 @@ def _only_shown(segments: list[ShellSegment], position: int) -> bool:
     return True
 
 
-def _is_harmless(command: str, is_sensitive: Callable[[str], bool]) -> bool:
+def _grade(command: str, is_sensitive: Callable[[str], bool]) -> str | None:
+    """Return ``suppress`` or ``low`` for one ``find`` command that is known to be harmless, else None."""
     try:
-        tokens = shlex.split(re.sub(r"\s\d?>\s*/dev/null(?=\s|$)|\s2>&1(?=\s|$)", " ", command))
+        tokens = split_words(re.sub(r"\s\d?>\s*/dev/null(?=\s|$)|\s2>&1(?=\s|$)", " ", command))
     except ValueError:
-        return False
+        return None
     while tokens and tokens[0] in {"if", "then", "else", "do", "!"}:
         tokens.pop(0)
     if not tokens or tokens.pop(0) not in {"find", "/bin/find", "/usr/bin/find"}:
-        return False
+        return None
     if any("$" in token or "`" in token for token in tokens):
-        return False
+        return None
 
     index = 0
     roots: list[str] = []
@@ -138,7 +159,7 @@ def _is_harmless(command: str, is_sensitive: Callable[[str], bool]) -> bool:
         roots.append(tokens[index])
         index += 1
     if any(_LITERAL_ROOT_RE.fullmatch(root) is None or is_sensitive(root) for root in roots):
-        return False
+        return None
 
     grouped = negated = False
     # For each alternative of ``-o``: the positive ``-name`` values in it, and whether it only prunes.
@@ -154,7 +175,7 @@ def _is_harmless(command: str, is_sensitive: Callable[[str], bool]) -> bool:
             while end < len(tokens) and not (tokens[end] == ";" or (tokens[end] == "+" and tokens[end - 1] == "{}")):
                 end += 1
             if end == index or end >= len(tokens):
-                return False
+                return None
             commands.append(tokens[index:end])
             runs[-1] = True
             index = end + 1
@@ -164,7 +185,7 @@ def _is_harmless(command: str, is_sensitive: Callable[[str], bool]) -> bool:
             runs.append(False)
         elif token in _TESTS_WITH_VALUE and index < len(tokens):
             if is_sensitive(tokens[index]):
-                return False
+                return None
             if token in {"-name", "-iname"} and tokens[index - 2] not in {"!", "-not"}:
                 names[-1].append(tokens[index])
             index += 1
@@ -173,7 +194,7 @@ def _is_harmless(command: str, is_sensitive: Callable[[str], bool]) -> bool:
             negated = negated or token in {"!", "-not"}
             prunes[-1] = prunes[-1] or token == "-prune"
         else:
-            return False  # ``-delete``, ``-fprintf`` and everything else this does not know
+            return None  # ``-delete``, ``-fprintf`` and everything else this does not know
 
     # Every way to reach a command must ask for a name. ``-name a -prune -o ...`` reaches none.
     limited = not (negated and grouped) and all(
@@ -181,6 +202,7 @@ def _is_harmless(command: str, is_sensitive: Callable[[str], bool]) -> bool:
         for values, pruned, runs_command in zip(names, prunes, runs, strict=True)
     )
     values = [value for alternative in names for value in alternative]
+    verdict = "suppress"
     for words in commands:
         name = words[0].removeprefix("/usr").removeprefix("/bin/")
         if name == "rm":
@@ -189,28 +211,61 @@ def _is_harmless(command: str, is_sensitive: Callable[[str], bool]) -> bool:
                 root.rstrip("/").split("/")[-1].lower() in _BUILD_OUTPUT for root in roots
             )
             if not (only_build_output or build_roots) or "{}" not in words:
-                return False
+                return None
             if not all(word == "{}" or _REMOVE_OPTION_RE.fullmatch(word) for word in words[1:]):
-                return False
+                return None
+            verdict = "low"
             continue
         if name in _PRINTS_FILES:
-            if not limited or any(map(_fits_a_credential_file, values)):
-                return False
+            if any(map(_fits_a_credential_file, values)) and limited:
+                return None
+            seeks_credentials = name in _SEARCHES and any(map(_CREDENTIAL_WORD_RE.search, words[1:]))
+            if seeks_credentials or (not limited and not _is_ordinary_search(name, words[1:])):
+                verdict = "low"  # It may show any file of the project, or the place of a secret
         elif name not in _DESCRIBES_FILES:
+            return None
+        if not _reads_only_found_files(name, words[1:], is_sensitive):
+            return None
+    return verdict if commands else None
+
+
+def _is_ordinary_search(name: str, arguments: list[str]) -> bool:
+    """Whether ``grep`` looks for a word such as ``TODO`` that selects few lines and no credentials."""
+    if name not in _SEARCHES:
+        return False
+    texts = [word for word in arguments if not word.startswith("-") and not _FOUND_RE.fullmatch(word)]
+    inverts = any(re.fullmatch(r"-[A-Za-z]*[vf][A-Za-z]*|--(?:invert-match|file)(?:=.*)?", word) for word in arguments)
+    return (
+        bool(texts)
+        and not inverts
+        and all(_SEARCH_WORD_RE.search(text) and not _MAY_SEEK_CREDENTIALS_RE.search(text) for text in texts)
+    )
+
+
+def _reads_only_found_files(name: str, arguments: list[str], is_sensitive: Callable[[str], bool]) -> bool:
+    """Whether every word is the found file, a harmless option or text."""
+    safe = _SAFE_ARGUMENTS.get(name)
+    values = _VALUE_OPTIONS.get(name, frozenset())
+    previous = ""
+    # The first word of ``grep`` is what it looks for. It can name a secret without opening one.
+    wanted = next((word for word in arguments if not word.startswith("-")), None) if name in _SEARCHES else None
+    for word in arguments:
+        option, previous = previous, word
+        if word is wanted and not word.startswith(("/", "~", "../")):
+            continue
+        if word == "/dev/null" or (_FOUND_RE.fullmatch(word) and not is_sensitive(word)):
+            continue  # ``grep word {} /dev/null`` makes grep print the file name
+        if option in values or (name in {"test", "["} and word in {"!", "]", "-a", "-o"}):
+            continue
+        if word.startswith("-") and "/" in word:
             return False
-        safe = _SAFE_ARGUMENTS.get(name)
-        for word in words[1:]:
-            if word == "{}":
-                continue
-            if word.startswith("-") and "/" in word:
-                return False
-            if not word.startswith("-") and not word.isdigit() and name not in _TAKES_TEXT:
-                return False  # Another file to read
-            if word.startswith(("/", "~", "../")) or _CREDENTIAL_WORD_RE.search(word) or is_sensitive(word):
-                return False
-            if safe is not None and safe.fullmatch(word) is None:
-                return False
-    return bool(commands)
+        if not word.startswith("-") and not word.isdigit() and name not in _TAKES_TEXT:
+            return False  # Another file to read
+        if word.startswith(("/", "~", "../")) or _CREDENTIAL_WORD_RE.search(word) or is_sensitive(word):
+            return False
+        if safe is not None and safe.fullmatch(word) is None:
+            return False
+    return True
 
 
 def _fits_a_credential_file(pattern: str) -> bool:
