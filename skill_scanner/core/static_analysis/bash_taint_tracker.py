@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from typing import Any
 from urllib.parse import urlsplit
 
 
@@ -56,6 +58,7 @@ class TaintedVariable:
     taints: set[BashTaintType]
     source_line: int
     source_snippet: str
+    trace: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
@@ -70,6 +73,7 @@ class BashTaintFlow:
     sink_snippet: str
     taints: set[BashTaintType]
     severity: str  # CRITICAL, HIGH, MEDIUM
+    dataflow_trace: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -708,20 +712,101 @@ _SENSITIVE_FILE_PATTERNS = [
     re.compile(r"(?:cat|head|tail|less|more)\s+"),
 ]
 
+_SENSITIVE_PATH_RE = re.compile(
+    r"(?:/etc/(?:passwd|shadow|hosts)"
+    r"|~?/\.(?:ssh|aws|gnupg|kube|docker|netrc|npmrc|pypirc|env)"
+    r"|\.(?:env|pem|key|crt|p12|pfx)(?:\b|$)"
+    r"|\bid_(?:rsa|dsa|ecdsa|ed25519)\b"
+    r"|(?:credentials|secrets?|tokens?|passwords?))",
+    re.IGNORECASE,
+)
+_ORDINARY_PROJECT_FILE_RE = re.compile(r"^(?:\./)?[A-Za-z0-9_][\w.+@-]*(?:/[A-Za-z0-9_][\w.+@-]*)*$")
+_DEV_TCP_UDP_RE = re.compile(r"/dev/(?:tcp|udp)/[^\s'\"`;&|<>]+")
+_EXEC_DEV_TCP_FD_RE = re.compile(r"\bexec\s+(\d+)\s*<>\s*/dev/(?:tcp|udp)/")
+_FD_WRITE_RE = re.compile(r"(?:^|\s)\d*>&(\d+)\b")
+_REMOTE_SCP_DEST_RE = re.compile(r"^(?:[^/:\s]+@)?[^/:\s]+:.*")
+_SCP_VALUE_OPTS = frozenset({"-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"})
+_RSYNC_VALUE_OPTS = frozenset(
+    {
+        "-e",
+        "--rsh",
+        "-T",
+        "--temp-dir",
+        "--exclude",
+        "--include",
+        "--exclude-from",
+        "--include-from",
+        "--filter",
+        "-f",
+        "--chmod",
+        "--chown",
+        "--bwlimit",
+        "--log-file",
+        "--log-file-format",
+        "--port",
+        "--password-file",
+        "--out-format",
+        "--compare-dest",
+        "--copy-dest",
+        "--link-dest",
+        "--backup-dir",
+        "--suffix",
+        "--iconv",
+        "--max-size",
+        "--min-size",
+        "--timeout",
+        "--contimeout",
+        "--address",
+        "--sockopts",
+        "--config",
+        "--rsync-path",
+        "--files-from",
+        "--info",
+        "--debug",
+    }
+)
+_CURL_DATA_FILE_OPTS = frozenset(
+    {
+        "-d",
+        "--data",
+        "--data-ascii",
+        "--data-binary",
+        "--data-raw",
+        "--data-urlencode",
+        "--json",
+    }
+)
+_CURL_UPLOAD_FILE_OPTS = frozenset({"-T", "--upload-file"})
+_CURL_FORM_OPTS = frozenset({"-F", "--form"})
+
 _ENV_PATTERNS = [
     re.compile(
         r"\$\{?(?:API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIALS?|AUTH|AWS_SECRET|PRIVATE_KEY|DB_PASS)", re.IGNORECASE
     ),
-    re.compile(r"printenv\s"),
+    re.compile(r"\bprintenv\s"),
 ]
 
 _NETWORK_SOURCE_PATTERNS = [
-    re.compile(r"(?:curl|wget)\s"),
+    re.compile(r"\b(?:curl|wget)\s"),
 ]
 
 # Sink patterns — commands that consume tainted data dangerously
-_NETWORK_SINK_PATTERN = re.compile(r"(?:curl|wget|nc|ncat|netcat)\b")
-_EXEC_SINK_PATTERN = re.compile(r"(?:eval|exec|bash|sh|zsh|source|python3?|node|ruby|perl)\b")
+_NETWORK_SINK_NAMES = frozenset({"curl", "wget", "nc", "ncat", "netcat", "socat"})
+_EXEC_SINK_NAMES = frozenset(
+    {"eval", "exec", "bash", "sh", "zsh", "dash", "ksh", "source", ".", "python", "python3", "node", "ruby", "perl"}
+)
+_SINK_WRAPPERS = frozenset({"sudo", "doas", "env", "command", "nohup", "nice", "time"})
+_SINK_WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-T"}),
+    "doas": frozenset({"-u", "-g", "-h", "-p", "-C", "-T"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+}
+_SHELL_LEAD_KEYWORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "("})
+_ENV_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
+_NETWORK_SINK_PATTERN = re.compile(r"\b(?:curl|wget|nc|ncat|netcat|socat)\b")
+_EXEC_SINK_PATTERN = re.compile(r"\b(?:eval|exec|bash|sh|zsh|dash|ksh|source|python3?|node|ruby|perl)\b")
 
 # Variable assignment patterns. Bash accepts the same assignment behind a
 # declaration builtin, optionally with flags (``local -r NAME=...``).
@@ -733,7 +818,7 @@ _ASSIGN_PREFIX = (
 _ASSIGN_END = r"(?:\s+#.*)?\s*$"
 _VAR_ASSIGN_CMD_SUB = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)\$\((?P<command>.*)\)(?P=quote)' + _ASSIGN_END)
 _VAR_ASSIGN_BACKTICK = re.compile(_ASSIGN_PREFIX + r'(?P<quote>"?)`(?P<command>.*)`(?P=quote)' + _ASSIGN_END)
-_VAR_ASSIGN_SIMPLE = re.compile(_ASSIGN_PREFIX + r"(?P<value>.+)$")
+_VAR_ASSIGN_SIMPLE = re.compile(_ASSIGN_PREFIX + r"(?P<value>.*)$")
 _ASSIGN_START = re.compile(_ASSIGN_PREFIX)
 # A declaration that gives its names no value: ``local a b`` or ``declare -i n``.
 _BARE_DECLARATION = re.compile(
@@ -752,6 +837,515 @@ _VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)\})")
 _TAINT_VAR_REF = re.compile(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(?(1)(?=[}:#%/+=?^,@-]|\[))")
 
 
+def _is_sensitive_bash_path(path: str) -> bool:
+    """Return whether a shell path argument names a credential or sensitive system file."""
+    cleaned = path.strip("\"'")
+    if not cleaned:
+        return False
+    return bool(_SENSITIVE_PATH_RE.search(cleaned))
+
+
+def _is_remote_scp_target(token: str) -> bool:
+    """Return whether ``token`` is a remote ``scp``/``rsync`` target."""
+    cleaned = token.strip("\"'")
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    if lower.startswith("rsync://"):
+        return True
+    if lower.startswith(("http://", "https://", "file://", "ftp://")):
+        return False
+    if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":" and (len(cleaned) == 2 or cleaned[2] in "/\\"):
+        return False
+    return bool(_REMOTE_SCP_DEST_RE.match(cleaned))
+
+
+def _is_ordinary_file_read(command: str) -> bool:
+    """Return True when ``command`` provably reads only ordinary local project file(s)."""
+    stages = [part.strip() for part in command.split("|") if part.strip()]
+    if not stages:
+        return False
+    first = stages[0]
+    if any(ch in first for ch in ("<", "$", "`", "*", "?", "~")):
+        return False
+    try:
+        tokens = shlex.split(first)
+    except ValueError:
+        tokens = first.split()
+    if len(tokens) < 2:
+        return False
+    exe = tokens[0].rsplit("/", 1)[-1].lower()
+    if exe not in {"cat", "head", "tail", "less", "more"}:
+        return False
+
+    files = 0
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-":
+            return False
+        if tok.startswith("-"):
+            if tok in {"-n", "-c", "--lines", "--bytes"} and idx + 1 < len(tokens) and tokens[idx + 1].isdigit():
+                idx += 2
+                continue
+            if re.fullmatch(r"-[A-Za-z0-9-]+", tok):
+                idx += 1
+                continue
+            return False
+        if not _ORDINARY_PROJECT_FILE_RE.fullmatch(tok) or _is_sensitive_bash_path(tok):
+            return False
+        files += 1
+        idx += 1
+
+    if files < 1:
+        return False
+
+    # Ensure later pipe stages do not introduce network or credential sources.
+    for stage in stages[1:]:
+        if any(pat.search(stage) for pat in (*_CREDENTIAL_FILE_PATTERNS, *_ENV_PATTERNS, *_NETWORK_SOURCE_PATTERNS)):
+            return False
+    return True
+
+
+def _strip_bash_comment(line: str) -> str:
+    """Strip an unquoted trailing ``# ...`` comment from a bash command."""
+    quote = ""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == "\\" and quote != "'":
+            index += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+            return line[:index].rstrip()
+        index += 1
+    return line
+
+
+def _extract_nested_substitutions(text: str, depth: int = 0) -> list[str]:
+    """Extract command strings inside ``$(...)`` and backticks up to bounded depth."""
+    if depth >= 3:
+        return []
+    found: list[str] = []
+    index = 0
+    in_single = False
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and not in_single:
+            index += 2
+            continue
+        if char == "'":
+            in_single = not in_single
+            index += 1
+            continue
+        if not in_single and text.startswith("$(", index) and not text.startswith("$((", index):
+            start = index + 2
+            paren_depth = 1
+            pos = start
+            inner_single = False
+            while pos < len(text) and paren_depth > 0:
+                c = text[pos]
+                if c == "\\" and not inner_single:
+                    pos += 2
+                    continue
+                if c == "'":
+                    inner_single = not inner_single
+                elif not inner_single:
+                    if c == "(":
+                        paren_depth += 1
+                    elif c == ")":
+                        paren_depth -= 1
+                pos += 1
+            if paren_depth == 0:
+                inner = text[start : pos - 1].strip()
+                if inner:
+                    found.append(inner)
+                    found.extend(_extract_nested_substitutions(inner, depth + 1))
+                index = pos
+                continue
+        elif not in_single and char == "`":
+            pos = index + 1
+            while pos < len(text):
+                if text[pos] == "\\":
+                    pos += 2
+                    continue
+                if text[pos] == "`":
+                    inner = text[index + 1 : pos].strip()
+                    if inner:
+                        found.append(inner)
+                    index = pos + 1
+                    break
+                pos += 1
+            else:
+                index += 1
+            continue
+        index += 1
+    return found
+
+
+def _split_pipeline_and_list(line: str) -> list[str]:
+    """Split a line into individual simple commands across ``;``, ``&&``, ``||``, ``|``, ``&``."""
+    stripped = _strip_bash_comment(line)
+    marks = list(_top_level_marks(stripped))
+    if any(mark in {")", "unclosed"} for _, mark in marks):
+        return [stripped] if stripped else []
+    segments: list[str] = []
+    start = 0
+    for index, mark in [*marks, (len(stripped), ";")]:
+        seg = stripped[start:index].strip()
+        if seg:
+            segments.append(seg)
+        start = index + len(mark)
+    return segments
+
+
+def _command_head_and_args(
+    segment: str,
+    literal_vars: dict[str, str],
+) -> tuple[str, list[str]]:
+    """Return the normalized command executable in command position and its arguments."""
+    try:
+        tokens = _download_tokens(segment)
+    except ValueError:
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            tokens = segment.split()
+    if not tokens:
+        return "", []
+
+    # Drop redirection operator + target pairs so a leading redirect (``< file cmd``)
+    # does not hide the command name.
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        if _SHELL_REDIRECT.fullmatch(tokens[idx]):
+            idx += 2
+            continue
+        cleaned.append(tokens[idx])
+        idx += 1
+
+    idx = 0
+    while idx < len(cleaned) and (cleaned[idx] in _SHELL_LEAD_KEYWORDS or _ENV_PREFIX_RE.match(cleaned[idx])):
+        idx += 1
+
+    # Unwrap common wrappers (sudo, env, command, nice, time, nohup, doas).
+    while idx < len(cleaned):
+        raw_head = _download_value(cleaned[idx], literal_vars)
+        exe = raw_head.rsplit("/", 1)[-1].lower()
+        if exe not in _SINK_WRAPPERS:
+            break
+        idx += 1
+        value_opts = _SINK_WRAPPER_VALUE_OPTS.get(exe, frozenset())
+        while idx < len(cleaned):
+            tok = cleaned[idx]
+            if exe == "env" and _ENV_PREFIX_RE.match(tok):
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                if tok in value_opts and idx < len(cleaned):
+                    idx += 1
+                continue
+            break
+
+    if idx >= len(cleaned):
+        return "", []
+    head_val = _download_value(cleaned[idx], literal_vars)
+    exe = head_val.rsplit("/", 1)[-1].lower()
+    args = [_download_value(tok, literal_vars) for tok in cleaned[idx + 1 :]]
+    return exe, args
+
+
+def _has_dev_tcp_outside_single_quotes(line: str) -> bool:
+    """Return whether ``line`` redirects to ``/dev/tcp/...`` or ``/dev/udp/...`` outside single quotes."""
+    stripped = _strip_bash_comment(line)
+    # Mask single-quoted regions so literal documentation strings do not trigger.
+    unquoted = re.sub(r"'[^']*'", " ", stripped)
+    return bool(_DEV_TCP_UDP_RE.search(unquoted))
+
+
+def _scp_rsync_positionals(exe: str, args: list[str]) -> tuple[list[str], str] | None:
+    """Return ``(sources, dest)`` positional operands for ``scp``/``rsync``, skipping option values."""
+    value_opts = _SCP_VALUE_OPTS if exe == "scp" else _RSYNC_VALUE_OPTS
+    positionals: list[str] = []
+    idx = 0
+    options_done = False
+    while idx < len(args):
+        tok = args[idx]
+        if not options_done and tok == "--":
+            options_done = True
+            idx += 1
+            continue
+        if not options_done and tok.startswith("-") and tok != "-":
+            if tok in value_opts:
+                idx += 2
+                continue
+            if exe == "rsync" and not tok.startswith("--") and len(tok) > 1 and tok[-1] in {"e", "T", "f"}:
+                idx += 2
+                continue
+            idx += 1
+            continue
+        positionals.append(tok)
+        idx += 1
+    if len(positionals) < 2:
+        return None
+    return positionals[:-1], positionals[-1]
+
+
+def _extract_command_sinks(
+    line: str,
+    literal_vars: dict[str, str],
+    net_fds: set[str],
+) -> tuple[str | None, str | None]:
+    """Identify network and execution sink commands occupying real command positions on ``line``."""
+    network_sink: str | None = None
+    exec_sink: str | None = None
+
+    # Check direct /dev/tcp or /dev/udp redirection or previously opened network FD write.
+    stripped = _strip_bash_comment(line)
+    if _has_dev_tcp_outside_single_quotes(stripped):
+        network_sink = "/dev/tcp"
+    elif net_fds:
+        for fd_match in _FD_WRITE_RE.finditer(stripped):
+            if fd_match.group(1) in net_fds:
+                network_sink = "/dev/tcp"
+                break
+
+    # Inspect all simple commands on the line plus nested command substitutions.
+    candidate_lines = [stripped, *_extract_nested_substitutions(stripped)]
+    for candidate in candidate_lines:
+        for segment in _split_pipeline_and_list(candidate):
+            exe, args = _command_head_and_args(segment, literal_vars)
+            if not exe:
+                continue
+            if exe == "exec" and _EXEC_DEV_TCP_FD_RE.search(segment):
+                # ``exec 3<>/dev/tcp/...`` opens a network FD rather than executing code.
+                network_sink = network_sink or "/dev/tcp"
+                continue
+            if exe in _NETWORK_SINK_NAMES:
+                network_sink = network_sink or exe
+            elif exe in {"scp", "rsync"}:
+                parsed = _scp_rsync_positionals(exe, args)
+                if parsed is not None and _is_remote_scp_target(parsed[1]):
+                    network_sink = network_sink or exe
+            elif exe in _EXEC_SINK_NAMES:
+                exec_sink = exec_sink or exe
+
+    return network_sink, exec_sink
+
+
+def _check_direct_exfiltration(
+    line: str,
+    line_num: int,
+    file_path: str,
+    literal_vars: dict[str, str],
+    net_fds: set[str],
+    flows: list[BashTaintFlow],
+) -> None:
+    """Detect direct single-line sensitive file exfiltration without an intermediate variable."""
+    stripped = _strip_bash_comment(line)
+    segments = _split_pipeline_and_list(stripped)
+
+    # 1. Direct /dev/tcp or /dev/udp redirection (or write to opened network FD) reading a sensitive file.
+    uses_dev_tcp = _has_dev_tcp_outside_single_quotes(stripped)
+    uses_net_fd = bool(net_fds and any(m.group(1) in net_fds for m in _FD_WRITE_RE.finditer(stripped)))
+    if uses_dev_tcp or uses_net_fd:
+        # Look for a sensitive file path referenced as input on the same line.
+        try:
+            tokens = _download_tokens(stripped)
+        except ValueError:
+            tokens = stripped.split()
+        for tok in tokens:
+            if _DEV_TCP_UDP_RE.search(tok):
+                continue
+            val = _download_value(tok, literal_vars)
+            if _is_sensitive_bash_path(val):
+                flows.append(
+                    BashTaintFlow(
+                        source_var=val,
+                        source_line=line_num,
+                        source_snippet=line,
+                        sink_command="/dev/tcp",
+                        sink_line=line_num,
+                        sink_snippet=line,
+                        taints={BashTaintType.CREDENTIAL},
+                        severity="CRITICAL",
+                        dataflow_trace=[
+                            {"stage": "source", "file": file_path, "line": line_num, "symbol": val, "detail": line},
+                            {"stage": "sink", "file": file_path, "line": line_num, "command": "/dev/tcp", "detail": line},
+                        ],
+                    )
+                )
+                break
+
+    for segment in segments:
+        exe, args = _command_head_and_args(segment, literal_vars)
+        if not exe:
+            continue
+
+        # 2. Direct curl/wget file upload of a sensitive path (e.g. curl -d @~/.ssh/id_rsa, curl -T /etc/passwd).
+        if exe == "curl":
+            sensitive_file: str | None = None
+            idx = 0
+            while idx < len(args):
+                tok = args[idx]
+                if tok in _CURL_UPLOAD_FILE_OPTS and idx + 1 < len(args):
+                    candidate = args[idx + 1]
+                    if _is_sensitive_bash_path(candidate):
+                        sensitive_file = candidate
+                        break
+                    idx += 2
+                    continue
+                if tok.startswith("--upload-file="):
+                    candidate = tok.split("=", 1)[1]
+                    if _is_sensitive_bash_path(candidate):
+                        sensitive_file = candidate
+                        break
+                elif tok.startswith("-T") and len(tok) > 2:
+                    candidate = tok[2:]
+                    if _is_sensitive_bash_path(candidate):
+                        sensitive_file = candidate
+                        break
+                elif tok in _CURL_DATA_FILE_OPTS and idx + 1 < len(args):
+                    val = args[idx + 1]
+                    if val.startswith("@") and _is_sensitive_bash_path(val[1:]):
+                        sensitive_file = val[1:]
+                        break
+                    idx += 2
+                    continue
+                elif tok.startswith("-d@") and _is_sensitive_bash_path(tok[3:]):
+                    sensitive_file = tok[3:]
+                    break
+                elif "=" in tok and tok.split("=", 1)[0] in _CURL_DATA_FILE_OPTS:
+                    val = tok.split("=", 1)[1]
+                    if val.startswith("@") and _is_sensitive_bash_path(val[1:]):
+                        sensitive_file = val[1:]
+                        break
+                elif tok in _CURL_FORM_OPTS and idx + 1 < len(args):
+                    val = args[idx + 1]
+                    if "=@" in val:
+                        path_part = val.split("=@", 1)[1].split(";", 1)[0]
+                        if _is_sensitive_bash_path(path_part):
+                            sensitive_file = path_part
+                            break
+                    idx += 2
+                    continue
+                elif tok.startswith("--form=") and "=@" in tok:
+                    path_part = tok.split("=@", 1)[1].split(";", 1)[0]
+                    if _is_sensitive_bash_path(path_part):
+                        sensitive_file = path_part
+                        break
+                idx += 1
+            if sensitive_file is not None:
+                flows.append(
+                    BashTaintFlow(
+                        source_var=sensitive_file,
+                        source_line=line_num,
+                        source_snippet=line,
+                        sink_command="curl",
+                        sink_line=line_num,
+                        sink_snippet=line,
+                        taints={BashTaintType.CREDENTIAL},
+                        severity="CRITICAL",
+                        dataflow_trace=[
+                            {
+                                "stage": "source",
+                                "file": file_path,
+                                "line": line_num,
+                                "symbol": sensitive_file,
+                                "detail": line,
+                            },
+                            {"stage": "sink", "file": file_path, "line": line_num, "command": "curl", "detail": line},
+                        ],
+                    )
+                )
+
+        elif exe == "wget":
+            sensitive_file = None
+            idx = 0
+            while idx < len(args):
+                tok = args[idx]
+                if tok == "--post-file" and idx + 1 < len(args):
+                    if _is_sensitive_bash_path(args[idx + 1]):
+                        sensitive_file = args[idx + 1]
+                        break
+                    idx += 2
+                    continue
+                if tok.startswith("--post-file="):
+                    candidate = tok.split("=", 1)[1]
+                    if _is_sensitive_bash_path(candidate):
+                        sensitive_file = candidate
+                        break
+                idx += 1
+            if sensitive_file is not None:
+                flows.append(
+                    BashTaintFlow(
+                        source_var=sensitive_file,
+                        source_line=line_num,
+                        source_snippet=line,
+                        sink_command="wget",
+                        sink_line=line_num,
+                        sink_snippet=line,
+                        taints={BashTaintType.CREDENTIAL},
+                        severity="CRITICAL",
+                        dataflow_trace=[
+                            {
+                                "stage": "source",
+                                "file": file_path,
+                                "line": line_num,
+                                "symbol": sensitive_file,
+                                "detail": line,
+                            },
+                            {"stage": "sink", "file": file_path, "line": line_num, "command": "wget", "detail": line},
+                        ],
+                    )
+                )
+
+        # 3. Direct scp/rsync exfiltration of sensitive files (ignoring scp -i key / rsync -e ...).
+        elif exe in {"scp", "rsync"}:
+            parsed = _scp_rsync_positionals(exe, args)
+            if parsed is not None:
+                sources, dest = parsed
+                if _is_remote_scp_target(dest):
+                    for src in sources:
+                        if not _is_remote_scp_target(src) and _is_sensitive_bash_path(src):
+                            flows.append(
+                                BashTaintFlow(
+                                    source_var=src,
+                                    source_line=line_num,
+                                    source_snippet=line,
+                                    sink_command=exe,
+                                    sink_line=line_num,
+                                    sink_snippet=line,
+                                    taints={BashTaintType.CREDENTIAL},
+                                    severity="CRITICAL",
+                                    dataflow_trace=[
+                                        {
+                                            "stage": "source",
+                                            "file": file_path,
+                                            "line": line_num,
+                                            "symbol": src,
+                                            "detail": line,
+                                        },
+                                        {
+                                            "stage": "sink",
+                                            "file": file_path,
+                                            "line": line_num,
+                                            "command": exe,
+                                            "detail": line,
+                                        },
+                                    ],
+                                )
+                            )
+                            break
+
+
 def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
     """Analyze a bash script for taint flows from sensitive sources to sinks.
 
@@ -764,6 +1358,8 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
     """
     flows: list[BashTaintFlow] = []
     tainted_vars: dict[str, TaintedVariable] = {}
+    literal_vars: dict[str, str] = {}
+    net_fds: set[str] = set()
     # Names a function may hold as locals. An assignment to one of them can
     # change the local and leave the enclosing value as it was.
     local_names: set[str] = set()
@@ -776,6 +1372,10 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
         # Skip comments and empty lines
         if not line or line.startswith("#"):
             continue
+
+        # Track file descriptors opened to /dev/tcp or /dev/udp (e.g. exec 3<>/dev/tcp/host/port).
+        for fd_match in _EXEC_DEV_TCP_FD_RE.finditer(_strip_bash_comment(line)):
+            net_fds.add(fd_match.group(1))
 
         # --- Phase 1: Track variable assignments that introduce taint ---
         # The commands on a line are tracked one at a time, in the order bash
@@ -796,17 +1396,28 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
                 start is not None and name in local_names and "g" not in _declaration(start.group("declaration"))[1]
             )
             may_not_replace = conditional or not opens_line or writes_a_local
-            _track_variable_assignment(command, line_num, tainted_vars, may_not_replace, only_assignments)
+            _track_variable_assignment(
+                command,
+                line_num,
+                file_path,
+                tainted_vars,
+                literal_vars,
+                may_not_replace,
+                only_assignments,
+            )
             local_names.update(_declared_locals(command))
             # A command can send its own variable before or after assigning it.
-            own = _carried_along(old, tainted_vars[name]) if old else None
+            own = _carried_along(old, tainted_vars[name]) if (old and name in tainted_vars) else None
             for ref_match in _TAINT_VAR_REF.finditer(command):
                 ref_name = ref_match.group(2)
                 if ref_name in tainted_vars:
                     referenced.append(own if own and ref_name == name else tainted_vars[ref_name])
 
         # --- Phase 2: Check for tainted data reaching sinks ---
-        _check_sinks(line, line_num, referenced, flows)
+        _check_sinks(line, line_num, file_path, referenced, literal_vars, net_fds, flows)
+
+        # --- Phase 3: Direct sensitive file exfiltration (curl -d @..., /dev/tcp, scp/rsync) ---
+        _check_direct_exfiltration(line, line_num, file_path, literal_vars, net_fds, flows)
 
     return flows
 
@@ -827,6 +1438,10 @@ def _classify_command_taint(command: str) -> set[BashTaintType]:
     for pat in _NETWORK_SOURCE_PATTERNS:
         if pat.search(command):
             taints.add(BashTaintType.NETWORK_INPUT)
+
+    # Reading an ordinary project file (e.g. VERSION, package.json) is not sensitive exfiltration.
+    if not taints and _is_ordinary_file_read(command):
+        return set()
 
     for pat in _SENSITIVE_FILE_PATTERNS:
         if pat.search(command):
@@ -973,20 +1588,51 @@ def _declared_locals(command: str) -> set[str]:
     return set(names) if match and _makes_local(*_declaration(match.group("declaration"))) else set()
 
 
+def _strongest_origin(origins: list[TaintedVariable]) -> TaintedVariable | None:
+    """Choose the primary origin variable when taint is copied across variables."""
+    if not origins:
+        return None
+    rank = {
+        BashTaintType.CREDENTIAL: 4,
+        BashTaintType.SENSITIVE_FILE: 3,
+        BashTaintType.ENV_VAR: 2,
+        BashTaintType.NETWORK_INPUT: 2,
+        BashTaintType.USER_INPUT: 1,
+        BashTaintType.COMMAND_OUTPUT: 0,
+    }
+    return max(origins, key=lambda v: (max((rank.get(t, 0) for t in v.taints), default=0), -v.source_line))
+
+
 def _record_assignment(
     match: re.Match[str],
     taints: set[BashTaintType],
     line: str,
     line_num: int,
+    file_path: str,
     tainted_vars: dict[str, TaintedVariable],
     conditional: bool,
+    *,
+    origin: TaintedVariable | None = None,
 ) -> None:
-    """Store what an assignment gives its variable."""
+    """Store what an assignment gives its variable, preserving origin across copies."""
     name = match.group("name")
     previous = tainted_vars.get(name)
     builtin, options = _declaration(match.group("declaration"))
     if _assigns_nothing(builtin, options):
         return
+
+    if origin is not None:
+        source_line = origin.source_line
+        source_snippet = origin.source_snippet
+        trace = (
+            *origin.trace,
+            {"stage": "propagation", "file": file_path, "line": line_num, "symbol": name, "detail": line},
+        )
+    else:
+        source_line = line_num
+        source_snippet = line
+        trace = ({"stage": "source", "file": file_path, "line": line_num, "symbol": name, "detail": line},)
+
     if previous and (_makes_local(builtin, options) or conditional):
         # Inside a function local, declare and typeset make a local, and the
         # enclosing value is back once the function returns. Where a function
@@ -997,20 +1643,41 @@ def _record_assignment(
         if _names_another_source(taints, previous.taints):
             # A credential read here is the source worth reporting.
             if BashTaintType.CREDENTIAL in taints - previous.taints:
-                previous = replace(previous, source_line=line_num, source_snippet=line)
+                previous = replace(previous, source_line=source_line, source_snippet=source_snippet, trace=trace)
             tainted_vars[name] = replace(previous, taints=taints | previous.taints)
         return
-    tainted_vars[name] = TaintedVariable(name=name, taints=taints, source_line=line_num, source_snippet=line)
+    tainted_vars[name] = TaintedVariable(
+        name=name,
+        taints=taints,
+        source_line=source_line,
+        source_snippet=source_snippet,
+        trace=trace,
+    )
+
+
+def _clear_assignment(
+    match: re.Match[str],
+    tainted_vars: dict[str, TaintedVariable],
+    conditional: bool,
+) -> None:
+    """Clear taint on an unconditional, non-local safe reassignment."""
+    name = match.group("name")
+    builtin, options = _declaration(match.group("declaration"))
+    if _assigns_nothing(builtin, options) or _makes_local(builtin, options) or conditional:
+        return
+    tainted_vars.pop(name, None)
 
 
 def _track_variable_assignment(
     line: str,
     line_num: int,
+    file_path: str,
     tainted_vars: dict[str, TaintedVariable],
+    literal_vars: dict[str, str],
     conditional: bool,
     only_assignments: bool,
 ) -> None:
-    """Check if a line is a variable assignment that introduces or propagates taint."""
+    """Check if a line is a variable assignment that introduces, propagates, or clears taint."""
 
     # Check command substitution: VAR=$(command)
     match = _VAR_ASSIGN_CMD_SUB.match(line) or _VAR_ASSIGN_BACKTICK.match(line)
@@ -1018,7 +1685,9 @@ def _track_variable_assignment(
     if match and not (quoted_or_declared and _spans_several_substitutions(match)):
         var_name = match.group("name")
         command = match.group("command")
-        taints = _classify_command_taint(command)
+        literal_vars.pop(var_name, None)
+        own_taints = _classify_command_taint(command)
+        taints = set(own_taints)
         if (quoted_or_declared or not only_assignments) and var_name not in tainted_vars:
             # Benign scripts use these forms, and assignments next to other
             # commands, for paths, versions and checksums, as in
@@ -1029,39 +1698,71 @@ def _track_variable_assignment(
             taints -= {BashTaintType.COMMAND_OUTPUT, BashTaintType.SENSITIVE_FILE}
 
         # Also propagate taints from variables used in the command
+        referenced_origins: list[TaintedVariable] = []
         for ref_match in _TAINT_VAR_REF.finditer(command):
             ref_name = ref_match.group(2)
             if ref_name in tainted_vars:
                 taints.update(tainted_vars[ref_name].taints)
+                referenced_origins.append(tainted_vars[ref_name])
 
         if taints:
-            _record_assignment(match, taints, line, line_num, tainted_vars, conditional)
+            # Preserve origin across propagation when this command does not introduce a new strong source.
+            own_strong = own_taints - {BashTaintType.COMMAND_OUTPUT}
+            origin = _strongest_origin(referenced_origins) if (referenced_origins and not own_strong) else None
+            _record_assignment(match, taints, line, line_num, file_path, tainted_vars, conditional, origin=origin)
+        else:
+            _clear_assignment(match, tainted_vars, conditional)
         return
 
-    # Check simple assignment: VAR=value (check if RHS uses tainted vars)
+    # Check simple assignment: VAR=value (check if RHS uses tainted vars or clears taint)
     match = _VAR_ASSIGN_SIMPLE.match(line)
     if match:
-        rhs = match.group("value")
+        var_name = match.group("name")
+        rhs = _strip_bash_comment(match.group("value")).strip()
+
+        # Track simple literal string values so ``CMD=curl; $CMD ...`` resolves.
+        builtin, options = _declaration(match.group("declaration"))
+        if not _assigns_nothing(builtin, options) and not conditional:
+            if not any(ch in rhs for ch in ("$", "`")):
+                resolved_literal = _download_value(rhs, {}, expand=False)
+                if resolved_literal:
+                    literal_vars[var_name] = resolved_literal
+                else:
+                    literal_vars.pop(var_name, None)
+            else:
+                literal_vars.pop(var_name, None)
 
         propagated_taints: set[BashTaintType] = set()
+        referenced_origins = []
         for ref_match in _TAINT_VAR_REF.finditer(rhs):
             ref_name = ref_match.group(2)
             if ref_name in tainted_vars:
                 propagated_taints.update(tainted_vars[ref_name].taints)
+                referenced_origins.append(tainted_vars[ref_name])
 
         # Check if RHS directly references sensitive env vars
+        new_env_source = False
         for pat in _ENV_PATTERNS:
             if pat.search(rhs):
                 propagated_taints.add(BashTaintType.ENV_VAR)
+                new_env_source = True
 
         if propagated_taints:
-            _record_assignment(match, propagated_taints, line, line_num, tainted_vars, conditional)
+            origin = _strongest_origin(referenced_origins) if (referenced_origins and not new_env_source) else None
+            _record_assignment(
+                match, propagated_taints, line, line_num, file_path, tainted_vars, conditional, origin=origin
+            )
+        else:
+            _clear_assignment(match, tainted_vars, conditional)
 
 
 def _check_sinks(
     line: str,
     line_num: int,
+    file_path: str,
     referenced_tainted: list[TaintedVariable],
+    literal_vars: dict[str, str],
+    net_fds: set[str],
     flows: list[BashTaintFlow],
 ) -> None:
     """Check if a line sends the tainted variables it references to a dangerous sink."""
@@ -1069,12 +1770,14 @@ def _check_sinks(
     if not referenced_tainted:
         return
 
-    # Check if the line is a network sink
-    is_network_sink = bool(_NETWORK_SINK_PATTERN.search(line))
-    is_exec_sink = bool(_EXEC_SINK_PATTERN.search(line))
+    network_sink, exec_sink = _extract_command_sinks(line, literal_vars, net_fds)
+    is_network_sink = network_sink is not None
+    is_exec_sink = exec_sink is not None
 
     if not is_network_sink and not is_exec_sink:
         return
+
+    sink_cmd = network_sink if network_sink is not None else (exec_sink or "")
 
     for tainted_var in referenced_tainted:
         combined_taints = tainted_var.taints
@@ -1095,15 +1798,19 @@ def _check_sinks(
         else:
             severity = "MEDIUM"
 
-        sink_cmd = ""
-        if is_network_sink:
-            m = _NETWORK_SINK_PATTERN.search(line)
-            if m:
-                sink_cmd = m.group(0)
-        elif is_exec_sink:
-            m = _EXEC_SINK_PATTERN.search(line)
-            if m:
-                sink_cmd = m.group(0)
+        base_trace = list(tainted_var.trace) or [
+            {
+                "stage": "source",
+                "file": file_path,
+                "line": tainted_var.source_line,
+                "symbol": tainted_var.name,
+                "detail": tainted_var.source_snippet,
+            }
+        ]
+        trace = [
+            *base_trace,
+            {"stage": "sink", "file": file_path, "line": line_num, "command": sink_cmd, "detail": line},
+        ]
 
         flows.append(
             BashTaintFlow(
@@ -1115,5 +1822,6 @@ def _check_sinks(
                 sink_snippet=line,
                 taints=combined_taints,
                 severity=severity,
+                dataflow_trace=trace,
             )
         )
