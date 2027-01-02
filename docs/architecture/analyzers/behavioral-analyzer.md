@@ -285,9 +285,22 @@ not proof of maliciousness. This finding alone does not change `is_safe`, but it
 does trigger `--fail-on-severity medium` gates. Review the downloaded artifact
 and choose the appropriate severity threshold for your workflow.
 
-Hook-trigger severity escalation and checksum-source independence are not
-inferred by this check. Scan fetched artifacts separately and review the
-integrity and automatic-trigger configuration before trusting a launcher.
+When the same download-and-execute launcher is wired into an automatic plugin or
+agent lifecycle hook (such as `hooks/hooks.json` or `.claude-plugin` hook
+definitions), `BEHAVIOR_DOWNLOADED_EXECUTABLE` is elevated to **HIGH** severity
+because execution occurs automatically without explicit user invocation.
+Checksum-source independence is not inferred by this check; scan fetched
+artifacts separately and review integrity verification before trusting a
+launcher.
+
+### Error Handling and Incomplete Scans
+
+`BehavioralAnalyzer` resets `last_error` at the start of every `analyze()` call
+and records per-file analysis exceptions (for Python or Bash files) in
+`last_error`, naming the affected file. When an analyzer error occurs,
+`SkillScanner` surfaces the analyzer in `analyzers_failed` and sets
+`scan_complete` to `false` so CI gates never silently treat a partial behavioral
+scan as complete.
 
 ### Example 1: Suspicious URL Detection
 

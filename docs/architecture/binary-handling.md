@@ -41,10 +41,11 @@ flowchart TD
 - extension matches known binary extensions (`.exe`, `.so`, `.dylib`, `.dll`, `.bin`)
 - file content cannot be decoded as UTF-8 during discovery
 
-### 2. Static Analyzer Binary Checks
+### 2. Static Analyzer Binary Checks & Magika Content Detection
 
-[`skill_scanner/core/analyzers/static.py::_check_binary_files`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/analyzers/static.py) applies tiered behavior:
+[`skill_scanner/core/analyzers/static.py::_check_binary_files`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/analyzers/static.py) combines Google Magika content detection (batched per skill via `detect_magic_batch()`) with deterministic magic-byte fallback and applies tiered behavior:
 
+- **Verified plain-Markdown fast-path**: [`file_magic.py`](https://github.com/cisco-ai-defense/skill-scanner/blob/main/skill_scanner/core/file_magic.py) skips Magika model inference only when the entire `.md`/`.markdown`/`.mdx` file (up to 256 KiB) is provably plain UTF-8 Markdown with zero control/NUL bytes, zero header or embedded polyglot binary/archive magics (`PK\x03\x04`, `\x7fELF`, `%PDF-`, etc.), no leading HTML/XML/JSON opener or inline `<svg>`/`<script>`, zero unfenced code or script lines (including Python/shell scripts with `# Title` comments on top), balanced fences, and majority Markdown prose. Disguised scripts, polyglots, HTML-leading READMEs, and code- or YAML-dominated `.md` files fall through to Magika identically under both Magika 1 and Magika 2.
 - **Extension/content mismatch** (`FILE_MAGIC_MISMATCH`): generated for mismatches on any file, severity depends on mismatch type/confidence
 - **Inert extensions**: skipped (images/fonts/etc., policy-controlled)
 - **Structured extensions**: skipped from unknown-binary findings (for example SVG/PDF buckets, policy-controlled)

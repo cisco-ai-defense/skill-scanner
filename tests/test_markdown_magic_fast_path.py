@@ -126,9 +126,7 @@ def test_unicode_markdown_fast_path_matches_magika(tmp_path: Path) -> None:
         ),
     ],
 )
-def test_disguised_scripts_and_html_fall_through_with_magika_parity(
-    tmp_path: Path, name: str, content: str
-) -> None:
+def test_disguised_scripts_and_html_fall_through_with_magika_parity(tmp_path: Path, name: str, content: str) -> None:
     path = tmp_path / name
     path.write_text(content, encoding="utf-8")
 

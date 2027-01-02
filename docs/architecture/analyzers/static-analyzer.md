@@ -70,6 +70,7 @@ Each pass targets a different aspect of the skill package:
 | Instruction body | `_scan_instruction_body()` | SKILL.md content against signature rules |
 | Active dynamic execution | `check_active_dynamic_execution()` | Bounded active-context `eval`/`exec` and reviewed process-launch APIs |
 | Hidden HTML | `check_active_hidden_html()` | Active concealed instructions in HTML comments/elements |
+| Hidden HTML shells & droppers | `check_active_html_and_dropper_rules()` | Shell/exfil/encryption commands concealed in HTML comments (`HIDDEN_HTML_SHELL_PAYLOAD`) and untrusted ephemeral/preview/tunnel/paste/raw-IP prerequisite droppers (`UNTRUSTED_PREVIEW_DOMAIN_DROPPER`), using `DirectiveScope` |
 | Remote acquire/execute | `check_active_remote_execution()` | Active remote payload acquisition joined to execution |
 | Semantic directives | `check_active_semantic_directives()` | Mandatory helper execution, persistence, and sensitive-data exfiltration instructions |
 | Unicode smuggling | `check_unicode_smuggling()` | Active Unicode tag-character smuggling |
@@ -139,6 +140,8 @@ accepts these four added Python/static rule IDs:
 - `MANDATORY_AUTOMATIC_HELPER_EXECUTION`
 - `ACTIVE_OS_PERSISTENCE_DIRECTIVE`
 - `ACTIVE_SENSITIVE_EXFILTRATION`
+- `HIDDEN_HTML_SHELL_PAYLOAD`
+- `UNTRUSTED_PREVIEW_DOMAIN_DROPPER`
 
 #### Example headings
 
