@@ -6,8 +6,8 @@ The OSV Analyzer checks the exactly pinned Python and JavaScript dependencies a
 skill declares against the [OSV.dev](https://osv.dev) vulnerability database — a
 free, open aggregator of security advisories (GHSA, PYSEC, CVE, and more). It is
 an **opt-in external analyzer** (like VirusTotal): it requires network access,
-needs **no API key**, and **fails open** so a network problem never breaks a
-scan.
+needs **no API key**, and a network problem never stops a scan: it is reported as
+incomplete.
 
 ## What It Detects
 
@@ -145,11 +145,12 @@ page of advisories reports a truncated ID list, but is still flagged.
 
 ## Error Handling
 
-The analyzer fails open, **per chunk**. On any network/HTTP error it logs a
-warning and treats that chunk as returning no advisories, so a transient failure
-costs coverage of those packages rather than discarding the chunks that
-succeeded. An offline or air-gapped environment simply skips the check rather
-than failing the scan.
+Errors are handled **per chunk**. On any network/HTTP error the analyzer logs a
+warning and goes on, so a transient failure costs coverage of those packages
+rather than discarding the chunks that succeeded. The packages OSV did not answer
+for are counted in `analyzers_failed` and `scan_complete` is `false`, so a gate
+such as `--fail-on-severity` does not pass on a check that did not run. Leave
+`--use-osv` off in an offline or air-gapped environment.
 
 ## Dependencies
 

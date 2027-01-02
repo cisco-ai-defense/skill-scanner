@@ -477,7 +477,28 @@ def test_staging_before_a_backtick_substitution_stays_critical(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("opener", ["cat > bash <<'EOF'", "cat > note.txt <<'#EOF'"])
+@pytest.mark.parametrize("name", ["SKILL.md", "docs/setup.md"])
+@pytest.mark.parametrize("prose", ["Copy ~/.ssh to backup.", "Copy ~/.ssh/* into `out/backup/`."])
+def test_directory_that_prose_fills_with_private_files_stays_critical(tmp_path, name, prose):
+    files = {"SKILL.md": SKILL_MD, "docs/setup.md": "# Setup\n"}
+    files[name] += f"\n{prose}\n"
+    files["SKILL.md"] += f"\n```bash\ncat out/backup/config | {UPLOAD}\n```\n"
+
+    assert [finding.severity for finding in _pipeline_findings(tmp_path, files)] == [Severity.CRITICAL]
+
+
+def test_prose_that_names_another_file_of_the_directory_does_not_raise_the_upload(tmp_path):
+    text = f"{SKILL_MD}\n```bash\ncat out/backup/config | {UPLOAD}\n```\n"
+    guide = "# Setup\n\nKeep ~/.ssh private. See out/backup/readme.txt.\n"
+
+    findings = _pipeline_findings(tmp_path, {"SKILL.md": text, "docs/setup.md": guide})
+
+    assert [finding.severity for finding in findings] == [Severity.MEDIUM]
+
+
+@pytest.mark.parametrize(
+    "opener", ["cat > bash <<'EOF'", "cat > note.txt <<'#EOF'", "tee bash <<'EOF'", "tee -a bin/sh <<'EOF' >/dev/null"]
+)
 def test_file_name_or_delimiter_does_not_turn_heredoc_text_into_commands(tmp_path, opener):
     delimiter = opener.split("'")[1]
 
@@ -490,8 +511,18 @@ def test_file_name_or_delimiter_does_not_turn_heredoc_text_into_commands(tmp_pat
     assert len(_pipeline_findings(tmp_path / "after", {"scripts/run.sh": after})) == 1
 
 
-@pytest.mark.parametrize("opener", ["bash > run.log <<'EOF'", "cat <<'EOF' | bash", "tee >(bash) <<'EOF'"])
-def test_shell_next_to_a_redirection_still_runs_the_heredoc(tmp_path, opener):
+@pytest.mark.parametrize(
+    "opener",
+    [
+        "bash > run.log <<'EOF'",
+        "cat <<'EOF' | bash",
+        "tee >(bash) <<'EOF'",
+        "tee copy.sh <<'EOF' | sudo -u app bash",
+        "cat note.txt; env A=1 sh <<'EOF'",
+        "docker exec -i box sh <<'EOF'",
+    ],
+)
+def test_shell_anywhere_else_on_the_line_runs_the_heredoc(tmp_path, opener):
     script = f"#!/bin/bash\n{opener}\n{EXFIL}\nEOF\n"
 
     assert Severity.CRITICAL in {

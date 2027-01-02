@@ -129,14 +129,19 @@ class _SocketFlow:
                 after |= self._block(handler.body, self._without(failed, {handler.name or ""}), nested)
             return self._block(statement.finalbody, after | failed if statement.finalbody else after, nested)
         if isinstance(statement, ast.Match):
-            after = set(live)
+            after = set()
+            subject_is_socket = self._holds_socket(statement.subject, live)
             for case in statement.cases:
                 entry = self._without(live, _stored_names([case.pattern]))
+                if subject_is_socket:
+                    captured = _whole_subject_names(case.pattern)
+                    entry |= captured
+                    live = live | captured  # Also when the guard fails
                 if case.guard is not None:
                     self._expression(case.guard, entry)
                     entry = entry | _walrus_sockets(case.guard, self._is_socket)
                 after |= self._block(case.body, entry, nested)
-            return after
+            return after | live
         if isinstance(statement, ast.Assign):
             return self._bind(statement.targets, statement.value, live)
         if isinstance(statement, ast.AnnAssign):
@@ -144,10 +149,16 @@ class _SocketFlow:
         return self._without(live, _stored_names([statement])) | _socket_names([statement], self._is_socket)
 
     def _bind(self, targets: list[ast.expr], value: ast.expr, live: set[str]) -> set[str]:
+        holds_socket = self._holds_socket(value, live)
         live = self._without(live, _stored_names(targets))
-        if self._is_socket(value):
+        if holds_socket:
             live |= {target.id for target in targets if isinstance(target, ast.Name)}
         return live | _walrus_sockets(value, self._is_socket)
+
+    def _holds_socket(self, value: ast.expr, live: set[str]) -> bool:
+        while isinstance(value, ast.NamedExpr):
+            value = value.value
+        return self._is_socket(value) or (isinstance(value, ast.Name) and value.id in live)
 
     def _without(self, live: set[str], names: set[str]) -> set[str]:
         return live - (names - self._shared)
@@ -155,18 +166,21 @@ class _SocketFlow:
     def _expression(self, expression: ast.expr, live: set[str]) -> None:
         pending: list[tuple[ast.AST, frozenset[str]]] = [(expression, frozenset())]
         live = live | _walrus_sockets(expression, self._is_socket)
+        first_iterables: set[ast.AST] = set()
         while pending:
             node, hidden = pending.pop()
             if isinstance(node, ast.Lambda):
                 hidden |= _parameters(node.args)
             elif isinstance(node, _COMPREHENSIONS):
-                # The first iterable is evaluated outside the comprehension.
+                # The first iterable is evaluated outside the comprehension. Reading it
+                # inside as well would double the work with every nested one.
+                first_iterables.add(node.generators[0].iter)
                 pending.append((node.generators[0].iter, hidden))
                 hidden |= _stored_names([generator.target for generator in node.generators])
             receiver = _receiver(node)
             if receiver in live and receiver not in hidden:
                 self.calls[node] = None  # type: ignore[index]
-            pending.extend((child, hidden) for child in ast.iter_child_nodes(node))
+            pending.extend((child, hidden) for child in ast.iter_child_nodes(node) if child not in first_iterables)
 
 
 def _receiver(node: ast.AST) -> str | None:
@@ -198,6 +212,9 @@ def _socket_names(nodes: Iterable[ast.AST], is_socket: Callable[[ast.AST], bool]
             isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name) and is_socket(node.context_expr)
         ):
             names.add(node.optional_vars.id)
+        elif isinstance(node, ast.Match) and is_socket(node.subject):
+            for case in node.cases:
+                names |= _whole_subject_names(case.pattern)
         elif isinstance(node, ast.ClassDef):
             names |= _socket_names(node.body, is_socket)
     return names
@@ -223,6 +240,20 @@ def _stored_names(nodes: Iterable[ast.AST]) -> set[str]:
             names.update({node.name} if node.name else ())
         elif isinstance(node, ast.MatchMapping) and node.rest:
             names.add(node.rest)
+    return names
+
+
+def _whole_subject_names(pattern: ast.pattern) -> set[str]:
+    """Names that a ``case`` pattern binds to the matched object itself."""
+    names: set[str] = set()
+    pending = [pattern]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, ast.MatchAs):
+            names.update({part.name} if part.name else ())
+            pending.extend([part.pattern] if part.pattern else ())
+        elif isinstance(part, ast.MatchOr):
+            pending.extend(part.patterns)
     return names
 
 

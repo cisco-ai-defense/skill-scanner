@@ -1004,8 +1004,8 @@ def _joined_path(node: ast.AST, canonical_name: Callable[[str], str]) -> list[st
             unjoined.extend(_literal_fragments(part))
     if not divided:
         return None
-    # As in pathlib, "." parts, repeated separators and a trailing separator are dropped.
-    path = "/".join(segments)
+    # As in pathlib, empty and "." parts, repeated separators and a trailing separator are dropped.
+    path = "/".join(filter(None, segments))
     parts = [part for part in path.split("/") if part not in ("", ".")]
     return [("/" if path.startswith("/") else "") + "/".join(parts), *unjoined]
 

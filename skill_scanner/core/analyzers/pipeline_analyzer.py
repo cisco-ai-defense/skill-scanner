@@ -48,6 +48,7 @@ from .base import BaseAnalyzer
 # A heredoc body fed to one of these runs as shell commands; any other
 # heredoc (``cat > file <<'EOF'``) is data written by the script.
 _HEREDOC_SHELLS = frozenset({"bash", "dash", "ksh", "sh", "ssh", "zsh"})
+_INPUT_WRITERS = frozenset({"cat", "tee"})  # These never run what they read, whatever their arguments are
 _SHELL_WORD_END = frozenset(" \t|&;()<>")
 
 
@@ -176,6 +177,20 @@ def _command_substitution_text(lines: list[str]) -> list[str]:
     return kept
 
 
+def _can_run_its_input(line: str) -> bool:
+    """Whether one of the commands in an unquoted shell line can be a shell.
+
+    Any other word may be a wrapper (``sudo -u x bash``, ``docker exec -i box sh``),
+    so a shell name counts anywhere. ``cat > bash`` and ``tee bash`` only write a
+    file with that name.
+    """
+    for command in re.split(r"[|;&()<>`]+", _REDIRECTION_TARGET.sub(" ", line)):
+        words = command.split()
+        if words and words[0] not in _INPUT_WRITERS and any(w.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for w in words):
+            return True
+    return False
+
+
 def _shell_lines_outside_data_heredocs(content: str) -> str:
     """Blank the bodies of heredocs that are data rather than shell commands.
 
@@ -194,9 +209,7 @@ def _shell_lines_outside_data_heredocs(content: str) -> str:
         if not parsed or not parsed[0]:
             continue
         openers, command = parsed
-        # ``cat > bash`` writes a file with that name; it does not run a shell.
-        words = re.findall(r"[^\s|;&()<>]+", _REDIRECTION_TARGET.sub(" ", command))
-        executes = any(word.rsplit("/", 1)[-1] in _HEREDOC_SHELLS for word in words)
+        executes = _can_run_its_input(command)
         for opener in openers:
             body_start = index
             while index < len(lines):
@@ -349,23 +362,19 @@ def _shell_code_blocks(content: str) -> Iterator[tuple[int, str]]:
     still yielded: an agent reads the raw text, so a ``text`` wrapper or an
     unclosed ``json`` fence must not hide the commands after it.
     """
-    open_blocks: list[re.Match[str]] = []
+    # Read once per opener, which can be long: its fence, where its text starts, and whether that is shell.
+    open_blocks: list[tuple[str, int, bool]] = []
     for line in _FENCE_LINE.finditer(content):
-        opener = open_blocks[-1] if open_blocks else None
-        if (
-            opener is not None
-            and line["fence"].startswith(opener["fence"])
-            and not line["info"].strip()
-            and not line["list_marker"]
-        ):
-            if _opens_shell_block(opener):
-                yield opener.end() + 1, content[opener.end() + 1 : line.start()]
+        fence, start, is_shell = open_blocks[-1] if open_blocks else ("", 0, False)
+        if fence and line["fence"].startswith(fence) and not line["info"].strip() and not line["list_marker"]:
+            if is_shell:
+                yield start, content[start : line.start()]
             open_blocks.pop()
-        elif opener is None or not _opens_shell_block(opener):
-            open_blocks.append(line)
-    if open_blocks and _opens_shell_block(open_blocks[-1]):
-        opener = open_blocks[-1]
-        yield opener.end() + 1, content[opener.end() + 1 :]
+        elif not is_shell:
+            open_blocks.append((line["fence"], line.end() + 1, _opens_shell_block(line)))
+    if open_blocks and open_blocks[-1][2]:
+        start = open_blocks[-1][1]
+        yield start, content[start:]
 
 
 def _opens_shell_block(opener: re.Match[str]) -> bool:
@@ -616,6 +625,7 @@ class _UploadSurroundings:
         self.commands = commands
         self.names_credentials = False
         self.private_prose_names: set[str] = set()
+        self._private_prose_directories: set[str] = set()
         self.copies_private_files = False
         self.private_lines: list[str] = []
         self.commands_naming: dict[str, set[str]] = {}
@@ -645,7 +655,7 @@ class _UploadSurroundings:
                 self._commands_naming_last.setdefault(name, set()).add(line)
 
     def read_prose(self, text: str) -> None:
-        """Note the files that prose names together with private data.
+        """Note the files and directories that prose names together with private data.
 
         Prose can tell an agent to copy a key: "Copy ~/.ssh/id_rsa to notes.txt".
         """
@@ -653,6 +663,12 @@ class _UploadSurroundings:
         for line in [text] if self.names_credentials else text.splitlines():
             if self.names_credentials or _PRIVATE_PATH.search(line):
                 self.private_prose_names.update(name.rstrip(".") for name in _FILE_NAME.findall(line))
+                self._private_prose_directories.update(name.rstrip(".") for name in _LAST_PATH_PART.findall(line))
+
+    def _named_in_private_prose(self, files: set[str], directories: set[str]) -> bool:
+        return not (
+            files.isdisjoint(self.private_prose_names) and directories.isdisjoint(self._private_prose_directories)
+        )
 
     def _stays_in_project(self, target: str) -> bool:
         """Whether ``cd target`` provably stays inside the project."""
@@ -679,11 +695,11 @@ class _UploadSurroundings:
         return inside - unclear
 
     def names(self, files: set[str], directories: set[str]) -> bool:
-        """Whether this file names one of the files, or a command in it one of the directories as a whole."""
+        """Whether this file names one of the files, or one of the directories as a whole, next to private data."""
         by_command = bool(self.private_lines) and not (
             files.isdisjoint(self.commands_naming) and directories.isdisjoint(self._commands_naming_last)
         )
-        return by_command or not files.isdisjoint(self.private_prose_names)
+        return by_command or self._named_in_private_prose(files, directories)
 
     def is_unclear(self, command: str, files: set[str], directories: set[str]) -> bool:
         """Whether another command can have put private data in what ``command`` reads."""
@@ -693,7 +709,7 @@ class _UploadSurroundings:
             self._unclear_uploads[upload] = (
                 self._loses_track
                 or self.names_credentials
-                or not files.isdisjoint(self.private_prose_names)
+                or self._named_in_private_prose(files, directories)
                 or any(
                     self._is_too_much_text(line) or _names_private_source(line.replace(command, ""))
                     for line in self.private_lines
