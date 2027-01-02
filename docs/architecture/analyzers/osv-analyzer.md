@@ -13,7 +13,8 @@ incomplete.
 
 - **Known-vulnerable dependency versions** — a dependency pinned to an exact
   release (`package==1.2.3`, or `"package": "1.2.3"`) that has one or more
-  advisories in OSV is flagged as `SUPPLY_CHAIN_KNOWN_VULNERABILITY` (HIGH),
+  advisories in OSV is flagged as `SUPPLY_CHAIN_KNOWN_VULNERABILITY` (HIGH, or
+  CRITICAL when OSV reports the package itself as malware),
   with the advisory IDs and links.
 
 Only dependencies pinned to an **exact** version are queried. An open range

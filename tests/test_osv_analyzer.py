@@ -574,3 +574,36 @@ class TestUncheckedDependencies:
 
         # Searching the whole file for every entry took 45 seconds for 20,000 npm packages.
         assert time.perf_counter() - started < 20
+
+
+@pytest.mark.parametrize(
+    ("advisories", "severity"),
+    [
+        ([{"id": "GHSA-1"}], Severity.HIGH),
+        ([{"id": "GHSA-1", "database_specific": {"severity": "LOW"}}], Severity.LOW),
+        # An advisory without a rating must not disappear behind a low one.
+        ([{"id": "GHSA-1", "database_specific": {"severity": "LOW"}}, {"id": "GHSA-2"}], Severity.HIGH),
+        ([{"id": "GHSA-1", "database_specific": {"severity": 7}}], Severity.HIGH),
+        ([{"id": "GHSA-1"}, {"id": "MAL-2025-20690"}], Severity.CRITICAL),
+        ([{"id": "MAL-2025-1", "database_specific": {"severity": "LOW"}}], Severity.CRITICAL),
+    ],
+)
+def test_severity_follows_the_worst_advisory(advisories, severity):
+    from skill_scanner.core.analyzers.osv_analyzer import _severity_from_vulns
+
+    assert _severity_from_vulns(advisories)[0] == severity
+    assert _severity_from_vulns(advisories[::-1])[0] == severity
+
+
+def test_known_malware_is_named_as_such():
+    from skill_scanner.core.analyzers.osv_analyzer import ResolvedDependency
+
+    dependency = ResolvedDependency(
+        name="flatmap-stream", version="0.1.1", ecosystem="npm", source="package.json", line_number=3
+    )
+    finding = OSVAnalyzer()._create_finding(dependency, [{"id": "GHSA-9x64-5r7x-2q53"}, {"id": "MAL-2025-20690"}])
+
+    assert finding.severity == Severity.CRITICAL
+    assert finding.title.startswith("Known malicious dependency")
+    assert "malware" in finding.description
+    assert "Remove this package" in finding.remediation

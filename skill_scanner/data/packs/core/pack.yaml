@@ -1282,10 +1282,16 @@ rules:
     analyzer: osv
     category: supply_chain_attack
     taxonomy: AITech-9.3
-    severity: HIGH
+    # Maximum severity, for a package that OSV reports as malware. A package
+    # with an ordinary or unrated vulnerability is HIGH.
+    severity: CRITICAL
+    allowed_severity_demotions:
+      - HIGH
+      - MEDIUM
+      - LOW
     knobs:
       enabled: true
-    description: "Dependency is affected by a known vulnerability reported by OSV"
+    description: "Dependency is affected by a known vulnerability, or is malware, as reported by OSV"
 
   # ===========================================================================
   # PYTHON RULES – Pipeline Analyzer

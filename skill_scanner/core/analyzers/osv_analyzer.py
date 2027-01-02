@@ -178,34 +178,42 @@ def _cvss_score_from_advisory(vuln: dict[str, Any]) -> float | None:
     return max(scores) if scores else None
 
 
+def _is_malicious_package_report(vuln: dict[str, Any]) -> bool:
+    """Return True for an advisory that reports the package itself as malware."""
+    vuln_id = vuln.get("id")
+    return isinstance(vuln_id, str) and vuln_id.upper().startswith("MAL-")
+
+
 def _severity_from_vulns(vulns: list[dict[str, Any]]) -> tuple[Severity, float | None]:
     """Derive the aggregate severity and highest CVSS score across OSV advisories.
 
-    Defaults to ``Severity.HIGH`` when advisories carry neither CVSS scores nor
-    textual severity metadata (preserving existing fail-safe defaults).
+    An advisory that carries neither a CVSS score nor a textual severity counts as
+    HIGH, so a low-scored advisory next to it cannot lower the result. OSV's batch
+    answer holds only the IDs, so this is the usual case. A report of a malicious
+    package (``MAL-...``) is always CRITICAL: the package itself is the attack.
     """
     max_score: float | None = None
     best_severity: Severity | None = None
 
+    def raise_to(severity: Severity) -> None:
+        nonlocal best_severity
+        if best_severity is None or _SEVERITY_RANK[severity] > _SEVERITY_RANK[best_severity]:
+            best_severity = severity
+
     for vuln in vulns:
+        if _is_malicious_package_report(vuln):
+            raise_to(Severity.CRITICAL)
         score = _cvss_score_from_advisory(vuln)
         if score is not None:
             if max_score is None or score > max_score:
                 max_score = score
-            sev = _severity_from_cvss(score)
-            if best_severity is None or _SEVERITY_RANK[sev] > _SEVERITY_RANK[best_severity]:
-                best_severity = sev
+            raise_to(_severity_from_cvss(score))
             continue
 
         db_spec = vuln.get("database_specific")
-        if isinstance(db_spec, dict):
-            raw_sev = db_spec.get("severity")
-            if isinstance(raw_sev, str):
-                mapped = _TEXT_SEVERITY_MAP.get(raw_sev.strip().upper())
-                if mapped is not None and (
-                    best_severity is None or _SEVERITY_RANK[mapped] > _SEVERITY_RANK[best_severity]
-                ):
-                    best_severity = mapped
+        raw_sev = db_spec.get("severity") if isinstance(db_spec, dict) else None
+        mapped = _TEXT_SEVERITY_MAP.get(raw_sev.strip().upper()) if isinstance(raw_sev, str) else None
+        raise_to(mapped if mapped is not None else Severity.HIGH)
 
     return (best_severity if best_severity is not None else Severity.HIGH), max_score
 
@@ -1081,6 +1089,7 @@ class OSVAnalyzer(BaseAnalyzer):
         ids_display = ", ".join(vuln_ids) if vuln_ids else "unknown"
         coordinates = _coordinates(dependency)
         severity, cvss_score = _severity_from_vulns(vulns)
+        malicious = any(_is_malicious_package_report(vuln) for vuln in vulns)
         metadata: dict[str, Any] = {
             "package": dependency.name,
             "version": dependency.version,
@@ -1105,15 +1114,24 @@ class OSVAnalyzer(BaseAnalyzer):
             rule_id="SUPPLY_CHAIN_KNOWN_VULNERABILITY",
             category=ThreatCategory.SUPPLY_CHAIN_ATTACK,
             severity=severity,
-            title=f"Known vulnerability in dependency {coordinates}",
+            title=(
+                f"Known malicious dependency {coordinates}"
+                if malicious
+                else f"Known vulnerability in dependency {coordinates}"
+            ),
             description=(
                 f"Dependency '{coordinates}' has {len(vuln_ids)} known "
-                f"vulnerability advisory(ies) in the OSV database: {ids_display}."
+                f"{'advisory(ies), including a report that the package is malware,' if malicious else 'vulnerability advisory(ies)'} "
+                f"in the OSV database: {ids_display}."
             ),
             file_path=dependency.source,
             line_number=dependency.line_number,
             snippet=coordinates,
-            remediation="Upgrade to a patched version listed in the referenced OSV advisories.",
+            remediation=(
+                "Remove this package. If it was ever installed, treat the machine and its credentials as compromised."
+                if malicious
+                else "Upgrade to a patched version listed in the referenced OSV advisories."
+            ),
             analyzer="osv",
             metadata=metadata,
         )
