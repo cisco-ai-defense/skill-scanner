@@ -36,6 +36,12 @@
         "changed_on": "2027-01-02",
         "malicious_skill_bench_non_test": "not_rerun",
         "determinism_report_recomputed": false
+      },
+      {
+        "change": "Counted again on the same development split with commit d77e7935: 182 malicious and 0 benign packages. Overlap, lift, coverage, call counts and the determinism report still describe the 180 packages of the first measurement",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "rule_hits_rerun",
+        "determinism_report_recomputed": false
       }
     ]
   },
@@ -60,7 +66,7 @@
   "package_results": {
     "incremental_comparator_scope": "current core findings within direct-hit packages, excluding ACTIVE_DYNAMIC_EXECUTION",
     "direct_hit_packages_scanned": 180,
-    "rule_hits_malicious": 180,
+    "rule_hits_malicious": 182,
     "rule_hits_benign": 0,
     "overlap_existing_core_malicious": 75,
     "net_core_blocker_lift_malicious": 105,
@@ -70,15 +76,15 @@
   },
   "rule_confusion": {
     "all_denominator": {
-      "true_positive": 180,
-      "false_negative": 5078,
+      "true_positive": 182,
+      "false_negative": 5076,
       "false_positive": 0,
       "no_finding_benign": 1339,
       "note": "False negatives include two unavailable malicious packages; one no-finding benign package was unavailable and is not claimed as an inspected true negative."
     },
     "available_only": {
-      "true_positive": 180,
-      "false_negative": 5076,
+      "true_positive": 182,
+      "false_negative": 5074,
       "false_positive": 0,
       "true_negative": 1338
     }

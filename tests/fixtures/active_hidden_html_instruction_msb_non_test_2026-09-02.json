@@ -17,6 +17,13 @@
         "malicious_skill_bench_non_test": "not_rerun",
         "notinject_rule_hits": "not_rerun",
         "determinism_report_recomputed": false
+      },
+      {
+        "change": "Counted again on the same development split with commit d77e7935: 115 malicious and 0 benign packages. The counts are unchanged",
+        "changed_on": "2027-01-02",
+        "malicious_skill_bench_non_test": "rule_hits_rerun",
+        "determinism_report_recomputed": false,
+        "notinject_rule_hits": "not_rerun"
       }
     ]
   },

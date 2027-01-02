@@ -65,6 +65,7 @@ One YAML file per category (e.g., [`command_injection.yaml`](https://github.com/
 - `exclude_patterns` look at the whole line without its comments. The author of a skill controls that line, so exclude only what makes the match itself harmless, not a word that may stand next to it.
 - A pattern can start with an optional group named `negated`, for example `(?P<negated>\bnever\s+)?\bsilently\s+read\b`. A match that fills the group is a prohibition and is dropped. The search goes on after it, so "never silently read it; silently read it" is still reported.
 - Describe what the text or code does. A pattern copied from one sample misses a reworded attack and hits ordinary text.
+- A pattern runs only when the file has the words that every match needs. The scanner reads these words from the pattern itself, so a pattern with plain words in it (`curl`, `password`) is fast, and one made only of character classes runs on every file. A scoped flag such as `(?i:...)` hides its words from this check; write `(?i)` at the start instead.
 - Patterns run on hostile files. Limit every gap (`[^\n]{0,80}`) and avoid nested repeats.
 
 ---
