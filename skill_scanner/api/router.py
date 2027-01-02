@@ -1033,10 +1033,9 @@ def _run_batch_scan(
         )
 
         # Meta-analysis per skill
-        if request.enable_meta and apply_meta_analysis_to_results is not None:
+        if request.enable_meta:
             import asyncio
 
-            apply_meta_fn = apply_meta_analysis_to_results
             # Built before the per-skill loop so a configuration error fails the
             # batch instead of being swallowed with the per-skill failures below.
             meta_analyzer = _build_api_meta_analyzer(
@@ -1045,6 +1044,9 @@ def _run_batch_scan(
                 llm_provider=request.llm_provider,
                 llm_reasoning_effort=request.llm_reasoning_effort,
             )
+            apply_meta_fn = apply_meta_analysis_to_results
+            if apply_meta_fn is None:  # the builder above already rejects this
+                raise AnalyzerConfigurationError("enable_meta needs the LLM dependencies: pip install litellm")
 
             async def _run_batch_meta(scanner_ref, report_ref, policy_ref):
                 for result in report_ref.scan_results:
