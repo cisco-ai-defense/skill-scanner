@@ -214,6 +214,91 @@ def shell_segments(line: str) -> tuple[list[ShellSegment], bool]:
     return segments, closed
 
 
+_PLAIN_TEXT_RE = re.compile(r"[^ \t\r\n'\"\\]+")
+_PLAIN_TOKEN_RE = re.compile(r"[^\s'\"\\;&|()<>]+")
+_DOUBLE_QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*+)"', re.DOTALL)
+_ESCAPED_IN_QUOTES_RE = re.compile(r'\\(["\\])')
+_REDIRECTION_RE = re.compile(r"&>>?|[<>]&|>\||<<<|[<>]{1,2}")
+_OPERATOR_RE = re.compile(r";;&?|;&|&&|\|\||\|&|[;&|()]")
+
+
+def split_words(text: str) -> list[str]:
+    """Split text as ``shlex.split`` does, in linear time; ``shlex`` slows down on long words.
+
+    Raises ``ValueError`` for an open quote or a trailing backslash.
+    """
+    return [word for word, _ in _read_words(text, operators=False)]
+
+
+def shell_tokens(line: str) -> list[tuple[str, bool]]:
+    """Split a line into words without their quotes and operators, which come with True.
+
+    A redirection stays with its words, so ``2>&1`` is no background operator. Only a
+    ``#`` at the start of a word begins a comment: ``$#`` and ``a#b`` do not.
+    """
+    return _read_words(line, operators=True)
+
+
+def _read_words(text: str, *, operators: bool) -> list[tuple[str, bool]]:
+    words: list[tuple[str, bool]] = []
+    parts: list[str] = []
+    in_word = False
+    plain = _PLAIN_TOKEN_RE if operators else _PLAIN_TEXT_RE
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in " \t\r\n" or (operators and char.isspace()):
+            if in_word:
+                words.append(("".join(parts), False))
+                parts.clear()
+                in_word = False
+            index += 1
+            continue
+        if operators and not in_word and char == "#":
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
+            continue
+        if operators and (redirection := _REDIRECTION_RE.match(text, index)):
+            parts.append(redirection[0])
+            in_word = True
+            index = redirection.end()
+            continue
+        if operators and (operator := _OPERATOR_RE.match(text, index)):
+            if in_word:
+                words.append(("".join(parts), False))
+                parts.clear()
+                in_word = False
+            words.append((operator[0], True))
+            index = operator.end()
+            continue
+        in_word = True
+        if char == "\\":
+            if index + 1 >= len(text):
+                raise ValueError("No escaped character")
+            parts.append(text[index + 1])
+            index += 2
+        elif char == "'":
+            end = text.find("'", index + 1)
+            if end < 0:
+                raise ValueError("No closing quotation")
+            parts.append(text[index + 1 : end])
+            index = end + 1
+        elif char == '"':
+            quoted = _DOUBLE_QUOTED_RE.match(text, index)
+            if quoted is None:
+                raise ValueError("No closing quotation")
+            parts.append(_ESCAPED_IN_QUOTES_RE.sub(r"\1", quoted[1]))
+            index = quoted.end()
+        else:
+            match = plain.match(text, index)
+            end = match.end() if match else index + 1
+            parts.append(text[index:end])
+            index = end
+    if in_word:
+        words.append(("".join(parts), False))
+    return words
+
+
 def shadowed_commands(content: str) -> frozenset[str]:
     """Names the script redefines as a function or an alias."""
     return frozenset(name for match in _SHELL_FUNCTION_OR_ALIAS.finditer(content) for name in match.groups() if name)

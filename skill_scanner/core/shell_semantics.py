@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -185,20 +185,91 @@ _OPTIONS_WITH_VALUE: dict[str, frozenset[str]] = {
     "php": frozenset({"-c", "-d"}),
     "ruby": frozenset({"-I", "-r"}),
 }
-# Commands that run the command that follows them, with the options that take a value.
-_COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
-    "command": frozenset(),
-    "doas": frozenset({"-u", "-C"}),
-    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
-    "exec": frozenset({"-a"}),
-    "nice": frozenset({"-n", "--adjustment"}),
-    "nohup": frozenset(),
-    "setsid": frozenset(),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-T", "-D", "-R"}),
-    "time": frozenset({"-f", "--format", "-o", "--output"}),
-    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+
+
+@dataclass(frozen=True)
+class _Wrapper:
+    """How to find the command that a wrapper such as ``nice`` or ``flock`` runs.
+
+    ``values`` are options with a value of their own, and ``operands`` counts the words
+    before the command, such as the lock file of ``flock``. ``text`` are options whose
+    value is the command as shell text. With ``joins`` the remaining words form that text.
+    """
+
+    values: frozenset[str] = frozenset()
+    operands: int = 0
+    text: frozenset[str] = frozenset()
+    joins: bool = False
+
+
+def _wrapper(values: str = "", operands: int = 0, text: str = "", joins: bool = False) -> _Wrapper:
+    return _Wrapper(frozenset(values.split()), operands, frozenset(text.split()), joins)
+
+
+_SUDO = _wrapper(
+    "-u --user -g --group -h --host -p --prompt -C --close-from -T --command-timeout -D --chdir -R --chroot -U -r -t"
+)
+_SWITCH_USER = _wrapper("-s --shell -g --group -G --supp-group -w --whitelist-environment", 1, "-c --command")
+_PLAIN = _wrapper()
+_ONE_OPERAND = _wrapper(operands=1)
+# Commands that run another command. An option that is not listed takes no value.
+_COMMAND_WRAPPERS: dict[str, _Wrapper] = {
+    **dict.fromkeys(
+        """builtin busybox chronic command dbus-run-session eatmydata fakeroot firejail linux32 linux64 nohup
+        prlimit setsid torify torsocks toybox tsocks unbuffer valgrind winpty""".split(),
+        _PLAIN,
+    ),
+    **dict.fromkeys("gosu retry setarch setuidgid su-exec".split(), _ONE_OPERAND),
+    "arch": _wrapper("-arch"),
+    "caffeinate": _wrapper("-t -w"),
+    "chpst": _wrapper("-u -U -b -e -/ -n -l -L -m -d -o -p -f -c -r -t"),
+    "chroot": _wrapper("--userspec --groups", 1),
+    "chrt": _wrapper("-T --sched-runtime -P --sched-period -D --sched-deadline", 1),
+    "cpulimit": _wrapper("-l --limit -p --pid -P --path"),
+    "doas": _wrapper("-u -C -g -h -p -T"),
+    "env": _wrapper("-u --unset -C --chdir", text="-S --split-string"),
+    "exec": _wrapper("-a"),
+    "flock": _wrapper("-w --wait --timeout -E --conflict-exit-code", 1, "-c --command"),
+    "ionice": _wrapper("-c --class -n --classdata -p --pid -P --pgid -u --uid"),
+    "ltrace": _wrapper("-a -A -D -e -F -l -n -o --output -p -s -u -w -x"),
+    "nice": _wrapper("-n --adjustment"),
+    "nsenter": _wrapper("-t --target -S --setuid -G --setgid"),
+    "numactl": _wrapper("-i --interleave -p --preferred -C --physcpubind -N --cpunodebind -m --membind"),
+    "parallel": _wrapper(
+        "-j --jobs -a --arg-file -I -n --max-args -N -L -P --max-procs -S --sshlogin -C --colsep -d --delimiter"
+        " -s --max-chars --delay --timeout --joblog --results --tmpdir --workdir --retries --load",
+        joins=True,
+    ),
+    "pkexec": _wrapper("--user"),
+    "proxychains": _wrapper("-f"),
+    "proxychains4": _wrapper("-f"),
+    "rlwrap": _wrapper("-f -H -s -b -q -P -S -l -C -D"),
+    "runuser": _wrapper("-u --user -g --group -G --supp-group -s --shell", 1, "-c --command"),
+    "script": _wrapper(
+        "-E --echo -I --log-in -O --log-out -B --log-io -m --logging-format -o --output-limit -T", 1, "-c --command"
+    ),
+    "setpriv": _wrapper("--reuid --regid --groups --inh-caps --ambient-caps --bounding-set --securebits --pdeathsig"),
+    "sg": _wrapper("", 1, "-c"),
+    "softlimit": _wrapper("-a -c -d -f -l -m -o -p -r -s -t"),
+    "stdbuf": _wrapper("-i --input -o --output -e --error"),
+    "strace": _wrapper("-a -b -e -E -I -o --output -O -p -P -s -S -u -U -X"),
+    "su": _SWITCH_USER,
+    "sudo": _SUDO,
+    "systemd-run": _wrapper(
+        "-u --unit -p --property -E --setenv -H --host -M --machine --slice --uid --gid --description"
+    ),
+    "taskset": _ONE_OPERAND,
+    "time": _wrapper("-f --format -o --output"),
+    "timeout": _wrapper("-k --kill-after -s --signal", 1),
+    "unshare": _wrapper("-S --setuid -G --setgid -R --root -w --wd --map-user --map-group --propagation"),
+    "watch": _wrapper("-n --interval -q --equexit", joins=True),
+    "xargs": _wrapper(
+        "-a --arg-file -d --delimiter -E -I -J -L --max-lines -n --max-args -P --max-procs -R -S -s --max-chars"
+    ),
 }
+_COMMAND_WRAPPERS |= {f"g{name}": _COMMAND_WRAPPERS[name] for name in ("nice", "nohup", "stdbuf", "timeout", "xargs")}
+# The value of an option that is missing in the table, such as ``5`` in ``nice --level 5 curl``.
+_QUANTITY_RE = re.compile(r"[-+]?\d[\d.,:%]*[a-zA-Z]{0,2}")
 _ENVIRONMENT_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _PROGRAM_ARGUMENTS_RE = re.compile(r"\bargv\b|\bARGV\b|\$\{?[@*0-9]")
 _PROGRAM_EXECUTES_RE = re.compile(
@@ -225,8 +296,78 @@ class InterpreterCall:
     runs_arguments: bool = False
 
 
-def command_position(argv: Sequence[str]) -> int:
-    """Return the position of the real command behind ``sudo``, ``env`` and similar wrappers."""
+def is_wrapper(name: str) -> bool:
+    """Whether a command runs the command that follows it, as ``sudo`` and ``timeout`` do."""
+    return name in _COMMAND_WRAPPERS
+
+
+def read_wrapper(argv: Sequence[str], index: int) -> tuple[int, str | None]:
+    """Read the wrapper at ``index`` and return where the command behind it starts.
+
+    The second value is the command when the wrapper takes it as shell text, as
+    ``script -qc "curl ..."`` and ``flock lock -c "..."`` do; words after the position then
+    follow that text. A wrapper that only looks its command up returns its own position.
+    """
+    name = argv[index].rsplit("/", 1)[-1]
+    wrapper = _COMMAND_WRAPPERS[name]
+    start = index
+    index += 1
+    operands = wrapper.operands
+    options_done = False
+    while index < len(argv):
+        word = argv[index]
+        if options_done or not word.startswith("-"):
+            if name in _SETS_VARIABLES and _ENVIRONMENT_PREFIX_RE.match(word):
+                index += 1
+                continue
+            if operands == 0:
+                break
+            operands -= 1
+            index += 1
+            continue
+        index += 1
+        if word in {"-", "--"}:
+            options_done = word == "--"
+            if name == "runuser" and options_done:
+                operands = 0
+            continue
+        option, separator, value = word.partition("=")
+        if not word.startswith("--"):
+            if name == "command" and not {"v", "V"}.isdisjoint(word):
+                return start, None  # ``command -v curl`` only tells where curl is
+            # ``-qc "..."`` and ``-c3``: the first letter with a value ends the cluster.
+            option, value = word, ""
+            if word not in wrapper.values and word not in wrapper.text:
+                for position, letter in enumerate(word[1:], 2):
+                    if f"-{letter}" in wrapper.values or f"-{letter}" in wrapper.text:
+                        option, value = f"-{letter}", word[position:]
+                        break
+            separator = value
+        if option in wrapper.text:
+            if not separator:
+                value = argv[index] if index < len(argv) else ""
+                index += 1
+            return min(index, len(argv)), value
+        if option in wrapper.values and not separator:
+            index += 1
+        if name == "runuser" and option in {"-u", "--user"}:
+            operands = 0
+    if index < len(argv) - 1 and _QUANTITY_RE.fullmatch(argv[index]):
+        index += 1
+    if wrapper.joins and index < len(argv):
+        return len(argv), " ".join(argv[index:])
+    return min(index, len(argv)), None
+
+
+_SETS_VARIABLES = frozenset({"doas", "env", "sudo"})
+
+
+def command_position(argv: Sequence[str], keep: Container[str] = ()) -> int:
+    """Return the position of the real command behind ``sudo``, ``env`` and similar wrappers.
+
+    A wrapper that gets its command as text stays the command, see :func:`command_text`,
+    and so does one named in ``keep``.
+    """
 
     index = 0
     while index < len(argv):
@@ -234,15 +375,23 @@ def command_position(argv: Sequence[str]) -> int:
             index += 1
             continue
         name = argv[index].rsplit("/", 1)[-1]
-        value_options = _COMMAND_WRAPPERS.get(name)
-        if value_options is None:
+        if name not in _COMMAND_WRAPPERS or name in keep:
             return index
-        index += 1
-        while index < len(argv) and argv[index].startswith("-"):
-            index += 2 if argv[index] in value_options else 1
-        if name == "timeout":
-            index += 1  # the duration
+        following, text = read_wrapper(argv, index)
+        if text is not None or following == index:
+            return index
+        index = following
     return index
+
+
+def command_text(argv: Sequence[str]) -> str | None:
+    """Return the shell text that the command at the start of ``argv`` runs, if it takes its command as text."""
+    if not argv or argv[0].rsplit("/", 1)[-1] not in _COMMAND_WRAPPERS:
+        return None
+    following, text = read_wrapper(argv, 0)
+    if text is None:
+        return None
+    return " ".join([text, *argv[following:]]) if argv[0].rsplit("/", 1)[-1] == "env" else text
 
 
 def interpreter_family(name: str) -> str | None:
