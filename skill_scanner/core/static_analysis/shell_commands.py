@@ -45,7 +45,7 @@ _SHELL_OPTION = re.compile(r"[-+]\w+|allexport|errexit|errtrace|nounset|pipefail
 # so can an argument with spaces in it, so those are not covered.
 _PACKAGE_MANAGERS = frozenset("apk apt apt-get brew dnf microdnf pacman yum zypper".split())
 _PLAIN_PACKAGE_ARGUMENT = re.compile(r"-[yq]{1,2}|--(?:yes|no-cache|no-install-recommends)|[A-Za-z0-9][\w.+@/=$\"{}-]*")
-_LEAD_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "time"})
+LEAD_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "time"})
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*(?:\[[^]]*\])?\+?=")
 _QUOTED_TEXT = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'")
 # A redirection that puts output into a file which could be run later. Quoted text is ``""`` here.
@@ -83,10 +83,20 @@ class _Frame:
     start: int = 0
     quoted: bool = False
     first: str = ""  # the first two characters of the command
+    test: bool | None = None  # whether an open ``[[`` starts it, once that was asked
     last: str = ""  # its last character that is not a space
+
+    def in_test(self) -> bool:
+        if self.test is None:
+            text = "".join(self.buffer)
+            start = _IN_TEST_RE.match(text)
+            self.test = start is not None and _TEST_END_RE.search(text, start.end()) is None
+        return self.test
 
     def add(self, text: str) -> None:
         self.buffer.append(text)
+        if self.test and not self.quoted and _TEST_END_RE.search(text):
+            self.test = False
         if stripped := text.strip():
             if len(self.first) < 2:
                 self.first = (self.first + stripped)[:2]
@@ -121,6 +131,7 @@ def shell_segments(line: str) -> tuple[list[ShellSegment], bool]:
         frame.buffer.clear()
         frame.start = following
         frame.first = frame.last = ""
+        frame.test = None
 
     while index < length:
         frame = stack[-1]
@@ -199,6 +210,10 @@ def shell_segments(line: str) -> tuple[list[ShellSegment], bool]:
                 index += 1
                 continue
             width = 2 if following == char or (char == "|" and following == "&") else 1
+            if width == 2 and _NEXT_COMPARISON_RE.match(line, index) and frame.in_test():
+                frame.add(line[index : index + width])
+                index += width
+                continue
             emit("|" if line.startswith("|&", index) else line[index : index + width], index, index + width)
             index += width
             continue
@@ -220,6 +235,23 @@ _DOUBLE_QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*+)"', re.DOTALL)
 _ESCAPED_IN_QUOTES_RE = re.compile(r'\\(["\\])')
 _REDIRECTION_RE = re.compile(r"&>>?|[<>]&|>\||<<<|[<>]{1,2}")
 _OPERATOR_RE = re.compile(r";;&?|;&|&&|\|\||\|&|[;&|()]")
+# Unquoted words in front of a command, the ``[[`` that starts a test and the ``]]`` that ends it.
+_LEAD_WORD_RE = re.compile(r"(?:if|then|elif|else|while|until|do|time|[!{])(?=\s)")
+_TEST_START_RE = re.compile(r"\[\[(?=\s)")
+_TEST_END_RE = re.compile(r"(?<!\S)\]\](?![^\s;&|()<>])")
+_IN_TEST_RE = re.compile(rf"\s*(?:{_LEAD_WORD_RE.pattern}\s+)*+{_TEST_START_RE.pattern}")
+# The next part of a test: ``-n "$A"`` or ``"$A" == ...``. Plain ``sh`` has no ``[[`` and
+# runs what follows ``||``, so ``[[ x || eval "$CODE" ]]`` is read as a command.
+_NEXT_COMPARISON_RE = re.compile(
+    r"""(?:&&|\|\|)\s*+(?:!\s++)?(?:-[A-Za-z]\s|(?="?[$\x00])(?:"(?:[^"\\]|\\.)*+"|[^\s;&|()<>"'`\\])++\s++"""
+    r"""(?:[=!]=|=~?|-(?:eq|ne|lt|gt|le|ge|nt|ot|ef)|[<>])\s)""",
+    re.DOTALL,
+)
+
+
+def starts_comparison(text: str) -> bool:
+    """Whether ``&&`` or ``||`` inside ``[[ ... ]]`` joins another comparison and starts no command."""
+    return _NEXT_COMPARISON_RE.match(text) is not None
 
 
 def split_words(text: str) -> list[str]:
@@ -234,7 +266,8 @@ def shell_tokens(line: str) -> list[tuple[str, bool]]:
     """Split a line into words without their quotes and operators, which come with True.
 
     A redirection stays with its words, so ``2>&1`` is no background operator. Only a
-    ``#`` at the start of a word begins a comment: ``$#`` and ``a#b`` do not.
+    ``#`` at the start of a word begins a comment: ``$#`` and ``a#b`` do not. The
+    ``&&`` and ``||`` inside ``[[ ... ]]`` start no command and come as words.
     """
     return _read_words(line, operators=True)
 
@@ -244,6 +277,9 @@ def _read_words(text: str, *, operators: bool) -> list[tuple[str, bool]]:
     parts: list[str] = []
     in_word = False
     plain = _PLAIN_TOKEN_RE if operators else _PLAIN_TEXT_RE
+    command_start = operators  # only keywords have come since the last operator
+    test_ends = -1  # where the last ``]]`` of the text stands, while inside ``[[ ... ]]``
+    last_test_end: int | None = None
     index = 0
     while index < len(text):
         char = text[index]
@@ -268,9 +304,21 @@ def _read_words(text: str, *, operators: bool) -> list[tuple[str, bool]]:
                 words.append(("".join(parts), False))
                 parts.clear()
                 in_word = False
-            words.append((operator[0], True))
             index = operator.end()
+            if index <= test_ends and _NEXT_COMPARISON_RE.match(text, operator.start()):
+                words.append((operator[0], False))
+                continue
+            words.append((operator[0], True))
+            command_start, test_ends = True, -1
             continue
+        if operators and not in_word:
+            if command_start and _TEST_START_RE.match(text, index):
+                if last_test_end is None:
+                    last_test_end = max((match.start() for match in _TEST_END_RE.finditer(text)), default=-1)
+                test_ends = last_test_end
+            elif test_ends >= 0 and _TEST_END_RE.match(text, index):
+                test_ends = -1
+            command_start = command_start and _LEAD_WORD_RE.match(text, index) is not None
         in_word = True
         if char == "\\":
             if index + 1 >= len(text):
@@ -308,7 +356,7 @@ def command_words(text: str) -> list[str]:
     """The words of a segment from its command name on, without leading keywords and assignments."""
     words = text.split()
     index = 0
-    while index < len(words) and (words[index] in _LEAD_WORDS or _ASSIGNMENT_WORD.match(words[index])):
+    while index < len(words) and (words[index] in LEAD_WORDS or _ASSIGNMENT_WORD.match(words[index])):
         index += 1
     return words[index:]
 

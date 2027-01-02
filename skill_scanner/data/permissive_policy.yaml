@@ -146,6 +146,7 @@ pipeline:
     - "deno.land"
     - "get.volta.sh"
     - "brew.sh"
+    - "raw.githubusercontent.com/Homebrew/install/HEAD"
     - "getcomposer.org"
     - "nixos.org"
     - "get.pnpm.io"

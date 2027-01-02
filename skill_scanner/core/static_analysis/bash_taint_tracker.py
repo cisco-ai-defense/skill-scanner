@@ -52,7 +52,15 @@ from .fetch_command import (
     Fetch,
     read_fetch,
 )
-from .shell_commands import active_segments, lines_that_always_run, shadowed_commands, shell_segments, split_words
+from .shell_commands import (
+    LEAD_WORDS,
+    active_segments,
+    lines_that_always_run,
+    shadowed_commands,
+    shell_segments,
+    split_words,
+    starts_comparison,
+)
 
 # Decompressors that need a flag, that always decompress, and that always write to stdout.
 _COMPRESSION_TOOLS = frozenset({"brotli", "bzip2", "gzip", "lz4", "lzma", "pbzip2", "pigz", "xz", "zstd"})
@@ -640,10 +648,17 @@ def _iter_shell_artifact_commands(
         heredocs.extend(_download_heredocs(tokens))
         command: list[str] = []
         certain = True
-        for token in [*tokens, ";"]:
+        command_start, in_test = True, False
+        for index, token in enumerate([*tokens, ";"]):
             if token not in {";", "&&", "||", "|", "&"}:
+                in_test = token != "]]" if in_test else command_start and token == "[["
+                command_start = command_start and token in LEAD_WORDS
                 command.append(token)
                 continue
+            if in_test and starts_comparison(" ".join([*tokens[index : index + 5], ""])):
+                command.append(token)
+                continue
+            command_start, in_test = True, False
             # Only plain commands between semicolons certainly run, each in the script's own shell.
             certain = certain and bool(command) and _STARTS_PLAIN_COMMAND.match(command[0]) is not None
             runs_here = certain and token not in {"|", "&"}
@@ -785,6 +800,15 @@ _LOADS_CODE_RE = re.compile(
 _DECLARATION_WORDS = frozenset({"declare", "export", "local", "readonly", "typeset"})
 _FUNCTION_NAME = re.compile(r"[\w:.-]+\(\)")
 _PROGRAM_PATH = re.compile(r"[\w./~-]+")
+
+
+def _normal_path(path: str) -> str:
+    """Shorten a path as ``normpath`` does, but keep its variable: ``$DIR/..`` is not ``.``."""
+    if not path.startswith(("~", "$", "\x00")):
+        return posixpath.normpath(path) if path else path
+    root, slash, rest = path.partition("/")
+    rest = posixpath.normpath(rest) if rest else "."
+    return root if rest == "." else root + slash + rest
 
 
 def _is_stable_path(path: str) -> bool:
@@ -956,29 +980,35 @@ class _DecodedExecutionTracker:
             return _ShellData("encoded", 0)  # bytes appended to the script itself
         if carried := self._carried(path):
             return carried  # ``<(...)``
-        path = posixpath.normpath(path) if path else path
+        path = _normal_path(path)
         if path.startswith(_ABSOLUTE):
             return self.absolute_files.get(path)
-        places = (self.absolute_files.get(posixpath.join(place, path)) for place in self.directories)
+        places = (self.absolute_files.get(_normal_path(posixpath.join(place, path))) for place in self.directories)
         data = self.relative_files.get(path) or next(filter(None, places), None)
         if data is None and len(self.directories) == _MAX_DIRECTORIES and posixpath.basename(path) in self.file_names:
             self.incomplete = True  # It may be in a directory that is no longer on the list
         return data
 
     def _store(self, path: str, data: _ShellData | None, *, replaces: bool = True) -> None:
-        path = posixpath.normpath(path) if path else path
-        absolute = path.startswith(_ABSOLUTE)
-        files = self.absolute_files if absolute else self.relative_files
+        if not path:
+            return
+        path = _normal_path(path)
+        if not path.startswith(_ABSOLUTE):
+            self._store_in(self.relative_files, path, data, replaces)
+            if not self.directories:
+                return
+            path = _normal_path(posixpath.join(self.directories[-1], path))
+        self._store_in(self.absolute_files, path, data, replaces)
+        if data is not None and data.rank and _is_stable_path(path):
+            self.file_names.add(posixpath.basename(path))
+
+    def _store_in(self, files: dict[str, _ShellData], path: str, data: _ShellData | None, replaces: bool) -> None:
         previous = files.get(path)
         if previous is not None and not (replaces and self.certain) and previous.rank > (data.rank if data else 0):
             return  # The file may still hold, or still holds, the bytes that matter
         files.pop(path, None)
         if data is not None and _is_stable_path(path):
             files[path] = replace(data, stored=True)
-            if absolute and data.rank:
-                self.file_names.add(posixpath.basename(path))
-        if not absolute and self.directories and path:
-            self._store(posixpath.join(self.directories[-1], path), data, replaces=replaces)
 
     def _change_directory(self, args: list[str]) -> None:
         """Set relative files aside after one plain ``cd``. A second move may lead back to them."""
@@ -987,7 +1017,7 @@ class _DecodedExecutionTracker:
             if not place.startswith(_ABSOLUTE) and self.directories:
                 place = posixpath.join(self.directories[-1], place)
             if place.startswith(_ABSOLUTE) and place not in self.directories:
-                self.directories = [*self.directories, posixpath.normpath(place)][-_MAX_DIRECTORIES:]
+                self.directories = [*self.directories, _normal_path(place)][-_MAX_DIRECTORIES:]
         if self.files_before_cd is not None:
             if self.files_before_cd:
                 self.relative_files = {**self.files_before_cd, **self.relative_files}

@@ -142,6 +142,7 @@ pipeline:
     - "deno.land"                  # Deno
     - "get.volta.sh"               # Volta
     - "brew.sh"                    # Homebrew
+    - "raw.githubusercontent.com/Homebrew/install/HEAD"  # Homebrew's own install command
     - "getcomposer.org"            # Composer
     - "nixos.org"                  # Nix
     - "get.pnpm.io"               # pnpm

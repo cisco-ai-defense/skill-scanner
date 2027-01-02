@@ -45,6 +45,7 @@ from ..scan_policy import PipelinePolicy, ScanPolicy
 from ..shell_semantics import interpreter_reads_stdin_program, is_wrapper, read_wrapper
 from ..static_analysis.bash_taint_tracker import ScriptFiles, analyze_bash_decoded_execution
 from ..static_analysis.download_trail import DownloadTrail, is_extraction, is_fetch
+from ..static_analysis.embedded_python import modules_of_data_program
 from ..static_analysis.find_exec import classify_find_exec, has_find_exec
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
 from ..static_analysis.shell_commands import shadowed_commands
@@ -2211,13 +2212,14 @@ class PipelineAnalyzer(BaseAnalyzer):
             return argument if self._PLAIN_FILE_RE.fullmatch(argument) else None
         return None
 
-    def _match_fetch_execute_pair(self, block_lines: list[str], shadowed: frozenset[str]) -> list[int] | None:
+    def _match_fetch_execute_pair(self, raw_lines: list[str], shadowed: frozenset[str]) -> list[int] | None:
         """Find a download and a later execution for ``COMPOUND_FETCH_EXECUTE``.
 
         An execution right after a download counts. So does one further down, unless it
         provably runs a file that is not the download.
         """
         policy = self.policy.pipeline
+        block_lines = [line.strip() for line in raw_lines]
         trail = DownloadTrail(shadowed)
         position = fetch_position = 0
         for index, line in enumerate(block_lines):
@@ -2239,6 +2241,10 @@ class PipelineAnalyzer(BaseAnalyzer):
                     and _ONE_COMMAND_RE.fullmatch(code)
                 ):
                     continue  # A script of the skill, which is scanned itself, reads the saved data
+                modules = modules_of_data_program(raw_lines, index) if not shadowed else None
+                if modules is not None and not trail.may_replace_a_module(modules):
+                    trail.reads_data(code)
+                    continue  # So does a program that is written out here
                 source = trail.executed_by(
                     code,
                     adjacent=position - fetch_position <= self._UNLINKED_FETCH_EXEC_MAX_GAP,
@@ -2255,6 +2261,8 @@ class PipelineAnalyzer(BaseAnalyzer):
                 fetch_position = position
             elif trail.last_fetch is not None:
                 trail.follow(code)
+            else:
+                trail.before_fetch(code)
         # No line looks like an install. Saving a response under any name and running that very file is one too.
         runs = analyze_bash_decoded_execution(_ODD_LINE_BREAK_RE.sub(" ", "\n".join(block_lines)))
         if runs.incomplete:
@@ -2969,7 +2977,7 @@ class PipelineAnalyzer(BaseAnalyzer):
                     else:
                         matched_lines = None
                 elif rule_id == "COMPOUND_FETCH_EXECUTE":
-                    matched_lines = self._match_fetch_execute_pair(block_lines, shadowed)
+                    matched_lines = self._match_fetch_execute_pair(block_text.split("\n"), shadowed)
                 elif rule_id == "COMPOUND_EXTRACT_EXECUTE":
                     matched_lines = self._match_extract_execute_pair(block_lines, shadowed)
                 else:
@@ -3146,6 +3154,8 @@ def url_matches_known_installer(raw_url: str, installer_domains: Iterable[str]) 
     if endpoint is None:
         return False
     _, hostname, path = endpoint
+    # curl resolves ``..`` before it asks, so the start of such a path proves nothing.
+    leaves_prefix = re.search(r"/(?:\.|%2e){2}(?:/|$)", path, re.IGNORECASE) is not None
     for configured in installer_domains:
         trusted_endpoint = PipelineAnalyzer._parse_installer_policy_endpoint(configured)
         if trusted_endpoint is None:
@@ -3159,7 +3169,7 @@ def url_matches_known_installer(raw_url: str, installer_domains: Iterable[str]) 
             host_matches = hostname == trusted_is_ip.compressed.lower()
         if not host_matches:
             continue
-        if path_prefix and path != path_prefix and not path.startswith(f"{path_prefix}/"):
+        if path_prefix and (leaves_prefix or (path != path_prefix and not path.startswith(f"{path_prefix}/"))):
             continue
         return True
     return False

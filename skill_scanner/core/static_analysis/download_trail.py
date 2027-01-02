@@ -27,12 +27,15 @@ from urllib.parse import urlsplit
 
 from ..shell_semantics import command_position
 from .fetch_command import read_fetch
-from .shell_commands import active_segments, command_words, shell_segments, split_words, writes_file
+from .shell_commands import ShellSegment, active_segments, command_words, shell_segments, split_words, writes_file
 
 _FETCH_WORD_RE = re.compile(r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b", re.IGNORECASE)
 _EXTRACT_WORD_RE = re.compile(r"\b(?:unzip|expand-archive)\b", re.IGNORECASE)
 _TAR_RE = re.compile(r"\b(?:bsd)?tar\b(?P<arguments>.*)", re.IGNORECASE | re.DOTALL)
 _TAR_EXTRACTS_RE = re.compile(r"--(?:extract|get)|-[A-Za-z]*x[A-Za-z]*")
+_TAR_PACKS_FILES_RE = re.compile(r"(?:-[A-Za-z]*c[A-Za-z]*|c[A-Za-z]*|--create)(?:\s|$)")
+_TAR_READS_PIPE_RE = re.compile(r"(?:^|\s)-?[A-Za-z]*f\s+-(?:\s|$)")
+_CHANGES_DIRECTORY_RE = re.compile(r"(?:^|[;&|({]|\b(?:then|do|else))\s*(?:builtin\s+|command\s+)?(?:cd|pushd|popd)\b")
 _URL_RE = re.compile(r"https?://[^\s'\"`<>|;)]+", re.IGNORECASE)
 _WORD_RE = re.compile(r"[\w.@+~/-]+")
 _VARIABLE_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
@@ -66,7 +69,11 @@ def is_extraction(line: str, shadowed: frozenset[str] = frozenset()) -> bool:
     """Whether a line may unpack an archive."""
     if _EXTRACT_WORD_RE.search(line) is None and _TAR_RE.search(line) is None:
         return False
+    segments, closed = shell_segments(line)
+    copies = _unpacked_copies(segments) if closed and not shadowed else set()
     for text in _active_texts(line, shadowed):
+        if text in copies:
+            continue
         if _EXTRACT_WORD_RE.search(text):
             return True
         if tar := _TAR_RE.search(text):
@@ -77,6 +84,24 @@ def is_extraction(line: str, shadowed: frozenset[str] = frozenset()) -> bool:
             if any(_TAR_EXTRACTS_RE.fullmatch(word) for word in words):
                 return True
     return False
+
+
+def _unpacked_copies(segments: list[ShellSegment]) -> set[str]:
+    """The ``tar -xf -`` of ``tar -cf - . | tar -xf -``, which copies files and opens no archive."""
+    copies: set[str] = set()
+    packs: dict[int, bool] = {}  # by depth, whether the command in front packs plain files into this pipe
+    for segment in segments:
+        words = segment.text.split()
+        is_tar = bool(words) and words[0] in {"tar", "bsdtar", "gtar"}
+        if is_tar and packs.get(segment.depth) and _TAR_READS_PIPE_RE.search(segment.text):
+            copies.add(segment.text)
+        packs[segment.depth] = (
+            is_tar
+            and segment.operator == "|"
+            and any(_TAR_PACKS_FILES_RE.match(word) for word in words[1:])
+            and not any("@" in word for word in words)  # bsdtar repacks the archive behind ``@``
+        )
+    return copies
 
 
 def _active_texts(line: str, shadowed: frozenset[str]) -> list[str]:
@@ -100,6 +125,8 @@ class DownloadTrail:
         self._variables: dict[str, int] = {}
         self._literals: dict[str, str] = {}
         self._may_be_anywhere = False
+        self._may_replace_a_module = False
+        self._directory_changed = False
         self._only_data = True
         self.last_fetch: int | None = None
 
@@ -114,7 +141,7 @@ class DownloadTrail:
             try:
                 self._add_name(urlsplit(match[0]).path, index)
             except ValueError:
-                self._may_be_anywhere = True
+                self._may_be_anywhere = self._may_replace_a_module = True
         for word in _WORD_RE.findall(_URL_RE.sub(" ", line)):
             if "." in word or "/" in word:
                 self._add_name(word, index)
@@ -129,6 +156,7 @@ class DownloadTrail:
                 for path in fetch.files:
                     self._add_output(path, index)
                 self._may_be_anywhere = self._may_be_anywhere or fetch.unclear
+                self._may_replace_a_module = self._may_replace_a_module or fetch.unclear
                 self._only_data = (
                     self._only_data and not fetch.prints and all(map(_DATA_FILE_RE.fullmatch, fetch.files))
                 )
@@ -140,8 +168,29 @@ class DownloadTrail:
             name = _base(self._literals.get(variable, "$"))
         if _DYNAMIC_RE.search(name):
             self._may_be_anywhere = True
+            directory = re.sub(r"^\$(?:\{(\w+)\}|(\w+))", self._literal_of, word.strip("\"'").rpartition("/")[0])
+            if self._directory_changed or not directory.startswith(("/", "~/")) or _DYNAMIC_RE.search(directory):
+                self._may_replace_a_module = True
         else:
             self._add_name(word if name == _base(word) else name, index)
+
+    def _literal_of(self, match: re.Match[str]) -> str:
+        return self._literals.get(match[1] or match[2], match[0])
+
+    def before_fetch(self, line: str) -> None:
+        """Record what a line in front of the first download says about its folder."""
+        self._read_assignments(line)
+        self._directory_changed = self._directory_changed or _CHANGES_DIRECTORY_RE.search(line) is not None
+
+    def may_replace_a_module(self, modules: frozenset[str]) -> bool:
+        """Whether Python may import a downloaded file under one of these names."""
+        names = {name.partition(".")[0] for name in modules}
+        return self._may_replace_a_module or any(name.partition(".")[0] in names for name in self._sources)
+
+    def reads_data(self, line: str) -> None:
+        """Record a program that reads the download. It may write a copy under any name."""
+        self.follow(line)
+        self._may_be_anywhere = True
 
     def _add_name(self, path: str, index: int) -> None:
         name = _base(path)
@@ -160,7 +209,7 @@ class DownloadTrail:
 
     def follow(self, line: str) -> None:
         """Record the new names a line between download and execution can give the file."""
-        self._read_assignments(line)
+        self.before_fetch(line)
         for text in _active_texts(line, self._shadowed):
             source = self.linked(text)
             words = command_words(text)
@@ -176,7 +225,7 @@ class DownloadTrail:
                 or "/" in (words[0] if words else "")
                 or (_DYNAMIC_RE.search(text) and (head in _MOVES_FILES or writes_file(text)))
             ):
-                self._may_be_anywhere = True
+                self._may_be_anywhere = self._may_replace_a_module = True
 
     def linked(self, text: str) -> int | None:
         """Return the line of the download that ``text`` names, if it names one."""
