@@ -29,7 +29,7 @@ import yaml
 import skill_scanner
 from skill_scanner.core.rules import pattern_prefilter
 from skill_scanner.core.rules.pattern_prefilter import Prefilter, TextIndex
-from skill_scanner.core.rules.patterns import SecurityRule
+from skill_scanner.core.rules.patterns import SecurityRule, _first_pass
 
 _PACKS = Path(skill_scanner.__file__).parent / "data" / "packs"
 _FILES = sorted(path for path in _PACKS.rglob("signatures/*.yaml"))
@@ -104,16 +104,33 @@ def test_no_match_of_a_bundled_pattern_is_skipped(path: Path) -> None:
     for rule in _rules(path):
         for source in rule["patterns"]:
             pattern = re.compile(source)
-            check = Prefilter(pattern)
+            check, first_pass = Prefilter(pattern), _first_pass(pattern)
             tree = _parser.parse(source)
             patterns += 1
             for _ in range(25):
                 text = _sample(tree, rng, {})
                 for candidate in (text, f"See: {text} now", _disguise(text, rng)):
+                    assert bool(first_pass.search(candidate)) == bool(pattern.search(candidate))
                     if pattern.search(candidate):
                         matched += 1
                         assert check.may_match(TextIndex(candidate)), (rule["id"], source[:80], candidate[:200])
     assert matched >= patterns or patterns < 3  # The samples do reach the patterns
+
+
+@pytest.mark.parametrize(
+    "pattern,first",
+    [
+        (r"(?i)(?P<negated>never\s+)?send", "(?i)send"),
+        (r"(?P<negated>[)(]\)(?:a|b))?send", "send"),
+        (r"(?P<negated>never )send", None),
+        (r"(?P<negated>never )??send", None),
+        (r"(?P<negated>never )?+send", None),
+        (r"x(?P<negated>never )?send", None),
+        (r"(?i)send", None),
+    ],
+)
+def test_the_first_pass_leaves_out_an_optional_negation(pattern: str, first: str | None) -> None:
+    assert _first_pass(re.compile(pattern)).pattern == (pattern if first is None else first)
 
 
 def test_most_patterns_have_a_requirement() -> None:

@@ -1428,6 +1428,29 @@ def _scan_env_dump_content(
 _CODE_RULE_FILE_TYPES = frozenset({"python", "bash", "javascript", "typescript"})
 
 
+_NEGATED_START = re.compile(r"((?:\(\?[a-z]+\))?)\(\?P<negated>")
+_GROUP_PART = re.compile(r"\\.|\[\^?\]?(?:[^\]\\]|\\.)*\]|[()]", re.DOTALL)
+
+
+def _first_pass(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """Leave out an optional group ``negated`` at the start: it is slow and decides nothing yet.
+
+    The rest matches somewhere in a text exactly when the whole pattern does.
+    """
+
+    start = _NEGATED_START.match(pattern.pattern)
+    if start is None:
+        return pattern
+    depth = 1
+    for part in _GROUP_PART.finditer(pattern.pattern, start.end()):
+        depth += {"(": 1, ")": -1}.get(part[0], 0)
+        if depth == 0:
+            rest = pattern.pattern[part.end() :]
+            # Without the ``?`` the group is no option, and ``??`` or ``?+`` are other rules.
+            return re.compile(start[1] + rest[1:]) if re.match(r"\?(?![?+])", rest) else pattern
+    return pattern
+
+
 def _without_negated(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
     """Yield matches that do not start with a negation.
 
@@ -1505,6 +1528,8 @@ class SecurityRule:
                     raise ValueError(f"Invalid regex {pattern!r} for rule {self.id}: {e}") from e
                 logger.warning("Failed to compile pattern '%s' for rule %s: %s", pattern, self.id, e)
 
+        self._first_pass = [_first_pass(pattern) for pattern in self.compiled_patterns]
+
         # Compile exclude patterns
         self.compiled_exclude_patterns = []
         for pattern in self.exclude_patterns:
@@ -1530,7 +1555,7 @@ class SecurityRule:
         """
 
         found: dict[int, list[int]] = {}
-        for pattern_index, pattern in enumerate(self.compiled_patterns):
+        for pattern_index, pattern in enumerate(self._first_pass):
             if not prefilter(pattern).may_match(words):
                 continue
             search = pattern.search
@@ -1817,7 +1842,9 @@ class SecurityRule:
         # The primary pass above is line-based for speed; this pass captures
         # multiline-only regexes and maps matches back to starting line number.
         for pattern_index, pattern in self._multiline_patterns:
-            if not prefilter(pattern).may_match(scan_context.words()):
+            if not prefilter(pattern).may_match(scan_context.words()) or not self._first_pass[pattern_index].search(
+                normalized
+            ):
                 continue
             starts = scan_context.line_starts()
             candidates = (
