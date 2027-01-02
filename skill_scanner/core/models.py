@@ -299,6 +299,11 @@ class ScanResult:
         return failed
 
     @property
+    def reported_failures(self) -> list[dict[str, str]]:
+        """Every failure to show in a report, including a skill that could not be loaded."""
+        return self.analyzers_failed + [entry for entry in self.failed_analyzers if entry not in self.analyzers_failed]
+
+    @property
     def status_tag(self) -> str:
         """Short status for text reports; an incomplete scan is never ``[OK]``."""
         if not self.is_safe:
@@ -354,8 +359,8 @@ class ScanResult:
             "timestamp": self.timestamp.isoformat(),
             "scan_metadata": self.scan_metadata or {},
         }
-        if self.analyzers_failed:
-            result["analyzers_failed"] = self.analyzers_failed
+        if self.reported_failures:
+            result["analyzers_failed"] = self.reported_failures
         if self.llm_usage:
             result["llm_usage"] = self.llm_usage
         if self.suppressed_findings:

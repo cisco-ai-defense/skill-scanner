@@ -710,7 +710,7 @@ async def scan_skill(
             skill_name=result.skill_name,
             is_safe=result.is_safe,
             scan_complete=result.scan_complete,
-            analyzers_failed=result.analyzers_failed,
+            analyzers_failed=result.reported_failures,
             max_severity=result.max_severity.value,
             findings_count=len(result.findings),
             scan_duration_seconds=result.scan_duration_seconds,

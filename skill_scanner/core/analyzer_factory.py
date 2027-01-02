@@ -33,7 +33,7 @@ from pathlib import Path
 
 from ..llm_reasoning import ReasoningConfigurationError
 from ..llm_token_options import resolve_llm_max_tokens
-from .analyzers.base import BaseAnalyzer
+from .analyzers.base import BaseAnalyzer, UnavailableAnalyzer
 from .analyzers.bytecode_analyzer import BytecodeAnalyzer
 from .analyzers.correlation_analyzer import CorrelationAnalyzer
 from .analyzers.pipeline_analyzer import PipelineAnalyzer
@@ -239,10 +239,12 @@ def build_analyzers(
             key = vt_api_key or os.getenv("VIRUSTOTAL_API_KEY")
             if not key:
                 logger.warning("VirusTotal requested but no API key.  Set VIRUSTOTAL_API_KEY or pass vt_api_key")
+                analyzers.append(UnavailableAnalyzer("virustotal_analyzer", "no API key: set VIRUSTOTAL_API_KEY"))
             else:
                 analyzers.append(VirusTotalAnalyzer(api_key=key, enabled=True, upload_files=vt_upload_files))
         except (ImportError, ValueError, TypeError) as exc:
             logger.warning("Could not load VirusTotal analyzer: %s", exc)
+            analyzers.append(UnavailableAnalyzer("virustotal_analyzer", f"could not be loaded: {exc}"))
 
     if use_aidefense:
         try:
@@ -252,10 +254,12 @@ def build_analyzers(
             url = aidefense_api_url or os.getenv("AI_DEFENSE_API_URL")
             if not key:
                 logger.warning("AI Defense requested but no API key.  Set AI_DEFENSE_API_KEY or pass aidefense_api_key")
+                analyzers.append(UnavailableAnalyzer("aidefense_analyzer", "no API key: set AI_DEFENSE_API_KEY"))
             else:
                 analyzers.append(AIDefenseAnalyzer(api_key=key, api_url=url))
         except (ImportError, ValueError, TypeError) as exc:
             logger.warning("Could not load AI Defense analyzer: %s", exc)
+            analyzers.append(UnavailableAnalyzer("aidefense_analyzer", f"could not be loaded: {exc}"))
 
     if use_trigger:
         try:
@@ -264,6 +268,7 @@ def build_analyzers(
             analyzers.append(TriggerAnalyzer())
         except (ImportError, ValueError, TypeError) as exc:
             logger.warning("Could not load Trigger analyzer: %s", exc)
+            analyzers.append(UnavailableAnalyzer("trigger_analyzer", f"could not be loaded: {exc}"))
 
     if system_one_model and not system_one_endpoint:
         # Neither half is usable alone. Accepting the model and quietly building no
@@ -292,5 +297,6 @@ def build_analyzers(
             analyzers.append(OSVAnalyzer(enabled=True, policy=policy))
         except (ImportError, ValueError, TypeError) as exc:
             logger.warning("Could not load OSV analyzer: %s", exc)
+            analyzers.append(UnavailableAnalyzer("osv_analyzer", f"could not be loaded: {exc}"))
 
     return analyzers

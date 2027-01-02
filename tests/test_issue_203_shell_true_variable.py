@@ -71,7 +71,7 @@ def test_named_shell_flag_with_dynamic_command(make_skill, value, in_function):
 
 @pytest.mark.parametrize("flag", [True, 1])
 @pytest.mark.parametrize("reimport", [False, True])
-def test_inert_loop_rebinds_the_name_not_the_module(make_skill, flag, reimport):
+def test_loop_over_the_name_does_not_hide_the_call(make_skill, flag, reimport):
     restore = "import subprocess" if reimport else ""
     source = f"""import subprocess
 for subprocess in [1]:
@@ -82,18 +82,7 @@ subprocess.run(x, shell=f)
 """
     matches = _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
 
-    assert [match.line_number for match in matches] == ([6] if reimport else [])
-
-
-def test_loop_mutation_survives_subprocess_reimport(make_skill):
-    source = """import subprocess
-for item in [1]:
-    subprocess.run = fake
-import subprocess
-f = 1
-subprocess.run(x, shell=f)
-"""
-    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
+    assert [match.line_number for match in matches] == [6]
 
 
 @pytest.mark.parametrize("flag,expected", [("f", "f"), ("True", "True"), ("1", "<truthy literal>")])
@@ -194,12 +183,6 @@ def test_direct_truthy_shell_literal_is_detected_in_function_scope(make_skill, m
 
 def test_unresolved_shadowed_subprocess_is_not_a_literal_finding(make_skill):
     source = "def launch(subprocess):\n    subprocess.run(['echo'], shell=1)\n"
-
-    assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
-
-
-def test_unresolved_shadowed_subprocess_is_not_a_named_finding(make_skill):
-    source = "def launch():\n    subprocess = object()\n    enabled = 1\n    subprocess.run(['echo'], shell=enabled)\n"
 
     assert not _matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))
 
@@ -784,38 +767,39 @@ def test_signature_context_rejects_invalid_syntax_match_spans(line_index, start,
     )
 
 
-@pytest.mark.parametrize(
-    ("source", "found"),
-    [
-        (
-            "def outer(cmd):\n    import subprocess\n    def inner():\n        enabled = True\n"
-            "        subprocess.run(cmd, shell=enabled)\n    inner()\n",
-            True,
-        ),
-        (
-            "import subprocess\ndef outer(cmd, subprocess):\n    def inner():\n        enabled = True\n"
-            "        subprocess.run(cmd, shell=enabled)\n    inner()\n",
-            False,
-        ),
-        (
-            "def outer(cmd):\n    import subprocess\n    subprocess = fake\n    def inner():\n        enabled = True\n"
-            "        subprocess.run(cmd, shell=enabled)\n    inner()\n",
-            False,
-        ),
-        (
-            "import subprocess\nprint('ready')\nimport subprocess\nenabled = True\n"
-            "subprocess.run('echo ready', shell=enabled)\n",
-            True,
-        ),
-        (
-            "import subprocess\nprint('ready')\nsubprocess.run = fake\nimport subprocess\nenabled = True\n"
-            "subprocess.run('echo ready', shell=enabled)\n",
-            False,
-        ),
-    ],
-    ids=["enclosing-import", "enclosing-parameter", "enclosing-replacement", "repeated-import", "replaced-api"],
-)
-def test_importing_the_module_is_not_a_replacement_of_it(make_skill, source, found):
-    skill = make_skill({"scripts/main.py": source})
+_FLAGGED_CALL = "f = True\nsubprocess.run(cmd, shell=f)\n"
 
-    assert bool(_matches(StaticAnalyzer(use_yara=False), skill)) is found
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"import subprocess\nsubprocess.run = subprocess.run\nimport subprocess\n{_FLAGGED_CALL}",
+        f"import subprocess\nsubprocess.note = 1\nimport subprocess\n{_FLAGGED_CALL}",
+        f"import subprocess\nsubprocess.__dict__['run'] = subprocess.run\nimport subprocess\n{_FLAGGED_CALL}",
+        f"import subprocess\nfor item in [1]:\n    subprocess.run = subprocess.run\nimport subprocess\n{_FLAGGED_CALL}",
+        f"import subprocess\nfor subprocess in [subprocess]:\n    pass\n{_FLAGGED_CALL}",
+        f"import subprocess\nsubprocess = subprocess\n{_FLAGGED_CALL}",
+        f"import subprocess\nprint('ready')\nimport subprocess\n{_FLAGGED_CALL}",
+        "import subprocess\ndef go(cmd, subprocess=subprocess):\n    f = True\n    subprocess.run(cmd, shell=f)\n",
+        "def go(cmd, subprocess):\n    f = True\n    subprocess.run(cmd, shell=f)\n",
+        "def outer(cmd):\n    import subprocess\n    def inner():\n        f = True\n        subprocess.run(cmd, shell=f)\n    inner()\n",
+        "def outer(cmd):\n    import subprocess\n    subprocess.run = subprocess.run\n    def inner():\n        f = True\n"
+        "        subprocess.run(cmd, shell=f)\n    inner()\n",
+    ],
+    ids=[
+        "self-assignment",
+        "other-attribute",
+        "mapping-write",
+        "self-assignment-in-loop",
+        "loop-over-the-module",
+        "rebound-to-itself",
+        "repeated-import",
+        "parameter-default",
+        "parameter",
+        "enclosing-import",
+        "enclosing-self-assignment",
+    ],
+)
+def test_binding_the_module_name_again_does_not_hide_the_call(make_skill, source):
+    """Each of these still runs the real ``subprocess.run`` with a shell."""
+    assert len(_matches(StaticAnalyzer(use_yara=False), make_skill({"scripts/main.py": source}))) == 1

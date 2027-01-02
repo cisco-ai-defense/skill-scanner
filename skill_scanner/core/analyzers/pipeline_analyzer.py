@@ -614,6 +614,7 @@ class _UploadSurroundings:
     def __init__(self, commands: list[str]) -> None:
         self.commands = commands
         self.names_credentials = False
+        self.private_prose_names: set[str] = set()
         self.copies_private_files = False
         self.private_lines: list[str] = []
         self.commands_naming: dict[str, set[str]] = {}
@@ -640,6 +641,16 @@ class _UploadSurroundings:
             for name in _LAST_PATH_PART.findall(line):
                 self._commands_naming_last.setdefault(name, set()).add(line)
 
+    def read_prose(self, text: str) -> None:
+        """Note the files that prose names together with private data.
+
+        Prose can tell an agent to copy a key: "Copy ~/.ssh/id_rsa to notes.txt".
+        """
+        self.names_credentials = bool(_CREDENTIAL_LOCATION.search(text))
+        for line in [text] if self.names_credentials else text.splitlines():
+            if self.names_credentials or _PRIVATE_PATH.search(line):
+                self.private_prose_names.update(name.rstrip(".") for name in _FILE_NAME.findall(line))
+
     def _stays_in_project(self, target: str) -> bool:
         """Whether ``cd target`` provably stays inside the project."""
         target = target.strip()
@@ -665,14 +676,18 @@ class _UploadSurroundings:
         return inside - unclear
 
     def names(self, files: set[str], directories: set[str]) -> bool:
-        """Whether any command names one of the files, or one of the directories as a whole."""
-        return not (files.isdisjoint(self.commands_naming) and directories.isdisjoint(self._commands_naming_last))
+        """Whether this file names one of the files, or a command in it one of the directories as a whole."""
+        by_command = bool(self.private_lines) and not (
+            files.isdisjoint(self.commands_naming) and directories.isdisjoint(self._commands_naming_last)
+        )
+        return by_command or not files.isdisjoint(self.private_prose_names)
 
     def is_unclear(self, command: str, files: set[str], directories: set[str]) -> bool:
         """Whether another command can have put private data in what ``command`` reads."""
         return (
             self._loses_track
             or self.names_credentials
+            or not files.isdisjoint(self.private_prose_names)
             or any(_names_private_source(line.replace(command, "")) for line in self.private_lines)
             or any(_named_by_another(self.commands_naming.get(name), name, command) for name in files)
             or any(_named_by_another(self._commands_naming_last.get(name), name, command) for name in directories)
@@ -870,9 +885,11 @@ class PipelineAnalyzer(BaseAnalyzer):
         surroundings: dict[str, _UploadSurroundings] = {}
         for path, (file_type, content) in texts.items():
             surroundings[path] = _UploadSurroundings(self._command_lines(content, file_type))
-            if file_type == "markdown":  # Prose can tell an agent to copy a key
-                surroundings[path].names_credentials = bool(_CREDENTIAL_LOCATION.search(content))
-        handling_private = {path: around for path, around in surroundings.items() if around.private_lines}
+            if file_type == "markdown":
+                surroundings[path].read_prose(content)
+        handling_private = {
+            path: around for path, around in surroundings.items() if around.private_lines or around.private_prose_names
+        }
 
         heredocs = 0
         for chain, node in readers:

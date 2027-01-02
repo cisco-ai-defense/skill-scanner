@@ -770,6 +770,7 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
     local_names: set[str] = set()
     function_indent: int | None = None
     open_braces = 0
+    heredocs: list[tuple[str, bool]] = []
 
     lines = content.split("\n")
 
@@ -814,6 +815,16 @@ def analyze_bash_script(content: str, file_path: str) -> list[BashTaintFlow]:
         # The locals end with the function. Where its end is not clear they are
         # kept, so that an assignment to a local never clears the outer value.
         indent = len(raw_line) - len(raw_line.lstrip())
+        if heredocs:  # A brace in this text belongs to no function
+            delimiter, strip_tabs = heredocs[0]
+            if (raw_line.lstrip("\t") if strip_tabs else raw_line) == delimiter:
+                heredocs.pop(0)
+            continue
+        if "<<" in line:
+            try:
+                heredocs.extend(_download_heredocs(_download_tokens(line)))
+            except ValueError:
+                heredocs.append(("\n", False))  # Its end is unknown, and so is that of the function
         if function_indent is None:
             if not _FUNCTION_START.match(line):
                 continue
