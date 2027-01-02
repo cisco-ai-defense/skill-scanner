@@ -479,8 +479,8 @@ _COMMAND_LEAD = re.compile(
     r"^(?:(?:if|then|elif|else|while|until|do|!|\{|\()\s+|\(|[\w-]+\s*\(\)\s*\{\s*"
     r"|(?:(?:local|export|readonly|declare)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*=\"?\$\(\s*)+"
 )
-# ``curl|wget)`` in a ``case`` is a pattern, not a pipeline.
-CASE_PATTERN = re.compile(r"^\s*\(?[\w.*?+@-]+(?:\s*\|\s*[\w.*?+@-]+)+\)(?=\s|$)")
+# ``curl|wget)`` in a ``case`` is a pattern, not a pipeline. ``(curl|sh)`` is a subshell.
+CASE_PATTERN = re.compile(r"^\s*[\w.*?+@-]+(?:\s*\|\s*[\w.*?+@-]+)+\)(?=\s|$)")
 _FETCH = r"\s*(?:sudo\s+)?(?P<fetch>(?:curl|wget)\b[^)`\n]*)"
 # Fetched text run without a pipe: ``bash <(curl u)``, ``sh -c "$(curl u)"``, ``eval "$(curl u)"``.
 _SUBSTITUTED_FETCH = re.compile(

