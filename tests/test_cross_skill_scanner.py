@@ -222,6 +222,13 @@ class TestSharedExternalUrls:
         findings = CrossSkillScanner().analyze_skill_set(skills)
         assert [f for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"] == []
 
+    @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"])
+    def test_local_services_on_different_ports_are_not_shared(self, host):
+        a = _mk_skill("skill-a", instruction_body=f"Open http://{host}:3000/a")
+        b = _mk_skill("skill-b", instruction_body=f"Open http://{host}:8080/b")
+        findings = CrossSkillScanner().analyze_skill_set([a, b])
+        assert [f for f in findings if f.rule_id == "CROSS_SKILL_SHARED_URL"] == []
+
     @pytest.mark.parametrize("url", ["https://github.com@evil.example.com/x", "https://github.com.evil.example/x"])
     def test_common_domain_elsewhere_in_the_url_does_not_hide_the_host(self, url):
         skills = [_mk_skill(name, instruction_body=f"See {url}") for name in ("skill-a", "skill-b")]

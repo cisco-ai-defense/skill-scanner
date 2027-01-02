@@ -497,6 +497,11 @@ class CrossSkillScanner(BaseAnalyzer):
             "cdn.jsdelivr.net",
             "unpkg.com",
             "ajax.googleapis.com",
+            # The user's own machine, on any port
+            "localhost",
+            "127.0.0.1",
+            "0.0.0.0",
+            "[::1]",
         }
 
         # Check if domain or parent domain is common
