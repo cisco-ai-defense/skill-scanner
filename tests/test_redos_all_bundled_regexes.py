@@ -19,10 +19,16 @@
 Loads every compiled ``patterns`` and ``exclude_patterns`` regex across the
 ``core``, ``atr``, and ``promptguard`` bundled rule packs and verifies that
 none exhibits catastrophic backtracking on adversarial 2,000-character inputs.
+
+The limit follows the speed of the machine: a shared CI runner needs three times as
+long as a laptop for the same search, so a fixed number of milliseconds fails there
+without any pattern being at fault.
 """
 
 from __future__ import annotations
 
+import functools
+import re
 import time
 
 import pytest
@@ -31,7 +37,10 @@ from skill_scanner.core.rules.patterns import RuleLoader
 from skill_scanner.data import DATA_DIR
 
 BUNDLED_PACKS: tuple[str, ...] = ("core", "atr", "promptguard")
-MAX_REGEX_MS: float = 50.0
+MIN_LIMIT_MS: float = 50.0
+# Reads the text once from every position, which is the most that a pattern may do.
+REFERENCE = re.compile(r"(?:\w+\s+){40,}")
+MAX_TIMES_REFERENCE = 3
 
 ADVERSARIAL_PAYLOADS: dict[str, str] = {
     "whitespace_spaces": " " * 2000 + "!",
@@ -54,7 +63,12 @@ ADVERSARIAL_PAYLOADS: dict[str, str] = {
 }
 
 
-def _search_ms(pattern, payload: str) -> float:
+@functools.cache
+def _limit_ms() -> float:
+    return max(MIN_LIMIT_MS, MAX_TIMES_REFERENCE * _search_ms(REFERENCE, "a" * 2000 + "!", enough=0.0))
+
+
+def _search_ms(pattern, payload: str, enough: float) -> float:
     """Return the best CPU time of a few attempts.
 
     A busy machine (CI runs the tests in parallel) can only add time, so one
@@ -66,7 +80,7 @@ def _search_ms(pattern, payload: str) -> float:
         started = time.thread_time()
         pattern.search(payload)
         best = min(best, (time.thread_time() - started) * 1000.0)
-        if best < MAX_REGEX_MS:
+        if best < enough:
             break
     return best
 
@@ -90,8 +104,9 @@ def test_all_bundled_packs_expose_signature_regexes() -> None:
 
 
 @pytest.mark.parametrize("pack_name", BUNDLED_PACKS)
-def test_bundled_pack_regexes_complete_under_50ms(pack_name: str) -> None:
-    """Every signature regex in *pack_name* must complete in < 50 ms per adversarial string."""
+def test_bundled_pack_regexes_stay_cheap(pack_name: str) -> None:
+    """Every signature regex in *pack_name* must stay within the limit on each adversarial string."""
+    limit = _limit_ms()
     rules = _load_pack_rules(pack_name)
     slow_findings: list[str] = []
 
@@ -103,11 +118,16 @@ def test_bundled_pack_regexes_complete_under_50ms(pack_name: str) -> None:
         for kind, compiled_list in pattern_groups:
             for idx, pattern in enumerate(compiled_list):
                 for payload_name, payload in ADVERSARIAL_PAYLOADS.items():
-                    elapsed_ms = _search_ms(pattern, payload)
-                    if elapsed_ms >= MAX_REGEX_MS:
+                    elapsed_ms = _search_ms(pattern, payload, enough=limit)
+                    if elapsed_ms >= limit:
                         slow_findings.append(
                             f"{pack_name}:{rule.id} {kind}[{idx}] took {elapsed_ms:.2f} ms "
-                            f"on {payload_name!r} (limit {MAX_REGEX_MS:.0f} ms): {pattern.pattern[:120]!r}"
+                            f"on {payload_name!r} (limit {limit:.0f} ms): {pattern.pattern[:120]!r}"
                         )
 
-    assert not slow_findings, "Potential ReDoS regex(es) exceeded 50 ms:\n" + "\n".join(slow_findings)
+    assert not slow_findings, "Potential ReDoS regex(es):\n" + "\n".join(slow_findings)
+
+
+@pytest.mark.parametrize("pattern,length", [(r"(?:a|a)*b", 23), (r"(?:\w+\s?)+:", 23), (r"\w+\w+\s", 800)])
+def test_the_limit_catches_a_pattern_that_backtracks(pattern: str, length: int) -> None:
+    assert _search_ms(re.compile(pattern), "a" * length + "!", enough=_limit_ms()) > _limit_ms()
