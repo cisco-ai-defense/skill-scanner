@@ -30,6 +30,7 @@ confidently say it's safe.
 from __future__ import annotations
 
 import codecs
+import io
 import math
 import re
 import tarfile
@@ -115,7 +116,8 @@ _INERT_EXTENSIONS = {
 # Text-format entries above are inert only while their content really is that
 # format: `.svg` is XML text, so an opaque payload renamed to `.svg` must stay
 # unanalyzable instead of being trusted by its extension alone.
-_CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg"}
+_SQLITE_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3"})
+_CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg", *_SQLITE_EXTENSIONS}
 
 
 # Only this much of a content-validated file is read, so a huge file cannot
@@ -147,8 +149,26 @@ def _read_text_prefix(sf: SkillFile, size: int) -> str:
     return raw.decode(encoding, errors="replace")
 
 
+def _is_sqlite_database(sf: SkillFile) -> bool:
+    """True for an SQLite file: its header, and whole pages of the size the header names."""
+    try:
+        with open(sf.path, "rb") as f:
+            header = f.read(18)
+            size = f.seek(0, io.SEEK_END)
+    except OSError:
+        return False
+    if len(header) < 18 or not header.startswith(b"SQLite format 3\x00"):
+        return False
+    page_size = int.from_bytes(header[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size
+    return page_size >= 512 and page_size & (page_size - 1) == 0 and size % page_size == 0
+
+
 def _inert_content_matches_format(sf: SkillFile) -> bool:
-    """True when a content-validated inert file holds its format's text."""
+    """True when a content-validated inert file really holds its format."""
+    if sf.path.suffix.lower() in _SQLITE_EXTENSIONS:
+        # Anything can be named ``cache.db``, an encrypted payload included.
+        return _is_sqlite_database(sf)
     if sf.path.suffix.lower() == ".svg":
         # An SVG document starts with markup (an XML declaration, comment,
         # doctype or the root element) and contains an <svg element.

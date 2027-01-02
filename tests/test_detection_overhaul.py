@@ -22,6 +22,7 @@ import codecs
 import io
 import json
 import random
+import sqlite3
 import string
 import tarfile
 import zipfile
@@ -671,7 +672,10 @@ class TestStaticLoaderExtractorAnalyzabilityTriggerOSV:
         with zipfile.ZipFile(zip_path, "w") as zf:
             zf.writestr("tool.py", "print('ok')\n")
         db_path = tmp_path / "cache.sqlite"
-        db_path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 64)
+        database = sqlite3.connect(db_path)
+        database.execute("create table cache (key text, value text)")
+        database.commit()
+        database.close()
         init_path = tmp_path / "__init__.py"
         init_path.write_text("", encoding="utf-8")
         skill_md = tmp_path / "SKILL.md"

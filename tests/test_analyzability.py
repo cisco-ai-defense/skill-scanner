@@ -376,3 +376,32 @@ class TestAnalyzabilityScoring:
         assert "total_files" in d
         assert "risk_level" in d
         assert "unanalyzable_file_list" in d
+
+
+@pytest.mark.parametrize("suffix", [".db", ".sqlite", ".sqlite3"])
+def test_only_a_real_database_is_exempt_by_its_name(tmp_path: Path, suffix: str) -> None:
+    import sqlite3
+
+    database = tmp_path / f"real{suffix}"
+    connection = sqlite3.connect(database)
+    connection.execute("create table notes (text)")
+    connection.commit()
+    connection.close()
+    payload = tmp_path / f"payload{suffix}"
+    payload.write_bytes(bytes(range(256)) * 64)
+    behind_header = tmp_path / f"behind{suffix}"
+    behind_header.write_bytes(b"SQLite format 3\x00\x10\x00" + bytes(range(256)) * 20)
+
+    def is_analyzable(path: Path) -> bool:
+        skill = Skill(
+            directory=tmp_path,
+            manifest=SkillManifest(name="demo", description="Demo"),
+            skill_md_path=tmp_path / "SKILL.md",
+            instruction_body="",
+            files=[SkillFile(path, path.name, "binary", content=None, size_bytes=path.stat().st_size)],
+        )
+        return compute_analyzability(skill).file_details[0].is_analyzable
+
+    assert is_analyzable(database)
+    assert not is_analyzable(payload)
+    assert not is_analyzable(behind_header)
