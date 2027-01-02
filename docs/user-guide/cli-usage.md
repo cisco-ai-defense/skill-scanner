@@ -13,6 +13,7 @@ This guide explains practical CLI usage patterns for local scans, CI gates, and 
 
 - `skill-scanner scan <skill_directory>`
 - `skill-scanner scan-all <skills_directory>`
+- `skill-scanner diff <old.json> <new.json>`
 - `skill-scanner list-analyzers`
 - `skill-scanner validate-rules`
 - `skill-scanner generate-policy`
@@ -32,6 +33,49 @@ skill-scanner scan ./my-skill
 ```bash
 skill-scanner scan-all ./skills --recursive --fail-on-findings
 ```
+
+### Compare two scans
+
+`diff` compares two saved JSON results. Use it to fail CI only on new findings.
+
+```bash
+skill-scanner scan-all ./skills --recursive --format json --output old.json
+# change the skills, then scan again with the same options
+skill-scanner scan-all ./skills --recursive --format json --output new.json
+skill-scanner diff old.json new.json --fail-on-severity high
+```
+
+It shows new, resolved and unchanged findings, and findings whose severity changed. Add
+`--format json` for machine-readable output. Without a gate option, `diff` exits with code 0 even when there are new findings. With
+`--fail-on-severity` or `--fail-on-findings`, it fails on findings that are new or whose severity went
+up. It also fails when the new scan is incomplete.
+
+Two findings match when all of these are the same:
+
+- the skill
+- the rule
+- the file
+- the flagged text and the description, without line numbers and counts
+
+So a finding still matches after its line moves. Matches are counted: a second copy of an accepted
+finding is new. Skills match by their path below the two scanned folders, so the checkouts can be in
+different places. A skill whose folder moved matches by its name, if only one skill has that name.
+
+Limits:
+
+- If the flagged line, the file name or the rule changes, the finding is new and the old one is
+  resolved.
+- LLM findings match on the text the model quotes. The model can quote other text, or pick another
+  category, in the next run. Expect some LLM findings to show as new and resolved with no change to
+  the skill.
+- Secrets are redacted in the results. If one secret replaces another of the same type on the same
+  line, the finding is unchanged.
+- "Resolved" means that the new scan does not report the finding. If the scans used different
+  analyzers or policies, it may not have been checked. `diff` warns about this.
+- The results do not record the scanner version, the LLM model or the extra rule packs. `diff` cannot
+  warn when those differ.
+
+See [Fail Only on New Findings](../github-actions.md#fail-only-on-new-findings) for a CI example.
 
 ### Deep analysis profile
 
@@ -115,6 +159,9 @@ When `--fail-on-findings` is active:
 
 - **`scan`**: exits `1` if `result.is_safe` is false (any CRITICAL or HIGH finding)
 - **`scan-all`**: exits `1` if `critical_count > 0` or `high_count > 0` across all scanned skills
+- **`diff`**: exits `1` if a CRITICAL or HIGH finding is new or was raised to that level, or if the new scan is incomplete
+
+`diff` exits `2` when a file is missing or is not a usable JSON scan result.
 
 ## Detailed Reference
 

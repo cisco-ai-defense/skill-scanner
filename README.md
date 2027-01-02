@@ -364,6 +364,7 @@ if not result.is_safe:
 | `scan` | Scan a single skill directory |
 | `scan-all` | Scan multiple skills (with `--recursive`, `--check-overlap`) |
 | `scan-repo` | Clone a GitHub repository (`owner/repo` or URL) and scan its skills |
+| `diff` | Compare two saved JSON results; fail CI only on new findings with `--fail-on-severity` |
 | `generate-policy` | Generate a scan policy YAML for customisation |
 | `configure-policy` | Interactive TUI to build/edit a custom scan policy (`--input` supported) |
 | `list-analyzers` | Show available analyzers |

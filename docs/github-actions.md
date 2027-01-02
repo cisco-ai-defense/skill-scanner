@@ -147,6 +147,69 @@ To block PRs with security findings:
 
 Now any PR that touches skill files must pass the security scan before it can be merged.
 
+## Fail Only on New Findings
+
+If your skills already have findings you accepted, compare the pull request with its base and fail only
+on what is new:
+
+```yaml
+name: New Skill Findings
+
+on:
+  pull_request:
+    paths: [".cursor/skills/**"]
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # the merge commit and the base commit
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install cisco-ai-skill-scanner
+
+      - name: Check out the base commit next to the pull request
+        run: git worktree add "$RUNNER_TEMP/base" HEAD^1
+
+      - name: Fail on new findings
+        run: |
+          scan() { skill-scanner scan-all "$1" --recursive --policy balanced --format json --output "$2"; }
+          scan "$RUNNER_TEMP/base/.cursor/skills" old.json
+          scan .cursor/skills new.json
+          skill-scanner diff old.json new.json --fail-on-severity high
+```
+
+- `diff` needs a release after 2.3.4.
+- Use the same scanner version and the same options for both scans.
+- If you use a policy file, read it from the base commit for both scans. Otherwise a pull request can
+  loosen the policy that checks it.
+- The job fails if the new scan is incomplete.
+- `scan-all` exits with code 1 when the base commit has no skills yet. Use a plain
+  `--fail-on-severity` scan for the first pull request.
+
+You can also commit a reviewed result and compare against that:
+
+```bash
+# Once, after you have reviewed the findings
+skill-scanner scan-all ./skills --recursive --format json --output baseline.json
+
+# In CI
+skill-scanner scan-all ./skills --recursive --format json --output new.json
+skill-scanner diff baseline.json new.json --fail-on-severity high
+```
+
+Anyone who can edit `baseline.json` can accept a finding, so require a review for changes to it. The
+file contains the flagged lines of your skills.
+
+See [Compare two scans](user-guide/cli-usage.md#compare-two-scans) for how findings are matched.
+
 ## Self-Hosted Workflow (Copy-Paste)
 
 If you prefer not to use the reusable workflow, copy this standalone workflow into your repo:

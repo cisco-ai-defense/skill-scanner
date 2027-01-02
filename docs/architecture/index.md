@@ -200,6 +200,7 @@ Commands:
 
 - `scan`
 - `scan-all`
+- `diff`
 - `list-analyzers`
 - `validate-rules`
 - `generate-policy`
