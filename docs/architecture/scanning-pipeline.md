@@ -102,13 +102,16 @@ During Phase 1, the scanner also collects:
 - **Validated binary files** from the VirusTotal analyzer (used to suppress duplicate findings later)
 - **Unreferenced scripts** from the static analyzer (passed as enrichment context to LLM analyzers)
 
+**When an analyzer crashes**, in this phase or in Phase 2, the findings of the others are kept. The result also gets a HIGH `SKILL_SCAN_FAILED` finding that names the analyzer, so the skill is not reported as safe, and `scan_complete` is `false`. `scan` then exits with 1 even without a gate option.
+
 ## Stage 3: Typed CEL Decision Layer
 
 After exact candidate deduplication and finding-contract validation, the
 scanner projects bounded analyzer-owned facts into
 `skill_scanner.semantic.v1.ScanFacts`. CEL can gate only an existing candidate;
 it cannot create findings or change rule ID, category, or severity. Incomplete
-projections and runtime errors fail open.
+projections and runtime errors fail open. So does a Phase 1 analyzer that failed:
+its facts are then missing rather than absent, and every candidate is kept.
 
 Balanced/default and strict policies run CEL in `shadow`; permissive runs it
 `off`. Every bundled gate currently has per-rule `rollout: shadow`, so no
@@ -167,6 +170,8 @@ When scanning a directory of skills via `scan_directory()`, additional steps run
 - **Cross-skill analysis** -- `CrossSkillScanner.analyze_skill_set()` checks for data relay patterns, shared external URLs, complementary triggers, and shared suspicious patterns across the skill set
 
 These are controlled by the `--check-overlap` flag in `scan-all`.
+
+Skills are scanned one after another. An analyzer keeps the error of its last scan on itself, so use one scanner per thread to scan in parallel.
 
 ## Control Plane Inputs
 

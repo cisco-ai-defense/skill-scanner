@@ -91,8 +91,18 @@ logger = logging.getLogger(__name__)
 # the optimistic minimum representation.
 _ESTIMATED_OUTPUT_TOKENS_PER_FINDING = 80
 _OUTPUT_TOKEN_UTILIZATION = 0.75
+# ``scanner`` and ``skill_loader`` report what was not analyzed, which a model cannot refute.
 _CLEAR_DETERMINISTIC_ANALYZERS = frozenset(
-    {"analyzability", "behavioral", "bytecode", "correlation", "pipeline", "virustotal"}
+    {
+        "analyzability",
+        "behavioral",
+        "bytecode",
+        "correlation",
+        "pipeline",
+        "scanner",
+        "skill_loader",
+        "virustotal",
+    }
 )
 _AMBIGUOUS_CONTEXTS = frozenset({"documentation", "example", "negative_example", "prohibition", "unknown"})
 _EVIDENCE_ID_RE = re.compile(r"^(?:SRC|DET):[a-f0-9]{16}$")

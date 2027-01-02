@@ -20,7 +20,6 @@ Core scanner engine for orchestrating skill analysis.
 
 from __future__ import annotations
 
-import concurrent.futures
 import hashlib
 import json
 import logging
@@ -125,6 +124,8 @@ _ISSUE_EQUIVALENCE_GROUPS: dict[str, str] = {
 }
 
 
+# ``Finding.analyzer`` of findings that say what could not be analyzed.
+_COVERAGE_ANALYZERS = frozenset({"analyzability", "scanner", "skill_loader"})
 class _SkillMetadataSizeRejection(SkillLoadError):
     """Internal stat-only signal for a closed manifest-size rejection."""
 
@@ -315,8 +316,6 @@ class SkillScanner:
 
         # Track expired entries per scan so directory scans warn once.
         self._warned_expired_suppressions: set[int] = set()
-        # Reusable Adjudicator instance (created lazily when policy enables it).
-        self._adjudicator: Any = None
 
     @staticmethod
     def _cel_rules_from_registry(rule_registry: RuleRegistry | None) -> list[CelRule]:
@@ -388,11 +387,16 @@ class SkillScanner:
         skill: Skill,
         findings: list[Finding],
         invalid_ids: set[int],
+        *,
+        facts_incomplete: bool = False,
     ) -> tuple[list[Finding], CelTelemetry]:
         """Apply CEL only to contract-valid facts and retain invalid facts open."""
 
         eligible = [finding for finding in findings if id(finding) not in invalid_ids]
-        retained, telemetry = self.cel_gate.apply(skill, eligible)
+        if facts_incomplete:
+            retained, telemetry = self.cel_gate.apply(skill, eligible, facts_incomplete=True)
+        else:
+            retained, telemetry = self.cel_gate.apply(skill, eligible)
         retained_ids = {id(finding) for finding in retained}
         invalid_present = [finding for finding in findings if id(finding) in invalid_ids]
         telemetry.retained += len(invalid_present)
@@ -865,6 +869,28 @@ class SkillScanner:
                 if issue.incomplete:
                     failures.append({"analyzer": "file_loader", "error": f"{path}: {issue.reason}"})
         return findings, failures
+
+    @staticmethod
+    def _analyzer_crash_finding(analyzer_name: str, skill_directory: Path, error: Exception) -> Finding:
+        """A skill that one analyzer could not finish must not look clean."""
+        return Finding(
+            id=f"SKILL_SCAN_FAILED_{stable_finding_suffix(analyzer_name)}",
+            rule_id="SKILL_SCAN_FAILED",
+            category=ThreatCategory.POLICY_VIOLATION,
+            severity=Severity.HIGH,
+            title=f"Analyzer {analyzer_name} failed and its checks did not run",
+            description=(
+                f"The analyzer '{analyzer_name}' raised an unexpected error, so its analysis of this skill "
+                f"did not complete: {error}. The results of the other analyzers are included."
+            ),
+            file_path=skill_directory.name,
+            # Keeps the findings of two crashed analyzers apart when duplicates are removed.
+            snippet=f"{analyzer_name}: {type(error).__name__}",
+            remediation="Fix the error reported for this analyzer and rescan the skill.",
+            analyzer="scanner",
+            metadata={"content_scanned": True, "failed_analyzer": analyzer_name},
+        )
+
     def _scan_single_skill(
         self,
         skill: Skill,
@@ -944,6 +970,7 @@ class SkillScanner:
             all_findings.extend(extraction_result.findings)
             analyzer_names: list[str] = []
             analyzers_failed: list[dict[str, str]] = []
+            crashed_analyzers: list[str] = []
             issue_findings, issue_failures = self._file_issue_findings(skill)
             all_findings.extend(issue_findings)
             analyzers_failed.extend(issue_failures)
@@ -978,6 +1005,8 @@ class SkillScanner:
                         exc_info=True,
                     )
                     analyzers_failed.append({"analyzer": analyzer.get_name(), "error": f"{type(exc).__name__}: {exc}"})
+                    crashed_analyzers.append(analyzer.get_name())
+                    all_findings.append(self._analyzer_crash_finding(analyzer.get_name(), skill_directory, exc))
                     continue
                 all_findings.extend(findings)
                 analyzer_names.append(analyzer.get_name())
@@ -1048,10 +1077,13 @@ class SkillScanner:
             # Phase 1.5: Bounded CEL decision layer.  It sees only concrete
             # deterministic candidates and runs before any LLM-based pass so
             # shadow/suppression decisions also shape enrichment context.
+            # A failed analyzer contributes no facts, and its absence must not
+            # read as proof that there was nothing to report.
             all_findings, cel_telemetry = self._apply_cel_with_contract(
                 skill,
                 all_findings,
                 contract_invalid_ids,
+                facts_incomplete=any(entry["analyzer"] != "skill_loader" for entry in analyzers_failed),
             )
 
             # Phase 1.6: Per-finding adjudicator (demote literal-regex FPs)
@@ -1067,23 +1099,18 @@ class SkillScanner:
             # so enabling this pass cannot introduce false negatives.
             adjudicator_audit: list[dict[str, Any]] = []
             adjudicator_usage = _empty_token_usage()
-            # Fail-closed analyzability findings historically appeared after
-            # this phase and therefore could not be LLM-demoted.  They now
-            # exist before CEL, but must retain that safety property.
-            adjudicable_findings = [finding for finding in all_findings if finding.analyzer != "analyzability"]
+            # A finding about what was not analyzed cannot be refuted by a model,
+            # which would judge it by the text of the skill it scans.
+            adjudicable_findings = [finding for finding in all_findings if finding.analyzer not in _COVERAGE_ANALYZERS]
             if self.policy.adjudicator.enabled and adjudicable_findings:
                 try:
                     from .analyzers.adjudicator import Adjudicator
 
-                    adj = self._adjudicator
-                    if adj is None or adj.min_fp_confidence != self.policy.adjudicator.min_fp_confidence:
-                        adj = Adjudicator(
-                            min_fp_confidence=self.policy.adjudicator.min_fp_confidence,
-                            rule_registry=self.rule_registry,
-                        )
-                        self._adjudicator = adj
-                    else:
-                        adj.audit.clear()
+                    # One per scan: it holds the audit trail and token usage of that scan.
+                    adj = Adjudicator(
+                        min_fp_confidence=self.policy.adjudicator.min_fp_confidence,
+                        rule_registry=self.rule_registry,
+                    )
                     try:
                         if adj.is_available():
                             adj.adjudicate(adjudicable_findings, skill)
@@ -1164,7 +1191,22 @@ class SkillScanner:
                         )
                     if hasattr(analyzer, "last_error"):
                         analyzer.last_error = None
-                    findings = analyzer.analyze(skill)
+                    try:
+                        findings = analyzer.analyze(skill)
+                    except Exception as exc:
+                        logger.error(
+                            "Analyzer %s failed on %s: %s",
+                            analyzer.get_name(),
+                            skill.name,
+                            exc,
+                            exc_info=True,
+                        )
+                        analyzers_failed.append(
+                            {"analyzer": analyzer.get_name(), "error": f"{type(exc).__name__}: {exc}"}
+                        )
+                        crashed_analyzers.append(analyzer.get_name())
+                        all_findings.append(self._analyzer_crash_finding(analyzer.get_name(), skill_directory, exc))
+                        continue
                     (
                         llm_contract_checked,
                         llm_contract_invalid_ids,
@@ -1258,6 +1300,8 @@ class SkillScanner:
                 "complete": not real_analyzer_failures,
                 "failed_analyzers": [entry["analyzer"] for entry in real_analyzer_failures],
             }
+            if crashed_analyzers:
+                policy_meta["analysis_completeness"]["crashed_analyzers"] = crashed_analyzers
             # Every finding, suppressed or not, leaves with Cisco AI taxonomy codes.
             annotate_findings_taxonomy([*all_findings, *suppressed_findings], self.rule_registry)
             policy_meta["taxonomy"] = taxonomy_scan_metadata(all_findings)
@@ -2121,7 +2165,6 @@ class SkillScanner:
         *,
         lenient: bool = False,
         skill_file: str | None = None,
-        max_workers: int = 1,
     ) -> Report:
         """
         Scan all skill packages in a directory.
@@ -2165,130 +2208,75 @@ class SkillScanner:
         manifest_coverage: dict[Path, set[Path]] = {}
         track_manifest_coverage = recursive and lenient
 
-        def _scan_one_dir(skill_dir: Path) -> tuple[str, Any, Skill | None]:
+        for skill_dir in skill_dirs:
             try:
                 skill, load_telemetry = self._load_skill_for_scan(
                     skill_dir,
                     lenient=lenient,
                     skill_file=skill_file,
                 )
+                synthetic = bool(skill.load_metadata.get("synthetic_instruction_body"))
+                skill_root = skill.directory.resolve()
+                skill_files = {file.path for file in skill.files}
+                if (
+                    track_manifest_coverage
+                    and synthetic
+                    and self._covered_by_manifest_skill(skill, skill_root, skill_files, manifest_coverage)
+                ):
+                    logger.debug("Skipping %s: covered by a manifest skill", skill_dir)
+                    continue
+
                 if any(a.get_name() == "behavioral_analyzer" for a in self.analyzers):
                     attach_plugin_hook_context(skill, skills_directory, self.loader.max_file_size_bytes)
                 result = self._scan_single_skill(skill, skill_dir, load_telemetry=load_telemetry)
-                return ("ok", result, skill)
+                report.add_scan_result(result)
+                if self.analyzers and not result.analyzers_used and result.analyzers_failed:
+                    report.skills_skipped.append(
+                        {"skill": str(skill_dir), "reason": result.analyzers_failed[0]["error"]}
+                    )
+
+                # A manifest skill whose analysis failed does not claim its files,
+                # so the Markdown inside it is still scanned on its own. VirusTotal
+                # only checks binaries, so its failures say nothing about Markdown.
+                text_analysis_failed = any(
+                    entry["analyzer"] != "virustotal_analyzer" for entry in result.analyzers_failed
+                )
+                if track_manifest_coverage and not synthetic and not text_analysis_failed:
+                    manifest_coverage[skill_root] = skill_files
+
+                if check_overlap and skill.manifest_complete:
+                    loaded_skills.append(skill)
+
             except _SkillMetadataSizeRejection as rejection:
-                return ("rejection", self._scan_load_rejection(skill_dir, rejection), None)
+                report.add_scan_result(self._scan_load_rejection(skill_dir, rejection))
+                continue
             except SkillLoadError as e:
                 logger.warning("Failed to load %s: %s", skill_dir, e)
-                return ("load_error", (e, self._scan_load_failure(skill_dir, e)), None)
+                report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
+                report.add_scan_result(self._scan_load_failure(skill_dir, e))
+                continue
             except Exception as e:
                 logger.error("Unexpected error scanning %s: %s", skill_dir, e, exc_info=True)
-                fail_result = self._scan_load_failure(
-                    skill_dir,
-                    e,
-                    rule_id="SKILL_SCAN_FAILED",
-                    title="Skill scan failed and the skill was not analyzed",
-                    description=(
-                        f"Scanning this skill raised an unexpected error, so its analysis did not complete: {e}"
-                    ),
-                    remediation="Fix the error reported for this skill and rescan it.",
-                    analyzer="scanner",
-                    analyzers_failed=[{"analyzer": "scanner", "error": str(e)}],
-                )
-                return ("unexpected", (e, fail_result), None)
-
-        can_parallel = (
-            max_workers > 1
-            and len(skill_dirs) > 1
-            and not track_manifest_coverage
-            and not any(a.get_name() in ("llm_analyzer", "meta_analyzer") for a in self.analyzers)
-            and not self.policy.adjudicator.enabled
-        )
-
-        if can_parallel:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(skill_dirs))) as pool:
-                outcomes = list(pool.map(_scan_one_dir, skill_dirs))
-            for skill_dir, (kind, payload, skill) in zip(skill_dirs, outcomes, strict=True):
-                if kind == "ok":
-                    report.add_scan_result(payload)
-                    if check_overlap and skill is not None and skill.manifest_complete:
-                        loaded_skills.append(skill)
-                elif kind == "rejection":
-                    report.add_scan_result(payload)
-                elif kind == "load_error":
-                    err, fail_result = payload
-                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(err)})
-                    report.add_scan_result(fail_result)
-                else:
-                    err, fail_result = payload
-                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(err)})
-                    report.add_scan_result(fail_result)
-        else:
-            for skill_dir in skill_dirs:
-                try:
-                    skill, load_telemetry = self._load_skill_for_scan(
+                report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
+                # A crashed skill was not analyzed: give it the same HIGH
+                # result record as a load failure so report totals, safe
+                # counts and every output format include it instead of
+                # silently dropping it from scan_results.
+                report.add_scan_result(
+                    self._scan_load_failure(
                         skill_dir,
-                        lenient=lenient,
-                        skill_file=skill_file,
+                        e,
+                        rule_id="SKILL_SCAN_FAILED",
+                        title="Skill scan failed and the skill was not analyzed",
+                        description=(
+                            f"Scanning this skill raised an unexpected error, so its analysis did not complete: {e}"
+                        ),
+                        remediation="Fix the error reported for this skill and rescan it.",
+                        analyzer="scanner",
+                        analyzers_failed=[{"analyzer": "scanner", "error": str(e)}],
                     )
-                    synthetic = bool(skill.load_metadata.get("synthetic_instruction_body"))
-                    skill_root = skill.directory.resolve()
-                    skill_files = {file.path for file in skill.files}
-                    if (
-                        track_manifest_coverage
-                        and synthetic
-                        and self._covered_by_manifest_skill(skill, skill_root, skill_files, manifest_coverage)
-                    ):
-                        logger.debug("Skipping %s: covered by a manifest skill", skill_dir)
-                        continue
-
-                    if any(a.get_name() == "behavioral_analyzer" for a in self.analyzers):
-                        attach_plugin_hook_context(skill, skills_directory, self.loader.max_file_size_bytes)
-                    result = self._scan_single_skill(skill, skill_dir, load_telemetry=load_telemetry)
-                    report.add_scan_result(result)
-                    if self.analyzers and not result.analyzers_used and result.analyzers_failed:
-                        report.skills_skipped.append(
-                            {"skill": str(skill_dir), "reason": result.analyzers_failed[0]["error"]}
-                        )
-
-                    # A manifest skill whose analysis failed does not claim its files,
-                    # so the Markdown inside it is still scanned on its own. VirusTotal
-                    # only checks binaries, so its failures say nothing about Markdown.
-                    text_analysis_failed = any(
-                        entry["analyzer"] != "virustotal_analyzer" for entry in result.analyzers_failed
-                    )
-                    if track_manifest_coverage and not synthetic and not text_analysis_failed:
-                        manifest_coverage[skill_root] = skill_files
-
-                    if check_overlap and skill.manifest_complete:
-                        loaded_skills.append(skill)
-
-                except _SkillMetadataSizeRejection as rejection:
-                    report.add_scan_result(self._scan_load_rejection(skill_dir, rejection))
-                    continue
-                except SkillLoadError as e:
-                    logger.warning("Failed to load %s: %s", skill_dir, e)
-                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
-                    report.add_scan_result(self._scan_load_failure(skill_dir, e))
-                    continue
-                except Exception as e:
-                    logger.error("Unexpected error scanning %s: %s", skill_dir, e, exc_info=True)
-                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
-                    report.add_scan_result(
-                        self._scan_load_failure(
-                            skill_dir,
-                            e,
-                            rule_id="SKILL_SCAN_FAILED",
-                            title="Skill scan failed and the skill was not analyzed",
-                            description=(
-                                f"Scanning this skill raised an unexpected error, so its analysis did not complete: {e}"
-                            ),
-                            remediation="Fix the error reported for this skill and rescan it.",
-                            analyzer="scanner",
-                            analyzers_failed=[{"analyzer": "scanner", "error": str(e)}],
-                        )
-                    )
-                    continue
+                )
+                continue
 
         # Perform cross-skill analysis if requested
         overlap_findings: list[Finding] = []

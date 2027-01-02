@@ -187,6 +187,9 @@ JSON scan metadata records:
 Retained findings evaluated by CEL include the decision, reason, fact schema,
 expression hash, pack, and rollout. In shadow mode, findings remain compatible
 with existing consumers; the metadata explains what enforcement would change.
+When an analyzer failed before the decision layer, no candidate is evaluated.
+Each one is kept as a fallback with the reason `ANALYZER_FAILED`, so a fact that
+the analyzer would have reported is never read as absent.
 When ordinary same-issue normalization merges candidates, the winning finding
 keeps bounded, counted `metadata.cel_decisions` lineage for every merged CEL
 decision. Release evidence fails closed unless that lineage, explicit suppressed
