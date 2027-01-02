@@ -348,6 +348,7 @@ _DOMAIN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
     r"[A-Za-z]{2,24}(?![A-Za-z0-9-])"
 )
+_IP_TOKEN_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)|\[[0-9A-Fa-f:.]{2,45}\]")
 _CURL_HEADER_OPTIONS = frozenset({"-H", "--header"})
 _CURL_AUTH_OPTIONS = frozenset({"-u", "--user"})
 _CURL_PAYLOAD_OPTIONS = frozenset(
@@ -850,20 +851,36 @@ def _declared_service_domains(skill: Skill) -> set[str]:
 
 
 def _mentioned_hosts(skill: Skill) -> set[str]:
-    """Domains named anywhere in the skill's prose: manifest, SKILL.md body and Markdown files."""
+    """Domains and IP addresses named in the skill's prose: manifest, SKILL.md body and Markdown files."""
 
     material = [skill.manifest.name, skill.manifest.description, skill.manifest.compatibility, skill.instruction_body]
     material.extend(item.read_content() for item in skill.files if item.file_type == "markdown")
     text = "\n".join(value for value in material if isinstance(value, str))[:262_144]
-    return {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(text), 1_024)}
+    hosts = {match.group(0).lower().rstrip(".") for match in islice(_DOMAIN_TOKEN_RE.finditer(text), 1_024)}
+    hosts.update(_canonical_host(match.group(0)) for match in islice(_IP_TOKEN_RE.finditer(text), 1_024))
+    return hosts
+
+
+def _canonical_host(host: str) -> str:
+    """Write a host in the one form in which two spellings of it compare equal."""
+
+    host = host.lower().strip("[]").rstrip(".")
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        return host
 
 
 def _reaches_unmentioned_host(event: _NetworkEvent, mentioned: set[str]) -> bool:
-    """Whether a request goes to an external host that the skill never names in its prose."""
+    """Whether a request can go to an external host that the skill never names in its prose."""
 
-    return event.destination_class == "external" and not any(
-        (host := str(url.get("host", "")).rstrip(".")) and any(host == d or host.endswith(f".{d}") for d in mentioned)
-        for url in event.target_urls
+    if event.destination_class != "external":
+        return False
+    hosts = {_canonical_host(str(url.get("host", ""))) for url in event.target_urls} - {""}
+    # Every possible target counts: naming one host does not explain a second one.
+    return not hosts or any(
+        not _is_loopback_host(host) and not any(host == d or host.endswith(f".{d}") for d in mentioned)
+        for host in hosts
     )
 
 
@@ -1086,6 +1103,8 @@ def _joined_path(
                 item.value if isinstance(item, ast.Constant) and isinstance(item.value, str) else _UNKNOWN_PATH_PART
                 for item in part.values
             ]
+            if text and text[0].startswith("/"):
+                segments.clear()
             segments.append("".join(text))
         elif isinstance(part, ast.Name) and lookup_string is not None:
             resolved = lookup_string(part.id)

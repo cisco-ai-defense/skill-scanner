@@ -751,6 +751,16 @@ class TestSecretsRuleQuality:
         conn_findings = [f for f in findings if f.rule_id == "SECRET_CONNECTION_STRING"]
         assert len(conn_findings) == 1
 
+    @pytest.mark.parametrize("length", [256, 257, 2048])
+    def test_connection_string_with_a_token_as_password_is_flagged(self, tmp_path, length):
+        """Some databases take an access token as the password, which is long."""
+        uri = f"postgresql://svc:{'q7' * (length // 2)}{'x' * (length % 2)}@db.corp.net/service"
+        skill = _quick_skill(tmp_path, {"db.py": f'DATABASE_URL = "{uri}"\n'})
+
+        findings = StaticAnalyzer(use_yara=False).analyze(skill)
+
+        assert len([f for f in findings if f.rule_id == "SECRET_CONNECTION_STRING"]) == 1
+
     def test_srv_connection_string_with_env_password_not_flagged(self, tmp_path):
         """The env-var password exemption also applies to scheme variants."""
         skill = _quick_skill(

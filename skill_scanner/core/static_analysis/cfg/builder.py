@@ -21,9 +21,9 @@ analysis through control structures (if/else, loops, functions).
 """
 
 import ast
-from collections import deque
 import logging
 import time
+from collections import deque
 from typing import Any, Generic, TypeVar
 
 from ..parser.python_parser import PythonParser

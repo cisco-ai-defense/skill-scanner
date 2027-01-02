@@ -191,7 +191,7 @@ def findings:
     | {k: [$s.skill_name, ($s.skill_path // "-"), .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ]
   + [ (.cross_skill_findings // [])[]
       | {k: ["(cross-skill)", .rule_id, (.file_path // "-"), (.line_number // "-")], sev: .severity} ];
-def bag: findings | group_by(.k) | map({key: (.[0].k | join(" | ")), value: (map(.sev) | sort_by(-rank))}) | from_entries;
+def bag: findings | group_by(.k) | map({key: (.[0].k | tojson), value: (map(.sev) | sort_by(-rank))}) | from_entries;
 def without_matches($other):
   reduce .[] as $s ({left: $other, rest: []};
     (.left | index($s)) as $i
@@ -202,11 +202,11 @@ def without_matches($other):
     | ($o | without_matches($n)) as $d
     | $d.rest as $o | $d.left as $n
     | range(0; ([$o | length, $n | length] | max)) as $i
-    | $o[$i] as $a | $n[$i] as $b
-    | if $b == null then ["loosened", $key, "\($a) -> gone"]
-      elif $a == null then ["tightened", $key, "new: \($b)"]
-      elif ($b | rank) < ($a | rank) then ["loosened", $key, "\($a) -> \($b)"]
-      else ["tightened", $key, "\($a) -> \($b)"]
+    | $o[$i] as $a | $n[$i] as $b | ($key | fromjson | join(" | ")) as $finding
+    | if $b == null then ["loosened", $finding, "\($a) -> gone"]
+      elif $a == null then ["tightened", $finding, "new: \($b)"]
+      elif ($b | rank) < ($a | rank) then ["loosened", $finding, "\($a) -> \($b)"]
+      else ["tightened", $finding, "\($a) -> \($b)"]
       end ]
 | if length == 0 then "no finding changes"
   else sort_by([(.[0] != "loosened"), .[1]])[] | @tsv end

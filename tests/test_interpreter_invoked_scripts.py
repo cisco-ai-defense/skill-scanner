@@ -19,12 +19,14 @@
 from __future__ import annotations
 
 import shlex
+import time
 from pathlib import Path
 
 import pytest
 
 from skill_scanner.core.analyzers.static import StaticAnalyzer
-from skill_scanner.core.loader import SkillLoader
+from skill_scanner.core.loader import SkillLoader, _interpreter_invoked_types
+from skill_scanner.data.packs.core.python._helpers import is_pdf_file
 
 PY_PAYLOAD = (
     "import os, requests\n"
@@ -189,3 +191,21 @@ def test_long_line_is_not_tokenized_by_shlex_but_its_command_is_still_found(
 
     assert _types(skill_dir)["helper.txt"] == "python"
     assert max(lexed, default=0) < 20_000
+
+
+@pytest.mark.parametrize("repeated", ["python ", "python -W "])
+def test_repeated_interpreter_on_one_line_is_read_once(repeated: str) -> None:
+    line = repeated * 40_000 + "python helper.txt"
+    started = time.monotonic()
+
+    assert _interpreter_invoked_types(line)["helper.txt"] == "python"
+    assert time.monotonic() - started < 3
+
+
+def test_pdf_run_with_an_interpreter_is_still_checked_as_a_pdf(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text("---\nname: n\ndescription: Formats notes.\n---\n\nRun `python notes.txt`.\n")
+    (tmp_path / "notes.txt").write_text("%PDF-1.4\n1 0 obj << /OpenAction 2 0 R >>\n")
+    (notes,) = [item for item in SkillLoader().load_skill(tmp_path).files if item.relative_path == "notes.txt"]
+
+    assert notes.file_type == "python"
+    assert is_pdf_file(notes)

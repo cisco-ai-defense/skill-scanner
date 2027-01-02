@@ -352,8 +352,8 @@ class AIDefenseAnalyzer(BaseAnalyzer):
                 findings.extend(batch)
 
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}"
             logger.error("AI Defense API analysis failed for %s: %s", skill.name, type(e).__name__)
+            self.last_error = f"AI Defense analysis stopped early: {type(e).__name__}: {e}"
             # Return partial findings - don't fail completely
 
         return findings
@@ -664,7 +664,9 @@ class AIDefenseAnalyzer(BaseAnalyzer):
         return findings
 
     def _analysis_failed_finding(self, file_path: str, content_type: str, auth_status: int | None = None) -> Finding:
-        """Keep an uninspected file from being reported as safe."""
+        """Keep an uninspected file from being reported as safe, and the scan from counting as complete."""
+        reason = f"AI Defense could not inspect {file_path}" + (f" (HTTP {auth_status})" if auth_status else "")
+        self.last_error = f"{self.last_error}; {reason}" if self.last_error else reason
         remediation = "Retry the scan when the AI Defense API is available before trusting the result"
         if auth_status == 401:
             remediation = "Check the AI Defense API key and retry the scan before trusting the result"

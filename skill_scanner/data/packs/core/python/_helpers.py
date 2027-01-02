@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from skill_scanner.core.models import SkillFile
     from skill_scanner.core.scan_policy import ScanPolicy
 
 
@@ -37,6 +38,15 @@ def description_length(text: str) -> int:
         3 if unicodedata.east_asian_width(char) in ("W", "F") and unicodedata.category(char) in ("Lo", "Lm") else 1
         for char in text
     )
+
+
+def is_pdf_file(skill_file: SkillFile) -> bool:
+    """Whether a file is a PDF by its extension or its header, whatever type it is analyzed as."""
+    try:
+        with skill_file.path.open("rb") as handle:
+            return handle.read(5) == b"%PDF-" or skill_file.path.suffix.lower() == ".pdf"
+    except OSError:
+        return False
 
 
 def is_doc_file(rel_path: str, policy: ScanPolicy) -> bool:

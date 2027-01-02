@@ -324,6 +324,10 @@ class ScanResponse(BaseModel):
     scan_id: str
     skill_name: str
     is_safe: bool
+    scan_complete: bool = Field(
+        True,
+        description="False when a requested analyzer failed, so is_safe only covers the analyzers that ran",
+    )
     max_severity: str
     findings_count: int
     scan_duration_seconds: float
@@ -335,7 +339,7 @@ class ScanResponse(BaseModel):
     )
     analyzers_failed: list[dict[str, str]] = Field(
         default_factory=list,
-        description="Analyzers that failed during the scan",
+        description="Analyzers that failed, each with the reason",
     )
     scan_metadata: dict[str, object] = Field(
         default_factory=dict,
@@ -668,11 +672,11 @@ async def scan_skill(
                 llm_reasoning_effort=request.llm_reasoning_effort,
             )
             with _create_api_scanner(analyzers, policy) as scanner:
-                return scanner.scan_skill(skill_dir)
+                return scanner, scanner.scan_skill(skill_dir)
 
     try:
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(_SCAN_EXECUTOR, run_scan)
+        scanner, result = await loop.run_in_executor(_SCAN_EXECUTOR, run_scan)
 
         # Meta-analysis
         if meta_analyzer is not None and apply_meta_analysis_to_results is not None and len(result.findings) > 0:
@@ -682,10 +686,7 @@ async def scan_skill(
                 scan_id=scan_id,
             ):
                 try:
-                    from ..core.loader import SkillLoader
-
-                    loader = SkillLoader()
-                    skill = loader.load_skill(skill_dir)
+                    skill = scanner.load_skill(skill_dir)
 
                     meta_result = await meta_analyzer.analyze_with_findings(
                         skill=skill,
@@ -724,13 +725,14 @@ async def scan_skill(
             scan_id=scan_id,
             skill_name=result.skill_name,
             is_safe=result.is_safe,
+            scan_complete=result.scan_complete,
+            analyzers_failed=result.analyzers_failed,
             max_severity=result.max_severity.value,
             findings_count=len(result.findings),
             scan_duration_seconds=result.scan_duration_seconds,
             timestamp=result.timestamp.isoformat(),
             findings=[f.to_dict() for f in result.findings],
             suppressed_findings=[f.to_dict() for f in result.suppressed_findings],
-            analyzers_failed=list(result.analyzers_failed),
             scan_metadata=result.scan_metadata or {},
             llm_usage=result.llm_usage,
         )
@@ -1053,7 +1055,7 @@ def _run_batch_scan(
                             skill_path=str(skill_dir_path.resolve()),
                         ):
                             try:
-                                skill = scanner_ref.loader.load_skill(skill_dir_path)
+                                skill = scanner_ref.load_skill(skill_dir_path)
                                 meta_result = await meta_analyzer.analyze_with_findings(
                                     skill=skill,
                                     findings=result.findings,

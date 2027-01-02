@@ -33,7 +33,7 @@ import threading
 import tomllib
 import unicodedata
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, islice
@@ -79,6 +79,7 @@ from ...core.rules.yara_behavior_context import (
 from ...core.rules.yara_scanner import YaraScanner
 from ...core.scan_policy import ScanPolicy
 from ...core.static_analysis.comment_stripping import comment_stripped_lines
+from ...core.static_analysis.python_named_sockets import named_socket_calls
 from ...core.static_analysis.python_sensitive_file_reads import find_constructed_sensitive_file_reads
 from ...core.static_analysis.python_shell_semantics import (
     PythonShellLiteralCandidate,
@@ -86,7 +87,7 @@ from ...core.static_analysis.python_shell_semantics import (
 )
 from ...core.static_analysis.url_classifier import classify_url, extract_urls
 from ...data import DATA_DIR
-from ...data.packs.core.python._helpers import description_length
+from ...data.packs.core.python._helpers import description_length, is_pdf_file
 from ...data.packs.core.python.allowed_tools_checks import declares_bash_tool, declares_tool
 from ...data.packs.core.python.registry_redirect_checks import check_registry_redirect
 from ...data.packs.core.python.undeclared_destination_checks import check_undeclared_network_destination
@@ -1651,9 +1652,24 @@ def _is_extracted_ooxml_text(skill_file: SkillFile) -> bool:
     return skill_file.file_type != "binary" and _ooxml_member_identity(skill_file) is not None
 
 
-# Four invisible characters in a row (tags, variation selectors, zero-width) are
-# a hidden message, not chance bytes in compressed data.
-_INVISIBLE_RUN_RE = re.compile(rb"(?:\xf3\xa0[\x80-\x87][\x80-\xbf]|\xe2\x80[\x8b-\x8d]){4}")
+_INVISIBLE_CHARACTER_RE = re.compile(rb"\xf3\xa0[\x80-\x87][\x80-\xbf]|\xe2\x80[\x8b-\x8d]")
+_MAX_CHANCE_INVISIBLE_CHARACTERS = 16
+
+
+def _holds_invisible_text(data: bytes) -> bool:
+    """Whether invisible characters (tags, variation selectors, zero-width) form a message.
+
+    Compressed data holds about one of their encodings per 3 MB by chance. Four
+    close together, or many more than that in the whole file, are not chance, even
+    if other bytes separate them.
+    """
+    limit = _MAX_CHANCE_INVISIBLE_CHARACTERS + len(data) // 2**20
+    recent: deque[int] = deque(maxlen=4)
+    for count, match in enumerate(_INVISIBLE_CHARACTER_RE.finditer(data), 1):
+        recent.append(match.start())
+        if count > limit or (len(recent) == 4 and recent[-1] - recent[0] <= 64):
+            return True
+    return False
 
 
 def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
@@ -1665,7 +1681,7 @@ def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
     renamed text or payload file can still carry hidden Unicode instructions.
     Suppress only when the configured inert extension maps to an image/font
     family, the detected content family confirms that format, and the file holds
-    no run of invisible characters, which metadata or trailing data could carry.
+    no text of invisible characters, which metadata or trailing data could carry.
     """
 
     if skill_file.file_type != "binary":
@@ -1678,7 +1694,7 @@ def _is_validated_inert_unicode_asset(skill_file: SkillFile) -> bool:
         magic = detect_magic(skill_file.path)
         if magic is None or magic.content_family != expected_family:
             return False
-        return _INVISIBLE_RUN_RE.search(skill_file.path.read_bytes()) is None
+        return not _holds_invisible_text(skill_file.path.read_bytes())
     except OSError:
         return False
 
@@ -2933,9 +2949,11 @@ class StaticAnalyzer(BaseAnalyzer):
                     # they could only match a trailing comment.
                     line = scan_context.lines[call.lineno - 1]
                     leading_space = len(line) - len(line.lstrip())
-                    start_column = call.col_offset
+                    # The AST counts UTF-8 bytes, the rest of the scan characters.
+                    encoded = line.encode("utf-8")
+                    start_column = len(encoded[: call.col_offset].decode("utf-8", "ignore"))
                     end_column = (
-                        call.end_col_offset
+                        len(encoded[: call.end_col_offset].decode("utf-8", "ignore"))
                         if call.end_lineno == call.lineno and call.end_col_offset is not None
                         else len(line)
                     )
@@ -4534,32 +4552,14 @@ class StaticAnalyzer(BaseAnalyzer):
         )
 
     @classmethod
-    def _socket_object_names(cls, tree: ast.AST) -> set[str]:
-        """Return local names bound to a ``socket.socket(...)`` instance."""
-        names: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                value, targets = node.value, node.targets
-            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-                value, targets = node.value, [node.target]
-            elif isinstance(node, (ast.With, ast.AsyncWith)):
-                for item in node.items:
-                    if cls._is_network_socket(item.context_expr) and isinstance(item.optional_vars, ast.Name):
-                        names.add(item.optional_vars.id)
-                continue
-            else:
-                continue
-            if cls._is_network_socket(value):
-                names.update(target.id for target in targets if isinstance(target, ast.Name))
-        return names
+    def _socket_call_can_contact_remote(cls, node: ast.Call, named: Collection[ast.Call] = ()) -> bool:
+        """Classify one supported socket call using its own target argument.
 
-    @classmethod
-    def _socket_call_can_contact_remote(cls, node: ast.Call, socket_names: frozenset[str] = frozenset()) -> bool:
-        """Classify one supported socket call using its own target argument."""
+        ``named`` holds the calls whose receiver is a variable with a socket in it.
+        """
         call_path = cls._attribute_path(node.func)
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex"}:
-            receiver = node.func.value
-            if cls._is_network_socket(receiver) or (isinstance(receiver, ast.Name) and receiver.id in socket_names):
+            if cls._is_network_socket(node.func.value) or node in named:
                 # ``socket.socket().connect(...)`` or ``s = socket.socket(); s.connect(...)``
                 call_path = "socket.socket.connect"
 
@@ -4598,11 +4598,9 @@ class StaticAnalyzer(BaseAnalyzer):
                 or re.search(r"socket\.socket\s*\([^)]*\)\.connect\s*\(", content)
             )
 
-        socket_names = frozenset(cls._socket_object_names(tree))
+        named = set(named_socket_calls(tree, cls._is_network_socket))
         return any(
-            cls._socket_call_can_contact_remote(node, socket_names)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
+            cls._socket_call_can_contact_remote(node, named) for node in ast.walk(tree) if isinstance(node, ast.Call)
         )
 
     @classmethod
@@ -4617,18 +4615,8 @@ class StaticAnalyzer(BaseAnalyzer):
             tree = ast.parse(content)
         except (SyntaxError, ValueError):
             return []
-        socket_names = frozenset(cls._socket_object_names(tree))
-        if not socket_names:
-            return []
-        return [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in socket_names
-            and cls._socket_call_can_contact_remote(node, socket_names)
-        ]
+        calls = named_socket_calls(tree, cls._is_network_socket)
+        return [call for call in calls if cls._socket_call_can_contact_remote(call, (call,))]
 
     @staticmethod
     def _decode_obfuscated_unicode_with_provenance(text: str) -> _DecodedUnicodeText:
@@ -6172,14 +6160,7 @@ class StaticAnalyzer(BaseAnalyzer):
                 return False
 
         for sf in skill.files:
-            # Target PDF files by extension or content family
-            is_pdf = sf.path.suffix.lower() == ".pdf" or (
-                sf.file_type in ("binary", "other")
-                and sf.path.exists()
-                and sf.path.stat().st_size > 4
-                and _has_pdf_header(sf.path)
-            )
-            if not is_pdf or not sf.path.exists():
+            if not is_pdf_file(sf):
                 continue
 
             try:

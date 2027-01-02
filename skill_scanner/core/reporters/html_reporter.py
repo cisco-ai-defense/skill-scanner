@@ -247,6 +247,9 @@ tr.expandable.expanded .expand-icon {{ transform: rotate(90deg); }}
             f'    <span class="badge" style="background:{_SEV_COLORS.get(risk, "#6b7280")}">Risk: {_esc(risk)}</span>',
             "  </div>",
         ]
+        if not result.scan_complete:
+            failed = ", ".join(dict.fromkeys(entry.get("analyzer", "unknown") for entry in result.failed_analyzers))
+            lines.append(f"  <p><strong>Scan incomplete:</strong> these analyzers failed: {_esc(failed)}</p>")
         if summary:
             lines.append(f"  <p>{_esc(summary)}</p>")
         if reasoning:

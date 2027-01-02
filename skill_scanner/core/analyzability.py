@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import codecs
 import math
+import re
 import tarfile
 import zipfile
 from dataclasses import dataclass, field
@@ -123,6 +124,10 @@ _CONTENT_VALIDATED_INERT_EXTENSIONS = {".svg"}
 _CONTENT_CHECK_PREFIX_BYTES = (4096, 65536)
 
 
+# The element can carry a namespace prefix: ``<s:svg xmlns:s="http://www.w3.org/2000/svg">``.
+_SVG_ELEMENT = re.compile(r"<(?:[a-z_][\w.-]*:)?svg", re.IGNORECASE)
+
+
 def _read_text_prefix(sf: SkillFile, size: int) -> str:
     """Decode the start of a file, honouring a UTF-8 or UTF-16 byte order mark."""
     # read_content() leaves "" for text it could not decode as UTF-8 (UTF-16 included),
@@ -151,7 +156,7 @@ def _inert_content_matches_format(sf: SkillFile) -> bool:
             text = _read_text_prefix(sf, size).lstrip("\ufeff \t\r\n")
             if any(char < " " and char not in "\t\r\n" for char in text):
                 return False  # XML cannot contain control characters, so this is opaque data behind a tag
-            if text.startswith("<") and "<svg" in text.lower():
+            if text.startswith("<") and _SVG_ELEMENT.search(text):
                 return True
         return False
     return True

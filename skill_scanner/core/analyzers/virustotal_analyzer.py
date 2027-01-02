@@ -220,7 +220,13 @@ class VirusTotalAnalyzer(BaseAnalyzer):
                     logger.warning("Hash not found in VT database - uploading for analysis")
                     vt_result = self._upload_and_scan(file_path, file_hash)
 
-                    if vt_result:
+                    if not vt_result or not vt_result.get("total_engines", 0):
+                        # Nobody has checked this file yet, for example because it is still queued.
+                        if self.last_error == earlier_errors:
+                            self._note_error(
+                                f"{skill_file.relative_path}: VirusTotal returned no verdict for the upload"
+                            )
+                    else:
                         # The upload checked this file, so a failed lookup no longer matters.
                         self.last_error = earlier_errors
                         if vt_result.get("malicious", 0) > 0:

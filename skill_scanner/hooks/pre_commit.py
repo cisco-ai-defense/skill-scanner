@@ -309,6 +309,8 @@ def scan_skill(skill_dir: Path, config: dict) -> dict:
         "high_count": counts["high"],
         "medium_count": counts["medium"],
         "low_count": counts["low"],
+        "scan_complete": result.scan_complete,
+        "analyzers_failed": result.failed_analyzers,
     }
 
 
@@ -497,8 +499,18 @@ def main(args: list[str] | None = None) -> int:
 
             findings = scan_result.get("findings", [])
 
+            if not scan_result.get("scan_complete", True):
+                # As in the CLI, an analyzer that failed cannot have cleared the skill.
+                for entry in scan_result.get("analyzers_failed", []):
+                    print(f"  ⚠️  {entry.get('analyzer')} failed: {entry.get('error')}", file=sys.stderr)
+                print("  🚫 Blocked (scan incomplete)")
+                blocked = True
+
             if not findings:
-                print("  ✅ No issues found")
+                if scan_result.get("scan_complete", True):
+                    print("  ✅ No issues found")
+                elif config.get("fail_fast"):
+                    break
                 continue
 
             # Check if threshold is exceeded
