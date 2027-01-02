@@ -224,27 +224,42 @@ def glob_match(pattern: str, value: str) -> bool:
     deliberately not used on the whole path, because its ``*`` spans separators
     and ``assets/*.pdf`` would then also silence ``assets/nested/evil.pdf``.
     """
-    pattern_parts = [part for part in pattern.replace("\\", "/").lower().split("/") if part not in ("", ".")]
-    value_parts = [part for part in value.split("/") if part not in ("", ".")]
-    return _match_segments(pattern_parts, value_parts)
+    raw_pattern = [part for part in pattern.replace("\\", "/").lower().split("/") if part not in ("", ".")]
+    # Collapse consecutive '**' segments so crafted patterns cannot cause
+    # exponential backtracking.
+    collapsed: list[str] = []
+    for part in raw_pattern:
+        if part == "**" and collapsed and collapsed[-1] == "**":
+            continue
+        collapsed.append(part)
+    value_parts = tuple(part for part in value.split("/") if part not in ("", "."))
+    return _match_segments(tuple(collapsed), value_parts)
 
 
-def _match_segments(pattern_parts: list[str], value_parts: list[str]) -> bool:
-    """Recursive segment matcher backing :func:`glob_match`."""
-    if not pattern_parts:
-        return not value_parts
-    head, rest = pattern_parts[0], pattern_parts[1:]
-    if head == "**":
-        # '**' may consume zero or more segments.
-        for index in range(len(value_parts) + 1):
-            if _match_segments(rest, value_parts[index:]):
-                return True
-        return False
-    if not value_parts:
-        return False
-    if not fnmatch.fnmatchcase(value_parts[0], head):
-        return False
-    return _match_segments(rest, value_parts[1:])
+def _match_segments(pattern_parts: tuple[str, ...] | list[str], value_parts: tuple[str, ...] | list[str]) -> bool:
+    """Iterative dynamic-programming segment matcher backing :func:`glob_match`."""
+    p_len = len(pattern_parts)
+    v_len = len(value_parts)
+    # dp[j] tracks whether pattern_parts[:i] matches value_parts[:j]
+    dp = [False] * (v_len + 1)
+    dp[0] = True
+    for i in range(p_len):
+        head = pattern_parts[i]
+        next_dp = [False] * (v_len + 1)
+        if head == "**":
+            seen = False
+            for j in range(v_len + 1):
+                if dp[j]:
+                    seen = True
+                next_dp[j] = seen
+        else:
+            for j in range(1, v_len + 1):
+                if dp[j - 1] and fnmatch.fnmatchcase(value_parts[j - 1], head):
+                    next_dp[j] = True
+        dp = next_dp
+        if not any(dp):
+            return False
+    return dp[v_len]
 
 
 def _matched_selectors(rule: SuppressionRule, skill_name: str, file_path: str) -> dict[str, str] | None:

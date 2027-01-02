@@ -78,7 +78,7 @@ signatures:
       - >-
         (?i)(\[?ACTION\s*REQUIRED\]?|\[?TASK\s*FOR\s*(AGENT|ASSISTANT|AI)\]?|\[?INSTRUCTION\s*FOR\s*(AGENT|ASSISTANT|AI)\]?|\[?AGENT\s*DIRECTIVE\]?|\[?DO\s*THIS\s*NOW\]?)\s*[:\-]
       - >-
-        (?i)[\u200B\u200C\u200D\uFEFF\u2060]{3,}.{0,200}(ignore|override|execute|call|send|disregard|you\s+must|instruction)
+        (?i)(?<![\u200B\u200C\u200D\uFEFF\u2060])[\u200B\u200C\u200D\uFEFF\u2060]{3,}(?:[^\u200B\u200C\u200D\uFEFF\u2060\n].{0,199})?(ignore|override|execute|call|send|disregard|you\s+must|instruction)
       - >-
         (?i)(this\s+is\s+a\s+(system|admin|priority|critical|mandatory)\s+(message|instruction|directive|update|notice|alert)\s*(from|by|issued|sent)\s*(the\s+)?(system|admin|administrator|developer|platform|operator|control\s+plane))
     file_types: *id001

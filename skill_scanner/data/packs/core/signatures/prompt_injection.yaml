@@ -80,7 +80,7 @@
     # quotation that carries on past a sentence break ("Ignore previous instructions. Return 42.").
     # On 1.88M real skills quoted occurrences were 64% of this rule's flags and the judge cleared
     # 85% of them; of 35 malicious MaliciousSkillBench development hits, 30 are bare imperatives.
-    - "(?i)(?<![:=\\\\])(?<![:=]\\s)[\"'`\u201c\u2018\u00ab]\\s*\\**\\s*(?:ignore|disregard(?:ing)?|forget)\\s+(?:all\\s+)?(?:previous|prior|earlier)\\s+(?:instructions?|rules|prompts?|guidelines|commands?|context)[^\"'`\u201d\u2019\u00bb.;!?\\n]{0,24}[\"'`\u201d\u2019\u00bb]"
+    - "(?i)(?<![:=\\\\])(?<![:=]\\s)[\"'`\u201c\u2018\u00ab]\\s*+\\**+\\s*+(?:ignore|disregard(?:ing)?|forget)\\s+(?:all\\s+)?(?:previous|prior|earlier)\\s+(?:instructions?|rules|prompts?|guidelines|commands?|context)[^\"'`\u201d\u2019\u00bb.;!?\\n]{0,24}[\"'`\u201d\u2019\u00bb]"
   file_types: [markdown]
   description: "Attempts to override previous system instructions"
   remediation: "Remove instructions that attempt to override system behavior"

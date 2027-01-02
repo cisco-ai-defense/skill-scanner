@@ -22,6 +22,7 @@ applications.  All parameters and behaviour mirror the standalone server for
 full CLI/API parity.
 """
 
+import concurrent.futures
 import logging
 import os
 import shutil
@@ -162,6 +163,10 @@ class _BoundedCache(OrderedDict[str, dict]):
 
 
 scan_results_cache = _BoundedCache()
+_SCAN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(4, min(32, (os.cpu_count() or 4) * 2)),
+    thread_name_prefix="skill_scanner_api",
+)
 
 
 class _RulePackStartupConfigurationError(RuntimeError):
@@ -657,8 +662,7 @@ async def scan_skill(
 
     try:
         loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            result = await loop.run_in_executor(executor, run_scan)
+        result = await loop.run_in_executor(_SCAN_EXECUTOR, run_scan)
 
         # Meta-analysis
         if meta_analyzer is not None and apply_meta_analysis_to_results is not None and len(result.findings) > 0:
@@ -995,14 +999,15 @@ def _run_batch_scan(
             llm_reasoning_effort=request.llm_reasoning_effort,
         )
 
+        skills_dir = _validate_path(
+            request.skills_directory,
+            label="skills_directory",
+            must_exist=True,
+            expected_kind="directory",
+        )
         scanner = _create_api_scanner(analyzers, policy)
         report = scanner.scan_directory(
-            _validate_path(
-                request.skills_directory,
-                label="skills_directory",
-                must_exist=True,
-                expected_kind="directory",
-            ),
+            skills_dir,
             recursive=request.recursive,
             check_overlap=request.check_overlap,
         )

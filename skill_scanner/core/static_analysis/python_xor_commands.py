@@ -146,6 +146,8 @@ def find_decoded_python_commands(source: str) -> tuple[DecodedPythonCommand, ...
 
     if not source or "\x00" in source or len(source) > MAX_XOR_SOURCE_BYTES:
         return ()
+    if "^" not in source or "enumerate" not in source:
+        return ()
     try:
         if len(source.encode("utf-8")) > MAX_XOR_SOURCE_BYTES:
             return ()

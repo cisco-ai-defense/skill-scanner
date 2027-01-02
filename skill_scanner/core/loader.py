@@ -759,7 +759,27 @@ class SkillLoader:
         files = []
         skill_root = skill_directory
 
-        for path in skill_directory.rglob("*"):
+        # Use os.walk(followlinks=False) with in-place .git pruning and
+        # deterministic sorted order instead of rglob("*"), which descends into
+        # potentially massive .git/objects/ trees and yields OS-dependent order.
+        discovered_paths: list[Path] = []
+        for walk_root, dirnames, filenames in os.walk(skill_directory, followlinks=False):
+            walk_root_path = Path(walk_root)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname == ".git":
+                    continue
+                dpath = walk_root_path / dname
+                if dpath.is_symlink():
+                    if skipped_symlinks is not None:
+                        self._record_skipped_symlink(dpath, skill_root, skipped_symlinks)
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                discovered_paths.append(walk_root_path / fname)
+
+        for path in discovered_paths:
             if path.is_symlink():
                 # Symlinks are never followed (the target could be anything), but
                 # they must not vanish silently: record them so the scanner can
@@ -777,9 +797,6 @@ class SkillLoader:
             # Skip .git/ directory only (version control metadata, not an attack vector).
             # All other hidden files and __pycache__ are now discovered so they can be
             # flagged and scanned by downstream analyzers.
-            #
-            # Important: Skills may live under hidden parent directories like `.claude/skills/`.
-            # We only want to skip .git *inside* the skill package, not its parents.
             rel_parts = path.relative_to(skill_directory).parts
             if ".git" in rel_parts[:-1]:
                 continue

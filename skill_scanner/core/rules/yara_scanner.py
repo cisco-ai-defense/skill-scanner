@@ -20,6 +20,7 @@ YARA rule scanner for detecting malicious patterns in agent skills.
 
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,16 @@ logger = logging.getLogger(__name__)
 _MAX_SCAN_FILE_SIZE = 50 * 1024 * 1024
 _MAX_MATCHES_PER_PATTERN = 512
 _NAMESPACE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_]+")
+
+# Process-wide cache of immutable compiled YARA-X rules generations, keyed by
+# resolved file paths, mtimes, sizes, and namespaces so any on-disk edit or
+# temporary test directory automatically invalidates the entry.
+_YARA_RULES_CACHE: dict[
+    tuple[tuple[str, int, int, str], ...],
+    tuple[yara_x.Rules, dict[str, str], frozenset[str]],
+] = {}
+_YARA_RULES_CACHE_LOCK = threading.Lock()
+_YARA_RULES_CACHE_MAX_ENTRIES = 32
 
 
 class YaraScanner:
@@ -87,6 +98,7 @@ class YaraScanner:
         self.rules_dirs = (self.rules_dir, *(Path(path) for path in additional_rules_dirs or []))
         self.rules: yara_x.Rules | None = None
         self._loaded_namespaces: list[str] = []
+        self._scanner_local = threading.local()
         self._load_rules()
 
     def _load_rules(self):
@@ -116,39 +128,67 @@ class YaraScanner:
                 if directory_index > 0 or (not multiple_directories and self._metadata_overrides):
                     authoritative_namespaces.add(namespace)
 
-        # Compile all rules using the yara-x Compiler with namespaces
-        # Rule sources are complete, immutable generation inputs.  YARA
-        # ``include`` directives would allow a source to escape its validated
-        # directory (including through an absolute path), while slow patterns
-        # can turn package-controlled bytes into unbounded scan work.
-        compiler = yara_x.Compiler(error_on_slow_pattern=True, includes_enabled=False)
-        try:
-            for yara_file, namespace in sources:
-                compiler.new_namespace(namespace)
-                source = yara_file.read_text(encoding="utf-8")
-                compiler.add_source(source, origin=str(yara_file))
-            rules = compiler.build()
-        except yara_x.CompileError as e:
-            raise RuntimeError(f"Failed to compile YARA rules: {e}") from e
+        cache_key_parts: list[tuple[str, int, int, str]] = []
+        for yara_file, namespace in sources:
+            resolved = yara_file.resolve()
+            st = resolved.stat()
+            cache_key_parts.append((str(resolved), st.st_mtime_ns, st.st_size, namespace))
+        cache_key = tuple(cache_key_parts)
 
-        # YARA namespaces intentionally permit the same identifier in
-        # different namespaces.  Skill Scanner's public finding identity does
-        # not include that namespace (``YARA_<identifier>``), so accepting the
-        # duplicate would make policy, suppression, and CEL gating ambiguous.
-        seen_identifiers: dict[str, str] = {}
-        populated_namespaces: set[str] = set()
-        authoritative_identifiers: set[str] = set()
-        for rule in rules:
-            previous_namespace = seen_identifiers.get(rule.identifier)
-            if previous_namespace is not None:
-                raise RuntimeError(
-                    "Duplicate YARA rule identifier "
-                    f"'{rule.identifier}' in namespaces '{previous_namespace}' and '{rule.namespace}'"
-                )
-            seen_identifiers[rule.identifier] = rule.namespace
-            populated_namespaces.add(rule.namespace)
-            if rule.namespace in authoritative_namespaces:
-                authoritative_identifiers.add(rule.identifier)
+        with _YARA_RULES_CACHE_LOCK:
+            cached = _YARA_RULES_CACHE.get(cache_key)
+
+        if cached is not None:
+            rules, seen_identifiers, populated_namespaces_frozen = cached
+            populated_namespaces = set(populated_namespaces_frozen)
+            authoritative_identifiers = {
+                identifier
+                for identifier, ns in seen_identifiers.items()
+                if ns in authoritative_namespaces
+            }
+        else:
+            # Compile all rules using the yara-x Compiler with namespaces
+            # Rule sources are complete, immutable generation inputs.  YARA
+            # ``include`` directives would allow a source to escape its validated
+            # directory (including through an absolute path), while slow patterns
+            # can turn package-controlled bytes into unbounded scan work.
+            compiler = yara_x.Compiler(error_on_slow_pattern=True, includes_enabled=False)
+            try:
+                for yara_file, namespace in sources:
+                    compiler.new_namespace(namespace)
+                    source = yara_file.read_text(encoding="utf-8")
+                    compiler.add_source(source, origin=str(yara_file))
+                rules = compiler.build()
+            except yara_x.CompileError as e:
+                raise RuntimeError(f"Failed to compile YARA rules: {e}") from e
+
+            # YARA namespaces intentionally permit the same identifier in
+            # different namespaces.  Skill Scanner's public finding identity does
+            # not include that namespace (``YARA_<identifier>``), so accepting the
+            # duplicate would make policy, suppression, and CEL gating ambiguous.
+            seen_identifiers = {}
+            populated_namespaces = set()
+            authoritative_identifiers = set()
+            for rule in rules:
+                previous_namespace = seen_identifiers.get(rule.identifier)
+                if previous_namespace is not None:
+                    raise RuntimeError(
+                        "Duplicate YARA rule identifier "
+                        f"'{rule.identifier}' in namespaces '{previous_namespace}' and '{rule.namespace}'"
+                    )
+                seen_identifiers[rule.identifier] = rule.namespace
+                populated_namespaces.add(rule.namespace)
+                if rule.namespace in authoritative_namespaces:
+                    authoritative_identifiers.add(rule.identifier)
+
+            empty_sources = [str(path) for path, namespace in sources if namespace not in populated_namespaces]
+            if empty_sources:
+                raise RuntimeError(f"YARA source file contains no rules: {', '.join(empty_sources)}")
+
+            with _YARA_RULES_CACHE_LOCK:
+                if len(_YARA_RULES_CACHE) >= _YARA_RULES_CACHE_MAX_ENTRIES:
+                    _YARA_RULES_CACHE.pop(next(iter(_YARA_RULES_CACHE)))
+                _YARA_RULES_CACHE[cache_key] = (rules, dict(seen_identifiers), frozenset(populated_namespaces))
 
         empty_sources = [str(path) for path, namespace in sources if namespace not in populated_namespaces]
         if empty_sources:
@@ -210,12 +250,16 @@ class YaraScanner:
         return metadata
 
     def _new_scanner(self) -> yara_x.Scanner:
-        """Build a per-scan YARA-X scanner with bounded match materialization."""
+        """Return a thread-local YARA-X scanner with bounded match materialization."""
 
         if self.rules is None:  # pragma: no cover - guarded by public methods
             raise RuntimeError("YARA rules are not loaded")
+        cached = getattr(self._scanner_local, "entry", None)
+        if cached is not None and cached[0] is self.rules and cached[1] == self.max_matches_per_pattern:
+            return cached[2]
         scanner = yara_x.Scanner(self.rules)
         scanner.max_matches_per_pattern(self.max_matches_per_pattern)
+        self._scanner_local.entry = (self.rules, self.max_matches_per_pattern, scanner)
         return scanner
 
     def matches_rule_bytes(self, content: bytes, rule_identifier: str) -> bool | None:
@@ -340,7 +384,13 @@ class YaraScanner:
 
         return matches
 
-    def scan_file(self, file_path: Path | str, display_path: str | None = None) -> list[dict[str, Any]]:
+    def scan_file(
+        self,
+        file_path: Path | str,
+        display_path: str | None = None,
+        *,
+        assume_binary: bool = False,
+    ) -> list[dict[str, Any]]:
         """
         Scan a file with YARA rules.
 
@@ -373,6 +423,9 @@ class YaraScanner:
         if file_size > self.max_scan_file_size:
             logger.warning("Skipping %s: file size %d bytes exceeds scan limit", file_path, file_size)
             return []
+
+        if assume_binary:
+            return self._scan_file_binary(file_path, context_path)
 
         # Try text-mode first (gives line numbers via scan_content)
         try:

@@ -387,22 +387,35 @@ def evaluate_command(raw_command: str, *, policy=None) -> CommandVerdict:
             )
 
     if policy is not None and hasattr(policy, "command_safety"):
-        max_pat_len = getattr(
-            getattr(policy, "analysis_thresholds", None),
-            "max_regex_pattern_length",
-            _MAX_PATTERN_LENGTH,
-        )
-        for pat_str in getattr(policy.command_safety, "dangerous_arg_patterns", []):
-            try:
-                compiled = _safe_compile(pat_str, max_length=max_pat_len)
-                if compiled and compiled.search(ctx.raw_command):
-                    return CommandVerdict(
-                        CommandRisk.DANGEROUS,
-                        f"Policy dangerous arg pattern matched: {pat_str}",
-                        False,
-                    )
-            except Exception:
-                logger.warning("Failed to apply pattern %r", pat_str)
+        compiled_patterns = getattr(policy, "compiled_dangerous_arg_patterns", None)
+        if compiled_patterns is not None:
+            for pat_str, compiled in compiled_patterns:
+                try:
+                    if compiled.search(ctx.raw_command):
+                        return CommandVerdict(
+                            CommandRisk.DANGEROUS,
+                            f"Policy dangerous arg pattern matched: {pat_str}",
+                            False,
+                        )
+                except Exception:
+                    logger.warning("Failed to apply pattern %r", pat_str)
+        else:
+            max_pat_len = getattr(
+                getattr(policy, "analysis_thresholds", None),
+                "max_regex_pattern_length",
+                _MAX_PATTERN_LENGTH,
+            )
+            for pat_str in getattr(policy.command_safety, "dangerous_arg_patterns", []):
+                try:
+                    compiled = _safe_compile(pat_str, max_length=max_pat_len)
+                    if compiled and compiled.search(ctx.raw_command):
+                        return CommandVerdict(
+                            CommandRisk.DANGEROUS,
+                            f"Policy dangerous arg pattern matched: {pat_str}",
+                            False,
+                        )
+                except Exception:
+                    logger.warning("Failed to apply pattern %r", pat_str)
 
     # Classify base command
     # Check safe first, then caution, then risky, then dangerous

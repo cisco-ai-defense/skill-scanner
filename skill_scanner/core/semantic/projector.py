@@ -169,6 +169,16 @@ class ScanFactProjector:
         if include_skill("total_bytes"):
             facts.skill.total_bytes = min(sum(max(0, f.size_bytes) for f in skill.files), 2**64 - 1)
 
+        all_findings = list(findings)
+        candidate_paths_needed: set[str] | None = None
+        if reads_candidate_file and not include_skill("files"):
+            candidate_paths_needed = set()
+            for finding in all_findings:
+                if finding.file_path:
+                    norm = self._normalise_path(finding.file_path, set())
+                    if norm:
+                        candidate_paths_needed.add(norm)
+
         reference_errors: set[str] = set()
         referenced = {self._normalise_path(path, reference_errors) for path in skill.referenced_files}
         referenced.discard("")
@@ -179,6 +189,10 @@ class ScanFactProjector:
             if index >= self.limits.max_files:
                 skill_errors["files"].add("FILE_FACT_LIMIT")
                 break
+            if candidate_paths_needed is not None:
+                norm_candidate = self._normalise_path(skill_file.relative_path, set())
+                if norm_candidate not in candidate_paths_needed:
+                    continue
             file_errors: set[str] = set()
             file_fact = self._file_fact(skill_file, referenced, file_errors)
             if include_skill("files"):
@@ -198,7 +212,6 @@ class ScanFactProjector:
             edge.target_path = self._text(target, skill_errors["reference_edges"])
             edge.kind = "instruction_reference"
 
-        all_findings = list(findings)
         semantic_fields = (
             None
             if selected_skill_fields is None

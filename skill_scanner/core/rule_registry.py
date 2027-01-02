@@ -202,10 +202,14 @@ _SEVERITY_RANK = {
 # then hand each caller an isolated deep copy so registry mutation cannot
 # poison the process-wide snapshot.
 _BUILT_IN_PACK_SNAPSHOT: tuple[RulePack, ...] | None = None
+_BUILT_IN_PACK_BY_PATH: dict[Path, RulePack] = {}
 _BUILT_IN_PACK_SNAPSHOT_LOCK = threading.Lock()
 
 
-class _DuplicateKeySafeLoader(yaml.SafeLoader):
+_BaseSafeYAMLLoader: type[Any] = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _DuplicateKeySafeLoader(_BaseSafeYAMLLoader):
     """Safe YAML loader that rejects duplicate mapping keys."""
 
 
@@ -218,8 +222,8 @@ class _BuiltInPackLoader(FastSafeLoader):
 
 
 def _construct_unique_mapping(
-    loader: _DuplicateKeySafeLoader | _BuiltInPackLoader, node: yaml.MappingNode, deep: bool = False
-) -> dict:
+    loader: Any, node: yaml.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
     loader.flatten_mapping(node)
     result: dict[Any, Any] = {}
     for key_node, value_node in node.value:
@@ -1278,7 +1282,7 @@ class PackLoader:
             raise ValueError("Bundled Python implementation(s) not declared in pack.yaml: " + ", ".join(orphaned))
         return len(actual)
 
-    def _validate_bundled_implementations(
+    def _validate_bundled_implementations_with_signatures(
         self,
         pack_path: Path,
         definitions: dict[str, RuleDefinition],
@@ -1286,7 +1290,7 @@ class PackLoader:
         signatures_file: Path | None,
         signatures_dir: Path | None,
         yara_dirs: list[Path],
-        signature_implementations: dict[str, tuple[dict[str, object], Path]] | None = None,
+        signature_implementations: dict[str, tuple[dict[str, Any], Path]] | None = None,
     ) -> PackValidationReport:
         """Validate bundled implementation identity and declared metadata.
 
@@ -1407,14 +1411,36 @@ class PackLoader:
                 f"({', '.join(unsupported_categories)})"
             )
 
-        return PackValidationReport(
-            schema_status="legacy",
-            validation_scope="implementation_identity_and_declared_metadata",
-            signature_implementation_count=len(signature_implementations),
-            yara_implementation_count=len(yara_implementations),
-            metadata_incomplete_rule_ids=incomplete_metadata,
-            promotion_blockers=tuple(blockers),
+        return (
+            PackValidationReport(
+                schema_status="legacy",
+                validation_scope="implementation_identity_and_declared_metadata",
+                signature_implementation_count=len(signature_implementations),
+                yara_implementation_count=len(yara_implementations),
+                metadata_incomplete_rule_ids=incomplete_metadata,
+                promotion_blockers=tuple(blockers),
+            ),
+            signature_implementations,
         )
+
+    def _validate_bundled_implementations(
+        self,
+        pack_path: Path,
+        definitions: dict[str, RuleDefinition],
+        manifest_rules: dict[str, dict[str, Any]],
+        signatures_file: Path | None,
+        signatures_dir: Path | None,
+        yara_dirs: list[Path],
+    ) -> PackValidationReport:
+        report, _signature_implementations = self._validate_bundled_implementations_with_signatures(
+            pack_path,
+            definitions,
+            manifest_rules,
+            signatures_file,
+            signatures_dir,
+            yara_dirs,
+        )
+        return report
 
     def load_bundled_pack(self, path: Path | str) -> RulePack:
         """Load one release-owned schema-v2 pack with strict validation.
@@ -1433,6 +1459,14 @@ class PackLoader:
             raise FileNotFoundError(f"Bundled rule-pack path not found: {requested_path}") from exc
         if not pack_path.is_dir():
             raise ValueError(f"Bundled rule-pack path is not a directory: {requested_path}")
+
+        built_in_root = self._BUILT_IN_PACKS_DIR.resolve()
+        is_built_in = pack_path.parent == built_in_root
+        if is_built_in:
+            with _BUILT_IN_PACK_SNAPSHOT_LOCK:
+                cached_pack = _BUILT_IN_PACK_BY_PATH.get(pack_path)
+            if cached_pack is not None:
+                return copy.deepcopy(cached_pack)
 
         manifest_path = pack_path / "pack.yaml"
         if not manifest_path.is_file():
@@ -1563,7 +1597,7 @@ class PackLoader:
             signature_metadata,
         )
         python_implementation_count = self._validate_bundled_python_implementations(definitions)
-        return RulePack(
+        pack = RulePack(
             name=pack_name,
             version=str(version),
             description=description,
@@ -1585,6 +1619,11 @@ class PackLoader:
                 python_implementation_count=python_implementation_count,
             ),
         )
+        if is_built_in:
+            with _BUILT_IN_PACK_SNAPSHOT_LOCK:
+                _BUILT_IN_PACK_BY_PATH[pack_path] = pack
+            return copy.deepcopy(pack)
+        return pack
 
     def load_pack(self, path: Path | str, *, validate_implementations: bool = False) -> RulePack:
         """Load a single rule pack from *path*.
@@ -1967,26 +2006,39 @@ class PackLoader:
         return registry
 
 
+def get_cached_bundled_pack_readonly(path: Path | str) -> RulePack:
+    """Return a validated built-in pack without deep-copying for read-only consumers."""
+
+    pack_path = Path(path).resolve(strict=True)
+    with _BUILT_IN_PACK_SNAPSHOT_LOCK:
+        cached = _BUILT_IN_PACK_BY_PATH.get(pack_path)
+    if cached is not None:
+        return cached
+    loaded = PackLoader().load_bundled_pack(pack_path)
+    with _BUILT_IN_PACK_SNAPSHOT_LOCK:
+        return _BUILT_IN_PACK_BY_PATH.get(pack_path, loaded)
+
+
 def _get_validated_built_in_packs() -> list[RulePack]:
     """Return isolated copies of the once-validated bundled generation."""
 
     global _BUILT_IN_PACK_SNAPSHOT
     if _BUILT_IN_PACK_SNAPSHOT is None:
+        loader = PackLoader()
+        pack_root = loader._BUILT_IN_PACKS_DIR
+        if not yaml.__with_libyaml__:
+            logger.warning(
+                "PyYAML was built without libyaml, so scans start more slowly. Results are the same. "
+                "Reinstall PyYAML from a prebuilt wheel to fix this."
+            )
+        packs_loaded: list[RulePack] = []
+        if pack_root.is_dir():
+            for child in sorted(pack_root.iterdir()):
+                if child.is_dir() and (child / "pack.yaml").exists():
+                    packs_loaded.append(loader.load_bundled_pack(child))
         with _BUILT_IN_PACK_SNAPSHOT_LOCK:
             if _BUILT_IN_PACK_SNAPSHOT is None:
-                if not yaml.__with_libyaml__:
-                    logger.warning(
-                        "PyYAML was built without libyaml, so scans start more slowly. Results are the same. "
-                        "Reinstall PyYAML from a prebuilt wheel to fix this."
-                    )
-                loader = PackLoader()
-                pack_root = loader._BUILT_IN_PACKS_DIR
-                loaded: list[RulePack] = []
-                if pack_root.is_dir():
-                    for child in sorted(pack_root.iterdir()):
-                        if child.is_dir() and (child / "pack.yaml").exists():
-                            loaded.append(loader.load_bundled_pack(child))
-                _BUILT_IN_PACK_SNAPSHOT = tuple(loaded)
+                _BUILT_IN_PACK_SNAPSHOT = tuple(packs_loaded)
 
     # RulePack and RuleDefinition expose mutable dict/list fields for legacy
     # compatibility.  Never return the cached objects themselves.

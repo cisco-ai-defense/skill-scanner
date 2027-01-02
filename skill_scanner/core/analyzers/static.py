@@ -29,6 +29,7 @@ import os
 import pickletools
 import posixpath
 import re
+import threading
 import tomllib
 import unicodedata
 from collections import deque
@@ -2212,8 +2213,10 @@ class StaticAnalyzer(BaseAnalyzer):
 
         # Unreferenced scripts are computed during _check_file_inventory()
         # and exposed to the scanner for LLM enrichment context (not as
-        # standalone findings).
-        self._unreferenced_scripts: list[str] = []
+        # standalone findings). Stored in thread-local storage so a single
+        # StaticAnalyzer instance can safely scan skills concurrently.
+        self._scan_local = threading.local()
+        self._unreferenced_scripts = []
 
         self.rule_loader = RuleLoader(
             rules_file,
@@ -2261,9 +2264,9 @@ class StaticAnalyzer(BaseAnalyzer):
                 # Bundled schema-v2 metadata is authoritative at runtime too,
                 # not only during startup validation. Load only the core pack:
                 # core-only scans must not depend on unrelated bundled packs.
-                from ...core.rule_registry import PackLoader
+                from ...core.rule_registry import get_cached_bundled_pack_readonly
 
-                core_pack = PackLoader().load_bundled_pack(DATA_DIR / "packs" / "core")
+                core_pack = get_cached_bundled_pack_readonly(DATA_DIR / "packs" / "core")
                 for definition in core_pack.rules.values():
                     if definition.source_type != "yara":
                         continue
@@ -2481,6 +2484,18 @@ class StaticAnalyzer(BaseAnalyzer):
             }
             if signal not in signals:
                 signals.append(signal)
+
+    @property
+    def _unreferenced_scripts(self) -> list[str]:
+        scripts: list[str] | None = getattr(self._scan_local, "unreferenced_scripts", None)
+        if scripts is None:
+            scripts = []
+            self._scan_local.unreferenced_scripts = scripts
+        return scripts
+
+    @_unreferenced_scripts.setter
+    def _unreferenced_scripts(self, value: list[str]) -> None:
+        self._scan_local.unreferenced_scripts = list(value)
 
     def get_unreferenced_scripts(self) -> list[str]:
         """Return unreferenced script paths computed during the last ``analyze()`` call.
@@ -3710,7 +3725,7 @@ class StaticAnalyzer(BaseAnalyzer):
 
     def _check_binary_files(self, skill: Skill) -> list[Finding]:
         """Check for binary files in skill package with tiered asset classification and magic byte validation."""
-        from ..file_magic import check_extension_mismatch
+        from ..file_magic import check_extension_mismatch, detect_magic_batch, get_extension_family
 
         findings = []
 
@@ -3722,6 +3737,21 @@ class StaticAnalyzer(BaseAnalyzer):
         shebang_compatible_extensions = self.policy.file_classification.script_shebang_extensions or None
 
         min_confidence = self.policy.analysis_thresholds.min_confidence_pct / 100.0
+        # Batch Magika ONNX inference once across all files whose extension has
+        # a known expected family, instead of running one ONNX call per file.
+        batch_paths: list[Path] = []
+        seen_batch_paths: set[Path] = set()
+        for skill_file in skill.files:
+            if not skill_file.path.exists():
+                continue
+            ext_check = Path(skill_file.relative_path).suffix.lower()
+            if Path(skill_file.relative_path).name.endswith(".tar.gz"):
+                ext_check = ".tar.gz"
+            if get_extension_family(ext_check) is not None and skill_file.path not in seen_batch_paths:
+                seen_batch_paths.add(skill_file.path)
+                batch_paths.append(skill_file.path)
+        magic_by_path = detect_magic_batch(batch_paths) if batch_paths else {}
+
         for skill_file in skill.files:
             file_path_obj = Path(skill_file.relative_path)
             ext = file_path_obj.suffix.lower()
@@ -3731,11 +3761,14 @@ class StaticAnalyzer(BaseAnalyzer):
             # Run file magic mismatch check on ALL files with known extensions
             # (regardless of whether they're classified as binary)
             if skill_file.path.exists():
+                has_cached_magic = skill_file.path in magic_by_path
                 mismatch = check_extension_mismatch(
                     skill_file.path,
                     min_confidence=min_confidence,
                     allow_script_shebang_text_extensions=allow_script_shebang_text_extensions,
                     shebang_compatible_extensions=shebang_compatible_extensions,
+                    precomputed_magic=magic_by_path.get(skill_file.path),
+                    has_precomputed_magic=has_cached_magic,
                 )
                 if mismatch:
                     mismatch_severity, mismatch_desc, magic_match = mismatch
@@ -5848,13 +5881,20 @@ class StaticAnalyzer(BaseAnalyzer):
             "/AcroForm": (Severity.LOW, "Interactive form fields"),
         }
 
+        def _has_pdf_header(path: Path) -> bool:
+            try:
+                with path.open("rb") as fh:
+                    return fh.read(5) == b"%PDF-"
+            except OSError:
+                return False
+
         for sf in skill.files:
             # Target PDF files by extension or content family
             is_pdf = sf.path.suffix.lower() == ".pdf" or (
                 sf.file_type in ("binary", "other")
                 and sf.path.exists()
                 and sf.path.stat().st_size > 4
-                and sf.path.read_bytes()[:5] == b"%PDF-"
+                and _has_pdf_header(sf.path)
             )
             if not is_pdf or not sf.path.exists():
                 continue

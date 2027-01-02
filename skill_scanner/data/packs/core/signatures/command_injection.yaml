@@ -28,10 +28,10 @@
   # Python AST analysis proves one of the reviewed gh API/lsof argv shapes.
   # Unparseable, ambiguous, and over-budget source keeps these regex findings.
   patterns:
-    - "os\\.system\\s*\\([^)]*[f\"'].*\\{.*\\}"
-    - "subprocess\\.(?:call|run|Popen)\\s*\\([^)]*[f\"'].*\\{.*\\}"
-    - "subprocess\\.(?:call|run|Popen)\\s*\\((?=[^)]*\\n)[^)]*[f\"'].*\\{.*\\}"
-    - "os\\.popen\\s*\\([^)]*[f\"'].*\\{.*\\}"
+    - "os\\.system\\s*\\([^)f\"']*[f\"'][^){]*\\{[^)}\\n]*\\}"
+    - "subprocess\\.(?:call|run|Popen)\\s*\\([^)f\"']*[f\"'][^){]*\\{[^)}\\n]*\\}"
+    - "subprocess\\.(?:call|run|Popen)\\s*\\((?=[^)\\n]*\\n)[^)f\"']*[f\"'][^){]*\\{[^)}\\n]*\\}"
+    - "os\\.popen\\s*\\([^)f\"']*[f\"'][^){]*\\{[^)}\\n]*\\}"
   file_types: [python]
   description: "Shell command execution with string formatting (potential injection)"
   remediation: "Use subprocess with argument lists, not shell strings. Never use user input in shell commands"

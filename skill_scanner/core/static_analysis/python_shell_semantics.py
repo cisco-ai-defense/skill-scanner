@@ -379,6 +379,25 @@ def find_python_shell_candidates(source: str) -> tuple[PythonShellCandidate, ...
 
     if not source or "\x00" in source or len(source) > MAX_PYTHON_SHELL_SOURCE_BYTES:
         return ()
+    if not any(
+        token in source
+        for token in (
+            "subprocess",
+            "system",
+            "popen",
+            "Popen",
+            "eval",
+            "exec",
+            "getattr",
+            "builtins",
+            "base64",
+            "b64decode",
+            "shell",
+            "run",
+            "call",
+        )
+    ):
+        return ()
     try:
         if len(source.encode("utf-8")) > MAX_PYTHON_SHELL_SOURCE_BYTES:
             return ()

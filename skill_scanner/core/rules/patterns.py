@@ -19,11 +19,13 @@ Pattern matching utilities for security rules.
 """
 
 import ast
+import bisect
 import logging
 import re
+import threading
 from array import array
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -34,6 +36,19 @@ import yaml
 from ...core.models import Severity, ThreatCategory
 
 logger = logging.getLogger(__name__)
+
+_YAML_SAFE_LOADER: type[Any] = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_LEADING_INLINE_FLAGS_RE = re.compile(r"^\(\?([aiLmsux]+)\)")
+_WHOLE_STRING_ANCHOR_RE = re.compile(r"(?<!\\)\\[AZz]")
+
+# Process-wide cache of compiled SecurityRule objects per resolved signature
+# file/directory keyed by (resolved_path, strict, file_fingerprints).
+_RULE_FILE_CACHE: dict[
+    tuple[str, bool, tuple[tuple[str, int, int], ...]],
+    tuple["SecurityRule", ...],
+] = {}
+_RULE_FILE_CACHE_LOCK = threading.Lock()
+_RULE_FILE_CACHE_MAX_ENTRIES = 64
 
 CategoryResolution = Literal["native", "legacy_mapped", "unknown_fallback"]
 
@@ -584,6 +599,8 @@ def _safe_subprocess_argv_calls(content: str) -> dict[tuple[int, int], tuple[int
             for keyword in node.keywords
         ):
             continue
+        if node.end_lineno is None or node.end_col_offset is None:
+            continue
         safe_spans[(node.lineno, node.col_offset)] = (node.end_lineno, node.end_col_offset)
     return safe_spans
 
@@ -614,6 +631,8 @@ def _subprocess_call_ends(content: str) -> dict[tuple[int, int], tuple[int, int]
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id == "subprocess"
             and node.func.attr in _SUBPROCESS_SAFE_KEYWORDS
+            and node.end_lineno is not None
+            and node.end_col_offset is not None
         ):
             spans[(node.lineno, node.col_offset)] = (node.end_lineno, node.end_col_offset)
     return spans
@@ -873,6 +892,13 @@ class SignatureScanContext:
 
     content: str = field(repr=False)
     lines: tuple[str, ...] = field(init=False, repr=False)
+    normalized: str = field(init=False, repr=False)
+    _line_starts: tuple[int, ...] | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
     _line_contexts: tuple[tuple[bool, bool], ...] | None = field(
         default=None,
         init=False,
@@ -881,7 +907,22 @@ class SignatureScanContext:
     )
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "lines", _split_universal_newlines(self.content))
+        normalized = self.content.replace("\r\n", "\n").replace("\r", "\n") if "\r" in self.content else self.content
+        object.__setattr__(self, "normalized", normalized)
+        object.__setattr__(self, "lines", tuple(normalized.split("\n")))
+
+    def line_starts(self) -> tuple[int, ...]:
+        """Return cached 0-based character start offset of each normalized line."""
+        starts = self._line_starts
+        if starts is None:
+            offsets: list[int] = []
+            pos = 0
+            for line in self.lines:
+                offsets.append(pos)
+                pos += len(line) + 1
+            starts = tuple(offsets)
+            object.__setattr__(self, "_line_starts", starts)
+        return starts
 
     def line_context(self, zero_based_line: int) -> tuple[bool, bool]:
         """Return cached fence/section flags for one physical line."""
@@ -1417,6 +1458,58 @@ class SecurityRule:
                     raise ValueError(f"Invalid exclude regex {pattern!r} for rule {self.id}: {e}") from e
                 logger.warning("Failed to compile exclude pattern '%s' for rule %s: %s", pattern, self.id, e)
 
+        # Precompute multiline classification and whole-file MULTILINE pre-screen
+        # patterns once at rule compilation time so clean files skip the O(L * P)
+        # per-line Python loop entirely.
+        self._pattern_is_multiline: tuple[bool, ...] = tuple(
+            "\\n" in _CHAR_CLASS_RE.sub("", compiled.pattern) for compiled in self.compiled_patterns
+        )
+        self._has_multiline_patterns: bool = any(self._pattern_is_multiline)
+        self._can_prescreen: bool = bool(self.compiled_patterns) and not any(
+            _WHOLE_STRING_ANCHOR_RE.search(compiled.pattern) for compiled in self.compiled_patterns
+        )
+        prescreen_list: list[re.Pattern[str]] = []
+        combined_parts: list[str] = []
+        can_combine = self._can_prescreen and len(self.compiled_patterns) > 1
+        if self._can_prescreen:
+            for compiled in self.compiled_patterns:
+                try:
+                    prescreen_list.append(re.compile(compiled.pattern, compiled.flags | re.MULTILINE))
+                except re.error:
+                    self._can_prescreen = False
+                    prescreen_list.clear()
+                    can_combine = False
+                    break
+                if can_combine:
+                    raw = compiled.pattern
+                    # Avoid combining patterns with numbered backreferences (\1)
+                    # or internal global flags that break inside an alternation.
+                    if re.search(r"(?<!\\)\\[1-9]", raw) or "(?P=" in raw:
+                        can_combine = False
+                    else:
+                        lead = _LEADING_INLINE_FLAGS_RE.match(raw)
+                        if lead:
+                            flags_str = lead.group(1)
+                            body = raw[lead.end() :]
+                            if "(?" in body and re.search(r"\(\?[aiLmsux]+\)", body):
+                                can_combine = False
+                            else:
+                                combined_parts.append(f"(?m{flags_str}:{body})")
+                        else:
+                            if re.search(r"\(\?[aiLmsux]+\)", raw):
+                                can_combine = False
+                            else:
+                                combined_parts.append(f"(?m:{raw})")
+        self._prescreen_patterns: tuple[re.Pattern[str], ...] = tuple(prescreen_list)
+        self._combined_prescreen: re.Pattern[str] | None = None
+        if can_combine and combined_parts:
+            try:
+                self._combined_prescreen = re.compile("|".join(combined_parts), re.MULTILINE)
+            except re.error:
+                self._combined_prescreen = None
+        elif self._can_prescreen and len(self._prescreen_patterns) == 1:
+            self._combined_prescreen = self._prescreen_patterns[0]
+
     def matches_file_type(self, file_type: str) -> bool:
         """Check if this rule applies to the given file type."""
         if not self.file_types:
@@ -1461,7 +1554,9 @@ class SecurityRule:
             offsets = utf8_offset_cache[line_number]
             if offsets is False:
                 return position
-            return None if offsets is None else offsets[position]
+            if offsets is None or offsets is True:
+                return None
+            return int(offsets[position])
 
         def is_safe_subprocess_match(
             match: re.Match[str], line_number: int, start: int, end_line: int, end_column: int
@@ -1511,16 +1606,61 @@ class SecurityRule:
             call_start = bun_line_offsets[line_number - 1] + receiver.start()
             return _js_bun_prefix_is_inert(bun_source, call_start)
 
-        for line_num, line in enumerate(lines, start=1):
-            # Check exclude patterns first
-            excluded = False
-            for exclude_pattern in self.compiled_exclude_patterns:
-                if exclude_pattern.search(line):
-                    excluded = True
-                    break
+        normalized = scan_context.normalized
+        candidate_line_indices: Sequence[int] | None = None
+        if self._can_prescreen:
+            matched_line_set: set[int] = set()
+            if self._combined_prescreen is not None:
+                first = self._combined_prescreen.search(normalized)
+                if first is None:
+                    if not self._has_multiline_patterns:
+                        return []
+                    candidate_line_indices = ()
+                else:
+                    starts = scan_context.line_starts()
+                    num_lines = len(lines)
+                    for m in self._combined_prescreen.finditer(normalized, first.start()):
+                        s_idx = bisect.bisect_right(starts, m.start()) - 1
+                        e_pos = max(m.start(), m.end() - 1) if m.end() > m.start() else m.start()
+                        e_idx = bisect.bisect_right(starts, e_pos) - 1
+                        if s_idx == e_idx:
+                            if 0 <= s_idx < num_lines:
+                                matched_line_set.add(s_idx)
+                        else:
+                            for idx in range(max(0, s_idx), min(num_lines, e_idx + 1)):
+                                matched_line_set.add(idx)
+                    candidate_line_indices = sorted(matched_line_set)
+            else:
+                starts = scan_context.line_starts()
+                num_lines = len(lines)
+                for pre_pat in self._prescreen_patterns:
+                    first = pre_pat.search(normalized)
+                    if first is None:
+                        continue
+                    for m in pre_pat.finditer(normalized, first.start()):
+                        s_idx = bisect.bisect_right(starts, m.start()) - 1
+                        e_pos = max(m.start(), m.end() - 1) if m.end() > m.start() else m.start()
+                        e_idx = bisect.bisect_right(starts, e_pos) - 1
+                        if s_idx == e_idx:
+                            if 0 <= s_idx < num_lines:
+                                matched_line_set.add(s_idx)
+                        else:
+                            for idx in range(max(0, s_idx), min(num_lines, e_idx + 1)):
+                                matched_line_set.add(idx)
+                if not matched_line_set:
+                    if not self._has_multiline_patterns:
+                        return []
+                    candidate_line_indices = ()
+                else:
+                    candidate_line_indices = sorted(matched_line_set)
 
-            if excluded:
-                continue
+        line_iter: Sequence[int] = candidate_line_indices if candidate_line_indices is not None else range(len(lines))
+        for zero_idx in line_iter:
+            line_num = zero_idx + 1
+            line = lines[zero_idx]
+            # Defer exclude_patterns check until a rule pattern actually matches
+            # this line (cached lazily per line).
+            line_excluded: bool | None = None
 
             line_pattern_matches: tuple[tuple[re.Pattern[str], tuple[int, int]], ...] | None = None
             shared_line_context: tuple[str, str] | None = None
@@ -1530,6 +1670,7 @@ class SecurityRule:
                 is_subprocess_pattern = self.id == "COMMAND_INJECTION_OS_SYSTEM" and pattern.pattern.startswith(
                     r"subprocess\."
                 )
+                candidate_matches: Iterator[re.Match[str]]
                 if is_subprocess_pattern:
                     starts = [candidate.start() for candidate in _SUBPROCESS_CALL_START.finditer(line)]
                     ends = starts[1:] + [len(line)] if starts else []
@@ -1590,10 +1731,17 @@ class SecurityRule:
                 elif self.id == "COMMAND_INJECTION_JS_CHILD_PROCESS" and pattern.pattern == r"\bspawnSync\s*\(":
                     candidate_matches = pattern.finditer(line)
                 else:
-                    candidate_matches = iter((pattern.search(line),))
-                for match in candidate_matches:
-                    if match is None:
+                    single_match = pattern.search(line)
+                    if single_match is None:
                         continue
+                    candidate_matches = iter((single_match,))
+                for match in candidate_matches:
+                    if line_excluded is None:
+                        line_excluded = any(
+                            exclude_pattern.search(line) for exclude_pattern in self.compiled_exclude_patterns
+                        )
+                    if line_excluded:
+                        break
                     if is_safe_subprocess_match(
                         match, line_num, match.start(), line_num, match.end()
                     ) or is_safe_bun_match(match, line_num, line):
@@ -1646,18 +1794,16 @@ class SecurityRule:
                     matches.append(result)
                     if not is_subprocess_pattern:
                         break
+                if line_excluded:
+                    break
 
         # Some rules intentionally span lines (for example "...\\n...open(...)").
         # The primary pass above is line-based for speed; this pass captures
         # multiline-only regexes and maps matches back to starting line number.
-        normalized = "\n".join(lines) if "\r" in content else content
+        if not self._has_multiline_patterns:
+            return matches
         for pattern_index, pattern in enumerate(self.compiled_patterns):
-            # Check for \\n *outside* character classes.  Patterns that use
-            # [^\\n] (negated newline inside a character class) are still
-            # single-line patterns — they must NOT enter the multiline pass
-            # or they will duplicate every match already found in pass 1.
-            stripped = _CHAR_CLASS_RE.sub("", pattern.pattern)
-            if "\\n" not in stripped:
+            if not self._pattern_is_multiline[pattern_index]:
                 continue
             for match in pattern.finditer(normalized):
                 matched_text = match.group(0)
@@ -1744,6 +1890,7 @@ class RuleLoader:
         self.rules: list[SecurityRule] = []
         self.rules_by_id: dict[str, SecurityRule] = {}
         self.rules_by_category: dict[ThreatCategory, list[SecurityRule]] = {}
+        self._rules_by_file_type_cache: dict[str, list[SecurityRule]] = {}
         self.category_normalization_metrics = CategoryNormalizationMetrics()
         # IDs of the rules in the primary (core) rules source, as opposed to
         # opt-in packs from ``extra_rules_dirs`` or trusted packs.
@@ -1780,18 +1927,70 @@ class RuleLoader:
             for yaml_file in yaml_files:
                 try:
                     with open(yaml_file, encoding="utf-8") as f:
-                        data = yaml.safe_load(f)
+                        data = yaml.load(f, Loader=_YAML_SAFE_LOADER)
                 except Exception as e:
                     raise RuntimeError(f"Failed to load rules from {yaml_file}: {e}") from e
                 rules_data.extend(self._extract_rules_list(data, yaml_file))
         else:
             try:
                 with open(rules_path, encoding="utf-8") as f:
-                    data = yaml.safe_load(f)
+                    data = yaml.load(f, Loader=_YAML_SAFE_LOADER)
             except Exception as e:
                 raise RuntimeError(f"Failed to load rules from {rules_path}: {e}")
             rules_data.extend(self._extract_rules_list(data, rules_path))
         return rules_data
+
+    @staticmethod
+    def _fingerprint_rules_path(rules_path: Path) -> tuple[tuple[str, int, int], ...] | None:
+        try:
+            resolved = rules_path.resolve()
+            if resolved.is_dir():
+                yaml_files = sorted(resolved.glob("*.yaml"))
+                if not yaml_files:
+                    return None
+                return tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in yaml_files)
+            st = resolved.stat()
+            return ((str(resolved), st.st_mtime_ns, st.st_size),)
+        except OSError:
+            return None
+
+    def _load_compiled_rules_from_path(self, rules_path: Path) -> tuple[list[SecurityRule], frozenset[str]]:
+        """Load and compile SecurityRule objects from a path with mtime-keyed process caching."""
+        fp = self._fingerprint_rules_path(rules_path)
+        cache_key = (str(rules_path.resolve()), self.strict, fp) if fp is not None else None
+        if cache_key is not None:
+            with _RULE_FILE_CACHE_LOCK:
+                cached = _RULE_FILE_CACHE.get(cache_key)
+            if cached is not None:
+                return list(cached), frozenset(rule.id for rule in cached)
+
+        rules_data = self._load_from_path(rules_path)
+        primary_ids = frozenset(
+            str(rule_data["id"]) for rule_data in rules_data if isinstance(rule_data, dict) and "id" in rule_data
+        )
+        compiled: list[SecurityRule] = []
+        seen_ids: set[str] = set()
+        for rule_data in rules_data:
+            if self.strict:
+                if not isinstance(rule_data, dict):
+                    raise ValueError("Every signature rule must be a mapping")
+                rule = SecurityRule(rule_data, strict=True)
+                if rule.id in seen_ids:
+                    raise ValueError(f"Duplicate signature rule ID: {rule.id}")
+                seen_ids.add(rule.id)
+                compiled.append(rule)
+            else:
+                try:
+                    compiled.append(SecurityRule(rule_data))
+                except Exception as e:
+                    logger.warning("Failed to load rule %s: %s", rule_data.get("id", "unknown"), e)
+
+        if cache_key is not None:
+            with _RULE_FILE_CACHE_LOCK:
+                if len(_RULE_FILE_CACHE) >= _RULE_FILE_CACHE_MAX_ENTRIES:
+                    _RULE_FILE_CACHE.pop(next(iter(_RULE_FILE_CACHE)))
+                _RULE_FILE_CACHE[cache_key] = tuple(compiled)
+        return compiled, primary_ids
 
     def load_rules(self) -> list[SecurityRule]:
         """
@@ -1800,16 +1999,15 @@ class RuleLoader:
         Returns:
             List of SecurityRule objects
         """
-        rules_data = self._load_from_path(Path(self.rules_file))
-        self.primary_rule_ids = frozenset(
-            str(rule_data["id"]) for rule_data in rules_data if isinstance(rule_data, dict) and "id" in rule_data
-        )
+        primary_compiled, self.primary_rule_ids = self._load_compiled_rules_from_path(Path(self.rules_file))
+        all_compiled: list[SecurityRule] = list(primary_compiled)
 
         for extra_dir in self.extra_rules_dirs:
             extra_path = Path(extra_dir)
             if extra_path.is_dir():
                 try:
-                    rules_data.extend(self._load_from_path(extra_path))
+                    extra_compiled, _ = self._load_compiled_rules_from_path(extra_path)
+                    all_compiled.extend(extra_compiled)
                 except Exception as e:
                     if self.strict:
                         raise
@@ -1830,29 +2028,13 @@ class RuleLoader:
             elif rule.category_resolution == "unknown_fallback":
                 unknown_source_categories[source_category] += 1
 
-        for rule_data in rules_data:
-            if self.strict:
-                if not isinstance(rule_data, dict):
-                    raise ValueError("Every signature rule must be a mapping")
-                rule = SecurityRule(rule_data, strict=True)
-                if rule.id in loaded_by_id:
-                    raise ValueError(f"Duplicate signature rule ID: {rule.id}")
-                loaded_rules.append(rule)
-                loaded_by_id[rule.id] = rule
-                loaded_by_category.setdefault(rule.category, []).append(rule)
-                record_category_resolution(rule)
-                continue
-            try:
-                rule = SecurityRule(rule_data)
-                loaded_rules.append(rule)
-                loaded_by_id[rule.id] = rule
-
-                if rule.category not in loaded_by_category:
-                    loaded_by_category[rule.category] = []
-                loaded_by_category[rule.category].append(rule)
-                record_category_resolution(rule)
-            except Exception as e:
-                logger.warning("Failed to load rule %s: %s", rule_data.get("id", "unknown"), e)
+        for rule in all_compiled:
+            if self.strict and rule.id in loaded_by_id:
+                raise ValueError(f"Duplicate signature rule ID: {rule.id}")
+            loaded_rules.append(rule)
+            loaded_by_id[rule.id] = rule
+            loaded_by_category.setdefault(rule.category, []).append(rule)
+            record_category_resolution(rule)
 
         if self.trusted_pack_dirs:
             # Import lazily to avoid a module cycle: the registry validates
@@ -1892,6 +2074,7 @@ class RuleLoader:
         self.rules = loaded_rules
         self.rules_by_id = loaded_by_id
         self.rules_by_category = loaded_by_category
+        self._rules_by_file_type_cache = {}
         self.category_normalization_metrics = metrics
 
         return self.rules
@@ -1902,7 +2085,12 @@ class RuleLoader:
 
     def get_rules_for_file_type(self, file_type: str) -> list[SecurityRule]:
         """Get all rules that apply to a specific file type."""
-        return [rule for rule in self.rules if rule.matches_file_type(file_type)]
+        cached = self._rules_by_file_type_cache.get(file_type)
+        if cached is not None:
+            return cached
+        matched = [rule for rule in self.rules if rule.matches_file_type(file_type)]
+        self._rules_by_file_type_cache[file_type] = matched
+        return matched
 
     def get_rules_for_category(self, category: ThreatCategory) -> list[SecurityRule]:
         """Get all rules in a specific threat category."""

@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import shlex
+import threading
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -52,6 +53,7 @@ class MagicMatch(NamedTuple):
 # ---------------------------------------------------------------------------
 
 _magika_instance = None
+_magika_lock = threading.Lock()
 
 
 def _magika_threads() -> int:
@@ -106,7 +108,9 @@ def _get_magika():
     """Lazy-init singleton Magika instance (~100ms first call, ~5ms/file after)."""
     global _magika_instance
     if _magika_instance is None:
-        _magika_instance = _bounded_magika()
+        with _magika_lock:
+            if _magika_instance is None:
+                _magika_instance = _bounded_magika()
     return _magika_instance
 
 
@@ -468,6 +472,41 @@ def _magika_result_to_match(result) -> MagicMatch | None:
 # ---------------------------------------------------------------------------
 
 
+def detect_magic_batch(file_paths: list[Path]) -> dict[Path, MagicMatch | None]:
+    """Detect content types for multiple files in a single batched Magika ONNX pass.
+
+    Produces identical results to calling :func:`detect_magic` per path while
+    amortizing ONNX inference overhead across the batch.
+    """
+    if not file_paths:
+        return {}
+    if len(file_paths) == 1:
+        only = file_paths[0]
+        return {only: detect_magic(only)}
+
+    results: dict[Path, MagicMatch | None] = {}
+    magika_matches: list[MagicMatch | None] | None = None
+    try:
+        raw_results = _get_magika().identify_paths(file_paths)
+        if len(raw_results) == len(file_paths):
+            magika_matches = [_magika_result_to_match(res) for res in raw_results]
+    except Exception:
+        logger.debug("Batched Magika failed for %d files; falling back per-file", len(file_paths))
+
+    if magika_matches is None:
+        for path in file_paths:
+            results[path] = detect_magic(path)
+        return results
+
+    for path, magika_match in zip(file_paths, magika_matches, strict=True):
+        if magika_match is not None and magika_match.score >= _MAGIKA_CONFIDENCE_FLOOR:
+            results[path] = magika_match
+            continue
+        legacy = _detect_magic_legacy(path)
+        results[path] = legacy if legacy is not None else magika_match
+    return results
+
+
 def detect_magic(file_path: Path) -> MagicMatch | None:
     """
     Detect the actual content type of a file.
@@ -629,6 +668,9 @@ def check_extension_mismatch(
     min_confidence: float = 0.8,
     allow_script_shebang_text_extensions: bool = True,
     shebang_compatible_extensions: set[str] | frozenset[str] | None = None,
+    *,
+    precomputed_magic: MagicMatch | None = None,
+    has_precomputed_magic: bool = False,
 ) -> tuple[str, str, MagicMatch] | None:
     """
     Check if a file's extension mismatches its actual content type.
@@ -663,7 +705,7 @@ def check_extension_mismatch(
     if expected_family is None:
         return None  # Unknown extension, can't compare
 
-    magic = detect_magic(file_path)
+    magic = precomputed_magic if has_precomputed_magic else detect_magic(file_path)
     if magic is None:
         return None  # Can't determine actual type
 

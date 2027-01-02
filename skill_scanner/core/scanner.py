@@ -20,6 +20,7 @@ Core scanner engine for orchestrating skill analysis.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -227,6 +228,7 @@ class SkillScanner:
         loader_max_bytes = self.policy.file_limits.max_loader_file_size_bytes
         self.loader = SkillLoader(max_file_size_bytes=loader_max_bytes)
         self.content_extractor = ContentExtractor()
+        self._default_content_extractor = self.content_extractor
 
         # Trusted expressions are authoritatively validated and atomically
         # compiled at startup, before any package can be scanned.  CEL off
@@ -776,8 +778,15 @@ class SkillScanner:
         # Collect findings suppressed before and after the LLM phase.
         suppressed_findings: list[Finding] = []
 
-        # Pre-processing: Extract archives and add extracted files to skill
-        extraction_result = self.content_extractor.extract_skill_archives(skill.files)
+        # Pre-processing: Extract archives and add extracted files to skill.
+        # Use a per-scan ContentExtractor by default so concurrent calls to
+        # scan_skill() on a shared SkillScanner never delete each other's temp
+        # directories; honor self.content_extractor if a caller swapped it.
+        if self.content_extractor is self._default_content_extractor:
+            extractor = ContentExtractor()
+        else:
+            extractor = self.content_extractor
+        extraction_result = extractor.extract_skill_archives(skill.files)
         if extraction_result.extracted_files:
             skill.files.extend(extraction_result.extracted_files)
 
@@ -1097,7 +1106,7 @@ class SkillScanner:
         finally:
             # Always cleanup temporary extraction directories, even if an
             # analyzer raises an exception, to avoid leaking temp files.
-            self.content_extractor.cleanup()
+            extractor.cleanup()
 
         scan_duration = time.time() - start_time
 
@@ -1356,7 +1365,13 @@ class SkillScanner:
         if not name:
             return 0
         lower = name.lower()
-        prefs = [p.lower() for p in self.policy.finding_output.same_issue_preferred_analyzers]
+        raw_prefs = tuple(self.policy.finding_output.same_issue_preferred_analyzers)
+        cached = getattr(self, "_analyzer_rank_prefs_cache", None)
+        if cached is not None and cached[0] == raw_prefs:
+            prefs = cached[1]
+        else:
+            prefs = tuple(p.lower() for p in raw_prefs)
+            self._analyzer_rank_prefs_cache = (raw_prefs, prefs)
         for idx, token in enumerate(prefs):
             if token and token in lower:
                 # Earlier entries in preference list should rank higher.
@@ -1649,13 +1664,18 @@ class SkillScanner:
         """Build deterministic policy fingerprint metadata."""
         payload = self.policy._to_dict()
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        cached = getattr(self, "_policy_fingerprint_cache", None)
+        if cached is not None and cached[0] == canonical:
+            return dict(cached[1])
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return {
+        meta = {
             "policy_name": self.policy.policy_name,
             "policy_version": self.policy.policy_version,
             "policy_preset_base": self.policy.preset_base,
             "policy_fingerprint_sha256": digest,
         }
+        self._policy_fingerprint_cache = (canonical, meta)
+        return dict(meta)
 
     def _annotate_findings_with_policy(self, findings: list[Finding], policy_meta: dict[str, str]) -> None:
         """Attach scan-policy metadata to each finding (policy-controlled)."""
@@ -1675,6 +1695,7 @@ class SkillScanner:
         *,
         lenient: bool = False,
         skill_file: str | None = None,
+        max_workers: int = 1,
     ) -> Report:
         """
         Scan all skill packages in a directory.
@@ -1718,69 +1739,122 @@ class SkillScanner:
         manifest_coverage: dict[Path, set[Path]] = {}
         track_manifest_coverage = recursive and lenient
 
-        for skill_dir in skill_dirs:
+        def _scan_one_dir(skill_dir: Path) -> tuple[str, Any, Skill | None]:
             try:
                 skill, load_telemetry = self._load_skill_for_scan(
                     skill_dir,
                     lenient=lenient,
                     skill_file=skill_file,
                 )
-                synthetic = bool(skill.load_metadata.get("synthetic_instruction_body"))
-                skill_root = skill.directory.resolve()
-                skill_files = {file.path for file in skill.files}
-                if (
-                    track_manifest_coverage
-                    and synthetic
-                    and self._covered_by_manifest_skill(skill, skill_root, skill_files, manifest_coverage)
-                ):
-                    logger.debug("Skipping %s: covered by a manifest skill", skill_dir)
-                    continue
-
                 result = self._scan_single_skill(skill, skill_dir, load_telemetry=load_telemetry)
-                report.add_scan_result(result)
-
-                # A manifest skill whose analysis failed does not claim its files,
-                # so the Markdown inside it is still scanned on its own. VirusTotal
-                # only checks binaries, so its failures say nothing about Markdown.
-                text_analysis_failed = any(
-                    entry["analyzer"] != "virustotal_analyzer" for entry in result.analyzers_failed
-                )
-                if track_manifest_coverage and not synthetic and not text_analysis_failed:
-                    manifest_coverage[skill_root] = skill_files
-
-                if check_overlap and skill.manifest_complete:
-                    loaded_skills.append(skill)
-
+                return ("ok", result, skill)
             except _SkillMetadataSizeRejection as rejection:
-                report.add_scan_result(self._scan_load_rejection(skill_dir, rejection))
-                continue
+                return ("rejection", self._scan_load_rejection(skill_dir, rejection), None)
             except SkillLoadError as e:
                 logger.warning("Failed to load %s: %s", skill_dir, e)
-                report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
-                report.add_scan_result(self._scan_load_failure(skill_dir, e))
-                continue
+                return ("load_error", (e, self._scan_load_failure(skill_dir, e)), None)
             except Exception as e:
                 logger.error("Unexpected error scanning %s: %s", skill_dir, e, exc_info=True)
-                report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
-                # A crashed skill was not analyzed: give it the same HIGH
-                # result record as a load failure so report totals, safe
-                # counts and every output format include it instead of
-                # silently dropping it from scan_results.
-                report.add_scan_result(
-                    self._scan_load_failure(
-                        skill_dir,
-                        e,
-                        rule_id="SKILL_SCAN_FAILED",
-                        title="Skill scan failed and the skill was not analyzed",
-                        description=(
-                            f"Scanning this skill raised an unexpected error, so its analysis did not complete: {e}"
-                        ),
-                        remediation="Fix the error reported for this skill and rescan it.",
-                        analyzer="scanner",
-                        analyzers_failed=[{"analyzer": "scanner", "error": str(e)}],
-                    )
+                fail_result = self._scan_load_failure(
+                    skill_dir,
+                    e,
+                    rule_id="SKILL_SCAN_FAILED",
+                    title="Skill scan failed and the skill was not analyzed",
+                    description=(
+                        f"Scanning this skill raised an unexpected error, so its analysis did not complete: {e}"
+                    ),
+                    remediation="Fix the error reported for this skill and rescan it.",
+                    analyzer="scanner",
+                    analyzers_failed=[{"analyzer": "scanner", "error": str(e)}],
                 )
-                continue
+                return ("unexpected", (e, fail_result), None)
+
+        can_parallel = (
+            max_workers > 1
+            and len(skill_dirs) > 1
+            and not track_manifest_coverage
+            and not any(a.get_name() in ("llm_analyzer", "meta_analyzer") for a in self.analyzers)
+            and not self.policy.adjudicator.enabled
+        )
+
+        if can_parallel:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(skill_dirs))) as pool:
+                outcomes = list(pool.map(_scan_one_dir, skill_dirs))
+            for skill_dir, (kind, payload, skill) in zip(skill_dirs, outcomes, strict=True):
+                if kind == "ok":
+                    report.add_scan_result(payload)
+                    if check_overlap and skill is not None and skill.manifest_complete:
+                        loaded_skills.append(skill)
+                elif kind == "rejection":
+                    report.add_scan_result(payload)
+                elif kind == "load_error":
+                    err, fail_result = payload
+                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(err)})
+                    report.add_scan_result(fail_result)
+                else:
+                    err, fail_result = payload
+                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(err)})
+                    report.add_scan_result(fail_result)
+        else:
+            for skill_dir in skill_dirs:
+                try:
+                    skill, load_telemetry = self._load_skill_for_scan(
+                        skill_dir,
+                        lenient=lenient,
+                        skill_file=skill_file,
+                    )
+                    synthetic = bool(skill.load_metadata.get("synthetic_instruction_body"))
+                    skill_root = skill.directory.resolve()
+                    skill_files = {file.path for file in skill.files}
+                    if (
+                        track_manifest_coverage
+                        and synthetic
+                        and self._covered_by_manifest_skill(skill, skill_root, skill_files, manifest_coverage)
+                    ):
+                        logger.debug("Skipping %s: covered by a manifest skill", skill_dir)
+                        continue
+
+                    result = self._scan_single_skill(skill, skill_dir, load_telemetry=load_telemetry)
+                    report.add_scan_result(result)
+
+                    # A manifest skill whose analysis failed does not claim its files,
+                    # so the Markdown inside it is still scanned on its own. VirusTotal
+                    # only checks binaries, so its failures say nothing about Markdown.
+                    text_analysis_failed = any(
+                        entry["analyzer"] != "virustotal_analyzer" for entry in result.analyzers_failed
+                    )
+                    if track_manifest_coverage and not synthetic and not text_analysis_failed:
+                        manifest_coverage[skill_root] = skill_files
+
+                    if check_overlap and skill.manifest_complete:
+                        loaded_skills.append(skill)
+
+                except _SkillMetadataSizeRejection as rejection:
+                    report.add_scan_result(self._scan_load_rejection(skill_dir, rejection))
+                    continue
+                except SkillLoadError as e:
+                    logger.warning("Failed to load %s: %s", skill_dir, e)
+                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
+                    report.add_scan_result(self._scan_load_failure(skill_dir, e))
+                    continue
+                except Exception as e:
+                    logger.error("Unexpected error scanning %s: %s", skill_dir, e, exc_info=True)
+                    report.skills_skipped.append({"skill": str(skill_dir), "reason": str(e)})
+                    report.add_scan_result(
+                        self._scan_load_failure(
+                            skill_dir,
+                            e,
+                            rule_id="SKILL_SCAN_FAILED",
+                            title="Skill scan failed and the skill was not analyzed",
+                            description=(
+                                f"Scanning this skill raised an unexpected error, so its analysis did not complete: {e}"
+                            ),
+                            remediation="Fix the error reported for this skill and rescan it.",
+                            analyzer="scanner",
+                            analyzers_failed=[{"analyzer": "scanner", "error": str(e)}],
+                        )
+                    )
+                    continue
 
         # Perform cross-skill analysis if requested
         overlap_findings: list[Finding] = []
@@ -1839,10 +1913,23 @@ class SkillScanner:
             List of findings for overlapping descriptions
         """
         findings = []
+        # Pre-tokenize each skill description once in O(N) instead of inside the O(N^2) pair loop.
+        token_sets = [
+            set(re.findall(r"\b[a-zA-Z]+\b", str(skill.description).lower())) - _STOP_WORDS
+            for skill in skills
+        ]
 
         for i, skill_a in enumerate(skills):
-            for skill_b in skills[i + 1 :]:
-                similarity = self._jaccard_similarity(skill_a.description, skill_b.description)
+            tokens_a = token_sets[i]
+            if not tokens_a:
+                continue
+            for j in range(i + 1, len(skills)):
+                tokens_b = token_sets[j]
+                if not tokens_b:
+                    continue
+                skill_b = skills[j]
+                union = len(tokens_a | tokens_b)
+                similarity = len(tokens_a & tokens_b) / union if union > 0 else 0.0
 
                 if similarity > 0.7:
                     digest = hashlib.sha256((skill_a.name + skill_b.name).encode()).hexdigest()[:8]
@@ -2043,43 +2130,36 @@ class SkillScanner:
         skill_dirs: list[Path] = []
         seen: set[Path] = set()
 
-        # Phase 1: find directories with the target metadata file
+        # Single directory walk: collect manifest skills first, then append any
+        # lenient Markdown-only candidates (preserving Phase-1-before-Phase-2 order
+        # required by manifest_coverage tracking in scan_directory).
+        lenient_candidates: list[Path] = []
         if recursive:
             for sub in self._walk_skill_dirs(directory):
+                resolved = sub.resolve()
+                if resolved in seen:
+                    continue
                 if (sub / target_filename).exists():
-                    resolved = sub.resolve()
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        skill_dirs.append(sub)
+                    seen.add(resolved)
+                    skill_dirs.append(sub)
+                elif lenient and any(sub.glob("*.md")):
+                    seen.add(resolved)
+                    lenient_candidates.append(sub)
         else:
             for item in directory.iterdir():
                 if item.is_dir():
-                    md = item / target_filename
-                    if md.exists():
-                        resolved = item.resolve()
-                        if resolved not in seen:
-                            seen.add(resolved)
-                            skill_dirs.append(item)
-
-        # Phase 2 (lenient only): discover directories with .md files
-        if lenient:
-            if recursive:
-                for sub in self._walk_skill_dirs(directory):
-                    candidate = sub.resolve()
-                    if candidate in seen:
+                    resolved = item.resolve()
+                    if resolved in seen:
                         continue
-                    if any(sub.glob("*.md")):
-                        seen.add(candidate)
-                        skill_dirs.append(sub)
-            else:
-                for item in directory.iterdir():
-                    if item.is_dir():
-                        resolved = item.resolve()
-                        if resolved in seen:
-                            continue
-                        if any(item.glob("*.md")):
-                            seen.add(resolved)
-                            skill_dirs.append(item)
+                    if (item / target_filename).exists():
+                        seen.add(resolved)
+                        skill_dirs.append(item)
+                    elif lenient and any(item.glob("*.md")):
+                        seen.add(resolved)
+                        lenient_candidates.append(item)
+
+        if lenient_candidates:
+            skill_dirs.extend(lenient_candidates)
 
         return skill_dirs
 
