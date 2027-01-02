@@ -1260,6 +1260,11 @@ def test_object_nested_too_deeply_does_not_discard_the_analysis_before_it() -> N
     deep = '{"x":' * 50_000 + "0" + "}" * 50_000
 
     assert ResponseParser.parse(f"```json\n{threat}\n```\n{deep}")["verdict"] == "MALICIOUS"
-    for reply in (f"{clean}\n{deep}", deep):  # What could not be read may report a threat
-        with pytest.raises(ValueError):
-            ResponseParser.parse(reply)
+    try:
+        json.loads(deep)
+    except RecursionError:
+        for reply in (f"{clean}\n{deep}", deep):  # What could not be read may report a threat
+            with pytest.raises(ValueError):
+                ResponseParser.parse(reply)
+    else:  # Python 3.14 reads it where the stack is large enough
+        assert ResponseParser.parse(f"{clean}\n{deep}")["verdict"] == "SAFE"

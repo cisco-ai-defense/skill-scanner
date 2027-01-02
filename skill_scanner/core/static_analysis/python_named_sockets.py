@@ -49,7 +49,7 @@ def named_socket_calls(tree: ast.AST, is_socket: Callable[[ast.AST], bool]) -> l
     try:
         if len(every_name) > _MAX_TRACKED_NAMES:
             raise RecursionError
-        calls = _SocketFlow(tree, functions, is_socket).calls
+        calls = list(_SocketFlow(tree, functions, is_socket).calls)
     except RecursionError:
         calls = [node for node in ast.walk(tree) if _receiver(node) in every_name]  # type: ignore[misc]
     return sorted(calls, key=lambda call: (call.lineno, call.col_offset))
@@ -57,7 +57,7 @@ def named_socket_calls(tree: ast.AST, is_socket: Callable[[ast.AST], bool]) -> l
 
 class _SocketFlow:
     def __init__(self, tree: ast.AST, functions: list[_Function], is_socket: Callable[[ast.AST], bool]) -> None:
-        self.calls: list[ast.Call] = []
+        self.calls: dict[ast.Call, None] = {}  # Without duplicates: a loop condition is read twice
         self._is_socket = is_socket
         # A function can set these for the rest of the file at any time.
         self._shared: set[str] = set()
@@ -105,11 +105,14 @@ class _SocketFlow:
                     after |= self._block(rest, set(live), nested)
                 else:
                     self._expression(branch.test, live)
+                    live = live | _walrus_sockets(branch.test, self._is_socket)
             return after
         if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
             # What one round binds is there in the next one.
             entry = live | _socket_names(statement.body, self._is_socket)
-            if not isinstance(statement, ast.While):
+            if isinstance(statement, ast.While):
+                self._expression(statement.test, entry)
+            else:
                 entry = self._without(entry, _stored_names([statement.target]))
             after = live | self._block(statement.body, entry, nested)
             return after | self._block(statement.orelse, set(after), nested)
@@ -128,9 +131,11 @@ class _SocketFlow:
         if isinstance(statement, ast.Match):
             after = set(live)
             for case in statement.cases:
+                entry = self._without(live, _stored_names([case.pattern]))
                 if case.guard is not None:
-                    self._expression(case.guard, live)
-                after |= self._block(case.body, self._without(live, _stored_names([case.pattern])), nested)
+                    self._expression(case.guard, entry)
+                    entry = entry | _walrus_sockets(case.guard, self._is_socket)
+                after |= self._block(case.body, entry, nested)
             return after
         if isinstance(statement, ast.Assign):
             return self._bind(statement.targets, statement.value, live)
@@ -155,10 +160,12 @@ class _SocketFlow:
             if isinstance(node, ast.Lambda):
                 hidden |= _parameters(node.args)
             elif isinstance(node, _COMPREHENSIONS):
+                # The first iterable is evaluated outside the comprehension.
+                pending.append((node.generators[0].iter, hidden))
                 hidden |= _stored_names([generator.target for generator in node.generators])
             receiver = _receiver(node)
             if receiver in live and receiver not in hidden:
-                self.calls.append(node)  # type: ignore[arg-type]
+                self.calls[node] = None  # type: ignore[index]
             pending.extend((child, hidden) for child in ast.iter_child_nodes(node))
 
 

@@ -64,3 +64,19 @@ class BaseAnalyzer(ABC):
     def get_name(self) -> str:
         """Get the analyzer name."""
         return self.name
+
+
+class UnavailableAnalyzer(BaseAnalyzer):
+    """Takes the place of a requested analyzer that could not be set up.
+
+    It finds nothing and reports the reason as its failure, so a scan without the
+    requested analyzer counts as incomplete and not as clean.
+    """
+
+    def __init__(self, name: str, reason: str) -> None:
+        super().__init__(name)
+        self.reason = reason
+
+    def analyze(self, skill: Skill) -> list[Finding]:
+        self.last_error = self.reason
+        return []

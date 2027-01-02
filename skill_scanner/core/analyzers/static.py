@@ -2121,6 +2121,9 @@ def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] |
     builtin_eval_lines: set[int] = set()
     non_builtin_eval_lines: set[int] = set()
     called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    if "importlib" in content and _reads_computed_attribute(tree):
+        # ``getattr(importlib, "import_" + "module")("builtins")``: any receiver can be the module.
+        return set(), set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id == "eval" and id(node) not in called:
@@ -2145,6 +2148,16 @@ def _classify_python_eval_lines_ast(content: str) -> tuple[set[int], set[int]] |
                     target.add(func.end_lineno)
 
     return builtin_eval_lines, non_builtin_eval_lines
+
+
+def _reads_computed_attribute(tree: ast.AST) -> bool:
+    """Whether ``getattr`` is used other than as ``getattr(value, "name")``."""
+    named = {
+        id(node.func)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+    }
+    return any(isinstance(node, ast.Name) and node.id == "getattr" and id(node) not in named for node in ast.walk(tree))
 
 
 def _is_python_eval_method_or_definition_regex(lines: tuple[str, ...], line_number: int) -> bool:

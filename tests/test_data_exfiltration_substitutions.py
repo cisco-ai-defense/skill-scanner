@@ -339,13 +339,32 @@ def test_name_that_no_longer_holds_a_socket_is_not_networking(make_skill, source
         f"s = None\nwhile ready:\n    if s:\n        {_REMOTE}\n    s = socket.socket()\n",
         f"try:\n    s = socket.socket()\nexcept OSError:\n    s = None\n{_REMOTE}\n",
         f"if (s := socket.socket()):\n    {_REMOTE}\n",
+        f"if ready == 2:\n    pass\nelif (s := socket.socket()):\n    {_REMOTE}\n",
+        f"match ready:\n    case 1 if (s := socket.socket()):\n        {_REMOTE}\n",
+        "s = None\nwhile s is None or s.connect_ex(('example.invalid', 80)):\n    s = socket.socket()\n",
+        "s = socket.socket()\n[s for s in (s.connect(('example.invalid', 80)),)]\n",
         "class Client:\n    def send(self):\n        s = socket.socket()\n        " + _REMOTE + "\n",
         "".join(f"{'el' if i else ''}if ready == {i}:\n    s = socket.socket()\n" for i in range(1500))
         + _REMOTE
         + "\n",
         "".join(f"s{i} = socket.socket()\n" for i in range(300)) + f"s = socket.socket()\n{_REMOTE}\n",
     ],
-    ids=["branch", "maybe-cleared", "closure", "global", "loop", "try", "walrus", "method", "long-elif", "many-names"],
+    ids=[
+        "branch",
+        "maybe-cleared",
+        "closure",
+        "global",
+        "loop",
+        "try",
+        "walrus",
+        "elif-walrus",
+        "guard-walrus",
+        "loop-condition",
+        "first-iterable",
+        "method",
+        "long-elif",
+        "many-names",
+    ],
 )
 def test_name_that_may_hold_a_socket_is_networking(make_skill, source):
     skill = make_skill({"scripts/main.py": f"import socket\nready = 1\n{source}"})

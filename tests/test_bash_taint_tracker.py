@@ -795,6 +795,8 @@ class TestLocalsEndWithTheirFunction:
             "f() {\n    local KEY\n    KEY=$(date)\n}\n",
             # A brace inside the function does not end it.
             "f() {\nlocal KEY\n{\necho x\n}\nKEY=$(date)\n}\n",
+            "f() {\nlocal KEY\ncat <<'EOF'\n{ \"ok\": true\n}\nEOF\nKEY=$(date)\n}\n",
+            "f() {\nlocal KEY\ncat <<'EOF'\n}\nKEY=$(date)\n}\n",
         ],
     )
     def test_assignment_inside_the_function_leaves_the_global(self, function):

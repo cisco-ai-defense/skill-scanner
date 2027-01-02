@@ -874,13 +874,17 @@ def _canonical_host(host: str) -> str:
 def _reaches_unmentioned_host(event: _NetworkEvent, mentioned: set[str]) -> bool:
     """Whether a request can go to an external host that the skill never names in its prose."""
 
-    if event.destination_class != "external":
+    if event.destination_class not in {"external", "declared_service", "legitimate"}:
         return False
-    hosts = {_canonical_host(str(url.get("host", ""))) for url in event.target_urls} - {""}
-    # Every possible target counts: naming one host does not explain a second one.
-    return not hosts or any(
-        not _is_loopback_host(host) and not any(host == d or host.endswith(f".{d}") for d in mentioned)
-        for host in hosts
+    targets = [url for url in event.target_urls if url.get("host")]
+    if not targets:
+        return event.destination_class == "external"
+    # Every possible target counts: one known host does not explain a second one.
+    return any(
+        url.get("domain_class") != "legitimate"
+        and not _is_loopback_host(host := _canonical_host(str(url["host"])))
+        and not any(host == d or host.endswith(f".{d}") for d in mentioned)
+        for url in targets
     )
 
 
@@ -1081,10 +1085,14 @@ def _joined_path(
     node: ast.AST,
     canonical_name: Callable[[str], str],
     lookup_string: Callable[[str], str | None] | None = None,
-) -> str | None:
-    """Join literal/resolved segments of ``pathlib`` or ``os.path`` path expressions; None for other nodes."""
+) -> list[str] | None:
+    """Join literal/resolved segments of ``pathlib`` or ``os.path`` path expressions; None for other nodes.
+
+    Returns the path, then the literals inside the segments that cannot be joined.
+    """
     divided = False
     segments: list[str] = []
+    unjoined: list[str] = []
     pending: list[ast.AST] = [node]
     steps = 0
     while pending and steps < 256:
@@ -1096,6 +1104,7 @@ def _joined_path(
             # As in pathlib, an absolute segment discards everything before it.
             if part.value.startswith("/"):
                 segments.clear()
+                unjoined.clear()
             segments.append(part.value)
         elif isinstance(part, ast.JoinedStr):
             # The text of an f-string still names the path; its placeholders are unknown.
@@ -1105,12 +1114,15 @@ def _joined_path(
             ]
             if text and text[0].startswith("/"):
                 segments.clear()
+                unjoined.clear()
             segments.append("".join(text))
+            unjoined.extend(_literal_fragments(part))
         elif isinstance(part, ast.Name) and lookup_string is not None:
             resolved = lookup_string(part.id)
             if resolved is not None:
                 if resolved.startswith("/"):
                     segments.clear()
+                    unjoined.clear()
                 segments.append(resolved)
             else:
                 segments.append(_UNKNOWN_PATH_PART)
@@ -1139,12 +1151,13 @@ def _joined_path(
             pending.extend(reversed(call.args))
         else:
             segments.append(_UNKNOWN_PATH_PART)
+            unjoined.extend(_literal_fragments(part))
     if not divided:
         return None
     # As in pathlib, "." parts, repeated separators and a trailing separator are dropped.
     path = "/".join(segments)
     parts = [part for part in path.split("/") if part not in ("", ".")]
-    return ("/" if path.startswith("/") else "") + "/".join(parts)
+    return [("/" if path.startswith("/") else "") + "/".join(parts), *unjoined]
 
 
 def _is_literal_expr(node: ast.AST) -> bool:
@@ -1970,9 +1983,8 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         taints = self._expr_taints(node.value)
         object_type = self._constructed_object_type(node.value)
         file_path = self._opened_file_path(node.value)
-        string_value = self._resolved_string(node.value) or _joined_path(
-            node.value, self._canonical_name, self._lookup_string
-        )
+        joined_parts = _joined_path(node.value, self._canonical_name, self._lookup_string)
+        string_value = self._resolved_string(node.value) or (joined_parts[0] if joined_parts else None)
         callable_alias, partial_binding = self._callable_alias_and_partial(node.value)
         for target in node.targets:
             self._assign_target_taints(target, taints)
@@ -1999,8 +2011,11 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         taints = self._expr_taints(node.value) if node.value is not None else set()
         object_type = self._constructed_object_type(node.value)
         file_path = self._opened_file_path(node.value)
+        joined_parts = (
+            _joined_path(node.value, self._canonical_name, self._lookup_string) if node.value is not None else None
+        )
         string_value = (
-            self._resolved_string(node.value) or _joined_path(node.value, self._canonical_name, self._lookup_string)
+            self._resolved_string(node.value) or (joined_parts[0] if joined_parts else None)
             if node.value is not None
             else None
         )
@@ -2897,9 +2912,12 @@ class _PythonSignalExtractor(ast.NodeVisitor):
         )
         # A "/" receiver has no dotted name, so its callee is the bare method name.
         if callee == "open" or callee.endswith((".read_bytes", ".read_text")) or joined is not None:
-            values = _literal_fragments(node) + ([joined] if joined is not None else [])
-            if path_expression is not None:
-                values += self._resolved_literal_fragments(path_expression)
+            if joined is not None:
+                values = list(joined)
+            elif path_expression is not None:
+                values = self._resolved_literal_fragments(path_expression)
+            else:
+                values = _literal_fragments(node)
             return any(_is_sensitive_path(value) for value in values)
         return False
 

@@ -165,3 +165,19 @@ def test_python_builtin_eval_through_an_alias_is_flagged(tmp_path: Path, source:
 def test_python_method_eval_next_to_the_word_eval_is_not_flagged(tmp_path: Path) -> None:
     source = "import torch\n\n# Switch to eval mode.\nmodel.eval()  # eval\n"
     assert _eval_lines(tmp_path, "run.py", source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "count"),
+    [
+        ('import importlib as il\nb = getattr(il, "import_" + "module")("built" + "ins")\nb.eval(user_input)\n', 1),
+        ('import importlib as il\nread = getattr\nb = read(il, name)("built" + "ins")\nb.eval(user_input)\n', 1),
+        ('import importlib.metadata\nmode = getattr(model, "mode", None)\nmodel.eval(user_input)\n', 0),
+        ("import torch\nvalue = getattr(model, name)\nmodel.eval(user_input)\n", 0),
+    ],
+    ids=["computed-name", "renamed-getattr", "plain-getattr", "no-importlib"],
+)
+def test_receiver_that_can_be_the_builtins_module_is_reported(make_skill, source, count):
+    findings = StaticAnalyzer(use_yara=False).analyze(make_skill({"scripts/main.py": source}))
+
+    assert len([finding for finding in findings if finding.rule_id == "COMMAND_INJECTION_EVAL"]) == count

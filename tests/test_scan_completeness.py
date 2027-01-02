@@ -171,3 +171,35 @@ def test_api_response_reports_the_failed_analyzer(tmp_path, monkeypatch):
     data = response.json()
     assert (data["is_safe"], data["scan_complete"]) == (True, False)
     assert data["analyzers_failed"] == [{"analyzer": "remote_check", "error": "HTTP 503"}]
+
+
+@pytest.mark.parametrize(
+    ("option", "analyzer", "variable"),
+    [
+        ("--use-virustotal", "virustotal_analyzer", "VIRUSTOTAL_API_KEY"),
+        ("--use-aidefense", "aidefense_analyzer", "AI_DEFENSE_API_KEY"),
+    ],
+)
+def test_requested_analyzer_without_a_key_fails_the_gate(tmp_path, monkeypatch, capsys, option, analyzer, variable):
+    monkeypatch.delenv(variable, raising=False)
+    (tmp_path / "SKILL.md").write_text(_SKILL)
+    for arguments, exit_code in (([], 0), (["--fail-on-findings"], 1)):
+        monkeypatch.setattr(
+            "sys.argv", ["skill-scanner", "scan", str(tmp_path), option, "--format", "json", *arguments]
+        )
+
+        assert cli.main() == exit_code
+        data = json.loads(capsys.readouterr().out)
+        assert data["scan_complete"] is False
+        assert data["analyzers_failed"] == [{"analyzer": analyzer, "error": f"no API key: set {variable}"}]
+
+
+def test_reports_name_the_loader_when_the_skill_was_never_read(tmp_path):
+    (tmp_path / "SKILL.md").write_text(_SKILL + "x" * 2_000)
+    policy = ScanPolicy.default()
+    policy.file_limits.max_loader_file_size_bytes = 1_000
+
+    data = SkillScanner(policy=policy).scan_skill(tmp_path).to_dict()
+
+    assert data["scan_complete"] is False
+    assert data["analyzers_failed"] == [{"analyzer": "skill_loader", "error": "SKILL_METADATA_SIZE_LIMIT_EXCEEDED"}]
