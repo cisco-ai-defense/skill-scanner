@@ -17,6 +17,8 @@ from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Any, Final
 
+from .secret_values import is_made_up_token
+
 REMOTE_MINER_RULE: Final = "SUSP_Multi_RemoteMiner_AcquireExec_Sep26"
 
 _MAX_LINE_CHARS: Final = 512
@@ -423,6 +425,10 @@ def is_benign_credential_match_context(
             return True
 
     if filter_placeholders and identifier in _CREDENTIAL_PLACEHOLDER_IDENTIFIERS:
+        if identifier in {"$ai_model_credential_names", "$api_credentials_anthropic"} and is_made_up_token(
+            matched_data.rsplit("=", 1)[-1].strip(" '\"")
+        ):
+            return True
         combined = f"{line_content} {matched_data}"
         lowered = combined.lower()
         if _CREDENTIAL_DOC_EXPORT_RE.search(line_content):

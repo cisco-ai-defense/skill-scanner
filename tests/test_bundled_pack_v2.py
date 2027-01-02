@@ -21,7 +21,7 @@ from skill_scanner.core.rules.patterns import RuleLoader
 
 _PACKS = Path(__file__).resolve().parents[1] / "skill_scanner" / "data" / "packs"
 # Covers the PG_PII_CREDIT_CARD lookbehind change; no other rule differs.
-_COMMUNITY_BEHAVIOR_DIGEST = "2a0ab8f8890873c5c234f842efe10e3484a5f59c5e6ca08ebf3ba99eac5322a7"
+_COMMUNITY_BEHAVIOR_DIGEST = "3bdb8b4d7ec92999ce8146b15b64cf0b8173c8c1cc57de4e059bdf87c275a6ff"
 
 
 def _minimal_manifest() -> dict:

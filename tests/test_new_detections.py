@@ -871,7 +871,7 @@ class TestSecretsRuleQuality:
         skill = _quick_skill(
             tmp_path,
             {
-                "tool.py": 'key = "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n',
+                "tool.py": 'key = "sk-ant-api03-q7Rk2Vw9ZsLx4NcT1bHy8MfPd6GjUeAo3KiQnS5vXtWrBz0C"\n',
             },
         )
         analyzer = StaticAnalyzer()
