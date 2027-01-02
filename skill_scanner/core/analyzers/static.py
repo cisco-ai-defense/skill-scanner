@@ -4543,32 +4543,90 @@ class StaticAnalyzer(BaseAnalyzer):
         return False
 
     @classmethod
-    def _is_network_socket(cls, node: ast.AST) -> bool:
-        """Return whether ``node`` builds a ``socket.socket`` other than a local ``AF_UNIX`` one."""
+    def _socket_import_bindings(cls, tree: ast.AST) -> tuple[frozenset[str], frozenset[str], dict[str, str]]:
+        """Collect imported ``socket`` constructor, ``AF_UNIX``, and helper names."""
+        module_aliases: set[str] = {"socket"}
+        ctor_names: set[str] = set()
+        af_unix_names: set[str] = set()
+        direct_apis: dict[str, str] = {}
+        direct_api_targets = {
+            "create_connection": "socket.create_connection",
+            "getaddrinfo": "socket.getaddrinfo",
+            "gethostbyname": "socket.gethostbyname",
+            "gethostbyname_ex": "socket.gethostbyname_ex",
+            "getnameinfo": "socket.getnameinfo",
+            "getfqdn": "socket.getfqdn",
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "socket":
+                        module_aliases.add(alias.asname or "socket")
+            elif isinstance(node, ast.ImportFrom) and node.module == "socket" and node.level == 0:
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name == "socket":
+                        ctor_names.add(bound)
+                    elif alias.name == "AF_UNIX":
+                        af_unix_names.add(bound)
+                    elif alias.name in direct_api_targets:
+                        direct_apis[bound] = direct_api_targets[alias.name]
+        for mod in module_aliases:
+            ctor_names.add(f"{mod}.socket")
+            af_unix_names.add(f"{mod}.AF_UNIX")
+            for api_name, canonical in direct_api_targets.items():
+                direct_apis[f"{mod}.{api_name}"] = canonical
+        return frozenset(ctor_names), frozenset(af_unix_names), direct_apis
+
+    @classmethod
+    def _is_network_socket(
+        cls,
+        node: ast.AST,
+        *,
+        ctor_names: frozenset[str] = frozenset({"socket.socket"}),
+        af_unix_names: frozenset[str] = frozenset({"socket.AF_UNIX"}),
+    ) -> bool:
+        """Return whether ``node`` builds a ``socket`` other than a local ``AF_UNIX`` one."""
         return (
             isinstance(node, ast.Call)
-            and cls._attribute_path(node.func) == "socket.socket"
+            and cls._attribute_path(node.func) in ctor_names
             and not any(
-                cls._attribute_path(argument) == "socket.AF_UNIX"
+                cls._attribute_path(argument) in af_unix_names
                 for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
             )
         )
 
     @classmethod
-    def _socket_call_can_contact_remote(cls, node: ast.Call, named: Collection[ast.Call] = ()) -> bool:
+    def _socket_call_can_contact_remote(
+        cls,
+        node: ast.Call,
+        named: Collection[ast.Call] = (),
+        *,
+        ctor_names: frozenset[str] = frozenset({"socket.socket"}),
+        af_unix_names: frozenset[str] = frozenset({"socket.AF_UNIX"}),
+        direct_apis: dict[str, str] | None = None,
+    ) -> bool:
         """Classify one supported socket call using its own target argument.
 
         ``named`` holds the calls whose receiver is a variable with a socket in it.
         """
         call_path = cls._attribute_path(node.func)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex"}:
-            if cls._is_network_socket(node.func.value) or node in named:
-                # ``socket.socket().connect(...)`` or ``s = socket.socket(); s.connect(...)``
-                call_path = "socket.socket.connect"
+        if direct_apis and call_path in direct_apis:
+            call_path = direct_apis[call_path]
+        is_sendto = False
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"connect", "connect_ex", "sendto"}:
+            if (
+                cls._is_network_socket(node.func.value, ctor_names=ctor_names, af_unix_names=af_unix_names)
+                or node in named
+            ):
+                # ``socket.socket().connect(...)``, ``socket().connect(...)``, ``s.sendto(...)``
+                is_sendto = node.func.attr == "sendto"
+                call_path = "socket.socket.sendto" if is_sendto else "socket.socket.connect"
 
         target_apis = {
             "socket.connect",
             "socket.socket.connect",
+            "socket.socket.sendto",
             "socket.create_connection",
             "socket.getaddrinfo",
             "socket.gethostbyname",
@@ -4583,7 +4641,16 @@ class StaticAnalyzer(BaseAnalyzer):
         if call_path == "socket.getfqdn" and not node.args:
             return False
 
-        target = node.args[0] if node.args else None
+        if is_sendto:
+            # ``sendto(data, address)`` or ``sendto(data, flags, address)``
+            target: ast.AST | None = node.args[-1] if len(node.args) >= 2 else None
+            if target is None:
+                for kw in node.keywords:
+                    if kw.arg == "address":
+                        target = kw.value
+                        break
+        else:
+            target = node.args[0] if node.args else None
         return not cls._socket_target_is_local(target)
 
     @classmethod
@@ -4595,31 +4662,77 @@ class StaticAnalyzer(BaseAnalyzer):
             # Preserve conservative detection for malformed or partial Python.
             return bool(
                 re.search(
-                    r"socket\.(?:connect|create_connection|getaddrinfo|gethostbyname(?:_ex)?|getnameinfo|getfqdn)\s*\(",
+                    r"socket\.(?:connect|sendto|create_connection|getaddrinfo|gethostbyname(?:_ex)?|getnameinfo|getfqdn)\s*\(",
                     content,
                 )
-                or re.search(r"socket\.socket\s*\([^)]*\)\.connect\s*\(", content)
+                or re.search(r"socket\s*\([^)]*\)\.(?:connect|connect_ex|sendto)\s*\(", content)
             )
 
-        named = set(named_socket_calls(tree, cls._is_network_socket))
+        ctor_names, af_unix_names, direct_apis = cls._socket_import_bindings(tree)
+
+        def is_net_socket(node: ast.AST) -> bool:
+            return cls._is_network_socket(node, ctor_names=ctor_names, af_unix_names=af_unix_names)
+
+        named = set(named_socket_calls(tree, is_net_socket))
         return any(
-            cls._socket_call_can_contact_remote(node, named) for node in ast.walk(tree) if isinstance(node, ast.Call)
+            cls._socket_call_can_contact_remote(
+                node,
+                named,
+                ctor_names=ctor_names,
+                af_unix_names=af_unix_names,
+                direct_apis=direct_apis,
+            )
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
         )
 
     @classmethod
     def _named_external_socket_connects(cls, content: str) -> list[ast.Call]:
-        """Return ``name.connect(...)`` calls on names bound to a socket that can reach a remote host.
+        """Return AST-proven external socket connect/sendto calls (including ``from socket import socket``).
 
-        ``socket.socket().connect(...)`` and module-level ``socket.*`` calls are
-        left to the signature regexes; this only covers receivers that the AST
-        has seen bound to ``socket.socket(...)``.
+        Covers named socket variables (``s = socket(); s.connect(...)`` / ``s.sendto(...)``),
+        chained constructor calls (``socket().connect(...)`` / ``socket().sendto(...)``), and
+        direct ``from socket import create_connection`` calls.
         """
         try:
             tree = ast.parse(content)
-            calls = named_socket_calls(tree, cls._is_network_socket)
+            ctor_names, af_unix_names, direct_apis = cls._socket_import_bindings(tree)
+
+            def is_net_socket(node: ast.AST) -> bool:
+                return cls._is_network_socket(node, ctor_names=ctor_names, af_unix_names=af_unix_names)
+
+            named_list = named_socket_calls(tree, is_net_socket)
+            named_set = set(named_list)
         except (SyntaxError, ValueError, MemoryError, RecursionError):
             return []
-        return [call for call in calls if cls._socket_call_can_contact_remote(call, (call,))]
+
+        results: dict[ast.Call, None] = {}
+        for call in named_list:
+            if cls._socket_call_can_contact_remote(
+                call,
+                named_set,
+                ctor_names=ctor_names,
+                af_unix_names=af_unix_names,
+                direct_apis=direct_apis,
+            ):
+                results[call] = None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or node in results:
+                continue
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"connect", "connect_ex", "sendto"}
+                and is_net_socket(node.func.value)
+            ) or (cls._attribute_path(node.func) in direct_apis and "." not in (cls._attribute_path(node.func) or "")):
+                if cls._socket_call_can_contact_remote(
+                    node,
+                    named_set,
+                    ctor_names=ctor_names,
+                    af_unix_names=af_unix_names,
+                    direct_apis=direct_apis,
+                ):
+                    results[node] = None
+        return sorted(results, key=lambda c: (c.lineno, c.col_offset))
 
     @staticmethod
     def _decode_obfuscated_unicode_with_provenance(text: str) -> _DecodedUnicodeText:
@@ -5076,7 +5189,9 @@ class StaticAnalyzer(BaseAnalyzer):
             if skill_file.file_type in {"javascript", "typescript"} and js_network_re.search(content):
                 return skill_file.relative_path
 
-            if "import socket" in content and self._content_uses_external_socket_api(content):
+            if (
+                "import socket" in content or "from socket import" in content
+            ) and self._content_uses_external_socket_api(content):
                 return skill_file.relative_path
 
         return None
