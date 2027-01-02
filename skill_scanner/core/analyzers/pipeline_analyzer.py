@@ -34,15 +34,16 @@ import shlex
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..hidden_programs import is_skill_file
 from ..models import Finding, Severity, Skill, ThreatCategory
-from ..scan_policy import ScanPolicy
-from ..shell_semantics import interpreter_reads_stdin_program
-from ..static_analysis.bash_taint_tracker import ScriptFiles
+from ..scan_policy import PipelinePolicy, ScanPolicy
+from ..shell_semantics import interpreter_reads_stdin_program, is_wrapper, read_wrapper
+from ..static_analysis.bash_taint_tracker import ScriptFiles, analyze_bash_decoded_execution
 from ..static_analysis.download_trail import DownloadTrail, is_extraction, is_fetch
 from ..static_analysis.find_exec import classify_find_exec, has_find_exec
 from ..static_analysis.python_xor_commands import find_decoded_python_commands
@@ -831,8 +832,6 @@ _VARIABLE_ASSIGNMENT = re.compile(
 _PLAIN_TAR_OPTION = re.compile(
     r"-[cxtzjJavpfO]*|--(?:create|extract|list|gzip|bzip2|xz|zstd|verbose|file|to-stdout|exclude-vcs|exclude)(?:=[\w.,+-]*)?"
 )
-# ``env -S "cat file"`` splits its argument into the command it runs.
-_ENV_SPLIT_OPTION = re.compile(r"(?:-[iv0]*S|--split-string(?:=|$))(?P<attached>.*)", re.DOTALL)
 _FILE_NAME = re.compile(r"[\w.+@-]+")
 _LAST_PATH_PART = re.compile(r"(?<![\w.+@-])[\w.+@-]++(?=/?(?:[^\w.+@/-]|$))")
 _PRIVATE_KEY_NAME = re.compile(r"\bid_(?:rsa|dsa|ecdsa|ed25519)", re.IGNORECASE)
@@ -916,18 +915,11 @@ _DESTRUCTIVE_COMMANDS = {
     "shred",
     "wipe",
 }
+# Words of the shell that stand before a command: ``{ curl ...; } | bash``.
+_LEAD_WORDS = frozenset({"!", "(", "{", "do", "elif", "else", "if", "then", "until", "while"})
 _PRIVILEGE_COMMANDS = {"chmod", "chown", "chgrp", "doas", "su", "sudo"}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
-_COMMAND_WRAPPERS = {"command", "doas", "env", "nice", "nohup", "sudo", "time"}
 _ENVIRONMENT_PRINTERS = {"env", "printenv"}
-# Wrapper options that take their value as the next word.
-_WRAPPER_VALUE_OPTIONS = {
-    "doas": {"-u", "-g", "-h", "-p", "-C", "-T"},
-    "env": {"-u", "--unset", "-C", "--chdir"},
-    "nice": {"-n", "--adjustment"},
-    "sudo": {"-u", "-g", "-h", "-p", "-C", "-T"},
-    "time": {"-f", "--format", "-o", "--output"},
-}
 _ARCHIVE_COMMANDS = {"7z", "tar", "unrar", "unzip"}
 
 # A URL immediately following an unknown switch is treated as option metadata,
@@ -956,6 +948,12 @@ _DOWNLOAD_NO_ARGUMENT_OPTIONS = {
 
 # Redirecting to /dev/null discards output rather than writing it anywhere, so it is not a
 # sink and does not stop an otherwise benign command from being recognised as one.
+# The words of ``shlex.split(..., posix=False)``, in linear time: a word is quoted as a whole or not at all.
+_RAW_WORD_RE = re.compile(r"\"[^\"]*\"|'[^']*'|[^ \t\r\n'\"][^ \t\r\n]*")
+_OPEN_QUOTE_RE = re.compile(r"[\"']")
+_ONE_COMMAND_RE = re.compile(r"[^;&|`$<>()]*")
+# Characters that end a line for ``str.splitlines`` but not in a shell.
+_ODD_LINE_BREAK_RE = re.compile(r"[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]|\r(?!\n)")
 _DEV_NULL_REDIRECT_RE = re.compile(r"(?:\s|^)(?:[12]?>|&>)\s*/dev/null\b|\s2>&1\b")
 
 
@@ -1686,7 +1684,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         for token in tokens:
             if token.startswith("-"):
                 return True
-            if self._token_basename(token) not in _COMMAND_WRAPPERS and not _ASSIGNMENT.fullmatch(token):
+            if not is_wrapper(self._token_basename(token)) and not _ASSIGNMENT.fullmatch(token):
                 return False
         return False
 
@@ -1768,6 +1766,7 @@ class PipelineAnalyzer(BaseAnalyzer):
         return scheme, hostname, parsed.path or "/"
 
     @classmethod
+    @lru_cache(maxsize=4096)
     def _parse_installer_policy_endpoint(cls, value: str) -> tuple[str, str] | None:
         """Parse a configured installer domain and its optional path prefix."""
         candidate = value.strip()
@@ -2201,16 +2200,16 @@ class PipelineAnalyzer(BaseAnalyzer):
     _PLAIN_RUN_OPTION_RE = re.compile(r"-[exuvBEOS]+")
     _PLAIN_FILE_RE = re.compile(r"(?!/dev/|/proc/)[\w./@+][\w./@+-]*")
 
-    def _runs_plain_file(self, exec_line: str) -> bool:
-        """Whether an execution line runs one literal file, as ``bash scripts/build.sh`` does."""
+    def _plain_file_run(self, exec_line: str) -> str | None:
+        """Return the one literal file that an execution line runs, as ``bash scripts/build.sh`` does."""
         invocation = self._parse_execution_invocation(exec_line)
         if invocation is None:
-            return False
+            return None
         for argument in invocation[1]:
             if self._PLAIN_RUN_OPTION_RE.fullmatch(argument):
                 continue
-            return self._PLAIN_FILE_RE.fullmatch(argument) is not None
-        return False
+            return argument if self._PLAIN_FILE_RE.fullmatch(argument) else None
+        return None
 
     def _match_fetch_execute_pair(self, block_lines: list[str], shadowed: frozenset[str]) -> list[int] | None:
         """Find a download and a later execution for ``COMPOUND_FETCH_EXECUTE``.
@@ -2231,10 +2230,19 @@ class PipelineAnalyzer(BaseAnalyzer):
                 and self._is_execution_step(code)
                 and not (policy.compound_fetch_filter_shell_wrapped_fetch and self._is_shell_wrapped_fetch(code))
             ):
+                program = self._plain_file_run(code)
+                if (
+                    program is not None
+                    and is_skill_file(program)
+                    and trail.holds_only_data()
+                    and trail.linked(program) is None
+                    and _ONE_COMMAND_RE.fullmatch(code)
+                ):
+                    continue  # A script of the skill, which is scanned itself, reads the saved data
                 source = trail.executed_by(
                     code,
                     adjacent=position - fetch_position <= self._UNLINKED_FETCH_EXEC_MAX_GAP,
-                    plain_file=self._runs_plain_file(code),
+                    plain_file=program is not None,
                 )
                 if source is not None:
                     return [source, index]
@@ -2247,7 +2255,25 @@ class PipelineAnalyzer(BaseAnalyzer):
                 fetch_position = position
             elif trail.last_fetch is not None:
                 trail.follow(code)
+        # No line looks like an install. Saving a response under any name and running that very file is one too.
+        runs = analyze_bash_decoded_execution(_ODD_LINE_BREAK_RE.sub(" ", "\n".join(block_lines)))
+        if runs.incomplete:
+            self.last_error = self.last_error or "Pipeline analysis incomplete (shell text nested too deep)"
+        for fetched, executed in runs.downloads_run:
+            if not self._ignored_by_policy(block_lines[executed - 1]):
+                return [fetched - 1, executed - 1]
         return None
+
+    def _ignored_by_policy(self, exec_line: str) -> bool:
+        """Whether a line runs something through a wrapper or interpreter that the policy took off the lists."""
+        usual, policy = PipelinePolicy(), self.policy.pipeline
+        removed = {*usual.compound_fetch_exec_prefixes, *usual.compound_fetch_exec_commands} - {
+            *policy.compound_fetch_exec_prefixes,
+            *policy.compound_fetch_exec_commands,
+        }
+        return bool(removed) and any(
+            self._token_basename(word) in removed for word in self._tokenize_command(exec_line)
+        )
 
     def _match_extract_execute_pair(self, block_lines: list[str], shadowed: frozenset[str]) -> list[int] | None:
         """Find the first archive extraction and the first execution after it."""
@@ -2397,20 +2423,17 @@ class PipelineAnalyzer(BaseAnalyzer):
             if tok not in prefixes:
                 break
 
-            i += 1
-            if tok == "env":
-                while i < len(tokens) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[i]):
-                    i += 1
-            elif tok == "sudo":
-                while i < len(tokens) and tokens[i].startswith("-"):
-                    # Options like: -u user / -g group / -E
-                    if tokens[i] in {"-u", "-g", "-h", "-p", "-C", "-T"} and i + 1 < len(tokens):
-                        i += 2
-                    else:
-                        i += 1
-            elif tok in {"time", "nice", "command"}:
-                while i < len(tokens) and tokens[i].startswith("-"):
-                    i += 1
+            if not is_wrapper(tok):
+                i += 1  # A prefix that only the policy knows
+                continue
+            tokens[i] = tok
+            following, text = read_wrapper(tokens, i)
+            if text is not None:
+                tokens[i:following] = self._tokenize_command(text)
+            elif following == i:
+                break
+            else:
+                i = following
 
         if i >= len(tokens):
             return None
@@ -2441,9 +2464,8 @@ class PipelineAnalyzer(BaseAnalyzer):
     @staticmethod
     def _tokenize_command(command_line: str) -> list[str]:
         """Tokenize a command while preserving Windows path separators."""
-        try:
-            tokens = shlex.split(command_line, posix=False)
-        except ValueError:
+        tokens = _RAW_WORD_RE.findall(command_line)
+        if _OPEN_QUOTE_RE.search(_RAW_WORD_RE.sub("", command_line)):
             tokens = command_line.split()
         tokens = [
             token[1:-1] if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'} else token
@@ -2462,43 +2484,28 @@ class PipelineAnalyzer(BaseAnalyzer):
     def _unwrap_command(self, tokens: list[str]) -> tuple[str, list[str], bool]:
         """Resolve common shell wrappers and report whether privilege is requested."""
         privilege_change = any(self._token_basename(token) in _PRIVILEGE_COMMANDS for token in tokens)
-        pending = tokens[::-1]  # The next word is last
-
-        while pending and _ASSIGNMENT.fullmatch(pending[-1]):
-            pending.pop()
-
-        while pending:
-            wrapper = self._token_basename(pending[-1])
-            if wrapper not in _COMMAND_WRAPPERS:
-                break
-            pending.pop()
-
-            options: list[str] = []
-            value_options = _WRAPPER_VALUE_OPTIONS.get(wrapper, ())
-            while pending:
-                token = pending[-1]
-                if token.startswith("-"):
-                    options.append(pending.pop())
-                    split = _ENV_SPLIT_OPTION.fullmatch(token) if wrapper == "env" else None
-                    if split:
-                        text = split["attached"].strip("\"'") or (pending.pop() if pending else "")
-                        words = self._tokenize_command(text)
-                        privilege_change |= any(self._token_basename(word) in _PRIVILEGE_COMMANDS for word in words)
-                        pending.extend(reversed(words))
-                    elif token in value_options and pending:
-                        pending.pop()
-                elif wrapper == "env" and _ASSIGNMENT.fullmatch(token):
-                    pending.pop()
-                else:
-                    break
-            if wrapper == "command" and any(set(option[1:]) & {"v", "V"} for option in options):
+        tokens = list(tokens)
+        index = 0
+        while index < len(tokens):
+            if _ASSIGNMENT.fullmatch(tokens[index]) or (tokens[index] in _LEAD_WORDS and index + 1 < len(tokens)):
+                index += 1
+                continue
+            wrapper = self._token_basename(tokens[index])
+            if not is_wrapper(wrapper):
+                return wrapper, tokens[index + 1 :], privilege_change
+            tokens[index] = wrapper
+            following, text = read_wrapper(tokens, index)
+            if text is not None:
+                # ``env -S "bash -s"`` and ``script -qc "curl ..."``: the words follow as one text.
+                words = self._tokenize_command(text)
+                privilege_change |= any(self._token_basename(word) in _PRIVILEGE_COMMANDS for word in words)
+                tokens[index:following] = words
+            elif following == index:
                 # ``command -v name`` reports where name is found and runs nothing.
-                return wrapper, options + pending[::-1], privilege_change
-
-        if not pending:
-            return "", [], privilege_change
-        executable = self._token_basename(pending.pop())
-        return executable, pending[::-1], privilege_change
+                return wrapper, tokens[index + 1 :], privilege_change
+            else:
+                index = following
+        return "", [], privilege_change
 
     def _has_sensitive_argument(self, arguments: list[str]) -> bool:
         value = " ".join(arguments)

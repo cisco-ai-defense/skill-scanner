@@ -36,7 +36,7 @@ import re
 import shlex
 import tomllib
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -48,6 +48,7 @@ from ..models import Finding, Severity, Skill, SkillFile, ThreatCategory
 from ..scan_policy import ScanPolicy
 from ..shell_semantics import (
     command_position,
+    command_text,
     inline_program_runs_stdin,
     interpreter_call,
     interpreter_reads_stdin_program,
@@ -58,8 +59,9 @@ from ..static_analysis.bash_taint_tracker import (
     analyze_bash_decoded_execution,
     analyze_bash_script,
 )
+from ..static_analysis.fetch_command import DOWNLOADERS
 from ..static_analysis.javascript_dataflow import JavascriptDataflowResult, analyze_javascript_package
-from ..static_analysis.shell_commands import lines_that_always_run
+from ..static_analysis.shell_commands import lines_that_always_run, shell_tokens
 from ..static_analysis.url_classifier import classify_url, extract_urls
 from .base import BaseAnalyzer
 from .pipeline_analyzer import CASE_PATTERN, url_matches_known_installer
@@ -273,33 +275,9 @@ _SHELL_EXECUTION = frozenset(
 _SHELL_OBFUSCATION = frozenset({"base64", "openssl", "xxd"})
 _SHELL_ARCHIVES = frozenset({"7z", "tar", "unzip"})
 _SHELL_READERS = frozenset({"cat", "head", "source", "tail"})
-_SHELL_SEPARATORS = frozenset({"&", "&&", "(", ")", ";", ";;", "|", "||"})
-_SHELL_WRAPPERS = frozenset({"command", "env", "nohup", "sudo", "time"})
-_SHELL_WRAPPER_VALUE_OPTIONS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-C", "--chdir", "-S", "--split-string", "-u", "--unset"}),
-    "sudo": frozenset(
-        {
-            "-C",
-            "--close-from",
-            "-D",
-            "--chdir",
-            "-g",
-            "--group",
-            "-h",
-            "--host",
-            "-p",
-            "--prompt",
-            "-R",
-            "--chroot",
-            "-T",
-            "--command-timeout",
-            "-u",
-            "--user",
-        }
-    ),
-    "time": frozenset({"-f", "--format", "-o", "--output"}),
-}
-_SHELL_KEYWORDS = frozenset({"do", "elif", "else", "fi", "if", "then", "until", "while"})
+_MAX_NESTED_COMMAND_TEXT = 4
+_SHELL_KEYWORDS = frozenset({"!", "do", "elif", "else", "fi", "if", "then", "until", "while", "{", "}"})
+_LEADING_REDIRECTION_RE = re.compile(r"\d*(?:&>>?|[<>]&|>\||<<<|[<>]{1,2})(?P<target>.*)", re.DOTALL)
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _SHELL_VAR_ASSIGNMENT = re.compile(
     r"^(?:export\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)$",
@@ -451,8 +429,9 @@ _PYTHON_FENCE_FLOW_MARKERS = (
     "urllib3",
     "zlib",
 )
-_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION | SHELL_DECODERS))
+_SHELL_FENCE_FLOW_MARKERS = tuple(sorted(_SHELL_NETWORK | _SHELL_OBFUSCATION | SHELL_DECODERS | DOWNLOADERS))
 _SHELL_DECODER_RE = re.compile(rf"\b(?:{'|'.join(sorted(SHELL_DECODERS))})\b")
+_SHELL_DOWNLOADER_RE = re.compile(rf"\b(?:{'|'.join(sorted(DOWNLOADERS - {'fetch'}))})\b")
 
 # The network-to-file-write extractor below is deliberately narrower than the
 # general Python taint tracker.  Its only purpose is to prove one short,
@@ -670,37 +649,31 @@ def _shell_executable(token: str) -> str:
     return Path(token.strip("{}")).name.lower()
 
 
-_OVERLONG_WORD_RE = re.compile(r"([A-Za-z0-9+=_]{1024})[A-Za-z0-9+=_]{2048,}([A-Za-z0-9+=_]{1024})")
-
-
-def _shell_commands(line: str) -> list[_ShellCommand]:
+def _shell_commands(line: str, depth: int = 0, unread: list[str] | None = None) -> list[_ShellCommand]:
     """Parse top-level command positions from a shell line.
 
     This is intentionally a small shell lexer, not a shell interpreter.  Its
     security property is that words after a command remain arguments unless a
     real control or pipeline operator starts a new command.  Consequently
     prose-like commands such as ``echo curl`` and ``printf bash`` cannot create
-    network or execution signals.
+    network or execution signals. A command that is handed over as text, as in
+    ``script -qc "curl ..."`` or ``bash -c "..."``, is read too. Text that is nested too
+    deeply for that is added to ``unread``.
     """
     try:
-        # No command, path or host name is this long, and the lexer slows down on such words.
-        line = _OVERLONG_WORD_RE.sub(r"\1\2", line)
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
-        lexer.whitespace_split = True
-        lexer.commenters = "#"
-        tokens = list(lexer)
+        tokens = shell_tokens(line)
     except ValueError:
         return []
 
     segments: list[tuple[str | None, list[str]]] = []
     preceding: str | None = None
     current: list[str] = []
-    for token in tokens:
-        if token in _SHELL_SEPARATORS:
+    for token, is_operator in tokens:
+        if is_operator:
             if current:
                 segments.append((preceding, current))
                 current = []
-            preceding = token
+            preceding = "|" if token == "|&" else token
         else:
             current.append(token)
     if current:
@@ -709,52 +682,65 @@ def _shell_commands(line: str) -> list[_ShellCommand]:
     commands: list[_ShellCommand] = []
     for operator, segment in segments:
         index = 0
-        while index < len(segment) and (
-            _SHELL_ASSIGNMENT.fullmatch(segment[index]) or segment[index].lower() in _SHELL_KEYWORDS
-        ):
-            index += 1
-        if index >= len(segment):
-            continue
-
-        # Resolve common command wrappers without treating their option values
-        # or environment assignments as executable names.
-        while index < len(segment) and _shell_executable(segment[index]) in _SHELL_WRAPPERS:
-            wrapper_index = index
-            wrapper = _shell_executable(segment[index])
-            index += 1
-            while index < len(segment):
-                token = segment[index]
-                if _SHELL_ASSIGNMENT.fullmatch(token):
-                    index += 1
-                    continue
-                if not token.startswith("-"):
-                    break
-                option = token.partition("=")[0]
+        while index < len(segment):
+            if redirection := _LEADING_REDIRECTION_RE.fullmatch(segment[index]):
+                index += 1 if redirection["target"] else 2
+            elif _SHELL_ASSIGNMENT.fullmatch(segment[index]) or segment[index].lower() in _SHELL_KEYWORDS:
                 index += 1
-                if (
-                    "=" not in token
-                    and option in _SHELL_WRAPPER_VALUE_OPTIONS.get(wrapper, frozenset())
-                    and index < len(segment)
-                ):
-                    index += 1
-            if index >= len(segment) and wrapper == "env":
-                # ``env`` without a following command prints the environment;
-                # keep it as the command so it remains a sensitive source.
-                index = wrapper_index
+            else:
                 break
         if index >= len(segment):
             continue
 
-        raw = segment[index]
+        command = segment[index:]
+        position = command_position(command, keep=("exec",))
+        if position < len(command) and command[position] == "exec":
+            # ``exec curl ...`` is a request. Any other ``exec`` counts as an execution itself.
+            following = position + command_position(command[position:])
+            if following < len(command) and _shell_executable(command[following]) in _SHELL_NETWORK | _SHELL_EXECUTION:
+                position = following
+        if position >= len(command):
+            # ``env`` without a following command prints the environment; keep it as the
+            # command so it remains a sensitive source.
+            position = next((i for i, word in enumerate(command) if _shell_executable(word) == "env"), position)
+        if position >= len(command):
+            continue
+        command = command[position:]
+        text = command_text(command)
+        inline = _inline_shell_text(command) if text is None else None
+        if depth >= _MAX_NESTED_COMMAND_TEXT:
+            if unread is not None and (text or inline):
+                unread.append(text or inline or "")
+            text = inline = None
+        if text is not None:
+            nested = _shell_commands(text, depth + 1, unread)
+            if nested:
+                commands.append(replace(nested[0], preceding_operator=operator))
+                commands.extend(nested[1:])
+                continue
+
+        raw = command[0]
         commands.append(
             _ShellCommand(
                 executable=_shell_executable(raw),
                 raw_executable=raw,
-                arguments=tuple(segment[index + 1 :]),
+                arguments=tuple(command[1:]),
                 preceding_operator=operator,
             )
         )
+        if inline is not None:
+            commands.extend(_shell_commands(inline, depth + 1, unread))
     return commands
+
+
+def _inline_shell_text(command: list[str]) -> str | None:
+    """Return the shell text that ``bash -c "..."`` or ``eval "..."`` runs."""
+    if command[0] == "eval":
+        return " ".join(command[1:])
+    call = interpreter_call(command)
+    if call is None or call.family != "shell" or call.program != "inline" or call.operand is None:
+        return None
+    return command[call.operand]
 
 
 def _shell_variable_names(command: _ShellCommand) -> set[str]:
@@ -1053,18 +1039,6 @@ def _is_shell_decode(command: _ShellCommand) -> bool:
             arguments & {"base64", "enc"} or any(arg.startswith("-") and "base64" in arg for arg in arguments)
         )
     return False
-
-
-def _download_output_path(command: _ShellCommand) -> str | None:
-    options = {"-o", "--output"} if command.executable == "curl" else {"-O", "--output-document"}
-    for index, argument in enumerate(command.arguments[:-1]):
-        if argument in options:
-            return command.arguments[index + 1]
-    for argument in command.arguments:
-        for option in options:
-            if argument.startswith(f"{option}="):
-                return argument.partition("=")[2]
-    return None
 
 
 def _shell_execution_inputs(command: _ShellCommand) -> tuple[str, ...]:
@@ -3369,6 +3343,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
         if not any(marker in content for marker in _SHELL_FENCE_FLOW_MARKERS):
             return False
 
+        if _SHELL_DOWNLOADER_RE.search(content) is not None:
+            return True  # What is saved can be run in more ways than this lexer knows
         network = False
         execution = False
         direct_path_execution = False
@@ -3702,9 +3678,9 @@ class CorrelationAnalyzer(BaseAnalyzer):
         variable_taints: dict[str, set[str]] = {}
         variable_provider_origins: dict[str, set[str]] = {}
         literal_variables: dict[str, str] = {}
-        downloaded_artifacts: set[str] = set()
         lines = content.splitlines()
         always_run: list[bool] | None = None
+        unread: list[str] = []
         for line_number, line in enumerate(lines, 1):
             stripped = CASE_PATTERN.sub("", line).strip()
             if not stripped or stripped.startswith("#"):
@@ -3738,7 +3714,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     literal_variables.pop(name, None)
                 else:
                     literal_variables[name] = literal
-            commands = _shell_commands(stripped)
+            commands = _shell_commands(stripped, unread=unread)
             if not commands:
                 if assignment is not None:
                     propagated = {
@@ -3861,9 +3837,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
                                 line_number,
                             )
                         )
-                    output_path = _download_output_path(command)
-                    if output_path and "$" not in output_path and "`" not in output_path:
-                        downloaded_artifacts.add(_normalise_path(output_path))
                 if executable in _SHELL_EXECUTION:
                     execution_inputs = _shell_execution_inputs(command)
                     dynamic = any("$" in token or "`" in token for token in execution_inputs)
@@ -3896,14 +3869,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
                                 line_number,
                             )
                         )
-                    if any(
-                        _normalise_path(token) in downloaded_artifacts
-                        for token in execution_inputs
-                        if token and "$" not in token and "`" not in token
-                    ):
-                        signals.flows.append(
-                            _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
-                        )
                 elif referenced_paths and executable not in _SHELL_READERS:
                     # A package-relative executable invoked directly (for
                     # example ``./scripts/helper``) is an execution event.
@@ -3914,11 +3879,6 @@ class CorrelationAnalyzer(BaseAnalyzer):
                             any("$" in token or "`" in token for token in raw_args),
                             tuple(sorted(referenced_paths)),
                         )
-                    )
-                elif _normalise_path(command.raw_executable) in downloaded_artifacts:
-                    signals.executions.append(_ExecutionEvent(line_number, executable, True))
-                    signals.flows.append(
-                        _Flow("network", "code_execution", (), signals.path, signals.path, line_number)
                     )
                 if executable in _SHELL_OBFUSCATION and _is_shell_decode(command):
                     signals.obfuscations.setdefault(f"{executable}_decode", line_number)
@@ -3975,7 +3935,24 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 decoded = decoded or _is_shell_decode(command)
 
         decoded_executions = analyze_bash_decoded_execution(content)
-        signals.shell_limit_reached = signals.shell_limit_reached or decoded_executions.incomplete
+        signals.shell_limit_reached = signals.shell_limit_reached or decoded_executions.incomplete or bool(unread)
+        for download_line, line_number in (*decoded_executions.downloads_run, *decoded_executions.streams_run):
+            if not any(event.line == line_number for event in signals.executions):
+                executed = parsed_commands_by_line.get(line_number)
+                signals.executions.append(
+                    _ExecutionEvent(line_number, executed[-1].executable if executed else "", True)
+                )
+            signals.flows.append(
+                _Flow(
+                    "network",
+                    "code_execution",
+                    (),
+                    signals.path,
+                    signals.path,
+                    line_number,
+                    source_line=download_line,
+                )
+            )
         for execution in decoded_executions:
             # An unpacked download keeps the rule and installer grading of a plain one.
             downloaded = execution.origin == "network"

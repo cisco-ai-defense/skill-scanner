@@ -36,10 +36,23 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Any
-from urllib.parse import urlsplit
 
-from ..shell_semantics import command_position, inline_program_runs_stdin, interpreter_call
-from .shell_commands import active_segments, lines_that_always_run, shadowed_commands, shell_segments
+from ..shell_semantics import (
+    command_position,
+    command_text,
+    inline_program_runs_stdin,
+    interpreter_call,
+    interpreter_family,
+    is_wrapper,
+)
+from .fetch_command import (
+    CURL_LETTERS_WITH_VALUE,
+    CURL_WORDS_WITH_VALUE,
+    DOWNLOADERS,
+    Fetch,
+    read_fetch,
+)
+from .shell_commands import active_segments, lines_that_always_run, shadowed_commands, shell_segments, split_words
 
 # Decompressors that need a flag, that always decompress, and that always write to stdout.
 _COMPRESSION_TOOLS = frozenset({"brotli", "bzip2", "gzip", "lz4", "lzma", "pbzip2", "pigz", "xz", "zstd"})
@@ -164,73 +177,6 @@ def _download_value(token: str, variables: dict[str, str], *, expand: bool = Tru
 
 
 _SHELL_REDIRECT = re.compile(r"([0-9]*)(<<<|<<-|<<|>>|>\||>&|<&|<>|>|<)|(&>>|&>)")
-_CURL_VALUE_OPTIONS = frozenset(
-    {
-        "--proxy",
-        "--preproxy",
-        "--proxy1.0",
-        "--socks4",
-        "--socks4a",
-        "--socks5",
-        "--socks5-hostname",
-        "--referer",
-        "--header",
-        "--proxy-header",
-        "--user-agent",
-        "--user",
-        "--proxy-user",
-        "--request",
-        "--request-target",
-        "--data",
-        "--data-ascii",
-        "--data-raw",
-        "--data-binary",
-        "--data-urlencode",
-        "--json",
-        "--url-query",
-        "--form",
-        "--form-string",
-        "--cookie",
-        "--cookie-jar",
-        "--config",
-        "--upload-file",
-        "--cert",
-        "--key",
-        "--cacert",
-        "--capath",
-        "--connect-to",
-        "--resolve",
-        "--doh-url",
-        "--output-dir",
-        "--dump-header",
-        "--write-out",
-        "--connect-timeout",
-        "--max-time",
-        "--retry",
-        "--limit-rate",
-        "--stderr",
-        "--trace",
-        "--trace-ascii",
-    }
-)
-_CURL_SHORT_VALUES = frozenset("AbcCdDeEFHKmoPQrtTuUwXxYyz")
-_WGET_VALUE_OPTIONS = frozenset(
-    {
-        "--referer",
-        "--header",
-        "--user-agent",
-        "--post-data",
-        "--post-file",
-        "--directory-prefix",
-        "--output-file",
-        "--append-output",
-        "--input-file",
-        "--execute",
-        "--user",
-        "--password",
-    }
-)
-_WGET_SHORT_VALUES = frozenset("OoaieUPTtwQ")
 
 
 @dataclass
@@ -308,99 +254,22 @@ def _download_redirects(command: list[str], expansion: _DownloadExpansion) -> _D
 def _download_target(
     command: list[str], expansion: _DownloadExpansion, stdout: str | None = None
 ) -> tuple[str, str] | None:
-    """Prefer explicit downloader output over a stdout redirection."""
-    name = expansion.value(command[0]).rsplit("/", 1)[-1]
-    if name not in {"curl", "wget", "fetch"}:
+    """Return the one URL a command certainly downloads and the one file it certainly writes."""
+    start = command_position(command)
+    # Expanding a long line costs its budget, so only a download is expanded in full.
+    if start >= len(command) or posixpath.basename(expansion.value(command[start])) not in DOWNLOADERS:
         return None
-    short_option = "O" if name == "wget" else "o"
-    long_option = "--output-document" if name == "wget" else "--output"
-    explicit = None
-    url = None
-    index = 1
-    output_mode = "stdout" if name == "curl" else "default"
-    output_selectors = 0
-    output_directory = None
-    server_name = False
-    options_done = False
-    value_options = _CURL_VALUE_OPTIONS if name == "curl" else _WGET_VALUE_OPTIONS if name == "wget" else frozenset()
-    short_values = _CURL_SHORT_VALUES if name == "curl" else _WGET_SHORT_VALUES if name == "wget" else {"o"}
-    while index < len(command):
-        token = expansion.value(command[index])
-        if not options_done and token == "--":
-            options_done = True
-        elif not options_done and token.startswith("--"):
-            option, separator, operand = token.partition("=")
-            if option == long_option or option in value_options or (name == "curl" and option == "--url"):
-                if not separator:
-                    if index + 1 >= len(command):
-                        return None
-                    index += 1
-                    operand = expansion.value(command[index])
-                if option == long_option:
-                    explicit = operand
-                    output_mode = "explicit"
-                    output_selectors += 1
-                elif name == "curl" and option == "--output-dir":
-                    output_directory = operand
-                elif name == "curl" and option == "--url":
-                    if url is not None or not operand.startswith(("https://", "http://")):
-                        return None
-                    url = operand
-            elif name == "curl" and option in {"--remote-name", "--remote-name-all", "--out-null", "--no-remote-name"}:
-                output_mode = (
-                    "discard" if option == "--out-null" else "stdout" if option == "--no-remote-name" else "remote"
-                )
-                output_selectors += 1
-            elif name == "curl" and option == "--remote-header-name":
-                server_name = True
-        elif not options_done and token.startswith("-"):
-            for offset, flag in enumerate(token[1:], 1):
-                if name == "curl" and flag == "O":
-                    output_mode = "remote"
-                    output_selectors += 1
-                if name == "curl" and flag == "J":
-                    server_name = True
-                if flag not in short_values:
-                    continue
-                operand = token[offset + 1 :]
-                if not operand:
-                    if index + 1 >= len(command):
-                        return None
-                    operand = expansion.value(command[index + 1])
-                    index += 1
-                if flag == short_option:
-                    explicit = operand
-                    output_mode = "explicit"
-                    output_selectors += 1
-                break
-        else:
-            if token.startswith(("https://", "http://")):
-                if url is not None:
-                    return None
-                url = token
-        index += 1
-    if url is None or (name == "curl" and output_selectors > 1):
+    fetch = read_fetch([expansion.value(word) for word in command[start:]])
+    if fetch is None or fetch.unclear:
         return None
-    destination: str | None
-    if output_mode == "remote":
-        if server_name or any(char in url for char in "{}[]"):
-            return None
-        try:
-            destination = posixpath.basename(urlsplit(url).path)
-        except ValueError:
-            return None
-        if destination in {"", ".", "..", "-"}:
-            return None
-    else:
-        destination = explicit if output_mode == "explicit" else "-" if output_mode == "stdout" else None
-    if destination == "-":
-        destination = stdout
-    elif destination and output_directory:
-        # Curl prefixes its directory even when the output operand starts with '/'.
-        destination = f"{output_directory}/{destination}"
-    if not destination or destination == "-":
+    urls = [url for url in fetch.urls if url.startswith(("https://", "http://"))]
+    files = list(fetch.files)
+    if fetch.prints:
+        # An output option wins over a redirection of standard output.
+        files.append(stdout or "")
+    if len(urls) != 1 or len(files) != 1 or not files[0]:
         return None
-    return url, posixpath.normpath(destination)
+    return urls[0], posixpath.normpath(files[0])
 
 
 def _shell_script_operand(args: list[str], expansion: _DownloadExpansion) -> tuple[list[str], bool]:
@@ -881,16 +750,38 @@ class _ShellData:
     origin: str
     line: int
     decoded: bool = False
+    download: int = 0  # the line that downloaded the bytes, also once they are decoded
+    stored: bool = False  # whether the bytes have been a file since
+
+    @property
+    def rank(self) -> int:
+        """How much it matters to keep this when other data may replace it."""
+        return 2 if self.decoded else int(self.download > 0)
+
+
+def _worst(*candidates: _ShellData | None) -> _ShellData | None:
+    return max(filter(None, candidates), key=lambda data: data.rank, default=None)
 
 
 _MAX_NESTED_SHELL_DEPTH = 4
 _MAX_NESTED_SHELL_COMMANDS = 20_000
 _MAX_DECODED_EXECUTIONS = 64
+_MAX_DIRECTORIES = 8
+_ABSOLUTE = ("/", "~", "$", "\x00")
 _MASKED_SUBSTITUTION = re.compile(r"\x00\d+\x00")
 _STABLE_PATH_PART = re.compile(r"\$\{\w+\}|\x00\d+\x00|^~(?=/)")
 _SYSTEM_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 _OWN_SCRIPT_NAMES = frozenset({"$0", "${0}", "$BASH_SOURCE", "${BASH_SOURCE}", "${BASH_SOURCE[0]}"})
-_STREAM_FILTERS = frozenset({"awk", "cat", "cut", "dd", "grep", "head", "pv", "rev", "sed", "tail", "tee", "tr"})
+_STREAM_FILTERS = frozenset(
+    """awk cat cut dd dos2unix envsubst fold gawk grep head iconv jq nl perl pv rev sed sort sponge tac tail tee tr uniq
+    yq""".split()
+)
+_CLOSING_WORDS = frozenset({"}", ")", "done", "esac", "fi"})
+# An inline program that loads a file as code. Reading it as data, as ``require("./x.json")`` does, is not that.
+_LOADS_CODE_RE = re.compile(
+    r"\b(?:exec|eval|execfile|compile|run_path|run_module|spec_from_file_location|Function|runIn\w+|system|popen|Popen"
+    r"|spawn\w*|execSync|execFile\w*|check_\w+|call|run)\s*\(|\b(?:require|import|load|do)\b\s*\(?\s*['\"](?![^'\"]*\.json['\"])"
+)
 _DECLARATION_WORDS = frozenset({"declare", "export", "local", "readonly", "typeset"})
 _FUNCTION_NAME = re.compile(r"[\w:.-]+\(\)")
 _PROGRAM_PATH = re.compile(r"[\w./~-]+")
@@ -916,12 +807,17 @@ class _DecodedExecutionTracker:
 
     def __init__(self) -> None:
         self.findings: set[BashDecodedExecution] = set()
+        self.downloads_run: set[tuple[int, int]] = set()
+        self.streams_run: set[tuple[int, int]] = set()
         self.variables: dict[str, str] = {}
         self.masks: dict[str, str] = {}
         self.outputs: dict[str, _ShellData] = {}
         self.relative_files: dict[str, _ShellData] = {}
         self.absolute_files: dict[str, _ShellData] = {}
         self.files_before_cd: dict[str, _ShellData] | None = None
+        self.directories: list[str] = []  # where the script may have moved to
+        self.file_names: set[str] = set()  # names of files there that matter
+        self.functions: dict[str, _ShellData] = {}  # what a function prints
         self.nested_commands = 0
         self.certain = False  # whether the command at hand runs whenever the script does
         self.incomplete = False
@@ -929,12 +825,14 @@ class _DecodedExecutionTracker:
     def run(
         self, content: str, *, depth: int = 0, line: int | None = None, stdin: _ShellData | None = None
     ) -> _ShellData | None:
-        """Process shell text and return what its last command writes to stdout."""
+        """Process shell text and return the data that matters most in what it prints."""
         if depth > _MAX_NESTED_SHELL_DEPTH:
             self.incomplete = True
             return None
         output: _ShellData | None = None
         piped = False
+        # What the open groups have printed so far, each with the name of the function it belongs to.
+        groups: list[tuple[str, _ShellData | None]] = [("", None)]
         for event in _iter_shell_artifact_commands(content, self.variables, self.masks):
             if len(self.findings) >= _MAX_DECODED_EXECUTIONS:
                 return None
@@ -953,7 +851,35 @@ class _DecodedExecutionTracker:
             except _DownloadExpansionLimit:
                 output = None
                 self.incomplete = True
+            output = self._group_output(event, groups, output)
             piped = event.separator == "|"
+        return _worst(output, groups[0][1])
+
+    def _group_output(
+        self, event: _ShellArtifactCommand, groups: list[tuple[str, _ShellData | None]], output: _ShellData | None
+    ) -> _ShellData | None:
+        """Add up what ``{ ...; }``, ``( ... )`` and function bodies print, for a pipe or file behind them."""
+        words = event.redirects.args
+        first, last = (words[0], words[-1]) if words else ("", "")
+        function = next((word.removesuffix("()") for word in words[:2] if _FUNCTION_NAME.fullmatch(word)), "")
+        if first == "function" and len(words) > 1:
+            function = words[1].removesuffix("()")
+        if "{" in words[:3] or (first.startswith("(") and not last.endswith(")")):
+            groups.append((function, None))
+        closes = first if first in _CLOSING_WORDS else ")" if last.endswith(")") and "(" not in "".join(words) else ""
+        if closes:
+            name, printed = groups[-1]
+            printed = _worst(printed, output)
+            if closes in {"}", ")"} and len(groups) > 1:
+                groups.pop()
+            if name and printed is not None:
+                self.functions[name] = printed
+            if event.redirects.stdout and printed is not None:
+                self._store(event.redirects.stdout, printed, replaces=False)
+                return None
+            output = None if event.redirects.stdout_redirected or name else printed
+        if event.separator != "|" and output is not None:
+            groups[-1] = (groups[-1][0], _worst(groups[-1][1], output))
         return output
 
     def _command(
@@ -963,7 +889,8 @@ class _DecodedExecutionTracker:
         for path in redirects.truncated:
             self._store(path, None)
         words = list(redirects.args)
-        while words and (words[0] in {"{", "(", "function"} or _FUNCTION_NAME.fullmatch(words[0])):
+        # A lone ``$`` is the prompt of a copied terminal session.
+        while words and (words[0] in {"{", "(", "function", "$"} or _FUNCTION_NAME.fullmatch(words[0])):
             words.pop(0)
         if len(words) > 1 and words[1] == "()":
             words = [word for word in words[2:] if word != "{"]
@@ -991,15 +918,23 @@ class _DecodedExecutionTracker:
                 if assignment := _DOWNLOAD_ASSIGNMENT.fullmatch(word):
                     self.variables[assignment[1]] = event.expansion.value(assignment[2])
             return None
-        argv = argv[command_position(argv) :]
+        start = command_position(argv)
+        reads_arguments = any(posixpath.basename(word) == "xargs" for word in argv[:start])
+        argv = argv[start:]
         if not argv or not argv[0]:
             return None
 
-        self._check_execution(argv, line, stdin, depth)
-        output = self._output(argv, line, stdin, redirects.stdout)
+        if reads_arguments and self._runs_argument_text(argv):
+            self._report(stdin, line)
+        if (text := command_text(argv)) is not None:
+            output = self.run(text, depth=depth + 1, line=line, stdin=stdin)
+        else:
+            output = self._check_execution(argv, line, stdin, depth) or self._output(argv, line, stdin)
+            # A function of this name may never have been defined, so the command itself counts too.
+            output = _worst(output, self.functions.get(posixpath.basename(argv[0])))
         if redirects.stdout_redirected:
             if redirects.stdout and output is not None:
-                self._store(redirects.stdout, output)
+                self._store(redirects.stdout, output, replaces=redirects.stdout in redirects.truncated)
             return None
         return output
 
@@ -1022,20 +957,37 @@ class _DecodedExecutionTracker:
         if carried := self._carried(path):
             return carried  # ``<(...)``
         path = posixpath.normpath(path) if path else path
-        return self.relative_files.get(path) or self.absolute_files.get(path)
+        if path.startswith(_ABSOLUTE):
+            return self.absolute_files.get(path)
+        places = (self.absolute_files.get(posixpath.join(place, path)) for place in self.directories)
+        data = self.relative_files.get(path) or next(filter(None, places), None)
+        if data is None and len(self.directories) == _MAX_DIRECTORIES and posixpath.basename(path) in self.file_names:
+            self.incomplete = True  # It may be in a directory that is no longer on the list
+        return data
 
-    def _store(self, path: str, data: _ShellData | None) -> None:
+    def _store(self, path: str, data: _ShellData | None, *, replaces: bool = True) -> None:
         path = posixpath.normpath(path) if path else path
-        files = self.absolute_files if path.startswith(("/", "~", "$", "\x00")) else self.relative_files
+        absolute = path.startswith(_ABSOLUTE)
+        files = self.absolute_files if absolute else self.relative_files
         previous = files.get(path)
-        if previous is not None and previous.decoded and not self.certain and not (data and data.decoded):
-            return  # The command may never run, so the file may still hold the decoded bytes
+        if previous is not None and not (replaces and self.certain) and previous.rank > (data.rank if data else 0):
+            return  # The file may still hold, or still holds, the bytes that matter
         files.pop(path, None)
         if data is not None and _is_stable_path(path):
-            files[path] = data
+            files[path] = replace(data, stored=True)
+            if absolute and data.rank:
+                self.file_names.add(posixpath.basename(path))
+        if not absolute and self.directories and path:
+            self._store(posixpath.join(self.directories[-1], path), data, replaces=replaces)
 
     def _change_directory(self, args: list[str]) -> None:
         """Set relative files aside after one plain ``cd``. A second move may lead back to them."""
+        if len(args) == 1 and _is_stable_path(args[0]) and not args[0].startswith("-"):
+            place = args[0]
+            if not place.startswith(_ABSOLUTE) and self.directories:
+                place = posixpath.join(self.directories[-1], place)
+            if place.startswith(_ABSOLUTE) and place not in self.directories:
+                self.directories = [*self.directories, posixpath.normpath(place)][-_MAX_DIRECTORIES:]
         if self.files_before_cd is not None:
             if self.files_before_cd:
                 self.relative_files = {**self.files_before_cd, **self.relative_files}
@@ -1054,24 +1006,41 @@ class _DecodedExecutionTracker:
         return _ShellData("external" if "$" in value else "encoded", line)
 
     def _report(self, data: _ShellData | None, line: int) -> None:
-        if data is not None and data.decoded:
+        if data is None:
+            return
+        if data.decoded:
             self.findings.add(BashDecodedExecution(data.line, line, data.origin))
+        if data.download:
+            runs = self.downloads_run if data.stored else self.streams_run
+            if len(runs) < _MAX_DECODED_EXECUTIONS:
+                runs.add((data.download, line))
 
-    def _check_execution(self, argv: list[str], line: int, stdin: _ShellData | None, depth: int) -> None:
+    @staticmethod
+    def _runs_argument_text(argv: list[str]) -> bool:
+        """Whether ``xargs`` hands its input to a program as code, as in ``xargs -I{} sh -c '{}'``."""
+        call = interpreter_call(argv)
+        if call is None or (call.program != "inline" and "-c" not in argv[-1:]):
+            return False
+        return call.operand is None or call.runs_arguments or "{}" in argv[call.operand]
+
+    def _check_execution(self, argv: list[str], line: int, stdin: _ShellData | None, depth: int) -> _ShellData | None:
+        """Report the data that a command runs as code. Returns what shell text inside it prints."""
         name = posixpath.basename(argv[0])
         if name == "eval":
             text = " ".join(argv[1:])
             carried = self._carried(text)
             self._report(carried, line)
-            if carried is None:
-                self.run(text, depth=depth + 1, line=line, stdin=stdin)
-            return
+            return self.run(text, depth=depth + 1, line=line, stdin=stdin) if carried is None else None
         if name in {"source", "."} and len(argv) > 1:
             data = stdin if argv[1] in {"/dev/stdin", "/dev/fd/0", "-"} else self._file(argv[1])
             # ``echo "$ENV_B64" | base64 -d > .env; source .env`` loads the caller's own settings.
             if data is not None and data.origin != "external":
                 self._report(data, line)
-            return
+            return None
+        if name in {"at", "batch", "crontab"}:
+            files = [self._file(word) for word in argv[1:]]
+            self._report(_worst(stdin, *files), line)
+            return None
         call = interpreter_call(argv)
         if call is None:
             data = self._file(argv[0]) if "/" in argv[0] or self._is_stored_name(argv[0]) else None
@@ -1079,7 +1048,7 @@ class _DecodedExecutionTracker:
             # interpreter that reads the unpacked bytes is not, and is handled below.
             if data is not None and data.origin != "archive":
                 self._report(data, line)
-            return
+            return None
         if call.program == "stdin":
             self._report(stdin, line)
         elif call.program == "file" and call.operand is not None:
@@ -1091,20 +1060,24 @@ class _DecodedExecutionTracker:
                 carried = next(filter(None, map(self._carried, argv[call.operand + 1 :])), None)
             self._report(carried, line)
             if carried is not None:
-                return
+                return None
             if call.family == "shell":
-                self.run(program, depth=depth + 1, line=line, stdin=stdin)
-            elif inline_program_runs_stdin(program):
+                return self.run(program, depth=depth + 1, line=line, stdin=stdin)
+            if inline_program_runs_stdin(program):
                 self._report(stdin, line)
             elif "exec" in program or "eval" in program or "require" in program:
+                loads_code = _LOADS_CODE_RE.search(program) is not None
                 for match in _PROGRAM_PATH.finditer(program):
-                    self._report(self._file(match[0]), line)
+                    data = self._file(match[0])
+                    if data is not None and (data.decoded or loads_code):
+                        self._report(data, line)
+        return None
 
     @staticmethod
     def _is_stored_name(name: str) -> bool:
         return name.startswith(("$", "~", "\x00"))
 
-    def _output(self, argv: list[str], line: int, stdin: _ShellData | None, stdout: str | None) -> _ShellData | None:
+    def _output(self, argv: list[str], line: int, stdin: _ShellData | None) -> _ShellData | None:
         """Apply one command's file effects and return what it writes to stdout."""
         directory, name = posixpath.split(argv[0])
         if directory and directory not in _SYSTEM_BIN_DIRS:
@@ -1120,16 +1093,23 @@ class _DecodedExecutionTracker:
         elif name in {"echo", "printf"}:
             return self._literal_data(" ".join(args), line)
         elif name in _STREAM_FILTERS:
-            if name == "tee":
+            if name in {"tee", "sponge"}:
                 for path in args:
                     if not path.startswith("-"):
-                        self._store(path, stdin)
-                return stdin
-            if data := next(filter(None, map(self._file, args)), None) or stdin:
+                        self._store(path, stdin, replaces="-a" not in args and "--append" not in args)
+                return stdin if name == "tee" else None
+            if name == "dd":
+                data = _worst(stdin, *(self._file(word[3:]) for word in args if word.startswith("if=")))
+                target = next((word[3:] for word in args if word.startswith("of=")), None)
+                if target is None:
+                    return data
+                self._store(target, data)
+                return None
+            if data := _worst(stdin, *map(self._file, args)):
                 return data
             return _ShellData("file", line) if any(not arg.startswith("-") for arg in args) else None
-        elif name in {"curl", "wget"}:
-            return self._fetch(name, args, line)
+        elif fetch := read_fetch([name, *args]):
+            return self._fetch(fetch, line)
         elif name in _TEXT_DECODERS:
             return self._decode_text(name, args, line, stdin)
         elif name in {"bsdtar", "tar", "unzip"}:
@@ -1139,12 +1119,15 @@ class _DecodedExecutionTracker:
                 return self._unpacked(next(filter(None, map(self._file, args)), None) or stdin, line)
         elif name in _COMPRESSION_TOOLS | _IN_PLACE_DECOMPRESSORS | _STDOUT_DECOMPRESSORS:
             return self._decompress(name, args, line, stdin)
+        elif stdin is not None and stdin.origin == "network" and interpreter_family(name) is not None:
+            return stdin  # ``curl ... | python3 -c "..."`` prints some part of it
         return None
 
     @staticmethod
     def _unpacked(data: _ShellData | None, line: int) -> _ShellData:
-        origin = data.origin if data is not None else "archive"
-        return _ShellData("archive" if origin == "file" else origin, line, decoded=True)
+        if data is None:
+            return _ShellData("archive", line, decoded=True)
+        return replace(data, origin="archive" if data.origin == "file" else data.origin, line=line, decoded=True)
 
     def _copy(self, name: str, args: list[str]) -> None:
         operands: list[str] = []
@@ -1166,29 +1149,12 @@ class _DecodedExecutionTracker:
             if name == "mv":
                 self._store(path, None)
 
-    def _fetch(self, name: str, args: list[str], line: int) -> _ShellData | None:
-        """Record a downloaded file, or return the response a downloader prints."""
-        data = _ShellData("network", line)
-        flag, long_option = ("O", "--output-document") if name == "wget" else ("o", "--output")
-        url_name = next((posixpath.basename(arg.partition("?")[0]) for arg in reversed(args) if "://" in arg), "")
-        target = url_name if name == "wget" else None
-        for index, arg in enumerate(args):
-            following = args[index + 1] if index + 1 < len(args) else ""
-            if arg == long_option:
-                target = following
-            elif arg.startswith(long_option + "="):
-                target = arg.partition("=")[2]
-            elif arg.startswith("-") and not arg.startswith("--"):
-                if flag in arg:
-                    target = arg.partition(flag)[2] or following
-                elif name == "curl" and "O" in arg:
-                    target = url_name
-            elif name == "curl" and arg == "--remote-name":
-                target = url_name
-        if target is None or target == "-":
-            return data
-        self._store(target, data)
-        return None
+    def _fetch(self, fetch: Fetch, line: int) -> _ShellData | None:
+        """Record the files of a download, or return the response that it prints."""
+        data = _ShellData("network", line, download=line)
+        for path in fetch.files:
+            self._store(path, data)
+        return data if fetch.prints else None
 
     def _decode_text(self, name: str, args: list[str], line: int, stdin: _ShellData | None) -> _ShellData | None:
         options = set(args[: args.index("--")] if "--" in args else args)
@@ -1209,13 +1175,16 @@ class _DecodedExecutionTracker:
         if not decodes:
             return None
         external = stdin is not None and stdin.origin == "external"
+        operands = [arg for arg in args if not arg.startswith("-")]
+        source = _worst(stdin, *map(self._file, operands))
         data = _ShellData("external" if external else "encoded", line, decoded=True)
+        if source is not None and source.download:
+            data = replace(data, download=source.download, stored=source.stored)
         output = {"openssl": ("-out",), "base64": ("-o", "--output")}.get(name, ())
         for option, value in zip(args, args[1:], strict=False):
             if option in output:
                 self._store(value, data)
                 return None
-        operands = [arg for arg in args if not arg.startswith("-")]
         if name == "xxd" and len(operands) == 2:
             self._store(operands[1], data)
             return None
@@ -1274,23 +1243,32 @@ class _DecodedExecutionTracker:
 
 
 class BashDecodedExecutions(list[BashDecodedExecution]):
-    """The findings of one script. ``incomplete`` is set when a limit ended the analysis early."""
+    """The findings of one script.
 
+    ``downloads_run`` are downloads that are saved as they are and then run, as pairs of
+    the download line and the line that runs it. ``streams_run`` are those that no file
+    holds in between. ``incomplete`` is set when a limit ended the analysis early.
+    """
+
+    downloads_run: tuple[tuple[int, int], ...] = ()
+    streams_run: tuple[tuple[int, int], ...] = ()
     incomplete = False
 
 
 def analyze_bash_decoded_execution(content: str) -> BashDecodedExecutions:
-    """Find decoded or unpacked bytes that a script runs as code."""
+    """Find decoded, unpacked or downloaded bytes that a script runs as code."""
     result = BashDecodedExecutions()
-    if any(decoder in content for decoder in SHELL_DECODERS):
+    if any(word in content for word in _FOLLOWED_COMMANDS):
         tracker = _DecodedExecutionTracker()
         tracker.run(content.replace("\x00", ""))
         result.extend(sorted(tracker.findings))
+        result.downloads_run = tuple(sorted(tracker.downloads_run))
+        result.streams_run = tuple(sorted(tracker.streams_run))
         result.incomplete = tracker.incomplete
     return result
 
 
-# Patterns that introduce taint via command substitution
+_FOLLOWED_COMMANDS = SHELL_DECODERS | DOWNLOADERS
 _CREDENTIAL_FILE_PATTERNS = [
     re.compile(
         r"(?:cat|head|tail|less|more)\s+[^\s]*(?:\.env|\.pem|\.key|\.crt|credentials|\.ssh|\.aws|\.gnupg|\.netrc|secret|token|password)",
@@ -1405,18 +1383,6 @@ _NETWORK_SOURCE_PATTERNS = [
 _NETWORK_SINK_NAMES = frozenset({"curl", "wget", "nc", "ncat", "netcat", "socat"})
 _EXEC_SINK_NAMES = frozenset(
     {"eval", "exec", "bash", "sh", "zsh", "dash", "ksh", "source", ".", "python", "python3", "node", "ruby", "perl"}
-)
-_SINK_WRAPPERS = frozenset({"sudo", "doas", "env", "command", "nohup", "nice", "time"})
-_SINK_WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-T"}),
-    "doas": frozenset({"-u", "-g", "-h", "-p", "-C", "-T"}),
-    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
-    "nice": frozenset({"-n", "--adjustment"}),
-    "time": frozenset({"-f", "--format", "-o", "--output"}),
-}
-# Commands that only take a program to run. Scripts behind them count as if they stood alone.
-_RUNS_ITS_ARGUMENTS = frozenset(
-    "busybox chronic flock ionice parallel retry setsid stdbuf strace timeout unbuffer watch xargs".split()
 )
 _SHELL_LEAD_KEYWORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "("})
 _ENV_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
@@ -1603,7 +1569,7 @@ def _command_head_and_args(
         tokens = _download_tokens(segment)
     except ValueError:
         try:
-            tokens = shlex.split(segment)
+            tokens = split_words(segment)
         except ValueError:
             tokens = segment.split()
     if not tokens:
@@ -1624,31 +1590,12 @@ def _command_head_and_args(
     while idx < len(cleaned) and (cleaned[idx] in _SHELL_LEAD_KEYWORDS or _ENV_PREFIX_RE.match(cleaned[idx])):
         idx += 1
 
-    # Unwrap common wrappers (sudo, env, command, nice, time, nohup, doas).
-    while idx < len(cleaned):
-        raw_head = _download_value(cleaned[idx], literal_vars)
-        exe = raw_head.rsplit("/", 1)[-1].lower()
-        if exe not in _SINK_WRAPPERS:
-            break
-        idx += 1
-        value_opts = _SINK_WRAPPER_VALUE_OPTS.get(exe, frozenset())
-        while idx < len(cleaned):
-            tok = cleaned[idx]
-            if exe == "env" and _ENV_PREFIX_RE.match(tok):
-                idx += 1
-                continue
-            if tok.startswith("-"):
-                idx += 1
-                if tok in value_opts and idx < len(cleaned):
-                    idx += 1
-                continue
-            break
-
-    if idx >= len(cleaned):
+    words = [_download_value(word, literal_vars) for word in cleaned[idx:]]
+    words = words[command_position(words, keep=("exec",)) :]
+    if not words:
         return "", []
-    head_val = _download_value(cleaned[idx], literal_vars)
-    exe = head_val.rsplit("/", 1)[-1].lower()
-    args = [_download_value(tok, literal_vars) for tok in cleaned[idx + 1 :]]
+    exe = words[0].rsplit("/", 1)[-1].lower()
+    args = words[1:]
     return exe, args
 
 
@@ -1765,9 +1712,7 @@ def _extract_command_sinks(line: str, commands: list[_LineCommand], net_fds: set
         if exec_sink is None:
             if match := _EXEC_WORD_RE.search(command.text):
                 exec_sink = match[1]
-            elif _SHELL_SCRIPT_RE.fullmatch(name) or (
-                name in _RUNS_ITS_ARGUMENTS and _SHELL_SCRIPT_RE.search(command.text)
-            ):
+            elif _SHELL_SCRIPT_RE.fullmatch(name) or (is_wrapper(name) and _SHELL_SCRIPT_RE.search(command.text)):
                 exec_sink = "sh"  # The script may run what it is given
 
     return network_sink, exec_sink
@@ -1797,14 +1742,14 @@ def _sensitive_upload(command: _LineCommand, files: ScriptFiles) -> str | None:
                 value = operand if separator else None
             elif token.startswith("-"):
                 # ``-sT file`` and ``-d@file``: the first letter that takes a value ends the cluster.
-                position = next((i for i, flag in enumerate(token[1:], 1) if flag in _CURL_SHORT_VALUES), None)
+                position = next((i for i, flag in enumerate(token[1:], 1) if flag in CURL_LETTERS_WITH_VALUE), None)
                 if position is None:
                     continue
                 option, value = "-" + token[position], token[position + 1 :] or None
             else:
                 continue
             if option not in _CURL_DATA_FILE_OPTS | _CURL_UPLOAD_FILE_OPTS | _CURL_FORM_OPTS:
-                index += value is None and (option in _CURL_VALUE_OPTIONS or not option.startswith("--"))
+                index += value is None and (option in CURL_WORDS_WITH_VALUE or not option.startswith("--"))
                 continue
             if value is None:
                 value = args[index] if index < len(args) else ""
