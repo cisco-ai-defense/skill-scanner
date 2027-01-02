@@ -82,11 +82,13 @@ def test_a_decoded_view_is_the_text_that_python_runs(tmp_path: Path, source: byt
     script = tmp_path / "script.py"
     script.write_bytes(source)
     run = subprocess.run([sys.executable, "-I", str(script)], capture_output=True, text=True, timeout=60)
-    assert run.stdout == "RAN\n", run.stderr
-
     views = file_utils.python_source_views(source)
 
     assert views is not None
+    # Python 3.14.5 and later refuse the punycode file. The skill may run on an
+    # older Python, so its decoded text is analyzed all the same.
+    refused = b"punycode" in source and "codec can't decode" in run.stderr
+    assert refused or run.stdout == "RAN\n", run.stderr
     assert any("print('RAN')" in text for _, text in views.views) or "print('RAN')" in (views.primary or "")
 
 
